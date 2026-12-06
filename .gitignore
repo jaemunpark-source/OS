@@ -1,0 +1,21 @@
+# Gradle & JVM
+.gradle/
+build/
+**/build/
+*.hprof
+*.log
+
+# IDEs & OS
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.DS_Store
+
+# Local isolated PostgreSQL 18 cluster & temporary runtime artifacts
+.pgdata/
+.pg18.log
+*.pg.log
+tmp/
+out/
