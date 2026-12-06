@@ -123,7 +123,14 @@ tasks.register("auditNoPythonInProductModules") {
     group = "verification"
     description = "Enforces ZERO Python files or Python subprocess usage inside product code modules"
     doLast {
-        val productDirs = listOf("core-layer0", "adapter-kr-docs", "vertical-slice")
+        val productDirs = listOf(
+            "core-layer0",
+            "adapter-kr-docs",
+            "vertical-slice",
+            "layer1-accounting",
+            "cpa-verifier",
+            "memory-engine",
+        )
         val forbiddenNames = setOf("pyproject.toml", "setup.py", "pipfile", "poetry.lock")
         val violations = mutableListOf<String>()
         val pyInvocation = Regex("""ProcessBuilder\([^)]*["']python[23]?["']""")
@@ -239,5 +246,8 @@ tasks.named("check") {
         ":core-layer0:check",
         ":adapter-kr-docs:check",
         ":vertical-slice:check",
+        ":layer1-accounting:check",
+        ":cpa-verifier:check",
+        ":memory-engine:check",
     )
 }
