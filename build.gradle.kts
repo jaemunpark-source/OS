@@ -196,10 +196,11 @@ tasks.register("auditRepoHygiene") {
     doLast {
         val ignoredDirs = setOf(".git", ".gradle", "build", ".pgdata", ".idea", ".vscode")
         val textExtensions = setOf("kt", "kts", "sql", "md", "yml", "yaml", "sh", "properties", "txt", "xml")
+        val extraTextNames = setOf("gradlew", "gradlew.bat", ".gitignore")
         val secretAndPathPatterns = listOf(
-            "HOST_USER_PATH" to Regex("/" + "Users/[A-Za-z0-9._-]+"),
-            "FILE_URI" to Regex("file://" + "/[A-Za-z0-9._-]+"),
-            "PERSONAL_EMAIL" to Regex("[A-Za-z0-9._%+-]+@(?:gmail|naver|kakao|daum|hanmail)\\.[A-Za-z]{2,}", RegexOption.IGNORE_CASE),
+            "HOST_USER_PATH" to Regex("/" + "(?:Users|home)/[A-Za-z0-9._-]+"),
+            "INTERNAL_URI" to Regex("(?:file://" + "/|conversation://)[A-Za-z0-9._-]+"),
+            "EMAIL_ADDRESS" to Regex("[A-Za-z0-9._%+-]+@" + "[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", RegexOption.IGNORE_CASE),
             "GITHUB_TOKEN" to Regex("gh[pous]_" + "[A-Za-z0-9]{16,}"),
             "AWS_ACCESS_KEY" to Regex("AKIA" + "[0-9A-Z]{16}"),
             "PRIVATE_KEY_BLOCK" to Regex("-----BEGIN [A-Z ]*PRIVATE " + "KEY-----"),
@@ -211,7 +212,7 @@ tasks.register("auditRepoHygiene") {
         var scanned = 0
         rootDir.walkTopDown()
             .onEnter { d -> d.name !in ignoredDirs }
-            .filter { it.isFile && it.extension.lowercase() in textExtensions }
+            .filter { it.isFile && (it.extension.lowercase() in textExtensions || it.name in extraTextNames) }
             .forEach { file ->
                 scanned++
                 val rel = file.relativeTo(rootDir).path

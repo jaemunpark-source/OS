@@ -535,7 +535,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
                             return SubmitResult(
                                 outcome = "IDEMPOTENT_REPLAY",
                                 t3ActId = rs.getObject("act_id") as UUID,
-                                eventId = evId,
+                                eventId = if (stPropId == null) evId else null,
                                 stagedProposalId = stPropId,
                                 recordedSeq = recSeqObj?.toLong(),
                                 t3Seq = rs.getLong("t3_seq"),
@@ -2133,6 +2133,9 @@ class WriteGate(private val writerPool: HikariDataSource) {
     }
 
     fun sealReadAccessHour(entityId: EntityId, hourBucket: String, chainId: String = "default"): HourBatchMerkleResult {
+        if (!Regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}$").matches(hourBucket)) {
+            throw Layer0Error("ERR_INVALID_HOUR_BUCKET", "Invalid sealed hour bucket '$hourBucket' (expected yyyy-MM-ddTHH)")
+        }
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {

@@ -1042,20 +1042,26 @@ class VerticalSliceIntegrationTest {
 
     @Test(dependsOnMethods = ["test04SigkillMidCommitCrashRecoveryAndOutboxLeaseReclaim"])
     fun test05FullEntityAuditIntegrityAndHostileRoleWall() {
+        assertEquals(
+            "ERR_INVALID_HOUR_BUCKET",
+            assertFailsWith<Layer0Error> { writeGate.sealReadAccessHour(mainEntity, "2026-12-06 21") }.code,
+        )
         val hourBuckets = writerPool.connection.use { conn ->
-            conn.prepareStatement("SELECT DISTINCT to_char(accessed_at_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24') FROM pii_vault.read_access_log WHERE entity_id = ?").use { ps ->
+            conn.prepareStatement("SELECT DISTINCT sealed_hour_bucket FROM pii_vault.read_access_log WHERE entity_id = ?").use { ps ->
                 ps.setString(1, mainEntity.value)
                 ps.executeQuery().use { rs ->
                     buildList { while (rs.next()) add(rs.getString(1)) }
                 }
             }
         }
-        val currentBucket = DateTimeFormatter.ofPattern("yyyy-MM-dd HH").withZone(ZoneOffset.UTC).format(Instant.now())
+        val currentBucket = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH").withZone(ZoneOffset.UTC).format(Instant.now())
         val toSeal = (hourBuckets + currentBucket).distinct()
-        toSeal.forEach { b -> writeGate.sealReadAccessHour(mainEntity, b) }
+        val totalSealedLogs = toSeal.sumOf { b -> writeGate.sealReadAccessHour(mainEntity, b).logCount }
+        assertTrue(totalSealedLogs >= 280, "Expected >=280 sealed PII read logs, got $totalSealedLogs")
 
         val audit = writeGate.verifyEntityAudit(mainEntity)
         assertTrue(audit.t3ActCount > 500)
+        assertTrue(audit.merkleBatchesChecked >= 1)
         assertEquals(0, audit.t3ChainBreaks)
         assertEquals(0, audit.missingB1EventRefs)
         assertEquals(0, audit.wysiwysViolations)

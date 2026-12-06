@@ -655,9 +655,45 @@ class CoreLayer0Test {
         val safeDenial = CardRenderSanitizer.renderHardBlockDenial("ACCESS_DENIED", "act-123")
         assertEquals("HARD_BLOCK_DENIAL", safeDenial["card_type"])
 
-        val hourBucket = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH").withZone(ZoneOffset.UTC).format(Instant.now())
-        writeGate.sealReadAccessHour(mainEntity, hourBucket)
+        val stagedBundle = SubmitBundle(
+            bundleId = UUID.randomUUID(),
+            entityId = mainEntity,
+            actor = makerActor,
+            packId = "vendor.core.v1",
+            moduleId = "MOD-CORE",
+            recordType = "core.entry",
+            occurredOn = LocalDate.of(2026, 11, 15),
+            attributedPeriod = periodNov,
+            stageAsProposal = true,
+            compartmentId = "OPS",
+            payload = mapOf("ref" to "STAGED-REPLAY-01"),
+        )
+        val staged1 = writeGate.submit(stagedBundle)
+        assertNull(staged1.eventId)
+        assertNotNull(staged1.stagedProposalId)
+        val stagedReplay = writeGate.submit(stagedBundle)
+        assertEquals("IDEMPOTENT_REPLAY", stagedReplay.outcome)
+        assertNull(stagedReplay.eventId)
+        assertEquals(staged1.stagedProposalId, stagedReplay.stagedProposalId)
+
+        assertEquals(
+            "ERR_INVALID_HOUR_BUCKET",
+            assertFailsWith<Layer0Error> { writeGate.sealReadAccessHour(mainEntity, "2026-12-06 21") }.code,
+        )
+        val loggedBuckets = writerPool.connection.use { conn ->
+            conn.prepareStatement("SELECT DISTINCT sealed_hour_bucket FROM pii_vault.read_access_log WHERE entity_id = ?").use { ps ->
+                ps.setString(1, mainEntity.value)
+                ps.executeQuery().use { rs ->
+                    buildList { while (rs.next()) add(rs.getString(1)) }
+                }
+            }
+        }
+        val fallbackBucket = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH").withZone(ZoneOffset.UTC).format(Instant.now())
+        val bucketsToSeal = (loggedBuckets + fallbackBucket).distinct()
+        val sealedTotal = bucketsToSeal.sumOf { b -> writeGate.sealReadAccessHour(mainEntity, b).logCount }
+        assertTrue(sealedTotal >= 1, "Expected >=1 sealed read_access_log entry, got $sealedTotal")
         val audit = writeGate.verifyEntityAudit(mainEntity)
+        assertTrue(audit.merkleBatchesChecked >= 1)
         assertEquals(0, audit.t3ChainBreaks)
         assertEquals(0, audit.missingB1EventRefs)
         assertEquals(0, audit.wysiwysViolations)
