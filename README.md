@@ -9,7 +9,11 @@ Clean-room Kotlin/JVM + PostgreSQL 18 monorepo implementing the Spec 4A v5.2 41-
 | `:core-layer0` | Domain-agnostic Spec 4A v5.2 41-table PostgreSQL 18 DDL, integer minor-unit money primitives, `T1`–`T5` trust invariants, `AES-256-GCM` `pii_vault` with `FIELD_KEY`/`PERSON_PII`/`BLOB_KEY` erasure + `legal_hold` + hourly Merkle read log, `WriteGate` (`submit`, `signBatch`, `handoverSeat`, `abolishSeat`, `outboxClaim`/`outboxFinalize`), `FeatureFlagGuard`, and `CardRenderSanitizer`. |
 | `:adapter-kr-docs` | Compiled Kotlin OOXML `.xlsx` (`OoxmlSurgicalParser`), OWPML `.hwpx` (`HwpxSurgicalParser` via Apache-2.0 `hwpxlib`), and strict `x-windows-949` CP949 CSV (`Cp949ApParser`) parsers and surgical round-trippers using synthetic fixtures only. |
 | `:vertical-slice` | End-to-end Kotlin + PostgreSQL 18 posting pipeline bridging `:adapter-kr-docs` and `:core-layer0` with double-entry KRW conservation (`₩0` drift), `signBatch` two-way CAS-drift `SAVEPOINT` split, `FIELD_KEY`/`PERSON_PII`/`BLOB_KEY` redaction, OS `SIGKILL` crash recovery, and hostile security probes. |
-| `docs/specs/` | Portable technical architecture reference specifications (`Spec 4A v5.2`, `Spec 4B v2.1`, `Spec 4C v1`, `Spec 4E v1`, `Spec 10 v1.1`, `Spec Q4 v1`). |
+| `:layer1-accounting` | *(Wave-1 Stub Ready)* Pre-registered Kotlin/JVM module for Korean Layer-1 statutory close, VAT, inventory/COGS, AP/AR matching (`TX-01/02/03a`, `FN-01/05`), and `Spec 11 v1.1` ASP outbox/custody boundaries. |
+| `:cpa-verifier` | *(Wave-1 Stub Ready)* Pre-registered Kotlin/JVM module for `F6` external-auditor read-only inspection (`l0_auditor_readonly`), `TX-05a` PBC packager, and offline `SW01` verification closing `B-01`–`B-06`. |
+| `:memory-engine` | *(Wave-1 Stub Ready)* Pre-registered Kotlin/JVM module for `Spec 4B v2.1` temporal `b3b_playbook_card` + `memory_docs`/`memory_embeddings` (`CS-016`, `FB-1.4`, `FB-1.3`, `regime_tag`, `retires_terms`). |
+| `docs/ENG_CANON.md` & `docs/BUILD_STATUS.md` | Scrubbed `Canon Sync #3` (`2026-12-06`) engineering rules, Wave-1 `:core-layer0` freeze rules, and per-module build status matrix. |
+| `docs/specs/` | Portable technical architecture reference specifications (`Spec 4A v5.2`, `Spec 4B v2.1`, `Spec 4C v1`, `Spec 4E v1`, `Spec 10 v1.1`, `Spec 11 v1.1`, `Spec Q4 v1`, `F6` CPA Workbench & Protocol). |
 | `.agents/skills/pstack-eng/` | Engineering rigor, runtime proof, and diff-hygiene skill for Remote Agents. |
 | `.antigravity/setup.sh` | Cloud sandbox bootstrap script verifying/installing OpenJDK 21, Gradle, and PostgreSQL 18. |
 | `.github/workflows/ci.yml` | GitHub Actions CI running `./gradlew check` against a `postgres:18` service container on Temurin 21. |
@@ -43,7 +47,7 @@ Clean-room Kotlin/JVM + PostgreSQL 18 monorepo implementing the Spec 4A v5.2 41-
 - `OS_PG_ADMIN_PASSWORD` (default empty for local `trust` auth; set to `postgres` in CI)
 
 ## Cross-Module Checks Enforced by `./gradlew check`
-1. **Compilation & Tests:** Compiles all Kotlin modules (`JVM 21`) and executes `:core-layer0`, `:adapter-kr-docs`, and `:vertical-slice` unit + live PostgreSQL 18 integration tests.
+1. **Compilation & Tests:** Compiles all `6` Kotlin modules (`JVM 21`) and executes `:core-layer0`, `:adapter-kr-docs`, `:vertical-slice`, `:layer1-accounting`, `:cpa-verifier`, and `:memory-engine` unit + live PostgreSQL 18 integration tests.
 2. **License Audit (`auditLicenses`):** Verifies `100%` Apache-2.0 / MIT / BSD dependencies (`0` AGPL/GPL/LGPL/EPL/UNKNOWN).
 3. **Zero-Python Gate (`auditNoPythonInProductModules`):** Verifies `0` Python files or dependency manifests exist inside product modules.
 4. **Layer-0 Domain Purity (`auditCorePurity`):** Verifies `0` domain, statute, or vendor tokens exist inside `:core-layer0`.
