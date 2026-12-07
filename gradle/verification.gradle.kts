@@ -308,9 +308,15 @@ fun findSqlGovernanceViolations(rel: String, text: String, isSql: Boolean): List
         "memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryDatabaseBootstrap.kt",
     )
 
-    val lines = text.lines()
-    for ((idx, line) in lines.withIndex()) {
-        val clean = if (isSql) line.replace(Regex("""--.*$"""), "") else line
+    val strippedComments = if (isSql) {
+        text.replace(Regex("""--[^\n]*"""), "")
+    } else {
+        Regex("""/\*.*?\*/""", setOf(RegexOption.DOT_MATCHES_ALL))
+            .replace(text) { m -> m.value.replace(Regex("""[^\n]"""), " ") }
+            .replace(Regex("""//[^\n]*"""), "")
+    }
+    val lines = strippedComments.lines()
+    for ((idx, clean) in lines.withIndex()) {
         if (badRoleGrantRx.containsMatchIn(clean) || badTempGrantRx.containsMatchIn(clean)) {
             hits.add("$rel:L${idx + 1}:PRIVILEGE_ESCALATION_GRANT")
         }
@@ -322,7 +328,7 @@ fun findSqlGovernanceViolations(rel: String, text: String, isSql: Boolean): List
                 hits.add("$rel:L${idx + 1}:FORBIDDEN_DELETE_GRANT")
             }
         }
-        if (!isSql && runtimeDdlRx.containsMatchIn(maskKotlinStringsAndComments(line))) {
+        if (!isSql && runtimeDdlRx.containsMatchIn(clean)) {
             val isBootstrap = rel.endsWith("Bootstrap.kt") || rel.endsWith("Module.kt") || rel.endsWith("DatabasePool.kt")
             if (!isBootstrap) {
                 hits.add("$rel:L${idx + 1}:HOT_PATH_RUNTIME_DDL")
