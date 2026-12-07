@@ -1,0 +1,96 @@
+{
+  "schema_version": "dark_packs_registry_v1",
+  "build_root": "dark-packs/settings.gradle.kts",
+  "physically_excluded_from_root_settings": true,
+  "ci_workflow": ".github/workflows/dark-packs-ci.yml",
+  "ci_blocking_on_main": false,
+  "database_wall": {
+    "ddl_path": "dark-packs/sql/dark_wall_v1.sql",
+    "readonly_role": "l0_dark_readonly",
+    "ephemeral_writer_role": "l0_dark_ephemeral_writer",
+    "readonly_schema": "dark_ro",
+    "readonly_views": [
+      "dark_ro.v1_entity_contracts",
+      "dark_ro.v1_counterparties",
+      "dark_ro.v1_delivery_lines"
+    ],
+    "isolated_draft_schema": "dark_packs",
+    "forbidden_schemas_for_dark_roles": [
+      "pii_vault",
+      "t3",
+      "public",
+      "l1_acct",
+      "approval_desk",
+      "core_memory",
+      "brain",
+      "gateway",
+      "onboarding",
+      "audit_ro"
+    ]
+  },
+  "stop_the_line_pause_protocol": {
+    "document": "dark-packs/README.md",
+    "trigger": "Any dark-leaf triage or dark-packs-ci.yml maintenance pulling founder hours or delaying Serial #1, Serial #2, or Core Gauntlet",
+    "action": "Freeze dark-packs/ immediately while keeping both leaves at DISABLED_VERIFIED"
+  },
+  "dark_leaves": [
+    {
+      "roadmap_id": "R3-02",
+      "gradle_path": ":price-linkage",
+      "directory": "dark-packs/price-linkage",
+      "default_activation_state": "DISABLED_VERIFIED",
+      "default_law_stamp": {
+        "statute_id": "Act_21340_2026_12_03",
+        "law_version": "KR_SUBCONTRACT_LINKAGE_ACT_21340_2026_12_03",
+        "law_effective_from_date": "2026-12-03",
+        "law_effective_through_date": "2027-12-31",
+        "source_authority": "FTC_C4_01+LAWMCP"
+      },
+      "pre_live_gates": {
+        "gate_ids": ["F-11", "A-04"],
+        "min_blind_traps": 50,
+        "pre_live_human_expert_sample_n": 30,
+        "quarterly_human_expert_sample_n": 15,
+        "sealed_eval_repo": "jaemunpark-source/OS-sealed-evals"
+      },
+      "hard_fences": {
+        "draft_packets_only": true,
+        "auto_send_allowed": false,
+        "core_ledger_writes_allowed": false,
+        "smes_pis_dependency_allowed": false,
+        "float_arithmetic_allowed": false
+      }
+    },
+    {
+      "roadmap_id": "R3-09",
+      "gradle_path": ":distress-radar",
+      "directory": "dark-packs/distress-radar",
+      "default_activation_state": "DISABLED_VERIFIED",
+      "default_law_stamp": {
+        "statute_id": "KR_CREDIT_INFO_ACT_S2_S6",
+        "law_version": "KR_CREDIT_INFO_ACT_S2_S6_2026_V1",
+        "law_effective_from_date": "2026-01-01",
+        "law_effective_through_date": "2027-12-31",
+        "source_authority": "MOLEG_LAWMCP+FSC_CREDIT_INFO_ACT"
+      },
+      "pre_live_gates": {
+        "gate_ids": ["F-11", "A-04"],
+        "min_blind_traps": 50,
+        "pre_live_human_expert_sample_n": 30,
+        "quarterly_human_expert_sample_n": 15,
+        "sealed_eval_repo": "jaemunpark-source/OS-sealed-evals"
+      },
+      "hard_fences": {
+        "single_tenant_enclave_only": true,
+        "raw_factual_flags_only": true,
+        "credit_score_or_grade_forbidden": true,
+        "cross_customer_pooling_forbidden": true,
+        "opendart_pit_rcept_dt_le_as_of_date": true,
+        "scourt_corporate_boards_only_gubun": [41, 47, 172],
+        "scourt_captcha_bypass_forbidden": true,
+        "nts_15081808_p_nm_logging_forbidden": true,
+        "nts_15081808_default_offline_stub": true
+      }
+    }
+  ]
+}
