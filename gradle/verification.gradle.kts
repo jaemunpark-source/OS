@@ -289,14 +289,15 @@ fun findSqlFloatColumnViolations(rel: String, sqlText: String): List<String> {
 fun findSqlGovernanceViolations(rel: String, text: String, isSql: Boolean): List<String> {
     val hits = mutableListOf<String>()
     val badRoleGrantRx = Regex(
-        """GRANT\s+[^;\n]*\b(?:INSERT|UPDATE|DELETE|CREATE|TRUNCATE|TRIGGER|ALL)\b[^;\n]*\bTO\s+(?:PUBLIC|l0_pack_reader|l0_auditor_readonly)\b""",
+        """\bGRANT\s+([^;\n]*?)\s+(?:ON\b[^;\n]*?)?\bTO\s+(?:PUBLIC|l0_pack_reader|l0_auditor_readonly)\b""",
         RegexOption.IGNORE_CASE,
     )
+    val writePrivRx = Regex("""\b(?:INSERT|UPDATE|DELETE|CREATE|TRUNCATE|TRIGGER|ALL)\b""", RegexOption.IGNORE_CASE)
     val badTempGrantRx = Regex(
-        """GRANT\s+[^;\n]*\bTEMP\b[^;\n]*\bTO\s+(?:PUBLIC|l0_auditor_readonly)\b""",
+        """\bGRANT\s+TEMP\b[^;\n]*\bTO\s+(?:PUBLIC|l0_auditor_readonly)\b""",
         RegexOption.IGNORE_CASE,
     )
-    val deleteGrantRx = Regex("""GRANT\s+[^;\n]*\bDELETE\b""", RegexOption.IGNORE_CASE)
+    val deleteGrantRx = Regex("""\bGRANT\s+([^;\n]*?)\s+ON\b""", RegexOption.IGNORE_CASE)
     val partitionedFkRx = Regex("""REFERENCES\s+(?:public\.)?(event|ledger_leg|lot_genealogy)\s*\(([^)]+)\)""", RegexOption.IGNORE_CASE)
     val runtimeDdlRx = Regex("""\b(?:CREATE\s+TABLE|ALTER\s+TABLE|LOCK\s+TABLE)\b""", RegexOption.IGNORE_CASE)
 
@@ -317,10 +318,12 @@ fun findSqlGovernanceViolations(rel: String, text: String, isSql: Boolean): List
     }
     val lines = strippedComments.lines()
     for ((idx, clean) in lines.withIndex()) {
-        if (badRoleGrantRx.containsMatchIn(clean) || badTempGrantRx.containsMatchIn(clean)) {
+        val roleGrantHit = badRoleGrantRx.findAll(clean).any { writePrivRx.containsMatchIn(it.groupValues[1]) }
+        if (roleGrantHit || badTempGrantRx.containsMatchIn(clean)) {
             hits.add("$rel:L${idx + 1}:PRIVILEGE_ESCALATION_GRANT")
         }
-        if (deleteGrantRx.containsMatchIn(clean)) {
+        val deleteGrantHit = deleteGrantRx.findAll(clean).any { Regex("""\bDELETE\b""", RegexOption.IGNORE_CASE).containsMatchIn(it.groupValues[1]) }
+        if (deleteGrantHit) {
             val erasureAllowed = clean.contains("pii_vault", ignoreCase = true) ||
                 clean.contains("brain", ignoreCase = true) ||
                 clean.contains("staged_proposal", ignoreCase = true)
