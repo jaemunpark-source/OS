@@ -1,5 +1,6 @@
 package kr.ai.os.approval
 
+import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.PgConfig
 import java.sql.DriverManager
 
@@ -38,6 +39,7 @@ object ApprovalDeskSchemaBootstrap {
                 }
                 st.execute(ddl)
                 applyLeastPrivilegeGrants(st, cfg)
+                DatabasePool.enforcePostExtensionPrivilegeLockdown(st, cfg)
             }
             adminConn.commit()
         }
@@ -48,8 +50,9 @@ object ApprovalDeskSchemaBootstrap {
         st.execute("REVOKE ALL ON ALL TABLES IN SCHEMA approval_desk FROM PUBLIC")
 
         st.execute("REVOKE ALL ON SCHEMA approval_desk FROM ${cfg.writerRole}")
+        st.execute("REVOKE ALL ON ALL TABLES IN SCHEMA approval_desk FROM ${cfg.writerRole}")
         st.execute("GRANT USAGE ON SCHEMA approval_desk TO ${cfg.writerRole}")
-        st.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA approval_desk TO ${cfg.writerRole}")
+        st.execute("GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA approval_desk TO ${cfg.writerRole}")
 
         st.execute("REVOKE ALL ON SCHEMA approval_desk FROM ${cfg.readerRole}")
         st.execute("REVOKE ALL ON ALL TABLES IN SCHEMA approval_desk FROM ${cfg.readerRole}")

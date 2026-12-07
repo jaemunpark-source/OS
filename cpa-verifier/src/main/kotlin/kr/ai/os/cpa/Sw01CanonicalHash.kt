@@ -53,6 +53,25 @@ object Sw01CanonicalHash {
         "MAKER_CHECKER_GUARD",
         "CAS_GUARD",
         "WYSIWYS_GUARD",
+        "C4_ROLLOUT_GATE",
+        "SPOT_OVERRIDE_5D",
+        "B07_ONETAP_REVERT",
+        "PLAN_FIRST_TIER_A_5D",
+        "PLAN_FIRST_TIER_B_5C",
+        "EXECUTION_PLAN_LIFETIME_QUOTA",
+        "OPTIONS_FIRST_DECISION",
+        "R2D_STATE_III_HARD_BLOCK",
+        "R2D_CASCADE_UNWIND",
+        "R2D_POST_CMS_RECOVERY_5D",
+        "CARD_5T_DISPOSITION",
+        "COMM_ACT_398_REGISTRY",
+        "COMM_ACT_398_BOARD",
+        "T1_CREDENTIAL_REVOKE",
+        "T1_RECOVERY_QUORUM",
+        "T1_RECOVERY_QUORUM_24H",
+        "T1_RECOVERY_QUORUM_VETO",
+        "A04_OUTCOME_GATED_GRADUATION",
+        "A04_SELF_BRAKING_FALLBACK",
     )
 
     private val BANNED_MODEL_TOKENS: List<String> = listOf(
@@ -530,6 +549,8 @@ object Sw01CanonicalHash {
             "bank_settled_at_utc" to eobj["bank_settled_at_utc"],
             "attestation_json" to eobj["attestation_json"],
             "authority_act_id" to eobj["authority_act_id"],
+            "document_link_uri" to eobj["document_link_uri"],
+            "retention_until_on" to eobj["retention_until_on"],
         )
         return CanonicalJson.sha256Tagged(CanonicalJson.serialize(sealed))
     }

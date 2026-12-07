@@ -87,17 +87,150 @@ object DatabasePool {
     }
 
     private fun grantRolePrivileges(st: java.sql.Statement, cfg: PgConfig) {
-        st.execute("REVOKE ALL ON SCHEMA public, t3, pii_vault FROM ${cfg.writerRole}")
-        st.execute("GRANT USAGE ON SCHEMA public, t3, pii_vault TO ${cfg.writerRole}")
-        st.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public, t3, pii_vault TO ${cfg.writerRole}")
-        st.execute("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${cfg.writerRole}")
-        st.execute("REVOKE EXECUTE ON FUNCTION fn_ensure_period_partitions(TEXT) FROM PUBLIC, ${cfg.writerRole}, ${cfg.readerRole}")
+        enforcePostExtensionPrivilegeLockdown(st, cfg)
+    }
 
-        st.execute("REVOKE ALL ON SCHEMA public, t3, pii_vault FROM ${cfg.readerRole}")
-        st.execute("REVOKE ALL ON ALL TABLES IN SCHEMA public, t3, pii_vault FROM ${cfg.readerRole}")
-        st.execute("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM ${cfg.readerRole}")
-        st.execute("GRANT USAGE ON SCHEMA public TO ${cfg.readerRole}")
-        st.execute("GRANT SELECT ON record_head, balance_current, balance_period, record_link, v_pack_compartment_records TO ${cfg.readerRole}")
+    /**
+     * Explicit, idempotent post-extension privilege lockdown policy invoked after every schema or extension
+     * bootstrap/upgrade so direct logins for `l0_pack_reader`, `l0_auditor_readonly`, and `l0_core_writer`
+     * yield 100% identical PostgreSQL ACLs regardless of module load order or in-place upgrades.
+     */
+    fun enforcePostExtensionPrivilegeLockdown(st: java.sql.Statement, cfg: PgConfig) {
+        val writerRole = cfg.writerRole
+        val readerRole = cfg.readerRole
+        val auditorRole = "l0_auditor_readonly"
+
+        // 1. Strip PUBLIC defaults across core schemas (including pg_trgm/extension functions installed in public).
+        st.execute("REVOKE ALL ON SCHEMA public, t3, pii_vault FROM PUBLIC")
+        st.execute("REVOKE ALL ON ALL TABLES IN SCHEMA public, t3, pii_vault FROM PUBLIC")
+        st.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public, t3, pii_vault FROM PUBLIC")
+        st.execute("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public, t3, pii_vault FROM PUBLIC")
+
+        // 2. Least-privilege grants for l0_core_writer:
+        //    - public & t3: SELECT, INSERT, UPDATE only (zero DELETE on append-only/temporal ledgers).
+        //    - pii_vault: SELECT, INSERT, UPDATE, DELETE (statutory key/PII erasure only).
+        st.execute("REVOKE ALL ON SCHEMA public, t3, pii_vault FROM $writerRole")
+        st.execute("REVOKE ALL ON ALL TABLES IN SCHEMA public, t3, pii_vault FROM $writerRole")
+        st.execute("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public, t3, pii_vault FROM $writerRole")
+        st.execute("GRANT USAGE ON SCHEMA public, t3, pii_vault TO $writerRole")
+        st.execute("GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO $writerRole")
+        st.execute("GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA t3 TO $writerRole")
+        st.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA pii_vault TO $writerRole")
+        st.execute("ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE DELETE ON TABLES FROM $writerRole")
+        st.execute("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE ON TABLES TO $writerRole")
+
+        // 3. Least-privilege grants for l0_pack_reader on core schemas:
+        //    strictly read-only on declared derived tables/views; zero functions (incl. pg_trgm similarity).
+        st.execute("REVOKE ALL ON SCHEMA public, t3, pii_vault FROM $readerRole")
+        st.execute("REVOKE ALL ON ALL TABLES IN SCHEMA public, t3, pii_vault FROM $readerRole")
+        st.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public, t3, pii_vault FROM $readerRole")
+        st.execute("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public, t3, pii_vault FROM $readerRole")
+        st.execute("GRANT USAGE ON SCHEMA public TO $readerRole")
+        st.execute("GRANT SELECT ON public.record_head, public.balance_current, public.balance_period, public.record_link, public.v_pack_compartment_records TO $readerRole")
+
+        // 4. Re-assert exact function/TEMP/advisory-lock boundaries across core, extension, and optional module schemas.
+        st.execute(
+            """
+            DO ${'$'}${'$'}
+            DECLARE
+                v_db TEXT := current_database();
+                v_fn RECORD;
+                v_schema TEXT;
+                v_has_auditor BOOLEAN := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$auditorRole');
+            BEGIN
+                IF to_regprocedure('public.fn_period_partitions_provisioned(text)') IS NOT NULL THEN
+                    GRANT EXECUTE ON FUNCTION public.fn_period_partitions_provisioned(TEXT) TO $writerRole;
+                END IF;
+                IF to_regprocedure('public.fn_forbid_mutation()') IS NOT NULL THEN
+                    GRANT EXECUTE ON FUNCTION public.fn_forbid_mutation() TO $writerRole;
+                END IF;
+                IF to_regprocedure('public.fn_t1_temporal_guard()') IS NOT NULL THEN
+                    GRANT EXECUTE ON FUNCTION public.fn_t1_temporal_guard() TO $writerRole;
+                END IF;
+                IF to_regprocedure('public.fn_ensure_period_partitions(text)') IS NOT NULL THEN
+                    REVOKE EXECUTE ON FUNCTION public.fn_ensure_period_partitions(TEXT) FROM PUBLIC, $writerRole, $readerRole;
+                    IF v_has_auditor THEN
+                        REVOKE EXECUTE ON FUNCTION public.fn_ensure_period_partitions(TEXT) FROM $auditorRole;
+                    END IF;
+                END IF;
+
+                -- Grant pg_trgm extension functions strictly to $writerRole; never PUBLIC / $readerRole / $auditorRole.
+                FOR v_fn IN
+                    SELECT p.oid::regprocedure AS sig
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass
+                    JOIN pg_extension e ON e.oid = d.refobjid
+                    WHERE n.nspname = 'public'
+                      AND e.extname = 'pg_trgm'
+                LOOP
+                    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', v_fn.sig);
+                    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM $readerRole', v_fn.sig);
+                    IF v_has_auditor THEN
+                        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM $auditorRole', v_fn.sig);
+                    END IF;
+                    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO $writerRole', v_fn.sig);
+                END LOOP;
+
+                -- Ensure PUBLIC and $auditorRole hold zero privileges on protected module schemas if installed.
+                FOR v_schema IN
+                    SELECT nspname FROM pg_namespace
+                    WHERE nspname IN ('core_memory', 'brain', 'l1_acct', 'approval_desk', 'gateway', 'onboarding')
+                LOOP
+                    EXECUTE format('REVOKE ALL ON SCHEMA %I FROM PUBLIC', v_schema);
+                    EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM PUBLIC', v_schema);
+                    EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM PUBLIC', v_schema);
+                    EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA %I FROM PUBLIC', v_schema);
+                    IF v_has_auditor THEN
+                        EXECUTE format('REVOKE ALL ON SCHEMA %I FROM $auditorRole', v_schema);
+                        EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM $auditorRole', v_schema);
+                        EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM $auditorRole', v_schema);
+                        EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA %I FROM $auditorRole', v_schema);
+                    END IF;
+                END LOOP;
+
+                IF v_has_auditor THEN
+                    REVOKE ALL ON SCHEMA public, t3, pii_vault FROM $auditorRole;
+                    REVOKE ALL ON ALL TABLES IN SCHEMA public, t3, pii_vault FROM $auditorRole;
+                    REVOKE ALL ON ALL SEQUENCES IN SCHEMA public, t3, pii_vault FROM $auditorRole;
+                    REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public, t3, pii_vault FROM $auditorRole;
+                    IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'audit_ro') THEN
+                        REVOKE ALL ON SCHEMA audit_ro FROM PUBLIC;
+                        REVOKE ALL ON ALL TABLES IN SCHEMA audit_ro FROM PUBLIC;
+                        REVOKE ALL ON SCHEMA audit_ro FROM $readerRole;
+                        REVOKE ALL ON ALL TABLES IN SCHEMA audit_ro FROM $readerRole;
+                        GRANT USAGE ON SCHEMA audit_ro TO $auditorRole;
+                        REVOKE CREATE ON SCHEMA audit_ro FROM $auditorRole;
+                        GRANT SELECT ON ALL TABLES IN SCHEMA audit_ro TO $auditorRole;
+                    END IF;
+                END IF;
+
+                -- Uniform database TEMP & advisory-lock lockdown across all boot orders.
+                EXECUTE format('REVOKE TEMP ON DATABASE %I FROM PUBLIC', v_db);
+                IF v_has_auditor THEN
+                    EXECUTE format('REVOKE TEMP ON DATABASE %I FROM $auditorRole', v_db);
+                END IF;
+                EXECUTE format('GRANT TEMP ON DATABASE %I TO $writerRole', v_db);
+                EXECUTE format('GRANT TEMP ON DATABASE %I TO $readerRole', v_db);
+
+                FOR v_fn IN
+                    SELECT p.oid::regprocedure AS sig
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'pg_catalog'
+                      AND p.proname LIKE 'pg_%advisory_%lock%'
+                LOOP
+                    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', v_fn.sig);
+                    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM $readerRole', v_fn.sig);
+                    IF v_has_auditor THEN
+                        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM $auditorRole', v_fn.sig);
+                    END IF;
+                    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO $writerRole', v_fn.sig);
+                END LOOP;
+            END
+            ${'$'}${'$'};
+            """.trimIndent(),
+        )
     }
 
     /**
@@ -115,7 +248,7 @@ object DatabasePool {
                 }
             }
             adminConn.createStatement().use { st ->
-                st.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${cfg.writerRole}")
+                enforcePostExtensionPrivilegeLockdown(st, cfg)
             }
             adminConn.commit()
         }

@@ -29,6 +29,7 @@ object CpaAuditSchemaBootstrap {
                     st.execute(ddl)
                     val escapedPw = cfg.auditorPassword.replace("'", "''")
                     st.execute("ALTER ROLE ${cfg.auditorRole} LOGIN PASSWORD '$escapedPw'")
+                    DatabasePool.enforcePostExtensionPrivilegeLockdown(st, cfg.base)
                 }
                 adminConn.commit()
             } catch (e: Throwable) {

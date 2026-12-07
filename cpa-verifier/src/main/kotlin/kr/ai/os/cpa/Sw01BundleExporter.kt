@@ -78,6 +78,8 @@ object Sw01BundleExporter {
                 "retention_class" to eo["retention_class"],
                 "encryption_key_token_id" to eo["encryption_key_token_id"],
                 "authority_act_id" to eo["authority_act_id"],
+                "document_link_uri" to eo["document_link_uri"],
+                "retention_until_on" to eo["retention_until_on"],
             )
         }
 
@@ -482,7 +484,8 @@ object Sw01BundleExporter {
                    storage_uri, object_handle_ref, origin_taint, security_fence_tags,
                    paper_original_retained, retention_class, encryption_key_token_id,
                    redacted_derivative_of_evidence_id, bank_settled_at_utc,
-                   attestation_json::text AS attestation_json, authority_act_id
+                   attestation_json::text AS attestation_json, authority_act_id,
+                   document_link_uri, retention_until_on
             FROM audit_ro.v_statutory_evidence_manifest
             WHERE entity_id = ?
             ORDER BY recorded_seq ASC, evidence_id ASC
@@ -513,6 +516,8 @@ object Sw01BundleExporter {
                             "bank_settled_at_utc" to rs.getTimestamp("bank_settled_at_utc")?.toInstant()?.toString(),
                             "attestation_json" to Sw01CanonicalHash.canonicalizeJsonText(rs.getString("attestation_json"), "evidence.attestation_json"),
                             "authority_act_id" to rs.getObject("authority_act_id").toString(),
+                            "document_link_uri" to rs.getString("document_link_uri"),
+                            "retention_until_on" to rs.getObject("retention_until_on", LocalDate::class.java)?.toString(),
                         ),
                     )
                 }

@@ -389,41 +389,94 @@ class KoreanAccountingCoreService(
             throw Layer0Error("ERR_INVALID_PERIOD_STATE", "Unknown period state '$targetState'")
         }
         val ym = YearMonth.parse(period.value.take(7))
-        val res = writeGate.submit(
-            SubmitBundle(
-                entityId = entityId,
-                actor = actor,
-                packId = Layer1AccountingModule.PACK_ID_STATUTORY,
-                moduleId = Layer1AccountingModule.MOD_TX01_GL_CLOSE,
-                recordType = "sys.period_state_transition",
-                occurredOn = ym.atEndOfMonth(),
-                attributedPeriod = period,
-                bookId = bookId,
-                compartmentId = "FINANCE",
-                uiLaneLabel = "5D",
-                payload = mapOf(
-                    "book_id" to bookId,
-                    "period_id" to period.value,
-                    "to_state" to targetState,
-                ),
-                nowUtc = nowUtc,
-            ),
-        ) { conn, eventId ->
+        val startOn = ym.atDay(1)
+        val endOn = ym.atEndOfMonth()
+
+        return writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
+            val conn = tx.conn
+            tx.verifyActiveActor(actor)
+            tx.assertPeriodProvisioned(period)
             Layer1PeriodLockGuard.assertPeriodTransitionAllowedInTx(conn, entityId, bookId, period, targetState, actor)
-            val seq = lookupEventRecordedSeq(conn, entityId, period, eventId)
-            conn.prepareStatement(
+
+            data class ActivePeriodRow(
+                val rowId: UUID,
+                val startOn: LocalDate,
+                val endOn: LocalDate,
+                val state: String,
+                val closedAtSeq: Long?,
+                val validFromSeq: Long,
+            )
+
+            val prevRow = conn.prepareStatement(
                 """
-                UPDATE public.period
-                SET valid_to_seq = ?
+                SELECT row_id, start_on, end_on, state, closed_at_seq, valid_from_seq
+                FROM public.period
                 WHERE entity_id = ? AND book_id = ? AND period_id = ? AND valid_to_seq IS NULL
+                FOR UPDATE
                 """.trimIndent(),
             ).use { ps ->
-                ps.setLong(1, seq)
-                ps.setString(2, entityId.value)
-                ps.setString(3, bookId)
-                ps.setString(4, period.value)
-                ps.executeUpdate()
+                ps.setString(1, entityId.value)
+                ps.setString(2, bookId)
+                ps.setString(3, period.value)
+                ps.executeQuery().use { rs ->
+                    if (!rs.next()) {
+                        null
+                    } else {
+                        ActivePeriodRow(
+                            rowId = rs.getObject("row_id") as UUID,
+                            startOn = rs.getObject("start_on", LocalDate::class.java),
+                            endOn = rs.getObject("end_on", LocalDate::class.java),
+                            state = rs.getString("state"),
+                            closedAtSeq = (rs.getObject("closed_at_seq") as? Number)?.toLong(),
+                            validFromSeq = rs.getLong("valid_from_seq"),
+                        )
+                    }
+                }
             }
+
+            if (prevRow != null) {
+                val closeSeq = tx.peekNextRecordedSeq()
+                conn.prepareStatement(
+                    "UPDATE public.period SET valid_to_seq = ? WHERE row_id = ? AND valid_to_seq IS NULL",
+                ).use { ps ->
+                    ps.setLong(1, closeSeq)
+                    ps.setObject(2, prevRow.rowId)
+                    ps.executeUpdate()
+                }
+                val closePayload = CanonicalJson.serialize(
+                    mapOf(
+                        "row_id" to prevRow.rowId.toString(),
+                        "book_id" to bookId,
+                        "period_id" to period.value,
+                        "start_on" to prevRow.startOn.toString(),
+                        "end_on" to prevRow.endOn.toString(),
+                        "state" to prevRow.state,
+                        "closed_at_seq" to prevRow.closedAtSeq,
+                        "valid_from_seq" to prevRow.validFromSeq,
+                        "valid_to_seq" to closeSeq,
+                    ),
+                )
+                tx.commitEventWithAct(
+                    actKind = "COMMIT:sys.period_transition",
+                    outcome = "COMMITTED",
+                    uiLaneLabel = "5D",
+                    authorityBasis = "STATUTORY_GOVERNANCE",
+                    actor = actor,
+                    occurredOn = endOn,
+                    attributedPeriod = period,
+                    bookId = bookId,
+                    packId = Layer1AccountingModule.PACK_ID_STATUTORY,
+                    recordType = "sys.period_transition",
+                    recordId = prevRow.rowId,
+                    status = "COMMITTED",
+                    compartmentId = "FINANCE",
+                    payloadJson = closePayload,
+                )
+            }
+
+            val newRowId = UUID.randomUUID()
+            val newSeq = tx.peekNextRecordedSeq()
+            val closedAtSeq = if (targetState in setOf("CLOSED_CORRECTION_WINDOW", "FILED_LOCKED")) newSeq else null
             conn.prepareStatement(
                 """
                 INSERT INTO public.period
@@ -431,23 +484,52 @@ class KoreanAccountingCoreService(
                 VALUES (?,?,?,?,?,?,?,?,?)
                 """.trimIndent(),
             ).use { ps ->
-                ps.setObject(1, UUID.randomUUID())
+                ps.setObject(1, newRowId)
                 ps.setString(2, entityId.value)
                 ps.setString(3, bookId)
                 ps.setString(4, period.value)
-                ps.setObject(5, ym.atDay(1))
-                ps.setObject(6, ym.atEndOfMonth())
+                ps.setObject(5, startOn)
+                ps.setObject(6, endOn)
                 ps.setString(7, targetState)
-                if (targetState in setOf("CLOSED_CORRECTION_WINDOW", "FILED_LOCKED")) {
-                    ps.setLong(8, seq)
+                if (closedAtSeq != null) {
+                    ps.setLong(8, closedAtSeq)
                 } else {
                     ps.setNull(8, java.sql.Types.BIGINT)
                 }
-                ps.setLong(9, seq)
+                ps.setLong(9, newSeq)
                 ps.executeUpdate()
             }
+            val newPayload = CanonicalJson.serialize(
+                mapOf(
+                    "row_id" to newRowId.toString(),
+                    "book_id" to bookId,
+                    "period_id" to period.value,
+                    "start_on" to startOn.toString(),
+                    "end_on" to endOn.toString(),
+                    "state" to targetState,
+                    "closed_at_seq" to closedAtSeq,
+                    "valid_from_seq" to newSeq,
+                    "valid_to_seq" to null,
+                ),
+            )
+            val committed = tx.commitEventWithAct(
+                actKind = "COMMIT:sys.period_transition",
+                outcome = "COMMITTED",
+                uiLaneLabel = "5D",
+                authorityBasis = "STATUTORY_GOVERNANCE",
+                actor = actor,
+                occurredOn = endOn,
+                attributedPeriod = period,
+                bookId = bookId,
+                packId = Layer1AccountingModule.PACK_ID_STATUTORY,
+                recordType = "sys.period_transition",
+                recordId = newRowId,
+                status = "COMMITTED",
+                compartmentId = "FINANCE",
+                payloadJson = newPayload,
+            )
+            committed.actId
         }
-        return res.t3ActId
     }
 
     /**

@@ -1,5 +1,6 @@
 package kr.ai.os.gateway
 
+import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.PgConfig
 import java.sql.DriverManager
 
@@ -63,5 +64,6 @@ object GatewayDatabaseBootstrap {
         for (table in stateTables) {
             st.execute("GRANT SELECT, INSERT, UPDATE ON $table TO ${cfg.writerRole}")
         }
+        DatabasePool.enforcePostExtensionPrivilegeLockdown(st, cfg)
     }
 }

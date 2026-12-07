@@ -1,6 +1,6 @@
 # Engineering Canon (`OS` Sync Export — Scrubbed)
 
-**Synced:** `2026-12-07` (`Canon Sync #5`) · **Mode:** Scrubbed deterministic export for `jaemunpark-source/OS/docs/ENG_CANON.md`
+**Synced:** `2026-12-07` (`Canon Sync #6`) · **Mode:** Scrubbed deterministic export for `jaemunpark-source/OS/docs/ENG_CANON.md`
 **Authority Labels:** `LOCKED` (founder-ruled) · `WORKING BASELINE` (active reversible default) · `AUTO-DEFAULT (Reversible)` (two-way knob; never `LOCKED`)
 **Hygiene Guarantee:** Zero workstation paths, zero personal emails, zero commercial/capital figures, zero customer book rows, and zero blind-test keys or secrets.
 
@@ -98,7 +98,7 @@
 
 ---
 
-## 7. Blueprint Testing & Operations Rulings (`BT-01`–`BT-09`, `LOCKED` 7 Dec)
+## 7. Blueprint Testing & Operations Rulings (`BT-01`–`BT-16`, `LOCKED` 7 Dec)
 
 - **`BT-01` (Zero-Click `Lane 5A`):** Keep `Lane 5A` financial effects strictly in simulation throughout Firm `#1`'s shadow year; before ever switching live auto-posting on, define `"untainted"` strictly as a closed allow-list of internal origins (`UntaintedPayload<T>`).
 - **`BT-02` (OCR / Scans & Phone Photos Owner — Preserves `CS-021`):** Assign all image/PDF intake and OCR strictly to `:adapter-kr-docs`, tagging pixel-read outputs `TaintedPayload<T>` / `STAGED_UNVERIFIED` by default before any AI model sees them; push scan/photo evals behind flat `CSV`/`Excel`/`XML` in Weeks `1–2`, keeping image/PDF intake visibly switched off (`DISABLED_VERIFIED`) until scan evals pass.
@@ -109,6 +109,13 @@
 - **`BT-07` (Pre-Live External Security & Recovery Cover — Preserves `WR-05`):** Preserve zero pre-signing salaried hires as a non-rigid empirical target (explicitly rejecting any invented `"30-enclave security lead"` rule), and budget/gate two fixed engagements before the first real customer file enters: (i) `1` independent human security test, and (ii) `1` outside reliability engineer running the recovery runbook once.
 - **`BT-08` (`Store 3` Telemetry & Enclave Privacy Boundary — Reconciles `R4`, `FB-1.2/2.6`, `FB-1.8`):** Central vendor `Store 3` receives ONLY fixed-enum infra/gateway codes (timeouts, throttles, model refusals), step durations, and the `5` token buckets (`contracts/store3_telemetry_allowlist.json`), explicitly accepting aggregate close-cadence visibility; customer rows, file layouts/shapes, rule/error fingerprints, screenshots, and private test verdicts NEVER leave the customer's Seoul enclave (zero opt-in).
 - **`BT-09` (Remote Agent `[WIP]` Draft-PR Heartbeat & Governance):** Every Remote Agent coding build MUST push its branch and open a **`[WIP]` Draft PR** within `2` minutes of starting (posting phase comments) for live Tracker visibility. Builders NEVER edit `contracts/`, thresholds, or protected golden tests (`CODEOWNERS`-locked); sealed holdouts/planted bugs NEVER enter `jaemunpark-source/OS` (strictly private `jaemunpark-source/OS-sealed-evals` via SHA-256 manifest); cross-module polymorphism uses DB catalogs + CI `unwind_manifest.json` checks instead of Kotlin cross-module `sealed interface`.
+- **`BT-10` (Pre-Registered Kill Lines):** Register objective kill/pause thresholds (accuracy, review-time delta, tie-out drift, and recovery SLA) *before* running each shadow-close or pilot test; never move or soften a kill line after seeing evaluation results.
+- **`BT-11` (Lazy Baseline + AI/UX Ablations):** Benchmark every candidate AI/workflow gain against a simple deterministic "lazy" baseline (flat CSV rule/table lookup) and run clean ablations separating AI model accuracy from UX/workflow ergonomics before attributing lift.
+- **`BT-12` (Reset Rehearsal):** Run full destructive rebuild / clean-room database & enclave reset rehearsals from cold backups (`SW01` + `schema_v52.sql` + additive migrations) to verify repeatable recovery and zero hidden mutable state before onboarding real customer data.
+- **`BT-13` (Two-Tier CI & Fix-Before-Freeze):** Split CI into fast PR checks + full live-PG18 verification (`./gradlew check`), and enforce strict **Fix-Before-Freeze** (red tests from an independent model first, green fixes verified across all guards, then re-freeze `:core-layer0` with zero known-defect allowlists).
+- **`BT-14` (100% Synthetic Bookkeeper / CPA Test Files):** Use strictly `100%` synthetic (zero real-company PII or real taxpayer books) bookkeeper and CPA sample files for all pre-contract development, CI tests, and UI demos; sealed adversarial holdouts stay exclusively inside private `jaemunpark-source/OS-sealed-evals`.
+- **`BT-15` (Split Founder-Hour Log):** Maintain a split founder-hour log separating core engineering/architecture hours from sales/ops/pilot-support hours so solo-vs.-hire capacity and real onboarding effort are measured empirically rather than guessed.
+- **`BT-16` (Two-Speed Architecture, Golden Thread & Offline Non-Seoul R&D):** Operate a two-speed cadence — slow, frozen statutory `:core-layer0` truth vs. fast iterative Wave-2/3 modules — anchored around one end-to-end **Golden Thread** (`source doc -> draft -> incumbent diff -> reviewer sign -> SW01 verify`); keep `100%` of live customer data in Seoul while permitting non-Seoul endpoints strictly for offline vendor synthetic/public-law R&D (`D1`/`Q2.4`).
 
 ---
 
