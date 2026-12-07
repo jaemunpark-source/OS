@@ -130,6 +130,9 @@ tasks.register("auditNoPythonInProductModules") {
             "layer1-accounting",
             "cpa-verifier",
             "memory-engine",
+            "approval-desk",
+            "model-gateway-harness",
+            "onboarding-sbs-ingest",
         )
         val forbiddenNames = setOf("pyproject.toml", "setup.py", "pipfile", "poetry.lock")
         val violations = mutableListOf<String>()
@@ -249,5 +252,8 @@ tasks.named("check") {
         ":layer1-accounting:check",
         ":cpa-verifier:check",
         ":memory-engine:check",
+        ":approval-desk:check",
+        ":model-gateway-harness:check",
+        ":onboarding-sbs-ingest:check",
     )
 }
