@@ -1,0 +1,957 @@
+package kr.ai.os.accounting
+
+import com.zaxxer.hikari.HikariDataSource
+import kr.ai.os.core.ActorRef
+import kr.ai.os.core.CanonicalJson
+import kr.ai.os.core.EntityId
+import kr.ai.os.core.Layer0Error
+import kr.ai.os.core.LedgerLegInput
+import kr.ai.os.core.MinorAmount
+import kr.ai.os.core.PeriodId
+import kr.ai.os.core.ScaledDecimal
+import kr.ai.os.core.SubmitBundle
+import kr.ai.os.core.WriteGate
+import java.math.BigInteger
+import java.sql.Connection
+import java.time.Instant
+import java.time.LocalDate
+import java.time.YearMonth
+import java.util.UUID
+
+data class SmbsRate(
+    val rateDate: LocalDate,
+    val currencyCode: String,
+    val rate: ScaledDecimal,
+    val basisUnit: Int = 1,
+    val isMonthEndClosing: Boolean = false,
+) {
+    init {
+        if (currencyCode == "KRW" || !Regex("^[A-Z]{3}$").matches(currencyCode)) {
+            throw Layer0Error("ERR_INVALID_FX_CURRENCY", "SMBS currency must be non-KRW ISO-4217, got '$currencyCode'")
+        }
+        if (rate.v <= 0L) {
+            throw Layer0Error("ERR_INVALID_FX_RATE", "SMBS rate must be > 0, got ${rate.v}")
+        }
+        if (basisUnit != 1 && basisUnit != 100) {
+            throw Layer0Error("ERR_INVALID_FX_BASIS_UNIT", "SMBS basisUnit must be 1 or 100, got $basisUnit")
+        }
+    }
+}
+
+data class ExportZeroRatedSaleRequest(
+    val bundleId: UUID = UUID.randomUUID(),
+    val entityId: EntityId,
+    val actor: ActorRef,
+    val occurredOn: LocalDate,
+    val attributedPeriod: PeriodId,
+    val counterpartyId: String,
+    val foreignAmount: MinorAmount,
+    val zeroRateDocRef: String?,
+    val compartmentId: String = "FINANCE",
+    val nowUtc: Instant = Instant.now(),
+)
+
+data class ExportZeroRatedSaleResult(
+    val eventId: UUID,
+    val t3ActId: UUID,
+    val invoiceId: UUID,
+    val krwFunctionalAmount: Long,
+    val vatAmountKrw: Long,
+    val smbsRateUsed: SmbsRate,
+)
+
+data class ForeignApInvoiceRequest(
+    val bundleId: UUID = UUID.randomUUID(),
+    val entityId: EntityId,
+    val actor: ActorRef,
+    val occurredOn: LocalDate,
+    val attributedPeriod: PeriodId,
+    val counterpartyId: String,
+    val foreignAmount: MinorAmount,
+    val contractId: String? = null,
+    val makerPersonTokenId: String? = null,
+    val makerPrincipalKeyId: String? = null,
+    val expenseAccountId: String = KoreanAccounts.INVENTORY,
+    val executeBankTransfer: Boolean = false,
+    val compartmentId: String = "FINANCE",
+    val nowUtc: Instant = Instant.now(),
+)
+
+data class FxRegulatoryExportPack(
+    val packId: UUID,
+    val usdEquivCents: Long,
+    val krwEquivMinor: Long,
+    val exportFormat: String,
+    val unsignedPayloadJson: String,
+    val unsignedPayloadSha256: String,
+    val outboxId: UUID,
+)
+
+data class ForeignApInvoiceResult(
+    val eventId: UUID,
+    val t3ActId: UUID,
+    val krwFunctionalAmount: Long,
+    val usdEquivCents: Long,
+    val triggeredForeignExchangeActAlert: Boolean,
+    val unsignedExportPack: FxRegulatoryExportPack?,
+)
+
+data class FxRevaluationItemResult(
+    val accountId: String,
+    val counterpartyId: String,
+    val currencyCode: String,
+    val unitScale: Short,
+    val openForeignTxnBalance: Long,
+    val priorCarryingKrw: Long,
+    val revaluedClosingKrw: Long,
+    val unrealizedGainOrLossKrw: Long,
+)
+
+data class MonthEndFxRevaluationResult(
+    val eventId: UUID?,
+    val t3ActId: UUID?,
+    val items: List<FxRevaluationItemResult>,
+    val totalUnrealizedGainKrw: Long,
+    val totalUnrealizedLossKrw: Long,
+)
+
+/**
+ * Pure CS-040 Core FX math using exact integer/BigInteger rational arithmetic and SMBS rate basis.
+ */
+object FxCalculator {
+    fun toKrw(amount: MinorAmount, smbsRate: SmbsRate): Long {
+        if (amount.unitCode != smbsRate.currencyCode) {
+            throw Layer0Error("ERR_FX_CURRENCY_MISMATCH", "Amount unit ${amount.unitCode} != rate currency ${smbsRate.currencyCode}")
+        }
+        return ExactMath.convertForeignMinorToKrw(
+            txnAmountMinor = amount.amountMinor,
+            txnUnitScale = amount.unitScale,
+            smbsRate = smbsRate.rate,
+            basisUnit = smbsRate.basisUnit,
+        )
+    }
+
+    private fun exactUsdCentsRational(
+        amount: MinorAmount,
+        txnRate: SmbsRate,
+        usdRate: SmbsRate,
+    ): Pair<BigInteger, BigInteger> {
+        if (usdRate.currencyCode != "USD") {
+            throw Layer0Error("ERR_FX_CURRENCY_MISMATCH", "USD threshold rate must have currencyCode='USD', got '${usdRate.currencyCode}'")
+        }
+        if (amount.unitCode == "USD") {
+            val num = BigInteger.valueOf(amount.amountMinor).multiply(BigInteger.valueOf(100L))
+            val denom = ExactMath.pow10(amount.unitScale.toInt())
+            return num to denom
+        }
+        if (amount.unitCode != txnRate.currencyCode) {
+            throw Layer0Error("ERR_FX_CURRENCY_MISMATCH", "Amount unit ${amount.unitCode} != rate currency ${txnRate.currencyCode}")
+        }
+        val num = BigInteger.valueOf(amount.amountMinor)
+            .multiply(BigInteger.valueOf(txnRate.rate.v))
+            .multiply(BigInteger.valueOf(100L))
+            .multiply(ExactMath.pow10(usdRate.rate.scale.toInt()))
+            .multiply(BigInteger.valueOf(usdRate.basisUnit.toLong()))
+        val denom = ExactMath.pow10(amount.unitScale.toInt())
+            .multiply(ExactMath.pow10(txnRate.rate.scale.toInt()))
+            .multiply(BigInteger.valueOf(txnRate.basisUnit.toLong()))
+            .multiply(BigInteger.valueOf(usdRate.rate.v))
+        return num to denom
+    }
+
+    /**
+     * Converts any foreign amount to USD cents (scale=2) using ceiling on positive sub-cent remainders
+     * so regulatory values strictly above $5,000.00 never truncate down to 500,000 cents.
+     */
+    fun toUsdEquivCents(amount: MinorAmount, txnRate: SmbsRate, usdRate: SmbsRate): Long {
+        val (num, denom) = exactUsdCentsRational(amount, txnRate, usdRate)
+        return if (num >= BigInteger.ZERO) {
+            ExactMath.divCeilPositive(num, denom)
+        } else {
+            num.divide(denom).longValueExact()
+        }
+    }
+
+    /** 외국환거래법: exact cross-multiplied comparison strictly > $5,000.00 with zero sub-cent truncation. */
+    fun exceedsForeignExchangeActThresholdExact(
+        amount: MinorAmount,
+        txnRate: SmbsRate,
+        usdRate: SmbsRate,
+    ): Boolean {
+        val (num, denom) = exactUsdCentsRational(amount, txnRate, usdRate)
+        val thresholdNum = BigInteger.valueOf(KoreanStatutoryConstants.FX_REGULATORY_THRESHOLD_USD_CENTS).multiply(denom)
+        return num > thresholdNum
+    }
+
+    fun exceedsForeignExchangeActThreshold(usdEquivCents: Long): Boolean =
+        usdEquivCents > KoreanStatutoryConstants.FX_REGULATORY_THRESHOLD_USD_CENTS
+
+    /**
+     * Realized FX gain/loss on settlement (`외환차익` / `외환차손`).
+     * Positive = gain (`외환차익`), negative = loss (`외환차손`).
+     */
+    fun computeRealizedFxGainLossKrw(
+        settledForeignAmount: MinorAmount,
+        originalBookKrw: Long,
+        settlementRate: SmbsRate,
+        isAssetReceivable: Boolean,
+    ): Long {
+        val settledKrw = toKrw(settledForeignAmount, settlementRate)
+        return if (isAssetReceivable) {
+            settledKrw - originalBookKrw
+        } else {
+            originalBookKrw - settledKrw
+        }
+    }
+}
+
+class FxAccountingService(
+    private val writerPool: HikariDataSource,
+    private val writeGate: WriteGate,
+) {
+    fun recordSmbsRate(rate: SmbsRate, rateSource: String = KoreanStatutoryConstants.FX_RATE_SOURCE_SMBS) {
+        if (rateSource != KoreanStatutoryConstants.FX_RATE_SOURCE_SMBS) {
+            throw Layer0Error("ERR_FX_RATE_SOURCE_FORBIDDEN", "Only SMBS rate basis is permitted (got '$rateSource')")
+        }
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            try {
+                conn.prepareStatement(
+                    """
+                    INSERT INTO l1_acct.smbs_fx_rate
+                        (rate_date, currency_code, rate_source, rate_basis_unit, rate_v, rate_scale, is_month_end_closing)
+                    VALUES (?,?,'SMBS',?,?,?,?)
+                    ON CONFLICT (rate_date, currency_code, rate_source) DO UPDATE SET
+                        rate_basis_unit = EXCLUDED.rate_basis_unit,
+                        rate_v = EXCLUDED.rate_v,
+                        rate_scale = EXCLUDED.rate_scale,
+                        is_month_end_closing = EXCLUDED.is_month_end_closing
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, rate.rateDate)
+                    ps.setString(2, rate.currencyCode)
+                    ps.setInt(3, rate.basisUnit)
+                    ps.setLong(4, rate.rate.v)
+                    ps.setShort(5, rate.rate.scale)
+                    ps.setBoolean(6, rate.isMonthEndClosing)
+                    ps.executeUpdate()
+                }
+                conn.commit()
+            } catch (e: Throwable) {
+                runCatching { conn.rollback() }
+                throw e
+            }
+        }
+    }
+
+    fun lookupSmbsRate(conn: Connection, asOfDate: LocalDate, currencyCode: String, closingOnly: Boolean = false): SmbsRate {
+        val sql = if (closingOnly) {
+            """
+            SELECT rate_date, currency_code, rate_basis_unit, rate_v, rate_scale, is_month_end_closing
+            FROM l1_acct.smbs_fx_rate
+            WHERE currency_code = ? AND rate_source = 'SMBS'
+              AND rate_date >= ? AND rate_date <= ? AND is_month_end_closing = TRUE
+            ORDER BY rate_date DESC LIMIT 1
+            """.trimIndent()
+        } else {
+            """
+            SELECT rate_date, currency_code, rate_basis_unit, rate_v, rate_scale, is_month_end_closing
+            FROM l1_acct.smbs_fx_rate
+            WHERE currency_code = ? AND rate_source = 'SMBS' AND rate_date <= ?
+            ORDER BY rate_date DESC LIMIT 1
+            """.trimIndent()
+        }
+        conn.prepareStatement(sql).use { ps ->
+            ps.setString(1, currencyCode)
+            if (closingOnly) {
+                val monthStart = YearMonth.from(asOfDate).atDay(1)
+                ps.setObject(2, monthStart)
+                ps.setObject(3, asOfDate)
+            } else {
+                ps.setObject(2, asOfDate)
+            }
+            ps.executeQuery().use { rs ->
+                if (!rs.next()) {
+                    throw Layer0Error(
+                        "ERR_SMBS_RATE_NOT_FOUND",
+                        if (closingOnly) {
+                            "No month-end closing SMBS rate for $currencyCode in ${YearMonth.from(asOfDate)}"
+                        } else {
+                            "No SMBS rate for $currencyCode on or before $asOfDate"
+                        },
+                    )
+                }
+                return SmbsRate(
+                    rateDate = rs.getObject("rate_date", LocalDate::class.java),
+                    currencyCode = rs.getString("currency_code"),
+                    rate = ScaledDecimal(rs.getLong("rate_v"), rs.getShort("rate_scale")),
+                    basisUnit = rs.getInt("rate_basis_unit"),
+                    isMonthEndClosing = rs.getBoolean("is_month_end_closing"),
+                )
+            }
+        }
+    }
+
+    /**
+     * CS-040 Export Zero-Rated (`영세율` 0% VAT) sale backed by mandatory export declaration or local L/C reference.
+     */
+    fun postExportZeroRatedSale(req: ExportZeroRatedSaleRequest): ExportZeroRatedSaleResult {
+        if (req.foreignAmount.amountMinor <= 0L) {
+            throw Layer0Error("ERR_INVALID_AMOUNT", "Export sale amount must be > 0")
+        }
+        if (req.foreignAmount.unitCode == "KRW") {
+            throw Layer0Error("ERR_INVALID_FX_CURRENCY", "Export FX sale requires non-KRW currency")
+        }
+        val docRef = req.zeroRateDocRef?.trim().orEmpty()
+        if (docRef.isEmpty()) {
+            throw Layer0Error(
+                "ERR_ZERO_RATE_DOC_REQUIRED",
+                "Zero-rated VAT (영세율, VAT Act Art. 21) requires 수출신고필증 or 내국신용장/구매확인서 reference",
+            )
+        }
+
+        val smbsRate = writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            lookupSmbsRate(conn, req.occurredOn, req.foreignAmount.unitCode)
+        }
+        val krwEquiv = FxCalculator.toKrw(req.foreignAmount, smbsRate)
+        val fxOrderTag = fxCurrencyTag(req.foreignAmount.unitCode, req.foreignAmount.unitScale)
+        val generatedInvoiceId = UUID.randomUUID()
+
+        val bundle = SubmitBundle(
+            bundleId = req.bundleId,
+            entityId = req.entityId,
+            actor = req.actor,
+            packId = Layer1AccountingModule.PACK_ID_FINANCE,
+            moduleId = Layer1AccountingModule.MOD_CS040_FX,
+            recordType = "fin.ar_export_zero_rated",
+            recordId = req.bundleId,
+            occurredOn = req.occurredOn,
+            attributedPeriod = req.attributedPeriod,
+            compartmentId = req.compartmentId,
+            uiLaneLabel = "5C",
+            payload = mapOf(
+                "counterparty_id" to req.counterpartyId,
+                "txn_currency" to req.foreignAmount.unitCode,
+                "txn_amount_minor" to req.foreignAmount.amountMinor,
+                "txn_unit_scale" to req.foreignAmount.unitScale.toInt(),
+                "smbs_rate_date" to smbsRate.rateDate.toString(),
+                "smbs_rate" to smbsRate.rate.toCanonicalMap(),
+                "krw_functional_amount" to krwEquiv,
+                "vat_tax_kind" to "ZERO_RATED_EXPORT",
+                "vat_amount_krw" to 0L,
+                "zero_rate_doc_ref" to docRef,
+            ),
+            legs = listOf(
+                LedgerLegInput(
+                    compartmentId = req.compartmentId,
+                    accountOrBinId = KoreanAccounts.AR_TRADE,
+                    amount = req.foreignAmount,
+                    functionalCurrency = "KRW",
+                    functionalAmount = krwEquiv,
+                    partyId = req.counterpartyId,
+                    orderOrProjectId = fxOrderTag,
+                ),
+                LedgerLegInput(
+                    compartmentId = req.compartmentId,
+                    accountOrBinId = KoreanAccounts.EXPORT_REVENUE_ZERO_VAT,
+                    amount = MinorAmount(-req.foreignAmount.amountMinor, req.foreignAmount.unitCode, req.foreignAmount.unitScale),
+                    functionalCurrency = "KRW",
+                    functionalAmount = -krwEquiv,
+                    partyId = req.counterpartyId,
+                    orderOrProjectId = fxOrderTag,
+                ),
+            ),
+            nowUtc = req.nowUtc,
+        )
+
+        var persistedInvoiceId: UUID? = null
+        val res = writeGate.submit(bundle) { conn, eventId ->
+            Layer1PeriodLockGuard.assertPeriodWritableInTx(conn, req.entityId, "STATUTORY", req.attributedPeriod, req.actor)
+            val actId = lookupAuthorityActId(conn, req.entityId, req.attributedPeriod, eventId)
+            conn.prepareStatement(
+                """
+                INSERT INTO l1_acct.vat_invoice_registry
+                    (invoice_id, entity_id, attributed_period, vat_quarter, direction, tax_kind,
+                     counterparty_id, write_date, supply_amount_krw, vat_amount_krw,
+                     zero_rate_doc_ref, nts_handoff_mode, nts_state, event_id, authority_act_id)
+                VALUES (?,?,?,?,'SALES_OUTPUT','ZERO_RATED_EXPORT',?,?,?,0,?,'NEXT_BUSINESS_DAY_1500','ISSUED_PRE_NTS',?,?)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, generatedInvoiceId)
+                ps.setString(2, req.entityId.value)
+                ps.setString(3, req.attributedPeriod.value)
+                ps.setString(4, KoreanHolidayCalendar.vatQuarterLabel(req.occurredOn))
+                ps.setString(5, req.counterpartyId)
+                ps.setObject(6, req.occurredOn)
+                ps.setLong(7, krwEquiv)
+                ps.setString(8, docRef)
+                ps.setObject(9, eventId)
+                ps.setObject(10, actId)
+                ps.executeUpdate()
+            }
+            persistedInvoiceId = generatedInvoiceId
+        }
+
+        val eventId = res.eventId!!
+        val finalInvoiceId = persistedInvoiceId ?: lookupVatInvoiceIdByEvent(req.entityId, eventId)
+        return ExportZeroRatedSaleResult(
+            eventId = eventId,
+            t3ActId = res.t3ActId,
+            invoiceId = finalInvoiceId,
+            krwFunctionalAmount = krwEquiv,
+            vatAmountKrw = 0L,
+            smbsRateUsed = smbsRate,
+        )
+    }
+
+    /**
+     * CS-040 Foreign-currency AP invoice using SMBS rate basis.
+     * Emits unsigned 외국환거래법 compliance export pack whenever exact USD equivalent strictly exceeds $5,000.00.
+     * Enforces atomic period lock, FB-1.3 `전결` & rolling 24h-30d splitting checks in KRW functional units,
+     * and permanently blocks direct bank payment execution (`ERR_PAYMENT_INITIATION_FORBIDDEN`).
+     */
+    fun postForeignApInvoice(req: ForeignApInvoiceRequest): ForeignApInvoiceResult {
+        if (req.executeBankTransfer) {
+            throw Layer0Error(
+                "ERR_PAYMENT_INITIATION_FORBIDDEN",
+                "Foreign exchange bank wire execution is permanently forbidden; emit unsigned export pack only",
+            )
+        }
+        if (req.foreignAmount.amountMinor <= 0L) {
+            throw Layer0Error("ERR_INVALID_AMOUNT", "Foreign AP amount must be > 0")
+        }
+        if (req.foreignAmount.unitCode == "KRW") {
+            throw Layer0Error("ERR_INVALID_FX_CURRENCY", "Foreign AP requires non-KRW currency")
+        }
+
+        val (txnRate, usdRate) = writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            val rTxn = lookupSmbsRate(conn, req.occurredOn, req.foreignAmount.unitCode)
+            val rUsd = if (req.foreignAmount.unitCode == "USD") rTxn else lookupSmbsRate(conn, req.occurredOn, "USD")
+            rTxn to rUsd
+        }
+
+        val krwEquiv = FxCalculator.toKrw(req.foreignAmount, txnRate)
+        val overThreshold = FxCalculator.exceedsForeignExchangeActThresholdExact(req.foreignAmount, txnRate, usdRate)
+        val usdCents = FxCalculator.toUsdEquivCents(req.foreignAmount, txnRate, usdRate)
+        val fxOrderTag = fxCurrencyTag(req.foreignAmount.unitCode, req.foreignAmount.unitScale)
+        val generatedPackId = if (overThreshold) UUID.randomUUID() else null
+
+        val unsignedPackJson = if (overThreshold) {
+            CanonicalJson.serialize(
+                mapOf(
+                    "schema" to "KoreanFxActUnsignedDeclarationV1",
+                    "execution_mode" to "UNSIGNED_FILE_EXPORT_ONLY",
+                    "bank_execution_permitted" to false,
+                    "entity_id" to req.entityId.value,
+                    "counterparty_id" to req.counterpartyId,
+                    "txn_currency" to req.foreignAmount.unitCode,
+                    "txn_amount_minor" to req.foreignAmount.amountMinor,
+                    "txn_unit_scale" to req.foreignAmount.unitScale.toInt(),
+                    "usd_equiv_cents" to usdCents,
+                    "krw_equiv_minor" to krwEquiv,
+                    "smbs_rate_date" to txnRate.rateDate.toString(),
+                    "smbs_rate" to txnRate.rate.toCanonicalMap(),
+                    "statute_trigger" to "FOREIGN_EXCHANGE_TRANSACTIONS_ACT_GT_5000_USD",
+                ),
+            )
+        } else {
+            null
+        }
+        val unsignedPackSha = unsignedPackJson?.let { CanonicalJson.sha256Tagged(it) }
+        val exportBatchKey = if (overThreshold) "FX_DECL:${req.entityId.value}:${req.bundleId}" else null
+
+        val bundle = SubmitBundle(
+            bundleId = req.bundleId,
+            entityId = req.entityId,
+            actor = req.actor,
+            packId = Layer1AccountingModule.PACK_ID_FINANCE,
+            moduleId = Layer1AccountingModule.MOD_CS040_FX,
+            recordType = "fin.ap_foreign_invoice",
+            recordId = req.bundleId,
+            occurredOn = req.occurredOn,
+            attributedPeriod = req.attributedPeriod,
+            compartmentId = req.compartmentId,
+            uiLaneLabel = "5C",
+            payload = mapOf(
+                "counterparty_id" to req.counterpartyId,
+                "txn_currency" to req.foreignAmount.unitCode,
+                "txn_amount_minor" to req.foreignAmount.amountMinor,
+                "txn_unit_scale" to req.foreignAmount.unitScale.toInt(),
+                "smbs_rate_date" to txnRate.rateDate.toString(),
+                "smbs_rate" to txnRate.rate.toCanonicalMap(),
+                "krw_functional_amount" to krwEquiv,
+                "usd_equiv_cents" to usdCents,
+                "fx_act_alert_gt_5000_usd" to overThreshold,
+            ),
+            legs = listOf(
+                LedgerLegInput(
+                    compartmentId = req.compartmentId,
+                    accountOrBinId = req.expenseAccountId,
+                    amount = req.foreignAmount,
+                    functionalCurrency = "KRW",
+                    functionalAmount = krwEquiv,
+                    partyId = req.counterpartyId,
+                    orderOrProjectId = fxOrderTag,
+                ),
+                LedgerLegInput(
+                    compartmentId = req.compartmentId,
+                    accountOrBinId = KoreanAccounts.AP_TRADE,
+                    amount = MinorAmount(-req.foreignAmount.amountMinor, req.foreignAmount.unitCode, req.foreignAmount.unitScale),
+                    functionalCurrency = "KRW",
+                    functionalAmount = -krwEquiv,
+                    partyId = req.counterpartyId,
+                    orderOrProjectId = fxOrderTag,
+                ),
+            ),
+            queueOutboxExportKey = exportBatchKey,
+            queueOutboxChannel = if (overThreshold) "UNSIGNED_FX_DECL_EXPORT" else null,
+            paymentInitiationRequested = false,
+            nowUtc = req.nowUtc,
+        )
+
+        var persistedPackId: UUID? = null
+        val res = writeGate.submit(bundle) { conn, eventId ->
+            Layer1PeriodLockGuard.assertPeriodWritableInTx(conn, req.entityId, "STATUTORY", req.attributedPeriod, req.actor)
+            val actId = lookupAuthorityActId(conn, req.entityId, req.attributedPeriod, eventId)
+            val recordedAtUtc = Layer1PeriodLockGuard.lookupEventRecordedAt(conn, req.entityId, req.attributedPeriod, eventId)
+
+            JeongyeolAndSplittingGuard.assertAuthorityAndNoSplitting(
+                conn = conn,
+                req = JeongyeolCheckRequest(
+                    entityId = req.entityId,
+                    actor = req.actor,
+                    packId = Layer1AccountingModule.PACK_ID_FINANCE,
+                    recordType = "fin.ap_foreign_invoice",
+                    amount = req.foreignAmount,
+                    functionalKrwAmount = krwEquiv,
+                    rateDate = req.occurredOn,
+                    counterpartyId = req.counterpartyId,
+                    contractId = req.contractId,
+                    makerPersonTokenId = req.makerPersonTokenId,
+                    makerPrincipalKeyId = req.makerPrincipalKeyId,
+                    nowUtc = recordedAtUtc,
+                ),
+            )
+            JeongyeolAndSplittingGuard.recordCounterpartyContractSpendInTx(
+                conn = conn,
+                entityId = req.entityId,
+                counterpartyId = req.counterpartyId,
+                contractId = req.contractId,
+                recordType = "fin.ap_foreign_invoice",
+                functionalKrwAmount = krwEquiv,
+                recordedAtUtc = recordedAtUtc,
+                eventId = eventId,
+                stagedProposalId = null,
+                actorSeatId = req.actor.seatId,
+                authorityActId = actId,
+            )
+
+            if (overThreshold && generatedPackId != null && unsignedPackSha != null) {
+                conn.prepareStatement(
+                    """
+                    INSERT INTO l1_acct.fx_regulatory_report_pack
+                        (pack_id, entity_id, linked_event_id, counterparty_id, txn_currency,
+                         txn_amount_minor, txn_unit_scale, usd_equiv_cents, krw_equiv_minor,
+                         smbs_rate_date, export_format, unsigned_payload_sha256, status, authority_act_id)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,'UNSIGNED_FX_DECL_JSON',?,'UNSIGNED_EXPORT_READY',?)
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, generatedPackId)
+                    ps.setString(2, req.entityId.value)
+                    ps.setObject(3, eventId)
+                    ps.setString(4, req.counterpartyId)
+                    ps.setString(5, req.foreignAmount.unitCode)
+                    ps.setLong(6, req.foreignAmount.amountMinor)
+                    ps.setShort(7, req.foreignAmount.unitScale)
+                    ps.setLong(8, usdCents)
+                    ps.setLong(9, krwEquiv)
+                    ps.setObject(10, txnRate.rateDate)
+                    ps.setString(11, unsignedPackSha)
+                    ps.setObject(12, actId)
+                    ps.executeUpdate()
+                }
+                persistedPackId = generatedPackId
+            }
+        }
+
+        val eventId = res.eventId!!
+        val exportPack = if (overThreshold && unsignedPackJson != null && unsignedPackSha != null) {
+            val resolvedPackId = persistedPackId ?: lookupFxPackIdByEvent(req.entityId, eventId)
+            val resolvedOutboxId = res.outboxId ?: lookupOutboxIdByEvent(req.entityId, eventId)
+            FxRegulatoryExportPack(
+                packId = resolvedPackId,
+                usdEquivCents = usdCents,
+                krwEquivMinor = krwEquiv,
+                exportFormat = "UNSIGNED_FX_DECL_JSON",
+                unsignedPayloadJson = unsignedPackJson,
+                unsignedPayloadSha256 = unsignedPackSha,
+                outboxId = resolvedOutboxId,
+            )
+        } else {
+            null
+        }
+
+        return ForeignApInvoiceResult(
+            eventId = eventId,
+            t3ActId = res.t3ActId,
+            krwFunctionalAmount = krwEquiv,
+            usdEquivCents = usdCents,
+            triggeredForeignExchangeActAlert = overThreshold,
+            unsignedExportPack = exportPack,
+        )
+    }
+
+    /**
+     * CS-040 Month-end monetary FX revaluation (`외화환산이익` / `외화환산손실`, K-GAAP Chapter 23)
+     * across foreign-currency `AR_TRADE`, `AP_TRADE`, and `CASH_BANK` balances against closing-month SMBS rates.
+     */
+    fun runMonthEndFxRevaluation(
+        entityId: EntityId,
+        actor: ActorRef,
+        closingDate: LocalDate,
+        attributedPeriod: PeriodId,
+        compartmentId: String = "FINANCE",
+        nowUtc: Instant = Instant.now(),
+    ): MonthEndFxRevaluationResult {
+        data class OpenPosition(
+            val accountId: String,
+            val counterpartyId: String,
+            val currencyCode: String,
+            val unitScale: Short,
+            val openTxnBalance: Long,
+            val carryingKrwBalance: Long,
+        )
+
+        val positions = mutableListOf<OpenPosition>()
+        val closingRates = linkedMapOf<String, SmbsRate>()
+
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            val sql = """
+                SELECT
+                    account_or_bin_id,
+                    COALESCE(party_id, '') AS party_id,
+                    order_or_project_id AS fx_tag,
+                    SUM(CASE WHEN unit_code <> 'KRW' THEN txn_amount ELSE 0 END)::BIGINT AS open_fx_txn,
+                    SUM(functional_amount)::BIGINT AS carrying_krw
+                FROM public.ledger_leg
+                WHERE entity_id = ?
+                  AND book_id = 'STATUTORY'
+                  AND resource_class = 'CURRENCY'
+                  AND account_or_bin_id IN (?, ?, ?)
+                  AND occurred_on <= ?
+                  AND order_or_project_id LIKE 'FX_CURR:%'
+                GROUP BY account_or_bin_id, COALESCE(party_id, ''), order_or_project_id
+                HAVING SUM(CASE WHEN unit_code <> 'KRW' THEN txn_amount ELSE 0 END) <> 0
+                ORDER BY account_or_bin_id, party_id, fx_tag
+            """.trimIndent()
+            conn.prepareStatement(sql).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, KoreanAccounts.AR_TRADE)
+                ps.setString(3, KoreanAccounts.AP_TRADE)
+                ps.setString(4, KoreanAccounts.CASH_BANK)
+                ps.setObject(5, closingDate)
+                ps.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        val tag = rs.getString("fx_tag")
+                        val (curr, scale) = parseFxCurrencyTag(tag)
+                        positions.add(
+                            OpenPosition(
+                                accountId = rs.getString("account_or_bin_id"),
+                                counterpartyId = rs.getString("party_id"),
+                                currencyCode = curr,
+                                unitScale = scale,
+                                openTxnBalance = rs.getLong("open_fx_txn"),
+                                carryingKrwBalance = rs.getLong("carrying_krw"),
+                            ),
+                        )
+                    }
+                }
+            }
+            for (curr in positions.map { it.currencyCode }.distinct()) {
+                closingRates[curr] = lookupSmbsRate(conn, closingDate, curr, closingOnly = true)
+            }
+        }
+
+        val legs = mutableListOf<LedgerLegInput>()
+        val results = mutableListOf<FxRevaluationItemResult>()
+        var totalGain = 0L
+        var totalLoss = 0L
+
+        for (pos in positions) {
+            val rate = closingRates.getValue(pos.currencyCode)
+            val revaluedSignedKrw = ExactMath.convertForeignMinorToKrw(
+                txnAmountMinor = pos.openTxnBalance,
+                txnUnitScale = pos.unitScale,
+                smbsRate = rate.rate,
+                basisUnit = rate.basisUnit,
+            )
+            // Under signed-balance convention (assets debit > 0, liabilities credit < 0),
+            // signedDelta = revalued - carrying > 0 is always an unrealized FX gain and < 0 is a loss.
+            val signedDelta = revaluedSignedKrw - pos.carryingKrwBalance
+            val fxTag = fxCurrencyTag(pos.currencyCode, pos.unitScale)
+
+            results.add(
+                FxRevaluationItemResult(
+                    accountId = pos.accountId,
+                    counterpartyId = pos.counterpartyId,
+                    currencyCode = pos.currencyCode,
+                    unitScale = pos.unitScale,
+                    openForeignTxnBalance = pos.openTxnBalance,
+                    priorCarryingKrw = pos.carryingKrwBalance,
+                    revaluedClosingKrw = revaluedSignedKrw,
+                    unrealizedGainOrLossKrw = signedDelta,
+                ),
+            )
+
+            if (signedDelta > 0L) {
+                totalGain += signedDelta
+                legs.add(
+                    LedgerLegInput(
+                        compartmentId = compartmentId,
+                        accountOrBinId = pos.accountId,
+                        amount = MinorAmount(signedDelta, "KRW", 0),
+                        functionalCurrency = "KRW",
+                        functionalAmount = signedDelta,
+                        partyId = pos.counterpartyId.ifBlank { null },
+                        orderOrProjectId = fxTag,
+                    ),
+                )
+                legs.add(
+                    LedgerLegInput(
+                        compartmentId = compartmentId,
+                        accountOrBinId = KoreanAccounts.FX_GAIN_UNREALIZED,
+                        amount = MinorAmount(-signedDelta, "KRW", 0),
+                        functionalCurrency = "KRW",
+                        functionalAmount = -signedDelta,
+                        partyId = pos.counterpartyId.ifBlank { null },
+                        orderOrProjectId = fxTag,
+                    ),
+                )
+            } else if (signedDelta < 0L) {
+                val lossAbs = -signedDelta
+                totalLoss += lossAbs
+                legs.add(
+                    LedgerLegInput(
+                        compartmentId = compartmentId,
+                        accountOrBinId = KoreanAccounts.FX_LOSS_UNREALIZED,
+                        amount = MinorAmount(lossAbs, "KRW", 0),
+                        functionalCurrency = "KRW",
+                        functionalAmount = lossAbs,
+                        partyId = pos.counterpartyId.ifBlank { null },
+                        orderOrProjectId = fxTag,
+                    ),
+                )
+                legs.add(
+                    LedgerLegInput(
+                        compartmentId = compartmentId,
+                        accountOrBinId = pos.accountId,
+                        amount = MinorAmount(-lossAbs, "KRW", 0),
+                        functionalCurrency = "KRW",
+                        functionalAmount = -lossAbs,
+                        partyId = pos.counterpartyId.ifBlank { null },
+                        orderOrProjectId = fxTag,
+                    ),
+                )
+            }
+        }
+
+        if (legs.isEmpty()) {
+            return MonthEndFxRevaluationResult(null, null, results, 0L, 0L)
+        }
+
+        val submitRes = writeGate.submit(
+            SubmitBundle(
+                entityId = entityId,
+                actor = actor,
+                packId = Layer1AccountingModule.PACK_ID_FINANCE,
+                moduleId = Layer1AccountingModule.MOD_CS040_FX,
+                recordType = "fin.fx_month_end_revaluation",
+                occurredOn = closingDate,
+                attributedPeriod = attributedPeriod,
+                compartmentId = compartmentId,
+                uiLaneLabel = "5C",
+                payload = mapOf(
+                    "closing_date" to closingDate.toString(),
+                    "rate_source" to KoreanStatutoryConstants.FX_RATE_SOURCE_SMBS,
+                    "position_count" to results.size,
+                    "total_unrealized_gain_krw" to totalGain,
+                    "total_unrealized_loss_krw" to totalLoss,
+                ),
+                legs = legs,
+                nowUtc = nowUtc,
+            ),
+        ) { conn, _ ->
+            Layer1PeriodLockGuard.assertPeriodWritableInTx(conn, entityId, "STATUTORY", attributedPeriod, actor, allowClosing = true)
+        }
+
+        return MonthEndFxRevaluationResult(
+            eventId = submitRes.eventId!!,
+            t3ActId = submitRes.t3ActId,
+            items = results,
+            totalUnrealizedGainKrw = totalGain,
+            totalUnrealizedLossKrw = totalLoss,
+        )
+    }
+
+    /**
+     * Opening-day auto-reversal (`역분개`) of prior month-end unrealized FX revaluation so subsequent
+     * settlements compute clean realized FX gain/loss without orphaned revaluation carrying drift.
+     */
+    fun reverseMonthEndFxRevaluation(
+        entityId: EntityId,
+        actor: ActorRef,
+        originalRevalEventId: UUID,
+        originalRevalPeriod: PeriodId,
+        reversalDate: LocalDate,
+        reversalPeriod: PeriodId,
+        compartmentId: String = "FINANCE",
+        nowUtc: Instant = Instant.now(),
+    ): Pair<UUID, UUID> {
+        val reversalLegs = mutableListOf<LedgerLegInput>()
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement(
+                """
+                SELECT account_or_bin_id, unit_code, unit_scale, functional_currency,
+                       txn_amount, functional_amount, party_id, order_or_project_id
+                FROM public.ledger_leg
+                WHERE entity_id = ? AND attributed_period = ? AND event_id = ? AND book_id = 'STATUTORY'
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, originalRevalPeriod.value)
+                ps.setObject(3, originalRevalEventId)
+                ps.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        reversalLegs.add(
+                            LedgerLegInput(
+                                compartmentId = compartmentId,
+                                accountOrBinId = rs.getString("account_or_bin_id"),
+                                amount = MinorAmount(-rs.getLong("txn_amount"), rs.getString("unit_code"), rs.getShort("unit_scale")),
+                                functionalCurrency = rs.getString("functional_currency"),
+                                functionalAmount = -rs.getLong("functional_amount"),
+                                partyId = rs.getString("party_id"),
+                                orderOrProjectId = rs.getString("order_or_project_id"),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        if (reversalLegs.isEmpty()) {
+            throw Layer0Error("ERR_EVENT_NOT_FOUND", "FX revaluation event $originalRevalEventId not found in $originalRevalPeriod")
+        }
+
+        val submitRes = writeGate.submit(
+            SubmitBundle(
+                entityId = entityId,
+                actor = actor,
+                packId = Layer1AccountingModule.PACK_ID_FINANCE,
+                moduleId = Layer1AccountingModule.MOD_CS040_FX,
+                recordType = "fin.fx_revaluation_opening_reversal",
+                occurredOn = reversalDate,
+                attributedPeriod = reversalPeriod,
+                compartmentId = compartmentId,
+                status = "REVERSED",
+                targetRef = originalRevalEventId,
+                uiLaneLabel = "5C",
+                payload = mapOf(
+                    "reversed_reval_event_id" to originalRevalEventId.toString(),
+                    "reversal_date" to reversalDate.toString(),
+                ),
+                legs = reversalLegs,
+                nowUtc = nowUtc,
+            ),
+        ) { conn, _ ->
+            Layer1PeriodLockGuard.assertPeriodWritableInTx(conn, entityId, "STATUTORY", reversalPeriod, actor)
+            val revCount = conn.prepareStatement(
+                "SELECT COUNT(*) FROM public.event WHERE entity_id = ? AND target_ref = ? AND record_type = 'fin.fx_revaluation_opening_reversal'",
+            ).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.setObject(2, originalRevalEventId)
+                ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
+            }
+            if (revCount > 1) {
+                throw Layer0Error("ERR_EVENT_ALREADY_UNWOUND", "FX revaluation $originalRevalEventId was already reversed")
+            }
+        }
+        return submitRes.eventId!! to submitRes.t3ActId
+    }
+
+    companion object {
+        fun fxCurrencyTag(currencyCode: String, unitScale: Short): String = "FX_CURR:$currencyCode:$unitScale"
+
+        fun parseFxCurrencyTag(tag: String): Pair<String, Short> {
+            val parts = tag.split(":")
+            if (parts.size != 3 || parts[0] != "FX_CURR") {
+                throw Layer0Error("ERR_INVALID_FX_TAG", "Malformed FX currency tag: '$tag'")
+            }
+            return parts[1] to parts[2].toShort()
+        }
+    }
+
+    private fun lookupAuthorityActId(conn: Connection, entityId: EntityId, period: PeriodId, eventId: UUID): UUID {
+        conn.prepareStatement(
+            "SELECT authority_act_id FROM event WHERE entity_id = ? AND attributed_period = ? AND event_id = ?",
+        ).use { ps ->
+            ps.setString(1, entityId.value)
+            ps.setString(2, period.value)
+            ps.setObject(3, eventId)
+            ps.executeQuery().use { rs ->
+                rs.next()
+                return rs.getObject(1) as UUID
+            }
+        }
+    }
+
+    private fun lookupVatInvoiceIdByEvent(entityId: EntityId, eventId: UUID): UUID {
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement(
+                "SELECT invoice_id FROM l1_acct.vat_invoice_registry WHERE entity_id = ? AND event_id = ? LIMIT 1",
+            ).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.setObject(2, eventId)
+                ps.executeQuery().use { rs ->
+                    if (!rs.next()) throw Layer0Error("ERR_EVENT_NOT_FOUND", "VAT invoice missing for event $eventId")
+                    return rs.getObject(1) as UUID
+                }
+            }
+        }
+    }
+
+    private fun lookupFxPackIdByEvent(entityId: EntityId, eventId: UUID): UUID {
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement(
+                "SELECT pack_id FROM l1_acct.fx_regulatory_report_pack WHERE entity_id = ? AND linked_event_id = ? LIMIT 1",
+            ).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.setObject(2, eventId)
+                ps.executeQuery().use { rs ->
+                    if (!rs.next()) throw Layer0Error("ERR_EVENT_NOT_FOUND", "FX regulatory pack missing for event $eventId")
+                    return rs.getObject(1) as UUID
+                }
+            }
+        }
+    }
+
+    private fun lookupOutboxIdByEvent(entityId: EntityId, eventId: UUID): UUID {
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement(
+                "SELECT outbox_id FROM public.outbound_dispatch_outbox WHERE entity_id = ? AND linked_event_id = ? LIMIT 1",
+            ).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.setObject(2, eventId)
+                ps.executeQuery().use { rs ->
+                    if (!rs.next()) throw Layer0Error("ERR_OUTBOX_NOT_FOUND", "Outbox row missing for event $eventId")
+                    return rs.getObject(1) as UUID
+                }
+            }
+        }
+    }
+}
