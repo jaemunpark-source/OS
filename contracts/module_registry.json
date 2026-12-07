@@ -1,44 +1,17 @@
 {
   "schema_version": "ModuleRegistryV1",
-  "canon_sync": "Canon Sync #5 (2026-12-07)",
-  "baseline_commit": "429bf30075",
+  "canon_sync": "Canon Sync #8/#9 (2026-12-07)",
+  "baseline_commit": "183a9f3a17",
   "total_modules": 13,
   "live_modules_count": 9,
   "planned_modules_count": 4,
   "kotlin_cross_module_constraint": "Kotlin sealed interfaces cannot span independent Gradle modules without creating coupling cycles. Cross-module polymorphic contracts (ledger writes, unwinds, taxonomy statuses) MUST be enforced via DB-catalog tables, contracts/*.json manifests, and CI verification tasks.",
-  "known_defects_allowlisted_for_pr12": [
-    {
-      "id": "KNOWN_DEFECT_1_REMOVE_IN_PR12",
-      "file": "approval-desk/src/main/kotlin/kr/ai/os/approval/T3AtomicHelper.kt",
-      "owner_module": ":approval-desk",
-      "reason": "Duplicate 672-line T3/B1 ledger writer created during Wave-2 parallel build while :core-layer0 was frozen; fold into :core-layer0 during PR #12 (B2 single unfreeze).",
-      "temporary_writes": [
-        "t3.entity_chain_head",
-        "t3.sealed_act",
-        "public.event",
-        "public.record_head",
-        "public.ledger_leg",
-        "public.balance_current",
-        "public.balance_period"
-      ]
-    },
-    {
-      "id": "KNOWN_DEFECT_2_REMOVE_IN_PR12",
-      "files": [
-        "core-layer0/src/main/kotlin/kr/ai/os/core/DatabasePool.kt",
-        "layer1-accounting/src/main/kotlin/kr/ai/os/accounting/Layer1AccountingModule.kt",
-        "approval-desk/src/main/kotlin/kr/ai/os/approval/ApprovalDeskModule.kt",
-        "memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryDatabaseBootstrap.kt"
-      ],
-      "reason": "Legacy GRANT ... DELETE ON ALL TABLES in non-core module bootstraps; tighten to explicit non-DELETE/erasure-only grants in PR #12 without editing product .kt in PR #11."
-    }
-  ],
   "live_modules": [
     {
       "gradle_path": ":core-layer0",
       "directory": "core-layer0",
       "wave": "Core (Spec 4A v5.2)",
-      "status": "LIVE_FROZEN_UNTIL_PR12",
+      "status": "LIVE_FROZEN",
       "depends_on": [],
       "test_depends_on": [],
       "consumers": [
