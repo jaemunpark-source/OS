@@ -249,11 +249,7 @@ tasks.register("auditSingleWriterLedger") {
     group = "verification"
     description = "Fails build if any non-:core-layer0 src/main source writes core ledger/seal/pii_vault tables or defines duplicate T3Atomic* writers"
     doLast {
-        // KNOWN_DEFECT_1_REMOVE_IN_PR12: Only this single pre-existing Wave-2 helper (pinned by exact SHA-256) is allowlisted until PR #12 folds it into :core-layer0.
-        val knownDefectAllowlist = mapOf(
-            "approval-desk/src/main/kotlin/kr/ai/os/approval/T3AtomicHelper.kt" to
-                "cd4147969de40a248db0fa8fd7e75ce1522207473625d69f728ecd396c3da947",
-        )
+        val knownDefectAllowlist: Map<String, String> = emptyMap()
         val qIdent = """(?:"?[a-zA-Z0-9_]+"?\s*\.\s*)?"?[a-zA-Z0-9_]+"?"""
         val coreTarget = """(?:"?(?:t3|pii_vault)"?\s*\.\s*"?[a-zA-Z0-9_]+"?|(?:"?public"?\s*\.\s*)?"?(?:b1_[a-zA-Z0-9_]+|ledger_[a-zA-Z0-9_]+|seal(?:ed)?_[a-zA-Z0-9_]+|event|ledger_leg|lot_genealogy|record_head|balance_current|balance_period|evidence_object|record_unique_lock)"?)"""
         val coreWriteRx = Regex(
@@ -421,10 +417,8 @@ tasks.register("auditSingleWriterLedger") {
             for (m in duplicateWriterDeclRx.findAll(cleaned)) {
                 found.add("$rel:DUPLICATE_T3_ATOMIC_WRITER:${m.value}")
             }
-            if (!rel.startsWith("approval-desk/src/main/kotlin/kr/ai/os/approval/")) {
-                for (m in externalT3AtomicRefRx.findAll(cleaned)) {
-                    found.add("$rel:EXTERNAL_T3_ATOMIC_REF:${m.value}")
-                }
+            for (m in externalT3AtomicRefRx.findAll(cleaned)) {
+                found.add("$rel:EXTERNAL_T3_ATOMIC_REF:${m.value}")
             }
             return found
         }

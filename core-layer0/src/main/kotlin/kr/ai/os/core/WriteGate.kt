@@ -76,11 +76,581 @@ data class TrialBalanceExplain(
     val executionTimeMs: Double,
 )
 
+data class VerifiedSeatInfo(
+    val seatId: String,
+    val seatCode: String,
+    val holdingType: String,
+    val principalKeyId: String,
+    val compartments: Set<String>,
+    val roleTags: Set<String>,
+)
+
+data class SealedActReceipt(
+    val actId: UUID,
+    val recordedSeq: Long?,
+    val t3Seq: Long,
+)
+
+data class CommittedEventReceipt(
+    val actId: UUID,
+    val eventId: UUID,
+    val recordedSeq: Long,
+    val t3Seq: Long,
+    val contentSha256: String,
+    val legIds: List<UUID>,
+    val allocIds: List<UUID> = emptyList(),
+)
+
+data class SettlementAllocInput(
+    val settlingLegPeriod: String,
+    val settlingLegId: UUID,
+    val settledLegPeriod: String,
+    val settledLegId: UUID,
+    val unitCode: String,
+    val unitScale: Short,
+    val functionalCurrency: String = "KRW",
+    val allocatedTxnAmount: Long,
+    val allocatedFunctionalAmount: Long,
+    val realizedFxGainLossMinor: Long = 0L,
+    val isCashSettlement: Boolean = false,
+    val isReversal: Boolean = false,
+)
+
 class WriteGate(private val writerPool: HikariDataSource) {
     private val kstZone: ZoneId = ZoneId.of("Asia/Seoul")
     private val periodFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM")
 
-    private data class ChainHead(
+    private class EarlyCommitThrow(val error: Layer0Error) : RuntimeException(error.message, error)
+
+    companion object {
+        fun assertBalancedLegs(legs: List<LedgerLegInput>) {
+            if (legs.isEmpty()) return
+            val txnSums = linkedMapOf<String, Long>()
+            val funcSums = linkedMapOf<String, Long>()
+            for (leg in legs) {
+                if (leg.resourceClass == "INVENTORY_LOT" && leg.bookId != "PHYSICAL") {
+                    throw Layer0Error(
+                        "ERR_INVENTORY_MUST_USE_PHYSICAL_BOOK",
+                        "INVENTORY_LOT requires book_id='PHYSICAL', got '${leg.bookId}'",
+                    )
+                }
+                val txnKey = "${leg.bookId}|${leg.resourceClass}|${leg.itemId}|${leg.lotId}|${leg.amount.unitCode}|${leg.amount.unitScale}"
+                txnSums[txnKey] = (txnSums[txnKey] ?: 0L) + leg.amount.amountMinor
+                if (leg.resourceClass == "CURRENCY") {
+                    val funcKey = "${leg.bookId}|CURRENCY|${leg.functionalCurrency}"
+                    funcSums[funcKey] = (funcSums[funcKey] ?: 0L) + leg.functionalAmount
+                }
+            }
+            for ((k, sum) in txnSums) {
+                if (sum != 0L) throw Layer0Error("ERR_NON_ZERO_SUM_UNIT_LEGS", "Non-zero transaction leg sum ($sum) for $k")
+            }
+            for ((k, sum) in funcSums) {
+                if (sum != 0L) throw Layer0Error("ERR_NON_ZERO_SUM_UNIT_LEGS", "Non-zero functional leg sum ($sum) for $k")
+            }
+        }
+
+        fun verifyActiveHumanSeatInfo(
+            conn: Connection,
+            entityId: EntityId,
+            actor: ActorRef,
+            nowUtc: Instant,
+        ): VerifiedSeatInfo {
+            if (actor.actorKind != ActorKind.HUMAN) {
+                throw Layer0Error("ERR_AGENT_NO_JEONGYEOL", "Human authority required (actorKind=${actor.actorKind})")
+            }
+            val seatId = actor.seatId?.takeIf { it.isNotBlank() }
+                ?: throw Layer0Error("ERR_ACTOR_NOT_SEATED_OR_EXPIRED", "Missing seat_id on human actor")
+            val personTok = actor.personTokenId?.takeIf { it.isNotBlank() }
+                ?: throw Layer0Error("ERR_ACTOR_NOT_SEATED_OR_EXPIRED", "Missing person_token_id on human actor")
+            val aiPrefix = Regex("^(AI_|AGENT_)", RegexOption.IGNORE_CASE)
+            if (aiPrefix.containsMatchIn(actor.actorId) || aiPrefix.containsMatchIn(seatId) || aiPrefix.containsMatchIn(personTok)) {
+                throw Layer0Error("ERR_AGENT_NO_JEONGYEOL", "AI-prefixed signer rejected")
+            }
+
+            val seatRow = conn.prepareStatement(
+                """
+                SELECT status, seat_code, compartment_ids, role_tags
+                FROM public.t1_org_seat
+                WHERE entity_id = ? AND seat_id = ? AND valid_to_seq IS NULL
+                ORDER BY valid_from_seq DESC LIMIT 1
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, seatId)
+                ps.executeQuery().use { rs ->
+                    if (!rs.next()) throw Layer0Error("ERR_SEAT_ABOLISHED_OR_INACTIVE", "Seat '$seatId' not found")
+                    if (rs.getString("status") != "ACTIVE") {
+                        throw Layer0Error("ERR_SEAT_ABOLISHED_OR_INACTIVE", "Seat '$seatId' status=${rs.getString("status")}")
+                    }
+                    @Suppress("UNCHECKED_CAST")
+                    val comps = (rs.getArray("compartment_ids")?.array as? Array<String>)?.toSet() ?: emptySet()
+                    @Suppress("UNCHECKED_CAST")
+                    val roles = (rs.getArray("role_tags")?.array as? Array<String>)?.toSet() ?: emptySet()
+                    Triple(rs.getString("seat_code"), comps, roles)
+                }
+            }
+            val (seatCode, compartments, roleTags) = seatRow
+
+            val holdRow = conn.prepareStatement(
+                """
+                SELECT principal_key_id, holding_type, effective_from_utc, valid_to_utc
+                FROM public.t1_seat_holding
+                WHERE entity_id = ? AND seat_id = ? AND person_token_id = ? AND valid_to_seq IS NULL
+                ORDER BY valid_from_seq DESC LIMIT 1
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, seatId)
+                ps.setString(3, personTok)
+                ps.executeQuery().use { rs ->
+                    if (!rs.next()) {
+                        throw Layer0Error("ERR_ACTOR_NOT_SEATED_OR_EXPIRED", "No active holding for $seatId/$personTok")
+                    }
+                    val dbPrincipal = rs.getString("principal_key_id")
+                    val holdingType = rs.getString("holding_type")
+                    if (actor.principalKeyId != null && actor.principalKeyId != dbPrincipal) {
+                        throw Layer0Error("ERR_ACTOR_NOT_SEATED_OR_EXPIRED", "principal_key_id mismatch for $seatId")
+                    }
+                    val effFrom = rs.getTimestamp("effective_from_utc").toInstant()
+                    val validTo = rs.getTimestamp("valid_to_utc")?.toInstant()
+                    if (nowUtc.isBefore(effFrom) || (validTo != null && nowUtc.isAfter(validTo))) {
+                        throw Layer0Error("ERR_ACTOR_NOT_SEATED_OR_EXPIRED", "Holding outside effective window for $seatId")
+                    }
+                    dbPrincipal to holdingType
+                }
+            }
+            val (dbPrincipal, holdingType) = holdRow
+
+            val credActive = conn.prepareStatement(
+                """
+                SELECT status
+                FROM public.t1_person_credential
+                WHERE entity_id = ? AND person_token_id = ? AND principal_key_id = ? AND valid_to_seq IS NULL
+                ORDER BY valid_from_seq DESC LIMIT 1
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, personTok)
+                ps.setString(3, dbPrincipal)
+                ps.executeQuery().use { rs -> if (rs.next()) rs.getString("status") == "ACTIVE" else false }
+            }
+            if (!credActive) {
+                throw Layer0Error("ERR_ACTOR_NOT_SEATED_OR_EXPIRED", "Credential $personTok/$dbPrincipal is inactive or revoked")
+            }
+            return VerifiedSeatInfo(
+                seatId = seatId,
+                seatCode = seatCode,
+                holdingType = holdingType,
+                principalKeyId = dbPrincipal,
+                compartments = compartments,
+                roleTags = roleTags,
+            )
+        }
+
+        fun verifyActiveHumanSeat(
+            conn: Connection,
+            entityId: EntityId,
+            actor: ActorRef,
+            nowUtc: Instant,
+        ): Pair<String, Set<String>> {
+            val info = verifyActiveHumanSeatInfo(conn, entityId, actor, nowUtc)
+            return info.principalKeyId to info.compartments
+        }
+    }
+
+    inner class WriteGateTx internal constructor(
+        val conn: Connection,
+        private val head: ChainHead,
+        val effNow: Instant,
+    ) {
+        fun currentRecordedSeq(): Long = head.lastRecordedSeq
+
+        fun peekNextRecordedSeq(): Long = head.lastRecordedSeq + 1L
+
+        fun bumpPolicyEpoch() {
+            head.policyEpoch += 1L
+        }
+
+        fun verifyActiveActor(actor: ActorRef) {
+            verifyActiveActor(conn, head.entityId, actor, effNow)
+        }
+
+        fun verifyActiveHumanSeatInfo(actor: ActorRef): VerifiedSeatInfo =
+            WriteGate.verifyActiveHumanSeatInfo(conn, EntityId(head.entityId), actor, effNow)
+
+        fun verifyActiveHumanSeat(actor: ActorRef): Pair<String, Set<String>> =
+            WriteGate.verifyActiveHumanSeat(conn, EntityId(head.entityId), actor, effNow)
+
+        fun assertPeriodProvisioned(period: PeriodId) {
+            assertPeriodProvisioned(conn, period)
+        }
+
+        fun lookupRecordVersion(recordType: String, recordId: UUID): Int =
+            lookupRecordVersion(conn, head.entityId, recordType, recordId)
+
+        fun sealAct(
+            bundleSha256: String,
+            actKind: String,
+            outcome: String,
+            uiLaneLabel: String,
+            committedIds: List<String> = emptyList(),
+            stagedProposalId: UUID? = null,
+            signatureScope: String? = null,
+            authorityBasis: String? = null,
+            signerSawText: String? = null,
+            signerSawSha256: String? = null,
+            highRiskAcksJson: String = "{}",
+            parentBatchActId: UUID? = null,
+            actMetadataJson: String = "{}",
+            actor: ActorRef,
+            modelOrigin: String = "NONE",
+            modelSnapshotId: String = "NONE",
+            networkState: String = "ROOM1_ZERO_EGRESS",
+            actPayloadSha256: String,
+            b1RowHashesJson: String = "[]",
+            bumpRecordedSeq: Boolean = false,
+            actTimestampUtc: Instant = effNow,
+        ): SealedActReceipt {
+            val actId = UUID.randomUUID()
+            val actTs = clampMonotonicNow(actTimestampUtc, effNow, head.lastRecordedAt)
+            val (recSeq, t3Seq) = insertSealedAct(
+                conn = conn,
+                head = head,
+                actId = actId,
+                bundleId = UUID.randomUUID(),
+                bundleSha256 = bundleSha256,
+                actKind = actKind,
+                outcome = outcome,
+                uiLaneLabel = uiLaneLabel,
+                committedIds = committedIds,
+                stagedProposalId = stagedProposalId,
+                signatureScope = signatureScope,
+                authorityBasis = authorityBasis,
+                signerSawText = signerSawText,
+                signerSawSha256 = signerSawSha256,
+                highRiskAcksJson = highRiskAcksJson,
+                parentBatchActId = parentBatchActId,
+                actMetadataJson = actMetadataJson,
+                actor = actor,
+                modelOrigin = modelOrigin,
+                modelSnapshotId = modelSnapshotId,
+                networkState = networkState,
+                actPayloadSha256 = actPayloadSha256,
+                b1RowHashesJson = b1RowHashesJson,
+                effNow = actTs,
+                bumpRecordedSeq = bumpRecordedSeq,
+            )
+            return SealedActReceipt(actId = actId, recordedSeq = recSeq, t3Seq = t3Seq)
+        }
+
+        fun commitEventWithAct(
+            bundleSha256: String? = null,
+            actKind: String,
+            outcome: String = "COMMITTED",
+            uiLaneLabel: String,
+            stagedProposalId: UUID? = null,
+            signatureScope: String? = null,
+            authorityBasis: String? = null,
+            signerSawText: String? = null,
+            signerSawSha256: String? = null,
+            highRiskAcksJson: String = "{}",
+            parentBatchActId: UUID? = null,
+            actMetadataJson: String = "{}",
+            actor: ActorRef,
+            modelOrigin: String = "NONE",
+            modelSnapshotId: String = "NONE",
+            networkState: String = "ROOM1_ZERO_EGRESS",
+            occurredOn: LocalDate,
+            governingContractSignedOn: LocalDate? = null,
+            attributedPeriod: PeriodId,
+            bookId: String = "STATUTORY",
+            packId: String,
+            recordType: String,
+            recordId: UUID,
+            versionNo: Int? = null,
+            status: String,
+            compartmentId: String,
+            parentEventId: UUID? = null,
+            causalRootEventId: UUID? = null,
+            causalHopDepth: Int = 0,
+            targetRef: UUID? = null,
+            violationFlags: List<String> = emptyList(),
+            declinedOptionsJson: String = "[]",
+            outcomeWatchJson: String? = null,
+            interventionTag: String = "STANDARD",
+            contextProvenanceJson: String? = null,
+            payloadJson: String,
+            textEnvelopesJson: String = "{}",
+            taint: TaintEnvelope = TaintEnvelope(),
+            evidenceRefs: List<UUID> = emptyList(),
+            eventId: UUID = UUID.randomUUID(),
+            legs: List<LedgerLegInput> = emptyList(),
+            settlementAllocs: List<SettlementAllocInput> = emptyList(),
+            actTimestampUtc: Instant = effNow,
+        ): CommittedEventReceipt {
+            assertBalancedLegs(legs)
+            val actTs = clampMonotonicNow(actTimestampUtc, effNow, head.lastRecordedAt)
+            val nextSeq = head.lastRecordedSeq + 1L
+            val nextVer = versionNo ?: (lookupRecordVersion(recordType, recordId) + 1)
+            val actId = UUID.randomUUID()
+            val legIds = legs.map { UUID.randomUUID() }
+            val allocIds = settlementAllocs.map { UUID.randomUUID() }
+
+            val payloadPlain = CoreSealHash.canonicalizeJsonText(payloadJson)
+            @Suppress("UNCHECKED_CAST")
+            val envPlain = (CoreSealHash.canonicalizeJsonText(textEnvelopesJson) as? Map<String, Map<String, Any?>>) ?: emptyMap()
+            val contentSha = CoreSealHash.computeEventContentSha256(
+                coreSchemaVersion = 5,
+                recordType = recordType,
+                recordId = recordId.toString(),
+                versionNo = nextVer,
+                status = status,
+                payload = payloadPlain,
+                textEnvelopes = envPlain,
+            )
+
+            val b1Entries = mutableListOf<Map<String, Any>>()
+            b1Entries.add(
+                mapOf(
+                    "table" to "event",
+                    "id" to eventId.toString(),
+                    "sha256" to computeEventRowHashForInsert(
+                        eventId = eventId,
+                        entityId = head.entityId,
+                        chainId = head.chainId,
+                        recordedSeq = nextSeq,
+                        recordedAt = actTs,
+                        occurredOn = occurredOn,
+                        governingContractSignedOn = governingContractSignedOn,
+                        attributedPeriod = attributedPeriod.value,
+                        bookId = bookId,
+                        packId = packId,
+                        recordType = recordType,
+                        recordId = recordId,
+                        versionNo = nextVer,
+                        status = status,
+                        compartmentId = compartmentId,
+                        parentEventId = parentEventId,
+                        causalRootEventId = causalRootEventId,
+                        causalHopDepth = causalHopDepth,
+                        targetRef = targetRef,
+                        violationFlags = violationFlags,
+                        declinedOptionsJson = declinedOptionsJson,
+                        outcomeWatchJson = outcomeWatchJson,
+                        interventionTag = interventionTag,
+                        contextProvenanceJson = contextProvenanceJson,
+                        payloadPlain = payloadPlain,
+                        envelopesPlain = envPlain,
+                        contentSha256 = contentSha,
+                        actor = actor,
+                        taint = taint,
+                        evidenceRefs = evidenceRefs,
+                        authorityActId = actId,
+                    ),
+                ),
+            )
+            for (i in legs.indices) {
+                b1Entries.add(
+                    mapOf(
+                        "table" to "ledger_leg",
+                        "id" to legIds[i].toString(),
+                        "sha256" to computeLedgerLegRowHashForInsert(
+                            legId = legIds[i],
+                            entityId = head.entityId,
+                            recordedSeq = nextSeq,
+                            occurredOn = occurredOn,
+                            attributedPeriod = attributedPeriod.value,
+                            eventId = eventId,
+                            leg = legs[i],
+                            authorityActId = actId,
+                        ),
+                    ),
+                )
+            }
+            for (i in settlementAllocs.indices) {
+                val al = settlementAllocs[i]
+                b1Entries.add(
+                    mapOf(
+                        "table" to "leg_settlement_alloc",
+                        "id" to allocIds[i].toString(),
+                        "sha256" to CoreSealHash.computeSettlementAllocRowHash(
+                            mapOf(
+                                "alloc_id" to allocIds[i].toString(),
+                                "entity_id" to head.entityId,
+                                "recorded_seq" to nextSeq,
+                                "occurred_on" to occurredOn.toString(),
+                                "attributed_period" to attributedPeriod.value,
+                                "event_id" to eventId.toString(),
+                                "settling_leg_period" to al.settlingLegPeriod,
+                                "settling_leg_id" to al.settlingLegId.toString(),
+                                "settled_leg_period" to al.settledLegPeriod,
+                                "settled_leg_id" to al.settledLegId.toString(),
+                                "unit_code" to al.unitCode,
+                                "unit_scale" to al.unitScale.toInt(),
+                                "functional_currency" to al.functionalCurrency,
+                                "allocated_txn_amount" to al.allocatedTxnAmount,
+                                "allocated_functional_amount" to al.allocatedFunctionalAmount,
+                                "realized_fx_gain_loss_minor" to al.realizedFxGainLossMinor,
+                                "is_cash_settlement" to al.isCashSettlement,
+                                "is_reversal" to al.isReversal,
+                                "authority_act_id" to actId.toString(),
+                            ),
+                        ),
+                    ),
+                )
+            }
+            val b1HashesJson = CanonicalJson.serialize(b1Entries)
+            val committedIds = listOf(eventId.toString()) + legIds.map { it.toString() }
+
+            val (recSeq, t3Seq) = insertSealedAct(
+                conn = conn,
+                head = head,
+                actId = actId,
+                bundleId = UUID.randomUUID(),
+                bundleSha256 = bundleSha256 ?: contentSha,
+                actKind = actKind,
+                outcome = outcome,
+                uiLaneLabel = uiLaneLabel,
+                committedIds = committedIds,
+                stagedProposalId = stagedProposalId,
+                signatureScope = signatureScope,
+                authorityBasis = authorityBasis,
+                signerSawText = signerSawText,
+                signerSawSha256 = signerSawSha256,
+                highRiskAcksJson = highRiskAcksJson,
+                parentBatchActId = parentBatchActId,
+                actMetadataJson = actMetadataJson,
+                actor = actor,
+                modelOrigin = modelOrigin,
+                modelSnapshotId = modelSnapshotId,
+                networkState = networkState,
+                actPayloadSha256 = contentSha,
+                b1RowHashesJson = b1HashesJson,
+                effNow = actTs,
+                bumpRecordedSeq = true,
+            )
+            val seq = recSeq!!
+            insertEventAndDerived(
+                conn = conn,
+                entityId = head.entityId,
+                chainId = head.chainId,
+                recordedSeq = seq,
+                recordedAt = actTs,
+                occurredOn = occurredOn,
+                governingContractSignedOn = governingContractSignedOn,
+                attributedPeriod = attributedPeriod.value,
+                bookId = bookId,
+                packId = packId,
+                recordType = recordType,
+                recordId = recordId,
+                versionNo = nextVer,
+                status = status,
+                compartmentId = compartmentId,
+                parentEventId = parentEventId,
+                causalRootEventId = causalRootEventId,
+                causalHopDepth = causalHopDepth,
+                targetRef = targetRef,
+                violationFlags = violationFlags,
+                declinedOptionsJson = declinedOptionsJson,
+                outcomeWatchJson = outcomeWatchJson,
+                interventionTag = interventionTag,
+                contextProvenanceJson = contextProvenanceJson,
+                payloadJson = payloadJson,
+                textEnvelopesJson = textEnvelopesJson,
+                contentSha256 = contentSha,
+                actor = actor,
+                taint = taint,
+                evidenceRefs = evidenceRefs,
+                authorityActId = actId,
+                eventId = eventId,
+                legs = legs,
+                legIds = legIds,
+            )
+            if (settlementAllocs.isNotEmpty()) {
+                conn.prepareStatement(
+                    """
+                    INSERT INTO public.leg_settlement_alloc (
+                        alloc_id, entity_id, recorded_seq, occurred_on, attributed_period, event_id,
+                        settling_leg_period, settling_leg_id, settled_leg_period, settled_leg_id,
+                        unit_code, unit_scale, functional_currency,
+                        allocated_txn_amount, allocated_functional_amount, realized_fx_gain_loss_minor,
+                        is_cash_settlement, is_reversal, authority_act_id
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """.trimIndent(),
+                ).use { ps ->
+                    for (i in settlementAllocs.indices) {
+                        val al = settlementAllocs[i]
+                        ps.setObject(1, allocIds[i])
+                        ps.setString(2, head.entityId)
+                        ps.setLong(3, seq)
+                        ps.setObject(4, occurredOn)
+                        ps.setString(5, attributedPeriod.value)
+                        ps.setObject(6, eventId)
+                        ps.setString(7, al.settlingLegPeriod)
+                        ps.setObject(8, al.settlingLegId)
+                        ps.setString(9, al.settledLegPeriod)
+                        ps.setObject(10, al.settledLegId)
+                        ps.setString(11, al.unitCode)
+                        ps.setShort(12, al.unitScale)
+                        ps.setString(13, al.functionalCurrency)
+                        ps.setLong(14, al.allocatedTxnAmount)
+                        ps.setLong(15, al.allocatedFunctionalAmount)
+                        ps.setLong(16, al.realizedFxGainLossMinor)
+                        ps.setBoolean(17, al.isCashSettlement)
+                        ps.setBoolean(18, al.isReversal)
+                        ps.setObject(19, actId)
+                        ps.addBatch()
+                    }
+                    ps.executeBatch()
+                }
+            }
+            return CommittedEventReceipt(
+                actId = actId,
+                eventId = eventId,
+                recordedSeq = seq,
+                t3Seq = t3Seq,
+                contentSha256 = contentSha,
+                legIds = legIds,
+                allocIds = allocIds,
+            )
+        }
+
+        fun commitEarlyAndThrow(error: Layer0Error): Nothing {
+            persistChainHead(conn, head)
+            conn.commit()
+            throw EarlyCommitThrow(error)
+        }
+    }
+
+    fun <T> withEntityChainTx(
+        entityId: EntityId,
+        chainId: String = "default",
+        requestedNowUtc: Instant? = null,
+        block: (WriteGateTx) -> T,
+    ): T {
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            try {
+                val head = lockChainHead(conn, entityId.value, chainId)
+                if (head.forkHalted) {
+                    throw Layer0Error("ERR_CHAIN_FORK_HALTED", "Entity chain ${entityId.value}:$chainId is fork-halted")
+                }
+                val effNow = clampMonotonicNow(requestedNowUtc, dbClockNow(conn), head.lastRecordedAt)
+                val tx = WriteGateTx(conn, head, effNow)
+                val result = block(tx)
+                persistChainHead(conn, head)
+                conn.commit()
+                return result
+            } catch (early: EarlyCommitThrow) {
+                throw early.error
+            } catch (e: Throwable) {
+                runCatching { conn.rollback() }
+                throw e
+            }
+        }
+    }
+
+    internal data class ChainHead(
         val entityId: String,
         val chainId: String,
         var timelineEpoch: Long,
@@ -89,6 +659,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
         var lastT3Seq: Long,
         var lastRecordedAt: Instant,
         var lastEntrySha256: String,
+        var keyStateSmtRootSha256: String,
         var forkHalted: Boolean,
     ) {
         fun copyState(): ChainHead = copy()
@@ -101,6 +672,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
         target.lastT3Seq = snap.lastT3Seq
         target.lastRecordedAt = snap.lastRecordedAt
         target.lastEntrySha256 = snap.lastEntrySha256
+        target.keyStateSmtRootSha256 = snap.keyStateSmtRootSha256
         target.forkHalted = snap.forkHalted
     }
 
@@ -130,8 +702,9 @@ class WriteGate(private val writerPool: HikariDataSource) {
                     policyEpoch = rs.getLong("policy_epoch"),
                     lastRecordedSeq = rs.getLong("last_recorded_seq"),
                     lastT3Seq = rs.getLong("last_t3_seq"),
-                    lastRecordedAt = rs.getTimestamp("last_recorded_at").toInstant(),
+                    lastRecordedAt = CoreSealHash.truncateToMicros(rs.getTimestamp("last_recorded_at").toInstant()),
                     lastEntrySha256 = rs.getString("last_entry_sha256"),
+                    keyStateSmtRootSha256 = rs.getString("key_state_smt_root_sha256"),
                     forkHalted = rs.getBoolean("fork_halted"),
                 )
             }
@@ -143,7 +716,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
             """
             UPDATE t3.entity_chain_head
             SET timeline_epoch = ?, policy_epoch = ?, last_recorded_seq = ?, last_t3_seq = ?,
-                last_recorded_at = ?, last_entry_sha256 = ?, fork_halted = ?
+                last_recorded_at = ?, last_entry_sha256 = ?, key_state_smt_root_sha256 = ?, fork_halted = ?
             WHERE entity_id = ? AND chain_id = ?
             """.trimIndent(),
         ).use { ps ->
@@ -151,11 +724,12 @@ class WriteGate(private val writerPool: HikariDataSource) {
             ps.setLong(2, head.policyEpoch)
             ps.setLong(3, head.lastRecordedSeq)
             ps.setLong(4, head.lastT3Seq)
-            ps.setTimestamp(5, Timestamp.from(head.lastRecordedAt))
+            ps.setTimestamp(5, Timestamp.from(CoreSealHash.truncateToMicros(head.lastRecordedAt)))
             ps.setString(6, head.lastEntrySha256)
-            ps.setBoolean(7, head.forkHalted)
-            ps.setString(8, head.entityId)
-            ps.setString(9, head.chainId)
+            ps.setString(7, head.keyStateSmtRootSha256)
+            ps.setBoolean(8, head.forkHalted)
+            ps.setString(9, head.entityId)
+            ps.setString(10, head.chainId)
             ps.executeUpdate()
         }
     }
@@ -164,15 +738,16 @@ class WriteGate(private val writerPool: HikariDataSource) {
         conn.prepareStatement("SELECT clock_timestamp()").use { ps ->
             ps.executeQuery().use { rs ->
                 rs.next()
-                return rs.getTimestamp(1).toInstant()
+                return CoreSealHash.truncateToMicros(rs.getTimestamp(1).toInstant())
             }
         }
     }
 
     private fun clampMonotonicNow(requested: Instant?, dbNow: Instant, prevRecordedAt: Instant): Instant {
         val raw = requested ?: dbNow
-        val trunc = Instant.ofEpochSecond(raw.epochSecond, (raw.nano / 1_000) * 1_000L)
-        return if (trunc.isBefore(prevRecordedAt)) prevRecordedAt else trunc
+        val trunc = CoreSealHash.truncateToMicros(raw)
+        val prev = CoreSealHash.truncateToMicros(prevRecordedAt)
+        return if (trunc.isBefore(prev)) prev else trunc
     }
 
     private fun assertPeriodProvisioned(conn: Connection, period: PeriodId) {
@@ -187,32 +762,6 @@ class WriteGate(private val writerPool: HikariDataSource) {
                     )
                 }
             }
-        }
-    }
-
-    private fun assertBalancedLegs(legs: List<LedgerLegInput>) {
-        if (legs.isEmpty()) return
-        val txnSums = linkedMapOf<String, Long>()
-        val funcSums = linkedMapOf<String, Long>()
-        for (leg in legs) {
-            if (leg.resourceClass == "INVENTORY_LOT" && leg.bookId != "PHYSICAL") {
-                throw Layer0Error(
-                    "ERR_INVENTORY_MUST_USE_PHYSICAL_BOOK",
-                    "INVENTORY_LOT requires book_id='PHYSICAL', got '${leg.bookId}'",
-                )
-            }
-            val txnKey = "${leg.bookId}|${leg.resourceClass}|${leg.itemId}|${leg.lotId}|${leg.amount.unitCode}|${leg.amount.unitScale}"
-            txnSums[txnKey] = (txnSums[txnKey] ?: 0L) + leg.amount.amountMinor
-            if (leg.resourceClass == "CURRENCY") {
-                val funcKey = "${leg.bookId}|CURRENCY|${leg.functionalCurrency}"
-                funcSums[funcKey] = (funcSums[funcKey] ?: 0L) + leg.functionalAmount
-            }
-        }
-        for ((k, sum) in txnSums) {
-            if (sum != 0L) throw Layer0Error("ERR_NON_ZERO_SUM_UNIT_LEGS", "Non-zero transaction leg sum ($sum) for $k")
-        }
-        for ((k, sum) in funcSums) {
-            if (sum != 0L) throw Layer0Error("ERR_NON_ZERO_SUM_UNIT_LEGS", "Non-zero functional leg sum ($sum) for $k")
         }
     }
 
@@ -317,44 +866,197 @@ class WriteGate(private val writerPool: HikariDataSource) {
         }
     }
 
-    private fun computeEntrySha256(
+    private fun computeEventRowHashForInsert(
+        eventId: UUID,
         entityId: String,
         chainId: String,
-        timelineEpoch: Long,
-        t3Seq: Long,
-        recordedSeq: Long?,
-        actKind: String,
-        outcome: String,
-        bundleId: UUID,
-        bundleSha256: String,
-        actPayloadSha256: String,
-        b1RowHashesJson: String,
-        prevEntrySha256: String,
-        recordedAtEpochMicros: Long,
+        recordedSeq: Long,
+        recordedAt: Instant,
+        occurredOn: LocalDate,
+        governingContractSignedOn: LocalDate?,
+        attributedPeriod: String,
+        bookId: String,
+        packId: String,
+        recordType: String,
+        recordId: UUID,
+        versionNo: Int,
+        status: String,
+        compartmentId: String,
+        parentEventId: UUID? = null,
+        causalRootEventId: UUID? = null,
+        causalHopDepth: Int = 0,
+        targetRef: UUID? = null,
+        violationFlags: List<String> = emptyList(),
+        declinedOptionsJson: String = "[]",
+        outcomeWatchJson: String? = null,
+        interventionTag: String = "STANDARD",
+        contextProvenanceJson: String? = null,
+        payloadPlain: Any?,
+        envelopesPlain: Map<String, Map<String, Any?>>,
+        contentSha256: String,
+        actor: ActorRef,
+        taint: TaintEnvelope,
+        evidenceRefs: List<UUID>,
+        authorityActId: UUID,
     ): String {
-        return CanonicalJson.sha256Tagged(
-            CanonicalJson.serialize(
-                mapOf(
-                    "core_schema_version" to 5,
-                    "entity_id" to entityId,
-                    "chain_id" to chainId,
-                    "timeline_epoch" to timelineEpoch,
-                    "t3_seq" to t3Seq,
-                    "recorded_seq" to recordedSeq,
-                    "act_kind" to actKind,
-                    "outcome" to outcome,
-                    "bundle_id" to bundleId.toString(),
-                    "bundle_sha256" to bundleSha256,
-                    "act_payload_sha256" to actPayloadSha256,
-                    "b1_row_hashes_json" to b1RowHashesJson,
-                    "prev_entry_sha256" to prevEntrySha256,
-                    "recorded_at_epoch_us" to recordedAtEpochMicros,
-                ),
+        val evZkHex = CanonicalJson.computeEventZkLeaf(
+            entityId = entityId,
+            eventId = eventId,
+            recordedSeq = recordedSeq,
+            occurredOn = occurredOn,
+            governingContractSignedOn = governingContractSignedOn,
+            attributedPeriod = attributedPeriod,
+            bookId = bookId,
+            recordType = recordType,
+            contentSha256 = contentSha256,
+        ).joinToString("") { String.format("%02x", it) }
+        return CoreSealHash.computeEventRowHash(
+            mapOf(
+                "core_schema_version" to 5,
+                "event_id" to eventId.toString(),
+                "entity_id" to entityId,
+                "chain_id" to chainId,
+                "recorded_seq" to recordedSeq,
+                "recorded_at_epoch_us" to CoreSealHash.toEpochMicros(recordedAt),
+                "occurred_on" to occurredOn.toString(),
+                "governing_contract_signed_on" to governingContractSignedOn?.toString(),
+                "attributed_period" to attributedPeriod,
+                "book_id" to bookId,
+                "pack_id" to packId,
+                "pack_semver" to "1.0.0",
+                "payload_schema_version" to 1,
+                "record_type" to recordType,
+                "record_id" to recordId.toString(),
+                "version_no" to versionNo,
+                "status" to status,
+                "authority_mode" to "NATIVE",
+                "compartment_id" to compartmentId,
+                "derived_wall_set" to emptyList<String>(),
+                "security_fence_tags" to emptyList<String>(),
+                "parent_event_id" to parentEventId?.toString(),
+                "causal_root_event_id" to causalRootEventId?.toString(),
+                "causal_hop_depth" to causalHopDepth,
+                "target_ref" to targetRef?.toString(),
+                "violation_flags" to violationFlags,
+                "declined_options_json" to CoreSealHash.canonicalizeJsonText(declinedOptionsJson),
+                "outcome_watch_json" to CoreSealHash.canonicalizeJsonText(outcomeWatchJson),
+                "intervention_tag" to interventionTag,
+                "context_provenance_json" to CoreSealHash.canonicalizeJsonText(contextProvenanceJson),
+                "evidence_anchors_json" to emptyList<Any?>(),
+                "payload_json" to payloadPlain,
+                "text_envelopes_json" to envelopesPlain,
+                "content_sha256" to contentSha256,
+                "zk_leaf_sha256_hex" to evZkHex,
+                "actor_ref" to actor.toCanonicalMap(),
+                "taint_envelope" to taint.toCanonicalMap(),
+                "evidence_refs" to evidenceRefs.map { it.toString() },
+                "prior_authority_act_ids" to emptyList<String>(),
+                "matched_mandate_ids" to emptyList<String>(),
+                "extracted_facts_json" to emptyMap<String, Any?>(),
+                "authority_act_id" to authorityActId.toString(),
             ),
         )
     }
 
-    private fun toEpochMicros(ts: Instant): Long = ts.epochSecond * 1_000_000L + (ts.nano / 1_000L)
+    private fun computeLedgerLegRowHashForInsert(
+        legId: UUID,
+        entityId: String,
+        recordedSeq: Long,
+        occurredOn: LocalDate,
+        attributedPeriod: String,
+        eventId: UUID,
+        leg: LedgerLegInput,
+        authorityActId: UUID,
+    ): String {
+        val legZkHex = CanonicalJson.computeLegZkLeaf(
+            entityId = entityId,
+            legId = legId,
+            eventId = eventId,
+            recordedSeq = recordedSeq,
+            occurredOn = occurredOn,
+            attributedPeriod = attributedPeriod,
+            bookId = leg.bookId,
+            accountOrBinId = leg.accountOrBinId,
+            unitCode = leg.amount.unitCode,
+            unitScale = leg.amount.unitScale,
+            txnAmount = leg.amount.amountMinor,
+            functionalAmount = leg.functionalAmount,
+            anchorRefIdx = leg.anchorRefIdx,
+        ).joinToString("") { String.format("%02x", it) }
+        return CoreSealHash.computeLedgerLegRowHash(
+            mapOf(
+                "core_schema_version" to 5,
+                "leg_id" to legId.toString(),
+                "entity_id" to entityId,
+                "recorded_seq" to recordedSeq,
+                "occurred_on" to occurredOn.toString(),
+                "attributed_period" to attributedPeriod,
+                "book_id" to leg.bookId,
+                "event_id" to eventId.toString(),
+                "compartment_id" to leg.compartmentId,
+                "resource_class" to leg.resourceClass,
+                "item_id" to leg.itemId,
+                "lot_id" to leg.lotId,
+                "account_or_bin_id" to leg.accountOrBinId,
+                "stock_status" to leg.stockStatus,
+                "unit_code" to leg.amount.unitCode,
+                "unit_scale" to leg.amount.unitScale.toInt(),
+                "functional_currency" to leg.functionalCurrency,
+                "txn_amount" to leg.amount.amountMinor,
+                "functional_amount" to leg.functionalAmount,
+                "party_id" to leg.partyId,
+                "order_or_project_id" to leg.orderOrProjectId,
+                "org_unit_id" to leg.orgUnitId,
+                "cost_center_id" to leg.costCenterId,
+                "cross_entity_corr_id" to null,
+                "counterparty_entity_id" to null,
+                "allow_negative_bin" to leg.allowNegativeBin,
+                "is_external_custody" to leg.isExternalCustody,
+                "is_cash_leg" to leg.isCashLeg,
+                "anchor_ref_idx" to leg.anchorRefIdx?.toInt(),
+                "zk_leaf_sha256_hex" to legZkHex,
+                "authority_act_id" to authorityActId.toString(),
+            ),
+        )
+    }
+
+    private fun computeEvidenceObjectRowHashForInsert(
+        ev: EvidenceInput,
+        channel: SourceChannel,
+        entityId: String,
+        recordedSeq: Long,
+        linkedEventId: UUID,
+        authorityActId: UUID,
+        documentLinkUri: String,
+        retentionUntilOn: LocalDate,
+    ): String = CoreSealHash.computeEvidenceObjectRowHash(
+        mapOf(
+            "core_schema_version" to 5,
+            "evidence_id" to ev.evidenceId.toString(),
+            "entity_id" to entityId,
+            "recorded_seq" to recordedSeq,
+            "compartment_id" to ev.compartmentId,
+            "linked_event_id" to linkedEventId.toString(),
+            "source_channel" to channel.name,
+            "plaintext_sha256" to ev.plaintextSha256,
+            "ciphertext_sha256" to ev.ciphertextSha256,
+            "storage_uri" to ev.storageUri,
+            "object_handle_ref" to null,
+            "origin_taint" to channel.originTaint.name,
+            "security_fence_tags" to emptyList<String>(),
+            "paper_original_retained" to true,
+            "retention_class" to "STANDARD_5Y",
+            "encryption_key_token_id" to ev.encryptionKeyTokenId,
+            "redacted_derivative_of_evidence_id" to null,
+            "bank_settled_at_utc" to null,
+            "attestation_json" to null,
+            "authority_act_id" to authorityActId.toString(),
+            "document_link_uri" to documentLinkUri,
+            "retention_until_on" to retentionUntilOn.toString(),
+        ),
+    )
+
+    private fun toEpochMicros(ts: Instant): Long = CoreSealHash.toEpochMicros(ts)
 
     private fun insertSealedAct(
         conn: Connection,
@@ -371,6 +1073,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
         authorityBasis: String?,
         signerSawText: String?,
         signerSawSha256: String?,
+        highRiskAcksJson: String = "{}",
         parentBatchActId: UUID?,
         actMetadataJson: String,
         actor: ActorRef,
@@ -384,7 +1087,14 @@ class WriteGate(private val writerPool: HikariDataSource) {
     ): Pair<Long?, Long> {
         val nextT3Seq = head.lastT3Seq + 1L
         val nextRecSeq = if (bumpRecordedSeq) head.lastRecordedSeq + 1L else null
-        val entrySha = computeEntrySha256(
+        val effTs = CoreSealHash.truncateToMicros(effNow)
+        val sigAlg = CoreSealHash.HARDENED_SIG_ALG
+        val keyEpoch = 1
+        val shippedExternal = false
+        val actorMap = actor.toCanonicalMap()
+        val entrySha = CoreSealHash.computeT3EntrySha256V2(
+            actId = actId.toString(),
+            coreSchemaVersion = 5,
             entityId = head.entityId,
             chainId = head.chainId,
             timelineEpoch = head.timelineEpoch,
@@ -392,30 +1102,50 @@ class WriteGate(private val writerPool: HikariDataSource) {
             recordedSeq = nextRecSeq,
             actKind = actKind,
             outcome = outcome,
-            bundleId = bundleId,
+            uiLaneLabel = uiLaneLabel,
+            committedIds = committedIds,
+            stagedProposalId = stagedProposalId?.toString(),
+            signatureScope = signatureScope,
+            authorityBasis = authorityBasis,
+            signerSawSha256 = signerSawSha256,
+            highRiskAcks = CoreSealHash.canonicalizeJsonText(highRiskAcksJson),
+            parentBatchActId = parentBatchActId?.toString(),
+            actMetadata = CoreSealHash.canonicalizeJsonText(actMetadataJson),
+            actorRef = actorMap,
+            principalKeyId = actor.principalKeyId,
+            modelOrigin = modelOrigin,
+            modelSnapshotId = modelSnapshotId,
+            promptTemplateSha256 = null,
+            networkState = networkState,
+            sigAlg = sigAlg,
+            keyEpoch = keyEpoch,
+            bundleId = bundleId.toString(),
             bundleSha256 = bundleSha256,
             actPayloadSha256 = actPayloadSha256,
-            b1RowHashesJson = b1RowHashesJson,
+            b1RowHashes = CoreSealHash.canonicalizeJsonText(b1RowHashesJson),
             prevEntrySha256 = head.lastEntrySha256,
-            recordedAtEpochMicros = toEpochMicros(effNow),
+            recordedAtEpochMicros = CoreSealHash.toEpochMicros(effTs),
+            shippedExternal = shippedExternal,
         )
         val sql = """
             INSERT INTO t3.sealed_act (
                 act_id, core_schema_version, entity_id, chain_id, bundle_id, bundle_sha256,
                 timeline_epoch, t3_seq, recorded_seq, act_kind, outcome,
                 ui_lane_label, committed_ids, staged_proposal_id,
-                signature_scope, authority_basis, signer_saw_text, signer_saw_sha256,
+                signature_scope, authority_basis, signer_saw_text, signer_saw_sha256, high_risk_acks_json,
                 parent_batch_act_id, act_metadata_json,
                 actor_ref_json, principal_key_id, model_origin, model_snapshot_id, network_state,
-                act_payload_sha256, b1_row_hashes_json, prev_entry_sha256, entry_sha256, recorded_at_utc
+                sig_alg, key_epoch, act_payload_sha256, b1_row_hashes_json,
+                prev_entry_sha256, entry_sha256, recorded_at_utc, shipped_external
             ) VALUES (
                 ?,5,?,?,?,?,
                 ?,?,?,?,?,
                 ?,?,?,
-                ?,?,?,?,
+                ?,?,?,?,?::jsonb,
                 ?,?::jsonb,
                 ?::jsonb,?,?,?,?,
-                ?,?::jsonb,?,?,?
+                ?,?,?,?::jsonb,
+                ?,?,?,?
             )
         """.trimIndent()
         conn.prepareStatement(sql).use { ps ->
@@ -436,23 +1166,27 @@ class WriteGate(private val writerPool: HikariDataSource) {
             ps.setString(15, authorityBasis)
             ps.setString(16, signerSawText)
             ps.setString(17, signerSawSha256)
-            if (parentBatchActId != null) ps.setObject(18, parentBatchActId) else ps.setNull(18, java.sql.Types.OTHER)
-            ps.setString(19, actMetadataJson)
-            ps.setString(20, CanonicalJson.serialize(actor.toCanonicalMap()))
-            ps.setString(21, actor.principalKeyId)
-            ps.setString(22, modelOrigin)
-            ps.setString(23, modelSnapshotId)
-            ps.setString(24, networkState)
-            ps.setString(25, actPayloadSha256)
-            ps.setString(26, b1RowHashesJson)
-            ps.setString(27, head.lastEntrySha256)
-            ps.setString(28, entrySha)
-            ps.setTimestamp(29, Timestamp.from(effNow))
+            ps.setString(18, highRiskAcksJson)
+            if (parentBatchActId != null) ps.setObject(19, parentBatchActId) else ps.setNull(19, java.sql.Types.OTHER)
+            ps.setString(20, actMetadataJson)
+            ps.setString(21, CanonicalJson.serialize(actorMap))
+            ps.setString(22, actor.principalKeyId)
+            ps.setString(23, modelOrigin)
+            ps.setString(24, modelSnapshotId)
+            ps.setString(25, networkState)
+            ps.setString(26, sigAlg)
+            ps.setInt(27, keyEpoch)
+            ps.setString(28, actPayloadSha256)
+            ps.setString(29, b1RowHashesJson)
+            ps.setString(30, head.lastEntrySha256)
+            ps.setString(31, entrySha)
+            ps.setTimestamp(32, Timestamp.from(effTs))
+            ps.setBoolean(33, shippedExternal)
             ps.executeUpdate()
         }
         head.lastT3Seq = nextT3Seq
         if (nextRecSeq != null) head.lastRecordedSeq = nextRecSeq
-        head.lastRecordedAt = effNow
+        head.lastRecordedAt = effTs
         head.lastEntrySha256 = entrySha
         return nextRecSeq to nextT3Seq
     }
@@ -486,20 +1220,76 @@ class WriteGate(private val writerPool: HikariDataSource) {
                     "record_type" to bundle.recordType,
                     "record_id" to bundle.recordId.toString(),
                     "occurred_on" to bundle.occurredOn.toString(),
+                    "governing_contract_signed_on" to bundle.governingContractSignedOn?.toString(),
                     "attributed_period" to bundle.attributedPeriod.value,
                     "book_id" to bundle.bookId,
+                    "compartment_id" to bundle.compartmentId,
                     "status" to bundle.status,
                     "stage" to bundle.stageAsProposal,
+                    "ui_lane_label" to bundle.uiLaneLabel,
+                    "origin_surface" to bundle.originSurface.name,
+                    "actor" to bundle.actor.toCanonicalMap(),
+                    "actor_hw2fa" to bundle.actor.hw2faVerified,
+                    "taint" to bundle.taint.toCanonicalMap(),
+                    "batch_group_key" to bundle.batchGroupKey,
+                    "exposure_minor" to bundle.exposureMinor,
+                    "currency_code" to bundle.currencyCode,
+                    "expected_version" to bundle.expectedVersion,
+                    "target_ref" to bundle.targetRef?.toString(),
+                    "requires_2fa" to bundle.requires2fa,
+                    "is_binding_external_contract" to bundle.isBindingExternalContract,
+                    "is_spot_override" to bundle.isSpotOverride,
+                    "is_unwind_card" to bundle.isUnwindCard,
+                    "has_c05_conflict" to bundle.hasC05Conflict,
+                    "violation_flags" to bundle.violationFlags,
+                    "required_high_risk_acks" to bundle.requiredHighRiskAcks,
+                    "queue_outbox_export_key" to bundle.queueOutboxExportKey,
+                    "queue_outbox_channel" to bundle.queueOutboxChannel,
+                    "model_origin" to bundle.modelOrigin,
+                    "model_snapshot_id" to bundle.modelSnapshotId,
+                    "network_state" to bundle.networkState,
+                    "pii_subject_tokens" to bundle.piiSubjectTokens,
                     "payload" to bundle.payload,
+                    "free_text_slot_digests" to bundle.freeTextSlots.toSortedMap().mapValues { (_, text) ->
+                        CanonicalJson.sha256Tagged(CanonicalJson.normalizeNfc(text))
+                    },
+                    "evidence" to bundle.evidence.map { ev ->
+                        mapOf(
+                            "evidence_id" to ev.evidenceId.toString(),
+                            "compartment_id" to ev.compartmentId,
+                            "source_channel" to ev.sourceChannel,
+                            "claimed_taint" to ev.claimedTaint?.name,
+                            "plaintext_sha256" to ev.plaintextSha256,
+                            "ciphertext_sha256" to ev.ciphertextSha256,
+                            "storage_uri" to ev.storageUri,
+                            "document_link_uri" to ev.documentLinkUri,
+                            "retention_until_on" to ev.retentionUntilOn?.toString(),
+                            "encryption_key_token_id" to ev.encryptionKeyTokenId,
+                            "pii_vault_refs" to ev.piiVaultRefs,
+                        )
+                    },
                     "legs" to bundle.legs.map {
                         mapOf(
                             "book" to it.bookId,
+                            "compartment_id" to it.compartmentId,
                             "acct" to it.accountOrBinId,
                             "rc" to it.resourceClass,
+                            "item_id" to it.itemId,
+                            "lot_id" to it.lotId,
+                            "stock_status" to it.stockStatus,
                             "amt" to it.amount.amountMinor,
                             "unit" to it.amount.unitCode,
-                            "scale" to it.amount.unitScale,
+                            "scale" to it.amount.unitScale.toInt(),
+                            "functional_currency" to it.functionalCurrency,
                             "func" to it.functionalAmount,
+                            "party_id" to it.partyId,
+                            "order_or_project_id" to it.orderOrProjectId,
+                            "org_unit_id" to it.orgUnitId,
+                            "cost_center_id" to it.costCenterId,
+                            "allow_negative_bin" to it.allowNegativeBin,
+                            "is_external_custody" to it.isExternalCustody,
+                            "is_cash_leg" to it.isCashLeg,
+                            "anchor_ref_idx" to it.anchorRefIdx?.toInt(),
                         )
                     },
                 ),
@@ -707,6 +1497,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
                     throw Layer0Error("ERR_CAS_RECORD_HEAD_MUTATED", "Expected version ${bundle.expectedVersion}, actual $currentVersion")
                 }
                 val nextVersion = currentVersion + 1
+                val nextSeq = head.lastRecordedSeq + 1L
                 val eventId = UUID.randomUUID()
                 val sealedEnvelopes = linkedMapOf<String, SealedEnvelope>()
                 for ((slot, plaintext) in bundle.freeTextSlots.toSortedMap()) {
@@ -720,25 +1511,96 @@ class WriteGate(private val writerPool: HikariDataSource) {
                     )
                 }
                 val payloadJson = CanonicalJson.serialize(bundle.payload)
-                val envelopesJson = CanonicalJson.serialize(sealedEnvelopes.mapValues { it.value.toCanonicalMap() })
-                val envelopeDescriptors = sealedEnvelopes.mapValues { (_, e) ->
-                    mapOf("key_token_id" to e.keyTokenId, "ciphertext_sha256" to e.ciphertextSha256, "aad_ctx" to e.aadCtx)
+                val payloadPlain = CoreSealHash.canonicalizeJsonText(payloadJson)
+                val envelopesMap = sealedEnvelopes.mapValues { it.value.toCanonicalMap() }
+                val envelopesJson = CanonicalJson.serialize(envelopesMap)
+                @Suppress("UNCHECKED_CAST")
+                val envelopesPlain = (CoreSealHash.canonicalizeJsonText(envelopesJson) as? Map<String, Map<String, Any?>>) ?: emptyMap()
+                val contentSha = CoreSealHash.computeEventContentSha256(
+                    coreSchemaVersion = 5,
+                    recordType = bundle.recordType,
+                    recordId = bundle.recordId.toString(),
+                    versionNo = nextVersion,
+                    status = bundle.status,
+                    payload = payloadPlain,
+                    textEnvelopes = envelopesPlain,
+                )
+                val legIds = bundle.legs.map { UUID.randomUUID() }
+                val resolvedEvidence = parsedEvidenceChannels.map { (ev, ch) ->
+                    val docLinkUri = ev.documentLinkUri?.takeIf { it.isNotBlank() } ?: ev.storageUri
+                    val retUntil = ev.retentionUntilOn ?: bundle.occurredOn.plusYears(10)
+                    Triple(ev, ch, docLinkUri to retUntil)
                 }
-                val contentSha = CanonicalJson.sha256Tagged(
-                    CanonicalJson.serialize(
-                        mapOf(
-                            "core_schema_version" to 5,
-                            "record_type" to bundle.recordType,
-                            "record_id" to bundle.recordId.toString(),
-                            "version_no" to nextVersion,
-                            "status" to bundle.status,
-                            "payload_json" to bundle.payload,
-                            "envelope_descriptors" to envelopeDescriptors,
+                val b1Entries = mutableListOf<Map<String, Any>>()
+                b1Entries.add(
+                    mapOf(
+                        "table" to "event",
+                        "id" to eventId.toString(),
+                        "sha256" to computeEventRowHashForInsert(
+                            eventId = eventId,
+                            entityId = bundle.entityId.value,
+                            chainId = bundle.chainId,
+                            recordedSeq = nextSeq,
+                            recordedAt = effNow,
+                            occurredOn = bundle.occurredOn,
+                            governingContractSignedOn = bundle.governingContractSignedOn,
+                            attributedPeriod = bundle.attributedPeriod.value,
+                            bookId = bundle.bookId,
+                            packId = bundle.packId,
+                            recordType = bundle.recordType,
+                            recordId = bundle.recordId,
+                            versionNo = nextVersion,
+                            status = bundle.status,
+                            compartmentId = bundle.compartmentId,
+                            targetRef = bundle.targetRef,
+                            violationFlags = bundle.violationFlags,
+                            payloadPlain = payloadPlain,
+                            envelopesPlain = envelopesPlain,
+                            contentSha256 = contentSha,
+                            actor = bundle.actor,
+                            taint = bundle.taint,
+                            evidenceRefs = bundle.evidence.map { it.evidenceId },
+                            authorityActId = actId,
                         ),
                     ),
                 )
-                val b1HashesJson = CanonicalJson.serialize(listOf(mapOf("table" to "event", "id" to eventId.toString(), "sha256" to contentSha)))
-                val legIds = bundle.legs.map { UUID.randomUUID() }
+                for (i in bundle.legs.indices) {
+                    b1Entries.add(
+                        mapOf(
+                            "table" to "ledger_leg",
+                            "id" to legIds[i].toString(),
+                            "sha256" to computeLedgerLegRowHashForInsert(
+                                legId = legIds[i],
+                                entityId = bundle.entityId.value,
+                                recordedSeq = nextSeq,
+                                occurredOn = bundle.occurredOn,
+                                attributedPeriod = bundle.attributedPeriod.value,
+                                eventId = eventId,
+                                leg = bundle.legs[i],
+                                authorityActId = actId,
+                            ),
+                        ),
+                    )
+                }
+                for ((ev, channel, bt06) in resolvedEvidence) {
+                    b1Entries.add(
+                        mapOf(
+                            "table" to "evidence_object",
+                            "id" to ev.evidenceId.toString(),
+                            "sha256" to computeEvidenceObjectRowHashForInsert(
+                                ev = ev,
+                                channel = channel,
+                                entityId = bundle.entityId.value,
+                                recordedSeq = nextSeq,
+                                linkedEventId = eventId,
+                                authorityActId = actId,
+                                documentLinkUri = bt06.first,
+                                retentionUntilOn = bt06.second,
+                            ),
+                        ),
+                    )
+                }
+                val b1HashesJson = CanonicalJson.serialize(b1Entries)
                 val outboxId = if (bundle.queueOutboxExportKey != null) UUID.randomUUID() else null
                 val committedIds = buildList {
                     add(eventId.toString())
@@ -791,6 +1653,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
                     status = bundle.status,
                     compartmentId = bundle.compartmentId,
                     targetRef = bundle.targetRef,
+                    violationFlags = bundle.violationFlags,
                     payloadJson = payloadJson,
                     textEnvelopesJson = envelopesJson,
                     contentSha256 = contentSha,
@@ -803,13 +1666,14 @@ class WriteGate(private val writerPool: HikariDataSource) {
                     legIds = legIds,
                 )
 
-                for ((ev, channel) in parsedEvidenceChannels) {
+                for ((ev, channel, bt06) in resolvedEvidence) {
                     val insEvObj = """
                         INSERT INTO evidence_object (
                             evidence_id, entity_id, recorded_seq, compartment_id, linked_event_id, source_channel,
                             plaintext_sha256, ciphertext_sha256, storage_uri, origin_taint,
-                            encryption_key_token_id, pii_vault_refs, authority_act_id
-                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            encryption_key_token_id, pii_vault_refs, authority_act_id,
+                            document_link_uri, retention_until_on
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """.trimIndent()
                     conn.prepareStatement(insEvObj).use { ps ->
                         ps.setObject(1, ev.evidenceId)
@@ -825,6 +1689,8 @@ class WriteGate(private val writerPool: HikariDataSource) {
                         ps.setString(11, ev.encryptionKeyTokenId)
                         ps.setArray(12, conn.createArrayOf("text", ev.piiVaultRefs.toTypedArray()))
                         ps.setObject(13, actId)
+                        ps.setString(14, bt06.first)
+                        ps.setObject(15, bt06.second)
                         ps.executeUpdate()
                     }
                 }
@@ -916,7 +1782,15 @@ class WriteGate(private val writerPool: HikariDataSource) {
         versionNo: Int,
         status: String,
         compartmentId: String,
+        parentEventId: UUID? = null,
+        causalRootEventId: UUID? = null,
+        causalHopDepth: Int = 0,
         targetRef: UUID?,
+        violationFlags: List<String> = emptyList(),
+        declinedOptionsJson: String = "[]",
+        outcomeWatchJson: String? = null,
+        interventionTag: String = "STANDARD",
+        contextProvenanceJson: String? = null,
         payloadJson: String,
         textEnvelopesJson: String,
         contentSha256: String,
@@ -928,6 +1802,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
         legs: List<LedgerLegInput>,
         legIds: List<UUID>,
     ) {
+        val recAtMicros = CoreSealHash.truncateToMicros(recordedAt)
         val evZkLeaf = CanonicalJson.computeEventZkLeaf(
             entityId = entityId,
             eventId = eventId,
@@ -943,13 +1818,15 @@ class WriteGate(private val writerPool: HikariDataSource) {
             INSERT INTO event (
                 event_id, core_schema_version, entity_id, chain_id, recorded_seq, recorded_at,
                 occurred_on, governing_contract_signed_on, attributed_period, book_id, pack_id, record_type, record_id,
-                version_no, status, compartment_id, target_ref,
+                version_no, status, compartment_id, parent_event_id, causal_root_event_id, causal_hop_depth, target_ref,
+                violation_flags, declined_options_json, outcome_watch_json, intervention_tag, context_provenance_json,
                 payload_json, text_envelopes_json, content_sha256, zk_leaf_sha256,
                 actor_ref, taint_envelope, evidence_refs, authority_act_id
             ) VALUES (
                 ?,5,?,?,?,?,
                 ?,?,?,?,?,?,?,
-                ?,?,?,?,
+                ?,?,?,?,?,?,?,
+                ?,?::jsonb,?::jsonb,?,?::jsonb,
                 ?::jsonb,?::jsonb,?,?,
                 ?::jsonb,?::jsonb,?,?
             )
@@ -959,7 +1836,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
             ps.setString(2, entityId)
             ps.setString(3, chainId)
             ps.setLong(4, recordedSeq)
-            ps.setTimestamp(5, Timestamp.from(recordedAt))
+            ps.setTimestamp(5, Timestamp.from(recAtMicros))
             ps.setObject(6, occurredOn)
             if (governingContractSignedOn != null) ps.setObject(7, governingContractSignedOn) else ps.setNull(7, java.sql.Types.DATE)
             ps.setString(8, attributedPeriod)
@@ -970,15 +1847,23 @@ class WriteGate(private val writerPool: HikariDataSource) {
             ps.setInt(13, versionNo)
             ps.setString(14, status)
             ps.setString(15, compartmentId)
-            if (targetRef != null) ps.setObject(16, targetRef) else ps.setNull(16, java.sql.Types.OTHER)
-            ps.setString(17, payloadJson)
-            ps.setString(18, textEnvelopesJson)
-            ps.setString(19, contentSha256)
-            ps.setBytes(20, evZkLeaf)
-            ps.setString(21, CanonicalJson.serialize(actor.toCanonicalMap()))
-            ps.setString(22, CanonicalJson.serialize(taint.toCanonicalMap()))
-            ps.setArray(23, conn.createArrayOf("uuid", evidenceRefs.toTypedArray()))
-            ps.setObject(24, authorityActId)
+            if (parentEventId != null) ps.setObject(16, parentEventId) else ps.setNull(16, java.sql.Types.OTHER)
+            if (causalRootEventId != null) ps.setObject(17, causalRootEventId) else ps.setNull(17, java.sql.Types.OTHER)
+            ps.setShort(18, causalHopDepth.toShort())
+            if (targetRef != null) ps.setObject(19, targetRef) else ps.setNull(19, java.sql.Types.OTHER)
+            ps.setArray(20, conn.createArrayOf("text", violationFlags.toTypedArray()))
+            ps.setString(21, declinedOptionsJson)
+            if (outcomeWatchJson != null) ps.setString(22, outcomeWatchJson) else ps.setNull(22, java.sql.Types.OTHER)
+            ps.setString(23, interventionTag)
+            if (contextProvenanceJson != null) ps.setString(24, contextProvenanceJson) else ps.setNull(24, java.sql.Types.OTHER)
+            ps.setString(25, payloadJson)
+            ps.setString(26, textEnvelopesJson)
+            ps.setString(27, contentSha256)
+            ps.setBytes(28, evZkLeaf)
+            ps.setString(29, CanonicalJson.serialize(actor.toCanonicalMap()))
+            ps.setString(30, CanonicalJson.serialize(taint.toCanonicalMap()))
+            ps.setArray(31, conn.createArrayOf("uuid", evidenceRefs.toTypedArray()))
+            ps.setObject(32, authorityActId)
             ps.executeUpdate()
         }
 
@@ -1605,8 +2490,70 @@ class WriteGate(private val writerPool: HikariDataSource) {
                     val payloadJson = if (payloadNode != null) CanonicalJson.mapper.writeValueAsString(payloadNode) else "{}"
                     val envelopesNode = rootNode.get("staged_text_envelopes")
                     val envelopesJson = if (envelopesNode != null) CanonicalJson.mapper.writeValueAsString(envelopesNode) else "{}"
-                    val itemContentSha = CanonicalJson.sha256Tagged(sp.proposalContentSha256 + ":$itemEventId:$nextVer")
-                    val itemB1Hashes = CanonicalJson.serialize(listOf(mapOf("table" to "event", "id" to itemEventId.toString(), "sha256" to itemContentSha)))
+                    @Suppress("UNCHECKED_CAST")
+                    val payloadPlain = CoreSealHash.canonicalizeJsonText(payloadJson)
+                    @Suppress("UNCHECKED_CAST")
+                    val envelopesPlain = (CoreSealHash.canonicalizeJsonText(envelopesJson) as? Map<String, Map<String, Any?>>) ?: emptyMap()
+                    val itemSeq = head.lastRecordedSeq + 1L
+                    val itemContentSha = CoreSealHash.computeEventContentSha256(
+                        coreSchemaVersion = 5,
+                        recordType = sp.recordType,
+                        recordId = recId.toString(),
+                        versionNo = nextVer,
+                        status = "APPROVED_COMMITTED",
+                        payload = payloadPlain,
+                        textEnvelopes = envelopesPlain,
+                    )
+                    val itemB1Entries = mutableListOf<Map<String, Any?>>()
+                    itemB1Entries.add(
+                        mapOf(
+                            "table" to "event",
+                            "id" to itemEventId.toString(),
+                            "sha256" to computeEventRowHashForInsert(
+                                eventId = itemEventId,
+                                entityId = entityId.value,
+                                chainId = sp.chainId,
+                                recordedSeq = itemSeq,
+                                recordedAt = effNow,
+                                occurredOn = occurredOn,
+                                governingContractSignedOn = null,
+                                attributedPeriod = attributedPeriod.value,
+                                bookId = bookId,
+                                packId = sp.primaryPackId,
+                                recordType = sp.recordType,
+                                recordId = recId,
+                                versionNo = nextVer,
+                                status = "APPROVED_COMMITTED",
+                                compartmentId = compartmentId,
+                                payloadPlain = payloadPlain,
+                                envelopesPlain = envelopesPlain,
+                                contentSha256 = itemContentSha,
+                                actor = actor,
+                                taint = preservedTaint,
+                                evidenceRefs = emptyList(),
+                                authorityActId = itemActId,
+                            ),
+                        ),
+                    )
+                    for (idx in parsedLegs.indices) {
+                        itemB1Entries.add(
+                            mapOf(
+                                "table" to "ledger_leg",
+                                "id" to legIds[idx].toString(),
+                                "sha256" to computeLedgerLegRowHashForInsert(
+                                    legId = legIds[idx],
+                                    entityId = entityId.value,
+                                    recordedSeq = itemSeq,
+                                    occurredOn = occurredOn,
+                                    attributedPeriod = attributedPeriod.value,
+                                    eventId = itemEventId,
+                                    leg = parsedLegs[idx],
+                                    authorityActId = itemActId,
+                                ),
+                            ),
+                        )
+                    }
+                    val itemB1Hashes = CanonicalJson.serialize(itemB1Entries)
                     val itemCommittedIds = listOf(itemEventId.toString()) + legIds.map { it.toString() }
 
                     val (itemRecSeq, _) = insertSealedAct(
@@ -1754,9 +2701,46 @@ class WriteGate(private val writerPool: HikariDataSource) {
 
                 val actId = UUID.randomUUID()
                 val eventId = UUID.randomUUID()
+                val recId = UUID.randomUUID()
+                val occOn = effNow.atZone(kstZone).toLocalDate()
+                val seqPreview = head.lastRecordedSeq + 1L
                 val payload = mapOf("seat_id" to seatId, "new_person_token_id" to newPersonTokenId)
-                val payloadSha = CanonicalJson.sha256Tagged(CanonicalJson.serialize(payload))
-                val b1Hashes = CanonicalJson.serialize(listOf(mapOf("table" to "event", "id" to eventId.toString(), "sha256" to payloadSha)))
+                val payloadJson = CanonicalJson.serialize(payload)
+                val payloadSha = CanonicalJson.sha256Tagged(payloadJson)
+                val contentSha = CoreSealHash.computeEventContentSha256(
+                    coreSchemaVersion = 5,
+                    recordType = "sys.org_seat_handover",
+                    recordId = recId.toString(),
+                    versionNo = 1,
+                    status = "COMMITTED",
+                    payload = payload,
+                    textEnvelopes = emptyMap(),
+                )
+                val evRowHash = computeEventRowHashForInsert(
+                    eventId = eventId,
+                    entityId = entityId.value,
+                    chainId = chainId,
+                    recordedSeq = seqPreview,
+                    recordedAt = effNow,
+                    occurredOn = occOn,
+                    governingContractSignedOn = null,
+                    attributedPeriod = attributedPeriod.value,
+                    bookId = "STATUTORY",
+                    packId = "sys.core",
+                    recordType = "sys.org_seat_handover",
+                    recordId = recId,
+                    versionNo = 1,
+                    status = "COMMITTED",
+                    compartmentId = "GOV",
+                    payloadPlain = payload,
+                    envelopesPlain = emptyMap(),
+                    contentSha256 = contentSha,
+                    actor = actor,
+                    taint = TaintEnvelope(),
+                    evidenceRefs = emptyList(),
+                    authorityActId = actId,
+                )
+                val b1Hashes = CanonicalJson.serialize(listOf(mapOf("table" to "event", "id" to eventId.toString(), "sha256" to evRowHash)))
                 val (recSeq, _) = insertSealedAct(
                     conn = conn, head = head, actId = actId, bundleId = UUID.randomUUID(),
                     bundleSha256 = payloadSha, actKind = "SYS:ORG_SEAT_HANDOVER", outcome = "COMMITTED",
@@ -1764,7 +2748,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
                     signatureScope = null, authorityBasis = "SYS_HANDOVER",
                     signerSawText = null, signerSawSha256 = null, parentBatchActId = null,
                     actMetadataJson = "{}", actor = actor, modelOrigin = "NONE", modelSnapshotId = "NONE",
-                    networkState = "ROOM1_ZERO_EGRESS", actPayloadSha256 = payloadSha, b1RowHashesJson = b1Hashes,
+                    networkState = "ROOM1_ZERO_EGRESS", actPayloadSha256 = contentSha, b1RowHashesJson = b1Hashes,
                     effNow = effNow, bumpRecordedSeq = true,
                 )
                 val seq = recSeq!!
@@ -1799,19 +2783,19 @@ class WriteGate(private val writerPool: HikariDataSource) {
                     ps.setString(4, seatId)
                     ps.setString(5, newPersonTokenId)
                     ps.setString(6, newPrincipalKeyId)
-                    ps.setTimestamp(7, Timestamp.from(effectiveFromUtc))
+                    ps.setTimestamp(7, Timestamp.from(CoreSealHash.truncateToMicros(effectiveFromUtc)))
                     ps.setLong(8, seq)
                     ps.executeUpdate()
                 }
 
                 insertEventAndDerived(
                     conn = conn, entityId = entityId.value, chainId = chainId, recordedSeq = seq,
-                    recordedAt = effNow, occurredOn = effNow.atZone(kstZone).toLocalDate(),
+                    recordedAt = effNow, occurredOn = occOn,
                     attributedPeriod = attributedPeriod.value, bookId = "STATUTORY", packId = "sys.core",
-                    recordType = "sys.org_seat_handover", recordId = UUID.randomUUID(), versionNo = 1,
+                    recordType = "sys.org_seat_handover", recordId = recId, versionNo = 1,
                     status = "COMMITTED", compartmentId = "GOV", targetRef = null,
-                    payloadJson = CanonicalJson.serialize(payload), textEnvelopesJson = "{}",
-                    contentSha256 = payloadSha, actor = actor, taint = TaintEnvelope(),
+                    payloadJson = payloadJson, textEnvelopesJson = "{}",
+                    contentSha256 = contentSha, actor = actor, taint = TaintEnvelope(),
                     evidenceRefs = emptyList(), authorityActId = actId, eventId = eventId,
                     legs = emptyList(), legIds = emptyList(),
                 )
@@ -1845,9 +2829,46 @@ class WriteGate(private val writerPool: HikariDataSource) {
 
                 val actId = UUID.randomUUID()
                 val eventId = UUID.randomUUID()
+                val recId = UUID.randomUUID()
+                val occOn = effNow.atZone(kstZone).toLocalDate()
+                val seqPreview = head.lastRecordedSeq + 1L
                 val payload = mapOf("seat_id" to seatId, "status" to "ABOLISHED")
-                val payloadSha = CanonicalJson.sha256Tagged(CanonicalJson.serialize(payload))
-                val b1Hashes = CanonicalJson.serialize(listOf(mapOf("table" to "event", "id" to eventId.toString(), "sha256" to payloadSha)))
+                val payloadJson = CanonicalJson.serialize(payload)
+                val payloadSha = CanonicalJson.sha256Tagged(payloadJson)
+                val contentSha = CoreSealHash.computeEventContentSha256(
+                    coreSchemaVersion = 5,
+                    recordType = "sys.org_seat_abolish",
+                    recordId = recId.toString(),
+                    versionNo = 1,
+                    status = "ABOLISHED",
+                    payload = payload,
+                    textEnvelopes = emptyMap(),
+                )
+                val evRowHash = computeEventRowHashForInsert(
+                    eventId = eventId,
+                    entityId = entityId.value,
+                    chainId = chainId,
+                    recordedSeq = seqPreview,
+                    recordedAt = effNow,
+                    occurredOn = occOn,
+                    governingContractSignedOn = null,
+                    attributedPeriod = attributedPeriod.value,
+                    bookId = "STATUTORY",
+                    packId = "sys.core",
+                    recordType = "sys.org_seat_abolish",
+                    recordId = recId,
+                    versionNo = 1,
+                    status = "ABOLISHED",
+                    compartmentId = "GOV",
+                    payloadPlain = payload,
+                    envelopesPlain = emptyMap(),
+                    contentSha256 = contentSha,
+                    actor = actor,
+                    taint = TaintEnvelope(),
+                    evidenceRefs = emptyList(),
+                    authorityActId = actId,
+                )
+                val b1Hashes = CanonicalJson.serialize(listOf(mapOf("table" to "event", "id" to eventId.toString(), "sha256" to evRowHash)))
                 val (recSeq, _) = insertSealedAct(
                     conn = conn, head = head, actId = actId, bundleId = UUID.randomUUID(),
                     bundleSha256 = payloadSha, actKind = "SYS:ORG_SEAT_ABOLISH", outcome = "COMMITTED",
@@ -1855,7 +2876,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
                     signatureScope = null, authorityBasis = "SYS_ABOLISH",
                     signerSawText = null, signerSawSha256 = null, parentBatchActId = null,
                     actMetadataJson = "{}", actor = actor, modelOrigin = "NONE", modelSnapshotId = "NONE",
-                    networkState = "ROOM1_ZERO_EGRESS", actPayloadSha256 = payloadSha, b1RowHashesJson = b1Hashes,
+                    networkState = "ROOM1_ZERO_EGRESS", actPayloadSha256 = contentSha, b1RowHashesJson = b1Hashes,
                     effNow = effNow, bumpRecordedSeq = true,
                 )
                 val seq = recSeq!!
@@ -1952,12 +2973,12 @@ class WriteGate(private val writerPool: HikariDataSource) {
                 }
                 insertEventAndDerived(
                     conn = conn, entityId = entityId.value, chainId = chainId, recordedSeq = seq,
-                    recordedAt = effNow, occurredOn = effNow.atZone(kstZone).toLocalDate(),
+                    recordedAt = effNow, occurredOn = occOn,
                     attributedPeriod = attributedPeriod.value, bookId = "STATUTORY", packId = "sys.core",
-                    recordType = "sys.org_seat_abolish", recordId = UUID.randomUUID(), versionNo = 1,
+                    recordType = "sys.org_seat_abolish", recordId = recId, versionNo = 1,
                     status = "ABOLISHED", compartmentId = "GOV", targetRef = null,
-                    payloadJson = CanonicalJson.serialize(payload), textEnvelopesJson = "{}",
-                    contentSha256 = payloadSha, actor = actor, taint = TaintEnvelope(),
+                    payloadJson = payloadJson, textEnvelopesJson = "{}",
+                    contentSha256 = contentSha, actor = actor, taint = TaintEnvelope(),
                     evidenceRefs = emptyList(), authorityActId = actId, eventId = eventId,
                     legs = emptyList(), legIds = emptyList(),
                 )
@@ -1981,8 +3002,9 @@ class WriteGate(private val writerPool: HikariDataSource) {
         recordType: String,
         recordId: UUID,
         targetRef: UUID?,
+        legalBasis: String,
         payload: Map<String, Any?>,
-        vaultErasure: (Connection, UUID) -> UUID,
+        prepareVaultErasure: (Connection) -> PreparedErasure,
     ): Pair<UUID, UUID> {
         writerPool.connection.use { conn ->
             conn.autoCommit = false
@@ -1992,37 +3014,101 @@ class WriteGate(private val writerPool: HikariDataSource) {
                 verifyActiveActor(conn, entityId.value, actor, effNow)
                 assertPeriodProvisioned(conn, attributedPeriod)
 
+                // Phase 1: check legal holds, delete target key/row, compute post-shred SMT root & proof.
+                val prepared = prepareVaultErasure(conn)
                 val actId = UUID.randomUUID()
                 val evId = UUID.randomUUID()
+                val occOn = effNow.atZone(kstZone).toLocalDate()
+                val nextVer = lookupRecordVersion(conn, entityId.value, recordType, recordId) + 1
+                val seqPreview = head.lastRecordedSeq + 1L
                 val payloadJson = CanonicalJson.serialize(payload)
                 val payloadSha = CanonicalJson.sha256Tagged(payloadJson)
-                val b1Hashes = CanonicalJson.serialize(listOf(mapOf("table" to "event", "id" to evId.toString(), "sha256" to payloadSha)))
+                val contentSha = CoreSealHash.computeEventContentSha256(
+                    coreSchemaVersion = 5,
+                    recordType = recordType,
+                    recordId = recordId.toString(),
+                    versionNo = nextVer,
+                    status = "REDACTED",
+                    payload = payload,
+                    textEnvelopes = emptyMap(),
+                )
+                val evRowHash = computeEventRowHashForInsert(
+                    eventId = evId,
+                    entityId = entityId.value,
+                    chainId = chainId,
+                    recordedSeq = seqPreview,
+                    recordedAt = effNow,
+                    occurredOn = occOn,
+                    governingContractSignedOn = null,
+                    attributedPeriod = attributedPeriod.value,
+                    bookId = "STATUTORY",
+                    packId = "sys.core",
+                    recordType = recordType,
+                    recordId = recordId,
+                    versionNo = nextVer,
+                    status = "REDACTED",
+                    compartmentId = "PRIVACY",
+                    targetRef = targetRef,
+                    payloadPlain = payload,
+                    envelopesPlain = emptyMap(),
+                    contentSha256 = contentSha,
+                    actor = actor,
+                    taint = TaintEnvelope(),
+                    evidenceRefs = emptyList(),
+                    authorityActId = actId,
+                )
+                val b1Hashes = CanonicalJson.serialize(listOf(mapOf("table" to "event", "id" to evId.toString(), "sha256" to evRowHash)))
+                val actMetaMap = linkedMapOf<String, Any?>(
+                    "cert_id" to prepared.certId.toString(),
+                    "target_kind" to prepared.targetKind,
+                    "token_id" to prepared.tokenId,
+                    "legal_basis" to legalBasis,
+                    "deleted_by_actor" to actor.actorId,
+                    "deleted_at_utc" to effNow.toString(),
+                )
+                if (prepared.smtRootSha256 != null) actMetaMap["key_state_smt_root_sha256"] = prepared.smtRootSha256
+                if (prepared.targetEventId != null) actMetaMap["target_event_id"] = prepared.targetEventId.toString()
+                if (prepared.targetEvidenceId != null) actMetaMap["target_evidence_id"] = prepared.targetEvidenceId.toString()
+                if (prepared.subjectKind != null) actMetaMap["subject_kind"] = prepared.subjectKind
+                val actMetaJson = CanonicalJson.serialize(actMetaMap)
+
                 val (recSeq, _) = insertSealedAct(
                     conn = conn, head = head, actId = actId, bundleId = UUID.randomUUID(),
                     bundleSha256 = payloadSha, actKind = actKind, outcome = "COMMITTED",
                     uiLaneLabel = "5D", committedIds = listOf(evId.toString()), stagedProposalId = null,
                     signatureScope = null, authorityBasis = "STATUTORY_ERASURE",
                     signerSawText = null, signerSawSha256 = null, parentBatchActId = null,
-                    actMetadataJson = "{}", actor = actor, modelOrigin = "NONE", modelSnapshotId = "NONE",
-                    networkState = "ROOM1_ZERO_EGRESS", actPayloadSha256 = payloadSha, b1RowHashesJson = b1Hashes,
+                    actMetadataJson = actMetaJson, actor = actor, modelOrigin = "NONE", modelSnapshotId = "NONE",
+                    networkState = "ROOM1_ZERO_EGRESS", actPayloadSha256 = contentSha, b1RowHashesJson = b1Hashes,
                     effNow = effNow, bumpRecordedSeq = true,
                 )
-                val certId = vaultErasure(conn, actId)
+                PiiVault.finalizeErasureCertificateInTx(
+                    conn = conn,
+                    entityId = entityId,
+                    prepared = prepared,
+                    legalBasis = legalBasis,
+                    deletedByActor = actor.actorId,
+                    authorityActId = actId,
+                    deletedAtUtc = effNow,
+                )
+                if (prepared.smtRootSha256 != null) {
+                    head.keyStateSmtRootSha256 = prepared.smtRootSha256
+                }
                 insertEventAndDerived(
                     conn = conn, entityId = entityId.value, chainId = chainId, recordedSeq = recSeq!!,
-                    recordedAt = effNow, occurredOn = effNow.atZone(kstZone).toLocalDate(),
+                    recordedAt = effNow, occurredOn = occOn,
                     attributedPeriod = attributedPeriod.value, bookId = "STATUTORY", packId = "sys.core",
                     recordType = recordType, recordId = recordId,
-                    versionNo = lookupRecordVersion(conn, entityId.value, recordType, recordId) + 1,
+                    versionNo = nextVer,
                     status = "REDACTED", compartmentId = "PRIVACY", targetRef = targetRef,
                     payloadJson = payloadJson, textEnvelopesJson = "{}",
-                    contentSha256 = payloadSha, actor = actor, taint = TaintEnvelope(),
+                    contentSha256 = contentSha, actor = actor, taint = TaintEnvelope(),
                     evidenceRefs = emptyList(), authorityActId = actId, eventId = evId,
                     legs = emptyList(), legIds = emptyList(),
                 )
                 persistChainHead(conn, head)
                 conn.commit()
-                return actId to certId
+                return actId to prepared.certId
             } catch (e: Throwable) {
                 runCatching { conn.rollback() }
                 throw e
@@ -2048,22 +3134,20 @@ class WriteGate(private val writerPool: HikariDataSource) {
         recordType = "sys.field_redaction",
         recordId = targetEventId,
         targetRef = targetEventId,
+        legalBasis = legalBasis,
         payload = mapOf(
             "target_kind" to "FIELD_KEY",
             "target_event_id" to targetEventId.toString(),
             "slot_name" to slotName,
             "legal_basis" to legalBasis,
         ),
-    ) { conn, actId ->
-        PiiVault.shredFieldKeyInTx(
+    ) { conn ->
+        PiiVault.prepareFieldKeyShredInTx(
             conn = conn,
             entityId = entityId,
             eventId = targetEventId,
             slotName = slotName,
-            legalBasis = legalBasis,
-            deletedByActor = actor.actorId,
-            authorityActId = actId,
-        ).first
+        )
     }
 
     /** Lawful PERSON_PII erasure inside WriteGate commit tx. */
@@ -2083,19 +3167,17 @@ class WriteGate(private val writerPool: HikariDataSource) {
         recordType = "sys.person_pii_erasure",
         recordId = UUID.nameUUIDFromBytes(piiTokenId.toByteArray()),
         targetRef = null,
+        legalBasis = legalBasis,
         payload = mapOf(
             "target_kind" to "PERSON_PII",
             "pii_token_id" to piiTokenId,
             "legal_basis" to legalBasis,
         ),
-    ) { conn, actId ->
-        PiiVault.erasePersonPiiInTx(
+    ) { conn ->
+        PiiVault.preparePersonPiiErasureInTx(
             conn = conn,
             entityId = entityId,
             piiTokenId = piiTokenId,
-            legalBasis = legalBasis,
-            deletedByActor = actor.actorId,
-            authorityActId = actId,
         )
     }
 
@@ -2116,20 +3198,65 @@ class WriteGate(private val writerPool: HikariDataSource) {
         recordType = "sys.blob_key_shred",
         recordId = UUID.nameUUIDFromBytes(keyTokenId.toByteArray()),
         targetRef = null,
+        legalBasis = legalBasis,
         payload = mapOf(
             "target_kind" to "BLOB_KEY",
             "key_token_id" to keyTokenId,
             "legal_basis" to legalBasis,
         ),
-    ) { conn, actId ->
-        PiiVault.shredBlobKeyInTx(
+    ) { conn ->
+        PiiVault.prepareBlobKeyShredInTx(
             conn = conn,
             entityId = entityId,
             keyTokenId = keyTokenId,
-            legalBasis = legalBasis,
-            deletedByActor = actor.actorId,
-            authorityActId = actId,
         )
+    }
+
+    private fun sealStatutoryKeySmtInTx(
+        conn: Connection,
+        head: ChainHead,
+        entityId: EntityId,
+    ): StatutoryKeySmtSnapshot {
+        val keySnap = PiiVault.computeStatutoryKeySmtSnapshot(conn, entityId)
+        val keyEffNow = clampMonotonicNow(null, dbClockNow(conn), head.lastRecordedAt)
+        val keyMeta = linkedMapOf<String, Any?>(
+            "statutory_key_tokens_smt_root_sha256" to keySnap.statutoryKeyTokensSmtRootSha256,
+            "statutory_key_manifest_smt_root_sha256" to keySnap.statutoryKeyManifestSmtRootSha256,
+            "all_entity_dek_smt_root_sha256" to keySnap.allEntityDekSmtRootSha256,
+            "key_state_smt_root_sha256" to keySnap.allEntityDekSmtRootSha256,
+            "active_statutory_key_count" to keySnap.activeStatutoryKeyCount,
+        )
+        val keyMetaJson = CanonicalJson.serialize(keyMeta)
+        val keyMetaSha = CanonicalJson.sha256Tagged(keyMetaJson)
+        insertSealedAct(
+            conn = conn, head = head, actId = UUID.randomUUID(), bundleId = UUID.randomUUID(),
+            bundleSha256 = keyMetaSha, actKind = "SYS:STATUTORY_KEY_SMT_SEAL", outcome = "SEALED",
+            uiLaneLabel = "DIRECT", committedIds = emptyList(), stagedProposalId = null,
+            signatureScope = null, authorityBasis = "SYSTEM_NOTARY",
+            signerSawText = null, signerSawSha256 = null, parentBatchActId = null,
+            actMetadataJson = keyMetaJson,
+            actor = ActorRef(ActorKind.SYSTEM_NOTARY, "system:notary"),
+            modelOrigin = "NONE", modelSnapshotId = "NONE", networkState = "ROOM1_ZERO_EGRESS",
+            actPayloadSha256 = keyMetaSha, b1RowHashesJson = "[]", effNow = keyEffNow, bumpRecordedSeq = false,
+        )
+        head.keyStateSmtRootSha256 = keySnap.allEntityDekSmtRootSha256
+        return keySnap
+    }
+
+    fun sealStatutoryKeyState(entityId: EntityId, chainId: String = "default"): StatutoryKeySmtSnapshot {
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            try {
+                val head = lockChainHead(conn, entityId.value, chainId)
+                val snap = sealStatutoryKeySmtInTx(conn, head, entityId)
+                persistChainHead(conn, head)
+                conn.commit()
+                return snap
+            } catch (e: Throwable) {
+                runCatching { conn.rollback() }
+                throw e
+            }
+        }
     }
 
     fun sealReadAccessHour(entityId: EntityId, hourBucket: String, chainId: String = "default"): HourBatchMerkleResult {
@@ -2145,10 +3272,27 @@ class WriteGate(private val writerPool: HikariDataSource) {
                 if (merkle.tamperedRows > 0) {
                     throw Layer0Error("ERR_READ_LOG_TAMPER_DETECTED", "Tampered read_access_log rows=${merkle.tamperedRows}")
                 }
-                val meta = mapOf(
+                val prevBatchRoot = conn.prepareStatement(
+                    """
+                    SELECT act_metadata_json->>'merkle_root_sha256' AS prev_root
+                    FROM t3.sealed_act
+                    WHERE entity_id = ? AND chain_id = ? AND act_kind = 'SYS:READ_ACCESS_MERKLE_SEAL'
+                    ORDER BY t3_seq DESC LIMIT 1
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.setString(2, chainId)
+                    ps.executeQuery().use { rs ->
+                        if (rs.next()) rs.getString("prev_root") ?: CoreSealHash.GENESIS_HASH else CoreSealHash.GENESIS_HASH
+                    }
+                }
+                val meta = linkedMapOf<String, Any?>(
                     "hour_bucket" to merkle.hourBucket,
                     "log_count" to merkle.logCount,
                     "merkle_root_sha256" to merkle.merkleRootSha256,
+                    "smt_root_sha256" to merkle.smtRootSha256,
+                    "exported_leaves_merkle_root_sha256" to merkle.exportedLeavesMerkleRootSha256,
+                    "prev_batch_merkle_root" to prevBatchRoot,
                 )
                 val metaJson = CanonicalJson.serialize(meta)
                 val metaSha = CanonicalJson.sha256Tagged(metaJson)
@@ -2163,6 +3307,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
                     modelOrigin = "NONE", modelSnapshotId = "NONE", networkState = "ROOM1_ZERO_EGRESS",
                     actPayloadSha256 = metaSha, b1RowHashesJson = "[]", effNow = effNow, bumpRecordedSeq = false,
                 )
+                sealStatutoryKeySmtInTx(conn, head, entityId)
                 persistChainHead(conn, head)
                 conn.commit()
                 return merkle
@@ -2357,11 +3502,13 @@ class WriteGate(private val writerPool: HikariDataSource) {
         writerPool.connection.use { conn ->
             conn.autoCommit = true
             val actsSql = """
-                SELECT act_id, timeline_epoch, t3_seq, recorded_seq, act_kind, outcome,
-                       bundle_id, bundle_sha256, act_payload_sha256, b1_row_hashes_json::text,
-                       committed_ids, prev_entry_sha256, entry_sha256, recorded_at_utc,
-                       signature_scope, signer_saw_text, signer_saw_sha256, parent_batch_act_id,
-                       act_metadata_json::text
+                SELECT act_id, core_schema_version, entity_id, chain_id, timeline_epoch, t3_seq, recorded_seq,
+                       act_kind, outcome, ui_lane_label, committed_ids, staged_proposal_id, signature_scope,
+                       authority_basis, signer_saw_text, signer_saw_sha256, high_risk_acks_json::text,
+                       parent_batch_act_id, act_metadata_json::text, actor_ref_json::text, principal_key_id,
+                       model_origin, model_snapshot_id, prompt_template_sha256, network_state, sig_alg,
+                       key_epoch, bundle_id, bundle_sha256, act_payload_sha256, b1_row_hashes_json::text,
+                       prev_entry_sha256, entry_sha256, recorded_at_utc, shipped_external
                 FROM t3.sealed_act
                 WHERE entity_id = ? AND chain_id = ?
                 ORDER BY t3_seq ASC
@@ -2373,7 +3520,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
             var merkleChecked = 0
             var merkleBreaks = 0
             var zkLeafBreaks = 0
-            var expectedPrev = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            var expectedPrev = CoreSealHash.GENESIS_HASH
             val sealedBuckets = mutableListOf<Pair<String, String>>()
             val expectedEventIds = mutableListOf<UUID>()
 
@@ -2387,29 +3534,72 @@ class WriteGate(private val writerPool: HikariDataSource) {
                         val storedEntry = rs.getString("entry_sha256")
                         val recSeq = (rs.getObject("recorded_seq") as? Number)?.toLong()
                         val actKind = rs.getString("act_kind")
+                        val sigAlg = rs.getString("sig_alg")
                         val b1JsonRaw = rs.getString("b1_row_hashes_json")
                         val b1Canon = CanonicalJson.serialize(CanonicalJson.mapper.readValue(b1JsonRaw, Any::class.java))
-                        val recomp = computeEntrySha256(
-                            entityId = entityId.value,
-                            chainId = chainId,
-                            timelineEpoch = rs.getLong("timeline_epoch"),
-                            t3Seq = rs.getLong("t3_seq"),
-                            recordedSeq = recSeq,
-                            actKind = actKind,
-                            outcome = rs.getString("outcome"),
-                            bundleId = rs.getObject("bundle_id") as UUID,
-                            bundleSha256 = rs.getString("bundle_sha256"),
-                            actPayloadSha256 = rs.getString("act_payload_sha256"),
-                            b1RowHashesJson = b1Canon,
-                            prevEntrySha256 = prev,
-                            recordedAtEpochMicros = toEpochMicros(rs.getTimestamp("recorded_at_utc").toInstant()),
-                        )
+                        @Suppress("UNCHECKED_CAST")
+                        val cIds = (rs.getArray("committed_ids").array as Array<String>).toList()
+                        val tsInstant = rs.getTimestamp("recorded_at_utc").toInstant()
+                        val tsMicros = toEpochMicros(tsInstant)
+                        val recomp = if (sigAlg == CoreSealHash.HARDENED_SIG_ALG) {
+                            CoreSealHash.computeT3EntrySha256V2(
+                                actId = (rs.getObject("act_id") as UUID).toString(),
+                                coreSchemaVersion = rs.getInt("core_schema_version"),
+                                entityId = entityId.value,
+                                chainId = chainId,
+                                timelineEpoch = rs.getLong("timeline_epoch"),
+                                t3Seq = rs.getLong("t3_seq"),
+                                recordedSeq = recSeq,
+                                actKind = actKind,
+                                outcome = rs.getString("outcome"),
+                                uiLaneLabel = rs.getString("ui_lane_label"),
+                                committedIds = cIds,
+                                stagedProposalId = (rs.getObject("staged_proposal_id") as? UUID)?.toString(),
+                                signatureScope = rs.getString("signature_scope"),
+                                authorityBasis = rs.getString("authority_basis"),
+                                signerSawSha256 = rs.getString("signer_saw_sha256"),
+                                highRiskAcks = CoreSealHash.canonicalizeJsonText(rs.getString("high_risk_acks_json")),
+                                parentBatchActId = (rs.getObject("parent_batch_act_id") as? UUID)?.toString(),
+                                actMetadata = CoreSealHash.canonicalizeJsonText(rs.getString("act_metadata_json")),
+                                actorRef = CoreSealHash.canonicalizeJsonText(rs.getString("actor_ref_json")),
+                                principalKeyId = rs.getString("principal_key_id"),
+                                modelOrigin = rs.getString("model_origin"),
+                                modelSnapshotId = rs.getString("model_snapshot_id"),
+                                promptTemplateSha256 = rs.getString("prompt_template_sha256"),
+                                networkState = rs.getString("network_state"),
+                                sigAlg = sigAlg,
+                                keyEpoch = rs.getInt("key_epoch"),
+                                bundleId = (rs.getObject("bundle_id") as UUID).toString(),
+                                bundleSha256 = rs.getString("bundle_sha256"),
+                                actPayloadSha256 = rs.getString("act_payload_sha256"),
+                                b1RowHashes = CoreSealHash.canonicalizeJsonText(b1JsonRaw),
+                                prevEntrySha256 = prev,
+                                recordedAtEpochMicros = tsMicros,
+                                shippedExternal = rs.getBoolean("shipped_external"),
+                            )
+                        } else {
+                            CoreSealHash.computeLegacyT3EntrySha256(
+                                coreSchemaVersion = rs.getInt("core_schema_version"),
+                                entityId = entityId.value,
+                                chainId = chainId,
+                                timelineEpoch = rs.getLong("timeline_epoch"),
+                                t3Seq = rs.getLong("t3_seq"),
+                                recordedSeq = recSeq,
+                                actKind = actKind,
+                                outcome = rs.getString("outcome"),
+                                bundleId = (rs.getObject("bundle_id") as UUID).toString(),
+                                bundleSha256 = rs.getString("bundle_sha256"),
+                                actPayloadSha256 = rs.getString("act_payload_sha256"),
+                                b1RowHashesJson = b1Canon,
+                                signerSawSha256 = rs.getString("signer_saw_sha256"),
+                                prevEntrySha256 = prev,
+                                recordedAtUtcIso = CoreSealHash.truncateToMicros(tsInstant).toString(),
+                            )
+                        }
                         if (prev != expectedPrev || recomp != storedEntry) chainBreaks++
                         expectedPrev = storedEntry
 
                         if (rs.getString("outcome") == "COMMITTED") {
-                            @Suppress("UNCHECKED_CAST")
-                            val cIds = (rs.getArray("committed_ids").array as Array<String>)
                             cIds.firstOrNull()?.let { firstId ->
                                 runCatching { UUID.fromString(firstId) }.getOrNull()?.let { expectedEventIds.add(it) }
                             }

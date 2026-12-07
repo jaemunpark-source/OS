@@ -1445,60 +1445,57 @@ class ApprovalDeskIntegrationTest {
         val rootEventId = rootSub.eventId!!
         val queuedOutboxId = rootSub.outboxId!!
 
-        // Child event (Graph A: parent_event_id = rootEventId) + 2nd-order context_provenance event (Graph C) via T3AtomicHelper
+        // Child event (Graph A: parent_event_id = rootEventId) + 2nd-order context_provenance event (Graph C) via WriteGate
         val childEventId = UUID.randomUUID()
         val secondOrderEventId = UUID.randomUUID()
-        var childActId = UUID.randomUUID()
-        writerPool.connection.use { conn ->
-            conn.autoCommit = false
-            val head = T3AtomicHelper.lockChainHead(conn, mainEntity.value)
+        val childActId = writeGate.withEntityChainTx(mainEntity, requestedNowUtc = octTime.plusSeconds(3)) { tx ->
             val childLegs = listOf(
                 LedgerLegInput(accountOrBinId = "EXP_MFG_UNWIND", amount = MinorAmount(1_000_000L), functionalAmount = 1_000_000L),
                 LedgerLegInput(accountOrBinId = "AP_TRADE_UNWIND", amount = MinorAmount(-1_000_000L), functionalAmount = -1_000_000L),
             )
-            val childLegIds = listOf(UUID.randomUUID(), UUID.randomUUID())
-            val childPayload = CanonicalJson.serialize(mapOf("batch" to "OCT_ERR_CHILD"))
-            val childSha = CanonicalJson.sha256Tagged(childPayload)
-            val childEffNow = T3AtomicHelper.clampMonotonicNow(octTime.plusSeconds(3), T3AtomicHelper.dbClockNow(conn), head.lastRecordedAt)
-            val (cAct, cSeq, _) = T3AtomicHelper.insertSealedAct(
-                conn = conn, head = head, bundleSha256 = childSha, actKind = "COMMIT:fin.ap_voucher", outcome = "COMMITTED",
-                uiLaneLabel = "DIRECT", committedIds = listOf(childEventId.toString()) + childLegIds.map { it.toString() },
-                actor = finMgr, actPayloadSha256 = childSha,
-                b1RowHashesJson = CanonicalJson.serialize(listOf(mapOf("table" to "event", "id" to childEventId.toString(), "sha256" to childSha))),
-                effNow = childEffNow, bumpRecordedSeq = true,
+            val childReceipt = tx.commitEventWithAct(
+                actKind = "COMMIT:fin.ap_voucher",
+                outcome = "COMMITTED",
+                uiLaneLabel = "DIRECT",
+                authorityBasis = "DIRECT_COMMIT",
+                actor = finMgr,
+                occurredOn = LocalDate.of(2026, 10, 20),
+                attributedPeriod = periodOct,
+                bookId = "STATUTORY",
+                packId = "vendor.finance.v1",
+                recordType = "fin.ap_voucher",
+                recordId = UUID.randomUUID(),
+                versionNo = 1,
+                status = "POSTED",
+                compartmentId = "FINANCE",
+                parentEventId = rootEventId,
+                causalRootEventId = rootEventId,
+                causalHopDepth = 1,
+                payloadJson = CanonicalJson.serialize(mapOf("batch" to "OCT_ERR_CHILD")),
+                eventId = childEventId,
+                legs = childLegs,
             )
-            childActId = cAct
-            T3AtomicHelper.insertEventAndLegs(
-                conn = conn, entityId = mainEntity.value, recordedSeq = cSeq!!, recordedAt = childEffNow,
-                occurredOn = LocalDate.of(2026, 10, 20), attributedPeriod = periodOct.value, bookId = "STATUTORY",
-                packId = "vendor.finance.v1", recordType = "fin.ap_voucher", recordId = UUID.randomUUID(),
-                versionNo = 1, status = "POSTED", compartmentId = "FINANCE",
-                parentEventId = rootEventId, causalRootEventId = rootEventId, causalHopDepth = 1,
-                payloadJson = childPayload, contentSha256 = childSha, actor = finMgr,
-                authorityActId = cAct, eventId = childEventId, legs = childLegs, legIds = childLegIds,
-            )
-
-            val soPayload = CanonicalJson.serialize(mapOf("derived_from" to rootEventId.toString()))
-            val soSha = CanonicalJson.sha256Tagged(soPayload)
-            val soEffNow = T3AtomicHelper.clampMonotonicNow(octTime.plusSeconds(6), T3AtomicHelper.dbClockNow(conn), head.lastRecordedAt)
-            val (sAct, sSeq, _) = T3AtomicHelper.insertSealedAct(
-                conn = conn, head = head, bundleSha256 = soSha, actKind = "COMMIT:ops.cost_rollup", outcome = "COMMITTED",
-                uiLaneLabel = "DIRECT", committedIds = listOf(secondOrderEventId.toString()),
-                actor = finMgr, actPayloadSha256 = soSha,
-                b1RowHashesJson = CanonicalJson.serialize(listOf(mapOf("table" to "event", "id" to secondOrderEventId.toString(), "sha256" to soSha))),
-                effNow = soEffNow, bumpRecordedSeq = true,
-            )
-            T3AtomicHelper.insertEventAndLegs(
-                conn = conn, entityId = mainEntity.value, recordedSeq = sSeq!!, recordedAt = soEffNow,
-                occurredOn = LocalDate.of(2026, 10, 21), attributedPeriod = periodOct.value, bookId = "STATUTORY",
-                packId = "commercial.v1", recordType = "ops.cost_rollup", recordId = UUID.randomUUID(),
-                versionNo = 1, status = "POSTED", compartmentId = "OPS",
+            tx.commitEventWithAct(
+                actKind = "COMMIT:ops.cost_rollup",
+                outcome = "COMMITTED",
+                uiLaneLabel = "DIRECT",
+                authorityBasis = "DIRECT_COMMIT",
+                actor = finMgr,
+                occurredOn = LocalDate.of(2026, 10, 21),
+                attributedPeriod = periodOct,
+                bookId = "STATUTORY",
+                packId = "commercial.v1",
+                recordType = "ops.cost_rollup",
+                recordId = UUID.randomUUID(),
+                versionNo = 1,
+                status = "POSTED",
+                compartmentId = "OPS",
                 contextProvenanceJson = CanonicalJson.serialize(mapOf("source_event_ids" to listOf(rootEventId.toString()))),
-                payloadJson = soPayload, contentSha256 = soSha, actor = finMgr,
-                authorityActId = sAct, eventId = secondOrderEventId,
+                payloadJson = CanonicalJson.serialize(mapOf("derived_from" to rootEventId.toString())),
+                eventId = secondOrderEventId,
+                actTimestampUtc = octTime.plusSeconds(6),
             )
-            T3AtomicHelper.persistChainHead(conn, head)
-            conn.commit()
+            childReceipt.actId
         }
         val taintedCardId = "prec_tainted_r2d_test"
 

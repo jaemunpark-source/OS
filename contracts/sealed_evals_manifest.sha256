@@ -1,12 +1,12 @@
 # Sealed Challenge Evaluations SHA-256 Pointer Manifest
 # Private Source Repository: jaemunpark-source/OS-sealed-evals (STRICTLY SEPARATE PRIVATE REPO)
+# Pinned Commit: main @ da25269099
 #
 # HARD FENCE:
 # - ZERO sealed holdouts, answer keys, planted-bug payloads, or adversarial attack inputs EVER enter jaemunpark-source/OS.
-# - All 0000...0000 hashes below are unpopulated placeholders until jaemunpark-source/OS-sealed-evals releases are pinned by @jaemunpark-source.
-# - Authorship policy for sealed challenge eval keys remains OPEN pending founder confirmation (human/code-only default vs. external review).
+# - Hashes below pin the exact merged artifacts in private repo jaemunpark-source/OS-sealed-evals (hashes ONLY; zero sealed file contents).
 
-0000000000000000000000000000000000000000000000000000000000000000  jaemunpark-source/OS-sealed-evals@unpinned:holdouts/bt02_ocr_scan_eval_v1.jsonl
-0000000000000000000000000000000000000000000000000000000000000000  jaemunpark-source/OS-sealed-evals@unpinned:holdouts/bt05_firm1_p2p_shadow_eval_v1.jsonl
-0000000000000000000000000000000000000000000000000000000000000000  jaemunpark-source/OS-sealed-evals@unpinned:holdouts/b5_planted_bugs_50_v1.jsonl
-0000000000000000000000000000000000000000000000000000000000000000  jaemunpark-source/OS-sealed-evals@unpinned:holdouts/t4_cpa_audit_traps_v1.jsonl
+3f596f2af65ec6f6f5da1a625df9f51a6c76247b79817b0eeca22fb5bad9dcf2  oracles/statutory-calculator-spec-v1.md
+f9e00800f365c3a9e8ff1ac99b09def77ee3f7c871b7f1ba4f5f571239b20d60  oracles/worked_examples_draft_v1.yaml
+3f01277c4c7604f4ee7d538e37be1ec81ef072e9946036bd1ff56b087ec0297e  planted-bugs/catalog-v1.json
+3cc0257ed81f207b91a74d877c249a481d50f5b4e10825186619e68aa2977c6c  specs/pr12a-core-red-tests-spec.md

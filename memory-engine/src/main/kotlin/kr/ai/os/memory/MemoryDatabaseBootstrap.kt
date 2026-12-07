@@ -1,5 +1,6 @@
 package kr.ai.os.memory
 
+import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.PgConfig
 import java.sql.DriverManager
 
@@ -42,32 +43,16 @@ object MemoryDatabaseBootstrap {
 
     private fun applyLeastPrivilegeGrants(st: java.sql.Statement, cfg: PgConfig) {
         st.execute("REVOKE ALL ON SCHEMA core_memory, brain FROM PUBLIC")
+        st.execute("REVOKE ALL ON ALL TABLES IN SCHEMA core_memory, brain FROM PUBLIC")
         st.execute("REVOKE ALL ON SCHEMA core_memory, brain FROM ${cfg.readerRole}")
         st.execute("REVOKE ALL ON ALL TABLES IN SCHEMA core_memory, brain FROM ${cfg.readerRole}")
 
         st.execute("REVOKE ALL ON SCHEMA core_memory, brain FROM ${cfg.writerRole}")
+        st.execute("REVOKE ALL ON ALL TABLES IN SCHEMA core_memory, brain FROM ${cfg.writerRole}")
         st.execute("GRANT USAGE ON SCHEMA core_memory, brain TO ${cfg.writerRole}")
-        st.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA core_memory, brain TO ${cfg.writerRole}")
-        st.execute(
-            """
-            DO ${'$'}${'$'}
-            DECLARE
-                v_fn RECORD;
-            BEGIN
-                FOR v_fn IN
-                    SELECT p.oid::regprocedure AS sig
-                    FROM pg_proc p
-                    JOIN pg_namespace n ON n.oid = p.pronamespace
-                    JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass
-                    JOIN pg_extension e ON e.oid = d.refobjid
-                    WHERE n.nspname = 'public'
-                      AND e.extname = 'pg_trgm'
-                LOOP
-                    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO ${cfg.writerRole}', v_fn.sig);
-                END LOOP;
-            END
-            ${'$'}${'$'};
-            """.trimIndent(),
-        )
+        // Band-1 `core_memory` is append-only / temporal-closing (ZERO DELETE); rebuildable Band-2 `brain` retains DELETE for incremental refresh.
+        st.execute("GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA core_memory TO ${cfg.writerRole}")
+        st.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA brain TO ${cfg.writerRole}")
+        DatabasePool.enforcePostExtensionPrivilegeLockdown(st, cfg)
     }
 }

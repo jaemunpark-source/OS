@@ -716,14 +716,25 @@ class MemoryEngineAdversarialSuiteTest {
             assertTrue(exMutClose.message?.contains("ERR_T1_MUTATION_FORBIDDEN") == true)
             conn.rollback()
 
-            val exDel = assertFailsWith<SQLException> {
+            val exPriv = assertFailsWith<SQLException> {
                 conn.prepareStatement("DELETE FROM core_memory.b3b_playbook_card WHERE row_id = ?").use { ps ->
                     ps.setObject(1, formalCard.rowId)
                     ps.executeUpdate()
                 }
             }
-            assertTrue(exDel.message?.contains("ERR_T1_NO_DELETE") == true)
+            assertEquals("42501", exPriv.sqlState, "l0_core_writer must hold zero DELETE privilege on core_memory")
             conn.rollback()
+            DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { adminConn ->
+                adminConn.autoCommit = false
+                val exDel = assertFailsWith<SQLException> {
+                    adminConn.prepareStatement("DELETE FROM core_memory.b3b_playbook_card WHERE row_id = ?").use { ps ->
+                        ps.setObject(1, formalCard.rowId)
+                        ps.executeUpdate()
+                    }
+                }
+                assertTrue(exDel.message?.contains("ERR_T1_NO_DELETE") == true)
+                adminConn.rollback()
+            }
 
             val exGlUpd = assertFailsWith<SQLException> {
                 conn.prepareStatement("UPDATE core_memory.b3b_glossary SET valid_to_seq = 999, alias_ko = '변조' WHERE row_id = ?").use { ps ->
@@ -2049,14 +2060,25 @@ class MemoryEngineAdversarialSuiteTest {
 
         writerPool.connection.use { conn ->
             conn.autoCommit = false
-            val exImm = assertFailsWith<SQLException> {
+            val exPriv = assertFailsWith<SQLException> {
                 conn.prepareStatement("DELETE FROM core_memory.card_5t_dispute WHERE dispute_id = ?").use { ps ->
                     ps.setObject(1, rec5t.disputeId)
                     ps.executeUpdate()
                 }
             }
-            assertTrue(exImm.message?.contains("ERR_APPEND_ONLY_IMMUTABLE") == true)
+            assertEquals("42501", exPriv.sqlState, "l0_core_writer must hold zero DELETE privilege on core_memory")
             conn.rollback()
+            DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { adminConn ->
+                adminConn.autoCommit = false
+                val exImm = assertFailsWith<SQLException> {
+                    adminConn.prepareStatement("DELETE FROM core_memory.card_5t_dispute WHERE dispute_id = ?").use { ps ->
+                        ps.setObject(1, rec5t.disputeId)
+                        ps.executeUpdate()
+                    }
+                }
+                assertTrue(exImm.message?.contains("ERR_APPEND_ONLY_IMMUTABLE") == true)
+                adminConn.rollback()
+            }
 
             val exSpoofSql = assertFailsWith<SQLException> {
                 conn.createStatement().use {

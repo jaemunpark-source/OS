@@ -189,6 +189,8 @@ data class EvidenceInput(
     val storageUri: String,
     val encryptionKeyTokenId: String,
     val piiVaultRefs: List<String> = emptyList(),
+    val documentLinkUri: String? = null,
+    val retentionUntilOn: LocalDate? = null,
 )
 
 data class SubmitBundle(

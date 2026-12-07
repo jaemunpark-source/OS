@@ -321,7 +321,7 @@ CREATE TABLE IF NOT EXISTS approval_desk.crutch_settled_outcome (
     entity_id TEXT NOT NULL,
     module_id TEXT NOT NULL REFERENCES approval_desk.a04_module_catalog(module_id),
     action_spec TEXT NOT NULL,
-    event_id UUID,
+    event_id UUID NOT NULL,
     diversity_key TEXT NOT NULL, -- counterparty_id, sku_id, or store_id
     exposure_minor BIGINT NOT NULL CHECK (exposure_minor > 0), -- excludes 0-won trivial no-op pings
     currency_code TEXT NOT NULL DEFAULT 'KRW',
@@ -331,11 +331,17 @@ CREATE TABLE IF NOT EXISTS approval_desk.crutch_settled_outcome (
     is_statutory_or_safety_breach BOOLEAN NOT NULL DEFAULT FALSE,
     is_material_reversal BOOLEAN NOT NULL DEFAULT FALSE,
     recorded_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_crutch_settled_outcome_event UNIQUE (entity_id, module_id, action_spec, event_id),
     CONSTRAINT chk_crutch_rev_consistency CHECK (
         (had_reversal = FALSE AND reversal_won_minor = 0 AND is_material_reversal = FALSE AND is_statutory_or_safety_breach = FALSE)
         OR (had_reversal = TRUE)
     )
 );
+-- Idempotent upgrade path for pre-existing tables created before Defect #5 hardening.
+ALTER TABLE approval_desk.crutch_settled_outcome
+    ALTER COLUMN event_id SET NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_crutch_settled_outcome_event_idx
+    ON approval_desk.crutch_settled_outcome (entity_id, module_id, action_spec, event_id);
 CREATE INDEX IF NOT EXISTS idx_crutch_outcome_lookup
     ON approval_desk.crutch_settled_outcome (entity_id, module_id, action_spec, settled_on DESC);
 DROP TRIGGER IF EXISTS trg_crutch_outcome_immutable ON approval_desk.crutch_settled_outcome;

@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS t3.sealed_act (
     model_snapshot_id TEXT NOT NULL DEFAULT 'NONE',
     prompt_template_sha256 TEXT,
     network_state TEXT NOT NULL,
-    sig_alg TEXT NOT NULL DEFAULT 'SHA256_CHAIN',
+    sig_alg TEXT NOT NULL DEFAULT 'SHA256_CHAIN_V2_HARDENED',
     key_epoch INTEGER NOT NULL DEFAULT 1,
     act_payload_sha256 TEXT NOT NULL,
     b1_row_hashes_json JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -447,6 +447,8 @@ CREATE TABLE IF NOT EXISTS evidence_object (
     s17_proof_json JSONB,
     pii_vault_refs TEXT[] NOT NULL DEFAULT '{}',
     authority_act_id UUID NOT NULL REFERENCES t3.sealed_act(act_id),
+    document_link_uri TEXT,
+    retention_until_on DATE,
     FOREIGN KEY (entity_id, encryption_key_token_id) REFERENCES pii_vault.key_ownership (entity_id, key_token_id),
     CONSTRAINT chk_evidence_channel_allowlist CHECK (
         source_channel IN (
@@ -461,6 +463,8 @@ CREATE TABLE IF NOT EXISTS evidence_object (
         OR (source_channel IN ('DOC_UPLOAD','PDF_UPLOAD','CAD_OBJECT','CHAT_FORWARD','EMAIL_FORWARD','VOICE_NOTE','PORTAL_UPLOAD','PUBLIC_WEB_CRAWL_FEED','EXTERNAL_SYSTEM_SNAPSHOT_READ') AND origin_taint = 'EXTERNAL_UNTRUSTED')
     )
 );
+ALTER TABLE evidence_object ADD COLUMN IF NOT EXISTS document_link_uri TEXT;
+ALTER TABLE evidence_object ADD COLUMN IF NOT EXISTS retention_until_on DATE;
 CREATE INDEX IF NOT EXISTS idx_eobj_seq ON evidence_object (entity_id, recorded_seq);
 CREATE INDEX IF NOT EXISTS idx_eobj_linked_ev ON evidence_object (entity_id, linked_event_id) WHERE linked_event_id IS NOT NULL;
 DROP TRIGGER IF EXISTS trg_eobj_immutable ON evidence_object;

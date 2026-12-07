@@ -35,16 +35,13 @@ import kr.ai.os.core.PeriodId
 import kr.ai.os.core.PgConfig
 import kr.ai.os.core.PiiVault
 import kr.ai.os.core.ScaledDecimal
-import kr.ai.os.core.SparseMerkleTree256
 import kr.ai.os.core.SubmitBundle
 import kr.ai.os.core.TaintEnvelope
 import kr.ai.os.core.WriteGate
 import kr.ai.os.cpa.CpaAuditSchemaBootstrap
 import kr.ai.os.cpa.CpaAuditorPgConfig
-import kr.ai.os.cpa.CpaVerifierModule
 import kr.ai.os.cpa.Sw01BundleExporter
 import kr.ai.os.cpa.Sw01CanonicalHash
-import kr.ai.os.cpa.Sw01OfflineVerifier
 import kr.ai.os.cpa.Tx05aPbcPackager
 import kr.ai.os.ingest.Cp949ApParser
 import kr.ai.os.memory.ApprovalCardSurface
@@ -75,7 +72,6 @@ import java.net.URLClassLoader
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
-import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.SQLException
 import java.sql.Timestamp
@@ -101,7 +97,6 @@ class Wave1EndToEndIntegrationTest {
 
     private val e2eDbName = "os_wave1_e2e_test"
     private val e2eEntity = EntityId("ENT_WAVE1_E2E")
-    private val hardenedEntity = EntityId("ENT_WAVE1_CPA_HARDENED")
     private val periodOct = PeriodId("2026-10")
     private val periodNov = PeriodId("2026-11")
 
@@ -829,8 +824,43 @@ class Wave1EndToEndIntegrationTest {
         // ====================================================================
         // Stage 4: :cpa-verifier (l0_auditor_readonly -> TX-05a 9-file PBC + SW01 Offline CLI Subprocess)
         // ====================================================================
+        // Record a PII read-access audit entry on e2eEntity and seal every UTC hour bucket via real WriteGate.
+        val readAuditTs = Instant.parse("2026-11-02T08:05:00Z")
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            PiiVault.recordReadAccess(
+                conn = conn,
+                entityId = e2eEntity,
+                actor = cfo,
+                targetKind = "PERSON_PII",
+                targetIds = listOf("pii_e2e_contractor_01"),
+                piiVaultRefs = listOf("pii_e2e_contractor_01"),
+                accessAction = "VIEW",
+                reasonCode = "WAVE1_E2E_AUDIT",
+                nowUtc = readAuditTs,
+            )
+            conn.commit()
+        }
+        val readBuckets = writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement(
+                "SELECT DISTINCT sealed_hour_bucket FROM pii_vault.read_access_log WHERE entity_id = ? ORDER BY sealed_hour_bucket ASC",
+            ).use { ps ->
+                ps.setString(1, e2eEntity.value)
+                ps.executeQuery().use { rs ->
+                    val list = mutableListOf<String>()
+                    while (rs.next()) list.add(rs.getString(1))
+                    list
+                }
+            }
+        }
+        assertTrue(readBuckets.isNotEmpty(), "Expected at least one PII read-access hour bucket to seal")
+        for (bucket in readBuckets) {
+            writeGate.sealReadAccessHour(e2eEntity, bucket)
+        }
+
         val e2ePbcDir = workDir.resolve("e2e_tx05a_pbc")
-        val e2eSw01RawDir = workDir.resolve("e2e_sw01_raw")
+        val e2eSw01Dir = workDir.resolve("e2e_sw01_valid")
         auditorPool.connection.use { aConn ->
             val e2eTieOut = Tx05aPbcPackager.generatePackage(aConn, e2eEntity, 2026, e2ePbcDir)
             assertEquals(9, e2eTieOut.files.size)
@@ -848,35 +878,19 @@ class Wave1EndToEndIntegrationTest {
             assertTrue(e2eInvCsv.contains("SKU_E2E_01,SKU-E2E-01"), "TX-03a SKU row missing: $e2eInvCsv")
             assertTrue(e2eInvCsv.contains(",6,0,1000000,0,400000,0,600000,100000"), "TX-03a rollforward numbers mismatch: $e2eInvCsv")
 
-            // Frozen :core-layer0 WriteGate produces SHA256_CHAIN (vs SW01 SHA256_CHAIN_V2_HARDENED); exporter fails closed instead of forging sig_alg!
-            val unhardenedErr = assertFailsWith<kr.ai.os.cpa.CpaVerifierError> {
-                Sw01BundleExporter.exportBundle(aConn, e2eEntity, 2026, e2eSw01RawDir)
-            }
-            assertEquals("ERR_UNHARDENED_T3_SIG_ALG", unhardenedErr.code)
-        }
-
-        // Seed hardened SW01_HARDENED_V2 entity inside the SAME unified 4-schema PG 18.7 DB -> TX-05a PBC -> SW01 export -> offline CLI!
-        writerPool.connection.use { wConn ->
-            seedMinimalHardenedSw01Ledger(wConn, hardenedEntity, 2025)
-        }
-        val hardenedPbcDir = workDir.resolve("hardened_tx05a_pbc")
-        val hardenedSw01Dir = workDir.resolve("hardened_sw01_valid")
-        auditorPool.connection.use { aConn ->
-            val pbc = Tx05aPbcPackager.generatePackage(aConn, hardenedEntity, 2025, hardenedPbcDir)
-            assertEquals(9, pbc.files.size)
-            assertTrue(pbc.allTieOutsZero())
-
-            val sw01Summary = Sw01BundleExporter.exportBundle(aConn, hardenedEntity, 2025, hardenedSw01Dir)
+            // Real single 2026 entity exports directly from hardened :core-layer0 WriteGate -> SW01!
+            val sw01Summary = Sw01BundleExporter.exportBundle(aConn, e2eEntity, 2026, e2eSw01Dir)
             assertTrue(sw01Summary.manifestSha256.startsWith("sha256:"))
+            assertEquals(17, sw01Summary.fileCount)
         }
 
-        val (validExit, validOut) = runSw01CliSubprocess(hardenedSw01Dir)
-        assertEquals(0, validExit, "Offline SW01 CLI subprocess must exit 0 on valid bundle, output=$validOut")
+        val (validExit, validOut) = runSw01CliSubprocess(e2eSw01Dir)
+        assertEquals(0, validExit, "Offline SW01 CLI subprocess must exit 0 on real 2026 E2E bundle, output=$validOut")
         assertTrue(validOut.contains("\"verdict\":\"PASS\""))
 
-        // Tamper a statutory ledger leg amount in an isolated copy -> offline CLI subprocess MUST return exit 1!
-        val tamperedSw01Dir = workDir.resolve("hardened_sw01_tampered")
-        copyDirectory(hardenedSw01Dir, tamperedSw01Dir)
+        // Tamper a statutory ledger leg amount (+1 won) in an isolated copy -> offline CLI subprocess MUST return exit 1!
+        val tamperedSw01Dir = workDir.resolve("e2e_sw01_tampered")
+        copyDirectory(e2eSw01Dir, tamperedSw01Dir)
         val legsPath = tamperedSw01Dir.resolve("b1_ledger_legs.jsonl")
         val origLines = Files.readAllLines(legsPath, StandardCharsets.UTF_8)
         assertTrue(origLines.isNotEmpty())
@@ -889,85 +903,149 @@ class Wave1EndToEndIntegrationTest {
         val (tamperExit, tamperOut) = runSw01CliSubprocess(tamperedSw01Dir)
         assertEquals(1, tamperExit, "Offline SW01 CLI subprocess must exit 1 on hostile tampered bundle, output=$tamperOut")
         assertTrue(tamperOut.contains("\"verdict\":\"FAIL\""))
+
+        // Unhardened legacy SHA256_CHAIN entity MUST still fail closed with ERR_UNHARDENED_T3_SIG_ALG!
+        val legacyProbeEntity = EntityId("ENT_WAVE1_LEGACY_V1_PROBE")
+        writerPool.connection.use { wConn ->
+            wConn.autoCommit = false
+            wConn.prepareStatement(
+                "INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?,'default') ON CONFLICT DO NOTHING",
+            ).use { ps -> ps.setString(1, legacyProbeEntity.value); ps.executeUpdate() }
+            wConn.prepareStatement(
+                """
+                INSERT INTO t3.sealed_act (
+                    act_id, core_schema_version, entity_id, chain_id, bundle_id, bundle_sha256,
+                    timeline_epoch, t3_seq, recorded_seq, act_kind, outcome, ui_lane_label,
+                    committed_ids, authority_basis, actor_ref_json, model_origin, model_snapshot_id,
+                    network_state, sig_alg, key_epoch, act_payload_sha256, b1_row_hashes_json,
+                    prev_entry_sha256, entry_sha256, recorded_at_utc
+                ) VALUES (
+                    ?,5,?,'default',?,?,
+                    1,1,1,'COMMIT:legacy.v1','COMMITTED','DIRECT',
+                    ARRAY[]::TEXT[],'DIRECT_COMMIT','{"actor_kind":"SYSTEM_NOTARY","actor_id":"system:legacy"}'::jsonb,
+                    'NONE','NONE','ROOM1_ZERO_EGRESS','SHA256_CHAIN',1,?,'[]'::jsonb,?,?,?
+                )
+                """.trimIndent(),
+            ).use { ps ->
+                val sha = CanonicalJson.sha256Tagged("e2e_legacy_v1_probe")
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, legacyProbeEntity.value)
+                ps.setObject(3, UUID.randomUUID())
+                ps.setString(4, sha)
+                ps.setString(5, sha)
+                ps.setString(6, Sw01CanonicalHash.GENESIS_HASH)
+                ps.setString(7, sha)
+                ps.setTimestamp(8, Timestamp.from(Instant.parse("2026-01-01T00:00:00Z")))
+                ps.executeUpdate()
+            }
+            wConn.commit()
+        }
+        auditorPool.connection.use { aConn ->
+            val unhardenedErr = assertFailsWith<kr.ai.os.cpa.CpaVerifierError> {
+                Sw01BundleExporter.exportBundle(aConn, legacyProbeEntity, 2026, workDir.resolve("e2e_legacy_v1_fail"))
+            }
+            assertEquals("ERR_UNHARDENED_T3_SIG_ALG", unhardenedErr.code)
+        }
     }
 
     private fun seedUnifiedEntity(entityId: EntityId) {
+        val eid = entityId.value
+        val periodJan = PeriodId("2026-01")
+        val leRowId = UUID.randomUUID()
+        val leExt = mapOf("biz_reg_no" to "110-81-20269")
+        val leAttr = mapOf("company_name_ko" to "(주)웨이브원이투이")
+        val reqPacks = listOf("vendor.kr_statutory.v1", "vendor.finance.v1")
+        val holdIso = "2026-01-01T00:00:00Z"
+
+        val seatSpecs = listOf(
+            Triple(UUID.randomUUID(), "SEAT_FIN_MGR", Pair("FIN_MGR", listOf("FINANCE", "PLANT", "PRIVACY"))),
+            Triple(UUID.randomUUID(), "SEAT_CFO", Pair("CFO", listOf("FINANCE", "SALES", "PLANT", "PRIVACY", "GOV"))),
+            Triple(UUID.randomUUID(), "SEAT_SALES_STAFF", Pair("SALES_STAFF", listOf("SALES", "FIRM_PUBLIC"))),
+            Triple(UUID.randomUUID(), "SEAT_SALES_LEAD", Pair("SALES_LEAD", listOf("SALES", "FIRM_PUBLIC"))),
+        )
+        val holdingSpecs = listOf(
+            Triple(UUID.randomUUID(), "SEAT_FIN_MGR", Pair("pers_fin_mgr_e2e", "pkey_fin_mgr_e2e")),
+            Triple(UUID.randomUUID(), "SEAT_CFO", Pair("pers_cfo_e2e", "pkey_cfo_e2e")),
+            Triple(UUID.randomUUID(), "SEAT_SALES_STAFF", Pair("pers_sales_staff_e2e", "pkey_sales_staff_e2e")),
+            Triple(UUID.randomUUID(), "SEAT_SALES_LEAD", Pair("pers_sales_lead_e2e", "pkey_sales_lead_e2e")),
+        )
+        val cpAttr = mapOf("is_related_party" to false, "relationship_kind" to "UNRELATED")
+        val counterpartySpecs = listOf(
+            Triple(UUID.randomUUID(), "VENDOR_E2E_01", Pair("(주)이투이공급", mapOf("biz_reg_no" to "110-81-10001"))),
+            Triple(UUID.randomUUID(), "SUPPLIER_E2E_FX", Pair("Global Supply Corp", mapOf("biz_reg_no" to "999-88-10002"))),
+            Triple(UUID.randomUUID(), "CUST_E2E_01", Pair("(주)이투이고객", mapOf("biz_reg_no" to "220-81-10003"))),
+        )
+        val itemMainRowId = UUID.randomUUID()
+        val itemMainAttr = mapOf("inventory_account" to "14600_INVENTORY", "cogs_account" to "50100_COGS", "valuation_method" to "MOVING_AVG")
+        val itemOpenRowId = UUID.randomUUID()
+        val itemOpenAttr = mapOf("inventory_account" to "1150", "cogs_account" to "5010", "valuation_method" to "MOVING_AVG")
+
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             conn.prepareStatement(
                 "INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?,'default') ON CONFLICT DO NOTHING",
             ).use { ps ->
-                ps.setString(1, entityId.value)
+                ps.setString(1, eid)
                 ps.executeUpdate()
             }
             conn.prepareStatement(
-                "INSERT INTO t1_legal_entity (row_id, entity_id, jurisdiction_code, functional_currency, required_packs, valid_from_seq) VALUES (?,?,'KR','KRW',ARRAY['vendor.kr_statutory.v1','vendor.finance.v1'],0)",
+                "INSERT INTO t1_legal_entity (row_id, entity_id, jurisdiction_code, functional_currency, functional_minor_unit_scale, external_reg_ids_json, iana_timezone, fiscal_year_end_mmdd, required_packs, attributes_json, valid_from_seq) VALUES (?,?,'KR','KRW',0,?::jsonb,'Asia/Seoul','12-31',?,?::jsonb,0)",
             ).use { ps ->
-                ps.setObject(1, UUID.randomUUID())
-                ps.setString(2, entityId.value)
+                ps.setObject(1, leRowId)
+                ps.setString(2, eid)
+                ps.setString(3, CanonicalJson.serialize(leExt))
+                ps.setArray(4, conn.createArrayOf("text", reqPacks.toTypedArray()))
+                ps.setString(5, CanonicalJson.serialize(leAttr))
                 ps.executeUpdate()
             }
-            val seats = listOf(
-                Triple("SEAT_FIN_MGR", "FIN_MGR", arrayOf("FINANCE", "PLANT", "PRIVACY")),
-                Triple("SEAT_CFO", "CFO", arrayOf("FINANCE", "SALES", "PLANT", "PRIVACY", "GOV")),
-                Triple("SEAT_SALES_STAFF", "SALES_STAFF", arrayOf("SALES", "FIRM_PUBLIC")),
-                Triple("SEAT_SALES_LEAD", "SALES_LEAD", arrayOf("SALES", "FIRM_PUBLIC")),
-            )
-            for ((sid, code, comps) in seats) {
+            for ((rid, sid, meta) in seatSpecs) {
                 conn.prepareStatement(
-                    "INSERT INTO t1_org_seat (row_id, seat_id, entity_id, seat_code, seat_kind, compartment_ids, status, valid_from_seq) VALUES (?,?,?,?,'INDIVIDUAL_SEAT',?,'ACTIVE',0)",
+                    "INSERT INTO t1_org_seat (row_id, seat_id, entity_id, seat_code, seat_kind, compartment_ids, role_tags, status, valid_from_seq) VALUES (?,?,?,?,'INDIVIDUAL_SEAT',?,ARRAY[]::TEXT[],'ACTIVE',0)",
                 ).use { ps ->
-                    ps.setObject(1, UUID.randomUUID())
+                    ps.setObject(1, rid)
                     ps.setString(2, sid)
-                    ps.setString(3, entityId.value)
-                    ps.setString(4, code)
-                    ps.setArray(5, conn.createArrayOf("text", comps))
+                    ps.setString(3, eid)
+                    ps.setString(4, meta.first)
+                    ps.setArray(5, conn.createArrayOf("text", meta.second.toTypedArray()))
                     ps.executeUpdate()
                 }
             }
-            val holdings = listOf(
-                Triple("SEAT_FIN_MGR", "pers_fin_mgr_e2e", "pkey_fin_mgr_e2e"),
-                Triple("SEAT_CFO", "pers_cfo_e2e", "pkey_cfo_e2e"),
-                Triple("SEAT_SALES_STAFF", "pers_sales_staff_e2e", "pkey_sales_staff_e2e"),
-                Triple("SEAT_SALES_LEAD", "pers_sales_lead_e2e", "pkey_sales_lead_e2e"),
-            )
-            for ((sid, ptok, pkey) in holdings) {
+            for ((rid, sid, ids) in holdingSpecs) {
+                val (ptok, pkey) = ids
                 conn.prepareStatement(
                     "INSERT INTO t1_person_credential (row_id, entity_id, person_token_id, principal_key_id, hw_key_id, status, valid_from_seq) VALUES (?,?,?,?,?,'ACTIVE',0)",
                 ).use { ps ->
                     ps.setObject(1, UUID.randomUUID())
-                    ps.setString(2, entityId.value)
+                    ps.setString(2, eid)
                     ps.setString(3, ptok)
                     ps.setString(4, pkey)
                     ps.setString(5, "hw_$ptok")
                     ps.executeUpdate()
                 }
                 conn.prepareStatement(
-                    "INSERT INTO t1_seat_holding (row_id, holding_id, entity_id, seat_id, person_token_id, principal_key_id, holding_type, effective_from_utc, valid_from_seq) VALUES (?,?,?,?,?,?,'PRIMARY','2026-01-01T00:00:00Z',0)",
+                    "INSERT INTO t1_seat_holding (row_id, holding_id, entity_id, seat_id, person_token_id, principal_key_id, holding_type, effective_from_utc, valid_from_seq) VALUES (?,?,?,?,?,?,'PRIMARY',?,0)",
                 ).use { ps ->
-                    ps.setObject(1, UUID.randomUUID())
-                    ps.setString(2, "hold_${entityId.value}_$sid")
-                    ps.setString(3, entityId.value)
+                    ps.setObject(1, rid)
+                    ps.setString(2, "hold_${eid}_$sid")
+                    ps.setString(3, eid)
                     ps.setString(4, sid)
                     ps.setString(5, ptok)
                     ps.setString(6, pkey)
+                    ps.setTimestamp(7, Timestamp.from(Instant.parse(holdIso)))
                     ps.executeUpdate()
                 }
             }
-            val counterparties = listOf(
-                Triple("VENDOR_E2E_01", "(주)이투이공급", mapOf("biz_reg_no" to "110-81-10001")),
-                Triple("SUPPLIER_E2E_FX", "Global Supply Corp", mapOf("biz_reg_no" to "999-88-10002")),
-                Triple("CUST_E2E_01", "(주)이투이고객", mapOf("biz_reg_no" to "220-81-10003")),
-            )
-            for ((pid, cname, extIds) in counterparties) {
+            for ((rid, pid, meta) in counterpartySpecs) {
+                val (cname, extIds) = meta
                 conn.prepareStatement(
-                    "INSERT INTO t1_counterparty (row_id, entity_id, party_id, canonical_name, external_reg_ids_json, party_roles, attributes_json, valid_from_seq) VALUES (?,?,?,?,?::jsonb,ARRAY['VENDOR','CUSTOMER'],'{\"is_related_party\":false,\"relationship_kind\":\"UNRELATED\"}'::jsonb,0)",
+                    "INSERT INTO t1_counterparty (row_id, entity_id, party_id, canonical_name, external_reg_ids_json, alias_names, party_roles, attributes_json, valid_from_seq) VALUES (?,?,?,?,?::jsonb,ARRAY[]::TEXT[],ARRAY['VENDOR','CUSTOMER'],?::jsonb,0)",
                 ).use { ps ->
-                    ps.setObject(1, UUID.randomUUID())
-                    ps.setString(2, entityId.value)
+                    ps.setObject(1, rid)
+                    ps.setString(2, eid)
                     ps.setString(3, pid)
                     ps.setString(4, cname)
                     ps.setString(5, CanonicalJson.serialize(extIds))
+                    ps.setString(6, CanonicalJson.serialize(cpAttr))
                     ps.executeUpdate()
                 }
             }
@@ -980,10 +1058,19 @@ class Wave1EndToEndIntegrationTest {
                 piiTokenId = "pii_e2e_contractor_01",
             )
             conn.prepareStatement(
-                "INSERT INTO t1_item (row_id, item_id, entity_id, sku_code, unit_of_measure, unit_scale, attributes_json, valid_from_seq) VALUES (?,'SKU_E2E_01',?,'SKU-E2E-01','EA',0,'{\"inventory_account\":\"14600_INVENTORY\",\"cogs_account\":\"50100_COGS\",\"valuation_method\":\"MOVING_AVG\"}'::jsonb,0)",
+                "INSERT INTO t1_item (row_id, item_id, entity_id, sku_code, unit_of_measure, unit_scale, attributes_json, valid_from_seq) VALUES (?,'SKU_E2E_01',?,'SKU-E2E-01','EA',0,?::jsonb,0)",
             ).use { ps ->
-                ps.setObject(1, UUID.randomUUID())
-                ps.setString(2, entityId.value)
+                ps.setObject(1, itemMainRowId)
+                ps.setString(2, eid)
+                ps.setString(3, CanonicalJson.serialize(itemMainAttr))
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO t1_item (row_id, item_id, entity_id, sku_code, unit_of_measure, unit_scale, attributes_json, valid_from_seq) VALUES (?,'SKU_E2E_OPENING',?,'SKU-E2E-OPEN','EA',0,?::jsonb,0)",
+            ).use { ps ->
+                ps.setObject(1, itemOpenRowId)
+                ps.setString(2, eid)
+                ps.setString(3, CanonicalJson.serialize(itemOpenAttr))
                 ps.executeUpdate()
             }
             val modules = listOf(
@@ -1005,7 +1092,7 @@ class Wave1EndToEndIntegrationTest {
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setObject(1, UUID.randomUUID())
-                    ps.setString(2, entityId.value)
+                    ps.setString(2, eid)
                     ps.setString(3, mod)
                     ps.executeUpdate()
                 }
@@ -1019,352 +1106,207 @@ class Wave1EndToEndIntegrationTest {
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setObject(1, UUID.randomUUID())
-                    ps.setString(2, entityId.value)
+                    ps.setString(2, eid)
                     ps.setString(3, rt)
                     ps.executeUpdate()
                 }
             }
             conn.commit()
         }
-    }
 
-    private fun seedMinimalHardenedSw01Ledger(conn: Connection, entityId: EntityId, fiscalYear: Int) {
-        val eid = entityId.value
-        val actor = ActorRef(ActorKind.HUMAN, "human:cfo_h", "SEAT_CFO", "pers_cfo_h", "pkey_cfo_h", hw2faVerified = true)
-        val notary = ActorRef(ActorKind.SYSTEM_NOTARY, "system:notary", principalKeyId = "notary_key_1")
-        var recSeq = 0L
-        var t3Seq = 0L
-        var prevHash = Sw01CanonicalHash.GENESIS_HASH
-        var ts = Instant.parse("$fiscalYear-01-01T00:00:00Z")
-
-        fun detId(tag: String): UUID = UUID.nameUUIDFromBytes("$eid|$tag".toByteArray(StandardCharsets.UTF_8))
-
-        fun appendHardenedAct(
-            actId: UUID,
-            bundleId: UUID,
-            bundleSha: String,
-            actKind: String,
-            outcome: String,
-            uiLane: String,
-            committedIds: List<String>,
-            authorityBasis: String,
-            actMetadata: Map<String, Any?>,
-            actActor: ActorRef,
-            actPayloadSha: String,
-            b1Hashes: List<Map<String, Any>>,
-            bumpSeq: Long?,
-            actTs: Instant,
-        ) {
-            t3Seq++
-            val entrySha = Sw01CanonicalHash.computeT3EntrySha256(
-                actId = actId.toString(),
-                coreSchemaVersion = 5,
-                entityId = eid,
-                chainId = "default",
-                timelineEpoch = 1L,
-                t3Seq = t3Seq,
-                recordedSeq = bumpSeq,
-                actKind = actKind,
-                outcome = outcome,
-                uiLaneLabel = uiLane,
-                committedIds = committedIds,
-                stagedProposalId = null,
-                signatureScope = null,
-                authorityBasis = authorityBasis,
-                signerSawSha256 = null,
-                highRiskAcks = emptyMap<String, Any?>(),
-                parentBatchActId = null,
-                actMetadata = actMetadata,
-                actorRef = actActor.toCanonicalMap(),
-                principalKeyId = actActor.principalKeyId,
-                modelOrigin = "NONE",
-                modelSnapshotId = "NONE",
-                promptTemplateSha256 = null,
-                networkState = "ROOM1_ZERO_EGRESS",
-                sigAlg = CpaVerifierModule.HARDENED_SIG_ALG,
-                keyEpoch = 1,
-                bundleId = bundleId.toString(),
-                bundleSha256 = bundleSha,
-                actPayloadSha256 = actPayloadSha,
-                b1RowHashes = b1Hashes,
-                prevEntrySha256 = prevHash,
-                recordedAtEpochMicros = Sw01CanonicalHash.toEpochMicros(actTs),
-                shippedExternal = false,
+        // Record exact 1:1 T3 governance events + 2026-01-01 RP06A monetary & physical opening balances via real WriteGate.submit.
+        val t0 = Instant.parse("2026-01-01T00:00:00Z")
+        var step = 10L
+        fun commitGov(rt: String, payload: Map<String, Any?>) {
+            step += 10L
+            writeGate.submit(
+                SubmitBundle(
+                    entityId = entityId,
+                    actor = cfo,
+                    packId = "sys.core",
+                    moduleId = "CORE",
+                    recordType = rt,
+                    occurredOn = LocalDate.of(2026, 1, 1),
+                    attributedPeriod = periodJan,
+                    compartmentId = "GOV",
+                    payload = payload,
+                    nowUtc = t0.plusSeconds(step),
+                ),
             )
-            conn.prepareStatement(
-                """
-                INSERT INTO t3.sealed_act (
-                    act_id, core_schema_version, entity_id, chain_id, bundle_id, bundle_sha256,
-                    timeline_epoch, t3_seq, recorded_seq, act_kind, outcome,
-                    ui_lane_label, committed_ids, signature_scope, authority_basis,
-                    act_metadata_json, actor_ref_json, principal_key_id, model_origin, model_snapshot_id,
-                    network_state, sig_alg, key_epoch, act_payload_sha256, b1_row_hashes_json,
-                    prev_entry_sha256, entry_sha256, recorded_at_utc
-                ) VALUES (?,5,?,'default',?,?,1,?,?,?,?,?,?,NULL,?,?::jsonb,?::jsonb,?, 'NONE','NONE','ROOM1_ZERO_EGRESS',?,1,?,?::jsonb,?,?,?)
-                """.trimIndent(),
-            ).use { ps ->
-                ps.setObject(1, actId)
-                ps.setString(2, eid)
-                ps.setObject(3, bundleId)
-                ps.setString(4, bundleSha)
-                ps.setLong(5, t3Seq)
-                if (bumpSeq != null) ps.setLong(6, bumpSeq) else ps.setNull(6, java.sql.Types.BIGINT)
-                ps.setString(7, actKind)
-                ps.setString(8, outcome)
-                ps.setString(9, uiLane)
-                ps.setArray(10, conn.createArrayOf("text", committedIds.toTypedArray()))
-                ps.setString(11, authorityBasis)
-                ps.setString(12, CanonicalJson.serialize(actMetadata))
-                ps.setString(13, CanonicalJson.serialize(actActor.toCanonicalMap()))
-                ps.setString(14, actActor.principalKeyId)
-                ps.setString(15, CpaVerifierModule.HARDENED_SIG_ALG)
-                ps.setString(16, actPayloadSha)
-                ps.setString(17, CanonicalJson.serialize(b1Hashes))
-                ps.setString(18, prevHash)
-                ps.setString(19, entrySha)
-                ps.setTimestamp(20, Timestamp.from(actTs))
-                ps.executeUpdate()
-            }
-            prevHash = entrySha
-            conn.prepareStatement(
-                """
-                UPDATE t3.entity_chain_head
-                SET last_recorded_seq = GREATEST(last_recorded_seq, COALESCE(?, last_recorded_seq)),
-                    last_t3_seq = ?, last_recorded_at = ?, last_entry_sha256 = ?
-                WHERE entity_id = ? AND chain_id = 'default'
-                """.trimIndent(),
-            ).use { ps ->
-                if (bumpSeq != null) ps.setLong(1, bumpSeq) else ps.setNull(1, java.sql.Types.BIGINT)
-                ps.setLong(2, t3Seq)
-                ps.setTimestamp(3, Timestamp.from(actTs))
-                ps.setString(4, entrySha)
-                ps.setString(5, eid)
-                ps.executeUpdate()
-            }
         }
-
-        fun commitEvent(
-            tag: String,
-            occurredOn: LocalDate,
-            period: String,
-            packId: String,
-            recordType: String,
-            compartmentId: String,
-            authorityBasis: String,
-            payload: Map<String, Any?>,
-            legs: List<Pair<String, Long>> = emptyList(),
-            partyId: String? = null,
-        ) {
-            ts = ts.plusSeconds(60)
-            recSeq++
-            val actId = detId("act_$tag")
-            val evId = detId("ev_$tag")
-            val recId = detId("rec_$tag")
-            val bndId = detId("bnd_$tag")
-            val effMicros = Sw01CanonicalHash.toEpochMicros(ts)
-            val contentSha = Sw01CanonicalHash.computeEventContentSha256(5, recordType, recId.toString(), 1, "POSTED", payload, emptyMap())
-            val evZk = CanonicalJson.computeEventZkLeaf(eid, evId, recSeq, occurredOn, null, period, "STATUTORY", recordType, contentSha)
-            val evZkHex = evZk.joinToString("") { String.format("%02x", it) }
-            val taintMap = mapOf("origin" to "INTERNAL_TRUSTED", "verified" to true, "fence_tags" to emptyList<String>(), "overlay_ids" to emptyList<String>(), "crosswalk_state" to 1)
-            val evRowMap = linkedMapOf<String, Any?>(
-                "core_schema_version" to 5, "event_id" to evId.toString(), "entity_id" to eid, "chain_id" to "default",
-                "recorded_seq" to recSeq, "recorded_at_epoch_us" to effMicros, "occurred_on" to occurredOn.toString(),
-                "governing_contract_signed_on" to null, "attributed_period" to period, "book_id" to "STATUTORY",
-                "pack_id" to packId, "pack_semver" to "1.0.0", "payload_schema_version" to 1,
-                "record_type" to recordType, "record_id" to recId.toString(), "version_no" to 1, "status" to "POSTED",
-                "authority_mode" to "NATIVE", "compartment_id" to compartmentId, "derived_wall_set" to emptyList<String>(),
-                "security_fence_tags" to emptyList<String>(), "parent_event_id" to null, "causal_root_event_id" to null,
-                "causal_hop_depth" to 0, "target_ref" to null, "violation_flags" to emptyList<String>(),
-                "declined_options_json" to emptyList<Any?>(), "outcome_watch_json" to null, "intervention_tag" to "STANDARD",
-                "context_provenance_json" to null, "evidence_anchors_json" to emptyList<Any?>(),
-                "payload_json" to payload, "text_envelopes_json" to emptyMap<String, Any?>(), "content_sha256" to contentSha,
-                "zk_leaf_sha256_hex" to evZkHex, "actor_ref" to actor.toCanonicalMap(), "taint_envelope" to taintMap,
-                "evidence_refs" to emptyList<String>(), "prior_authority_act_ids" to emptyList<String>(),
-                "matched_mandate_ids" to emptyList<String>(), "extracted_facts_json" to emptyMap<String, Any?>(), "authority_act_id" to actId.toString(),
+        commitGov(
+            "sys.legal_entity",
+            mapOf(
+                "row_id" to leRowId.toString(),
+                "entity_id" to eid,
+                "jurisdiction_code" to "KR",
+                "functional_currency" to "KRW",
+                "functional_minor_unit_scale" to 0L,
+                "external_reg_ids_json" to leExt,
+                "iana_timezone" to "Asia/Seoul",
+                "fiscal_year_end_mmdd" to "12-31",
+                "required_packs" to reqPacks,
+                "attributes_json" to leAttr,
+                "valid_from_seq" to 0L,
+                "valid_to_seq" to null,
+            ),
+        )
+        for ((rid, sid, meta) in seatSpecs) {
+            commitGov(
+                "sys.org_seat",
+                mapOf(
+                    "row_id" to rid.toString(),
+                    "seat_id" to sid,
+                    "seat_code" to meta.first,
+                    "seat_kind" to "INDIVIDUAL_SEAT",
+                    "compartment_ids" to meta.second,
+                    "role_tags" to emptyList<String>(),
+                    "status" to "ACTIVE",
+                    "valid_from_seq" to 0L,
+                    "valid_to_seq" to null,
+                ),
             )
-            val b1Hashes = mutableListOf<Map<String, Any>>(
-                mapOf("table" to "event", "id" to evId.toString(), "sha256" to Sw01CanonicalHash.computeEventRowHash(evRowMap)),
+        }
+        for ((rid, sid, ids) in holdingSpecs) {
+            commitGov(
+                "sys.org_seat_holding",
+                mapOf(
+                    "row_id" to rid.toString(),
+                    "holding_id" to "hold_${eid}_$sid",
+                    "seat_id" to sid,
+                    "person_token_id" to ids.first,
+                    "principal_key_id" to ids.second,
+                    "holding_type" to "PRIMARY",
+                    "effective_from_utc" to holdIso,
+                    "valid_to_utc" to null,
+                    "valid_from_seq" to 0L,
+                    "valid_to_seq" to null,
+                ),
             )
-            val legIds = legs.indices.map { detId("leg_${tag}_$it") }
-            val legZks = mutableListOf<ByteArray>()
-            legs.forEachIndexed { idx, (acct, amt) ->
-                val lid = legIds[idx]
-                val zk = CanonicalJson.computeLegZkLeaf(eid, lid, evId, recSeq, occurredOn, period, "STATUTORY", acct, "KRW", 0, amt, amt, null)
-                legZks.add(zk)
-                val zkHex = zk.joinToString("") { String.format("%02x", it) }
-                val legRow = linkedMapOf<String, Any?>(
-                    "core_schema_version" to 5, "leg_id" to lid.toString(), "entity_id" to eid, "recorded_seq" to recSeq,
-                    "occurred_on" to occurredOn.toString(), "attributed_period" to period, "book_id" to "STATUTORY",
-                    "event_id" to evId.toString(), "compartment_id" to compartmentId, "resource_class" to "CURRENCY",
-                    "item_id" to "NONE", "lot_id" to "NONE", "account_or_bin_id" to acct, "stock_status" to "N_A",
-                    "unit_code" to "KRW", "unit_scale" to 0, "functional_currency" to "KRW",
-                    "txn_amount" to amt, "functional_amount" to amt, "party_id" to partyId, "order_or_project_id" to null,
-                    "org_unit_id" to null, "cost_center_id" to null, "cross_entity_corr_id" to null, "counterparty_entity_id" to null,
-                    "allow_negative_bin" to false, "is_external_custody" to false, "is_cash_leg" to (acct == "1030"),
-                    "anchor_ref_idx" to null, "zk_leaf_sha256_hex" to zkHex, "authority_act_id" to actId.toString(),
-                )
-                b1Hashes.add(mapOf("table" to "ledger_leg", "id" to lid.toString(), "sha256" to Sw01CanonicalHash.computeLedgerLegRowHash(legRow)))
-            }
-            appendHardenedAct(
-                actId, bndId, contentSha, "COMMIT:$recordType", "COMMITTED", "DIRECT",
-                listOf(evId.toString()) + legIds.map { it.toString() }, authorityBasis, emptyMap(),
-                actor, contentSha, b1Hashes, recSeq, ts,
+        }
+        for ((rid, pid, meta) in counterpartySpecs) {
+            commitGov(
+                "sys.counterparty",
+                mapOf(
+                    "row_id" to rid.toString(),
+                    "party_id" to pid,
+                    "external_reg_ids_json" to meta.second,
+                    "canonical_name" to meta.first,
+                    "alias_names" to emptyList<String>(),
+                    "party_roles" to listOf("VENDOR", "CUSTOMER"),
+                    "bank_master_ref" to null,
+                    "attributes_json" to cpAttr,
+                    "valid_from_seq" to 0L,
+                    "valid_to_seq" to null,
+                ),
             )
-            conn.prepareStatement(
-                """
-                INSERT INTO event (
-                    event_id, core_schema_version, entity_id, chain_id, recorded_seq, recorded_at,
-                    occurred_on, attributed_period, book_id, pack_id, pack_semver, payload_schema_version,
-                    record_type, record_id, version_no, status, authority_mode, compartment_id,
-                    security_fence_tags, intervention_tag, payload_json, text_envelopes_json,
-                    content_sha256, zk_leaf_sha256, actor_ref, taint_envelope, evidence_refs, authority_act_id
-                ) VALUES (?,5,?,'default',?,?,?,?,?,?,'1.0.0',1,?,?,1,'POSTED','NATIVE',?,ARRAY[]::TEXT[],'STANDARD',?::jsonb,?::jsonb,?,?,?::jsonb,?::jsonb,ARRAY[]::UUID[],?)
-                """.trimIndent(),
-            ).use { ps ->
-                ps.setObject(1, evId)
-                ps.setString(2, eid)
-                ps.setLong(3, recSeq)
-                ps.setTimestamp(4, Timestamp.from(ts))
-                ps.setObject(5, occurredOn)
-                ps.setString(6, period)
-                ps.setString(7, "STATUTORY")
-                ps.setString(8, packId)
-                ps.setString(9, recordType)
-                ps.setObject(10, recId)
-                ps.setString(11, compartmentId)
-                ps.setString(12, CanonicalJson.serialize(payload))
-                ps.setString(13, "{}")
-                ps.setString(14, contentSha)
-                ps.setBytes(15, evZk)
-                ps.setString(16, CanonicalJson.serialize(actor.toCanonicalMap()))
-                ps.setString(17, CanonicalJson.serialize(taintMap))
-                ps.setObject(18, actId)
-                ps.executeUpdate()
-            }
-            legs.forEachIndexed { idx, (acct, amt) ->
-                conn.prepareStatement(
-                    """
-                    INSERT INTO ledger_leg (
-                        leg_id, core_schema_version, entity_id, recorded_seq, occurred_on, attributed_period,
-                        book_id, event_id, compartment_id, resource_class, item_id, lot_id,
-                        account_or_bin_id, stock_status, unit_code, unit_scale, functional_currency,
-                        txn_amount, functional_amount, party_id, allow_negative_bin, is_cash_leg, zk_leaf_sha256, authority_act_id
-                    ) VALUES (?,5,?,?,?,?,'STATUTORY',?,?,'CURRENCY','NONE','NONE',?,'N_A','KRW',0,'KRW',?,?,?,FALSE,?,?,?)
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setObject(1, legIds[idx])
-                    ps.setString(2, eid)
-                    ps.setLong(3, recSeq)
-                    ps.setObject(4, occurredOn)
-                    ps.setString(5, period)
-                    ps.setObject(6, evId)
-                    ps.setString(7, compartmentId)
-                    ps.setString(8, acct)
-                    ps.setLong(9, amt)
-                    ps.setLong(10, amt)
-                    ps.setString(11, partyId)
-                    ps.setBoolean(12, acct == "1030")
-                    ps.setBytes(13, legZks[idx])
-                    ps.setObject(14, actId)
-                    ps.executeUpdate()
-                }
-            }
         }
+        commitGov(
+            "sys.item",
+            mapOf(
+                "row_id" to itemMainRowId.toString(),
+                "item_id" to "SKU_E2E_01",
+                "sku_code" to "SKU-E2E-01",
+                "unit_of_measure" to "EA",
+                "unit_scale" to 0L,
+                "attributes_json" to itemMainAttr,
+                "valid_from_seq" to 0L,
+                "valid_to_seq" to null,
+            ),
+        )
+        commitGov(
+            "sys.item",
+            mapOf(
+                "row_id" to itemOpenRowId.toString(),
+                "item_id" to "SKU_E2E_OPENING",
+                "sku_code" to "SKU-E2E-OPEN",
+                "unit_of_measure" to "EA",
+                "unit_scale" to 0L,
+                "attributes_json" to itemOpenAttr,
+                "valid_from_seq" to 0L,
+                "valid_to_seq" to null,
+            ),
+        )
 
-        conn.autoCommit = false
-        conn.prepareStatement("INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?, 'default') ON CONFLICT DO NOTHING").use { ps ->
-            ps.setString(1, eid); ps.executeUpdate()
-        }
-        val leRowId = detId("t1_le")
-        val leExt = mapOf("biz_reg_no" to "110-81-55999")
-        val leAttr = mapOf("company_name_ko" to "(주)검증테스트")
-        conn.prepareStatement(
-            "INSERT INTO t1_legal_entity (row_id, entity_id, jurisdiction_code, functional_currency, functional_minor_unit_scale, external_reg_ids_json, iana_timezone, fiscal_year_end_mmdd, required_packs, attributes_json, valid_from_seq) VALUES (?,?,'KR','KRW',0,?::jsonb,'Asia/Seoul','12-31',ARRAY['kr_statutory.v1'],?::jsonb,0)",
-        ).use { ps ->
-            ps.setObject(1, leRowId); ps.setString(2, eid); ps.setString(3, CanonicalJson.serialize(leExt)); ps.setString(4, CanonicalJson.serialize(leAttr)); ps.executeUpdate()
-        }
-        commitEvent(
-            "sys_le", LocalDate.of(fiscalYear, 1, 1), "$fiscalYear-01", "sys.core", "sys.legal_entity", "GOV", "STATUTORY_GOVERNANCE",
-            mapOf("row_id" to leRowId.toString(), "entity_id" to eid, "jurisdiction_code" to "KR", "functional_currency" to "KRW", "functional_minor_unit_scale" to 0L, "external_reg_ids_json" to leExt, "iana_timezone" to "Asia/Seoul", "fiscal_year_end_mmdd" to "12-31", "required_packs" to listOf("kr_statutory.v1"), "attributes_json" to leAttr, "valid_from_seq" to 0L, "valid_to_seq" to null),
+        step += 10L
+        val glOb = writeGate.submit(
+            SubmitBundle(
+                entityId = entityId,
+                actor = cfo,
+                packId = Layer1AccountingModule.PACK_ID_STATUTORY,
+                moduleId = Layer1AccountingModule.MOD_TX01_GL_CLOSE,
+                recordType = "gl.opening_balance_rp06a",
+                occurredOn = LocalDate.of(2026, 1, 1),
+                attributedPeriod = periodJan,
+                compartmentId = "FINANCE",
+                uiLaneLabel = "DIRECT",
+                payload = mapOf("opening" to "RP06A_E2E_2026"),
+                legs = listOf(
+                    LedgerLegInput(
+                        compartmentId = "FINANCE",
+                        accountOrBinId = KoreanAccounts.CASH_BANK,
+                        amount = MinorAmount(10_000_000L, "KRW", 0),
+                        isCashLeg = true,
+                    ),
+                    LedgerLegInput(
+                        compartmentId = "FINANCE",
+                        accountOrBinId = "1150",
+                        amount = MinorAmount(100_000L, "KRW", 0),
+                    ),
+                    LedgerLegInput(
+                        compartmentId = "FINANCE",
+                        accountOrBinId = "3110",
+                        amount = MinorAmount(-10_100_000L, "KRW", 0),
+                    ),
+                ),
+                nowUtc = t0.plusSeconds(step),
+            ),
         )
-        val seatRowId = detId("seat_cfo")
-        conn.prepareStatement("INSERT INTO t1_org_seat (row_id, seat_id, entity_id, seat_code, seat_kind, compartment_ids, status, valid_from_seq) VALUES (?,'SEAT_CFO',?,'CFO','INDIVIDUAL_SEAT',ARRAY['FINANCE','GOV'],'ACTIVE',0)").use { ps ->
-            ps.setObject(1, seatRowId); ps.setString(2, eid); ps.executeUpdate()
-        }
-        commitEvent(
-            "sys_seat", LocalDate.of(fiscalYear, 1, 1), "$fiscalYear-01", "sys.core", "sys.org_seat", "GOV", "STATUTORY_GOVERNANCE",
-            mapOf("row_id" to seatRowId.toString(), "seat_id" to "SEAT_CFO", "seat_code" to "CFO", "seat_kind" to "INDIVIDUAL_SEAT", "compartment_ids" to listOf("FINANCE", "GOV"), "role_tags" to emptyList<String>(), "status" to "ACTIVE", "valid_from_seq" to 0L, "valid_to_seq" to null),
-        )
-        val holdRowId = detId("hold_cfo")
-        val holdIso = "$fiscalYear-01-01T00:00:00Z"
-        conn.prepareStatement("INSERT INTO t1_seat_holding (row_id, holding_id, entity_id, seat_id, person_token_id, principal_key_id, holding_type, effective_from_utc, valid_from_seq) VALUES (?,'hold_cfo',?,'SEAT_CFO','pers_cfo_h','pkey_cfo_h','PRIMARY',?,0)").use { ps ->
-            ps.setObject(1, holdRowId); ps.setString(2, eid); ps.setTimestamp(3, Timestamp.from(Instant.parse(holdIso))); ps.executeUpdate()
-        }
-        commitEvent(
-            "sys_hold", LocalDate.of(fiscalYear, 1, 1), "$fiscalYear-01", "sys.core", "sys.org_seat_holding", "GOV", "STATUTORY_GOVERNANCE",
-            mapOf("row_id" to holdRowId.toString(), "holding_id" to "hold_cfo", "seat_id" to "SEAT_CFO", "person_token_id" to "pers_cfo_h", "principal_key_id" to "pkey_cfo_h", "holding_type" to "PRIMARY", "effective_from_utc" to holdIso, "valid_to_utc" to null, "valid_from_seq" to 0L, "valid_to_seq" to null),
-        )
-        val cpRowId = detId("cp_1")
-        val cpExt = mapOf("biz_reg_no" to "120-81-00001")
-        val cpAttr = mapOf("is_related_party" to false, "relationship_kind" to "THIRD_PARTY")
-        conn.prepareStatement("INSERT INTO t1_counterparty (row_id, party_id, entity_id, external_reg_ids_json, canonical_name, bank_master_ref, attributes_json, valid_from_seq) VALUES (?,'CUST_01',?,?::jsonb,'고객사01','BANK-CUST_01',?::jsonb,0)").use { ps ->
-            ps.setObject(1, cpRowId); ps.setString(2, eid); ps.setString(3, CanonicalJson.serialize(cpExt)); ps.setString(4, CanonicalJson.serialize(cpAttr)); ps.executeUpdate()
-        }
-        commitEvent(
-            "sys_cp", LocalDate.of(fiscalYear, 1, 1), "$fiscalYear-01", "sys.core", "sys.counterparty", "GOV", "STATUTORY_GOVERNANCE",
-            mapOf("row_id" to cpRowId.toString(), "party_id" to "CUST_01", "external_reg_ids_json" to cpExt, "canonical_name" to "고객사01", "alias_names" to emptyList<String>(), "party_roles" to emptyList<String>(), "bank_master_ref" to "BANK-CUST_01", "attributes_json" to cpAttr, "valid_from_seq" to 0L, "valid_to_seq" to null),
-        )
-        val itemRowId = detId("item_1")
-        val itemAttr = mapOf("inventory_account" to "1140", "cogs_account" to "5010", "valuation_method" to "PERIODIC_AVG")
-        conn.prepareStatement("INSERT INTO t1_item (row_id, item_id, entity_id, sku_code, unit_of_measure, unit_scale, attributes_json, valid_from_seq) VALUES (?,'SKU_01',?,'SKU-01','EA',0,?::jsonb,0)").use { ps ->
-            ps.setObject(1, itemRowId); ps.setString(2, eid); ps.setString(3, CanonicalJson.serialize(itemAttr)); ps.executeUpdate()
-        }
-        commitEvent(
-            "sys_item", LocalDate.of(fiscalYear, 1, 1), "$fiscalYear-01", "sys.core", "sys.item", "GOV", "STATUTORY_GOVERNANCE",
-            mapOf("row_id" to itemRowId.toString(), "item_id" to "SKU_01", "sku_code" to "SKU-01", "unit_of_measure" to "EA", "unit_scale" to 0L, "attributes_json" to itemAttr, "valid_from_seq" to 0L, "valid_to_seq" to null),
-        )
-        commitEvent(
-            "ob_rp06a", LocalDate.of(fiscalYear, 1, 1), "$fiscalYear-01", "kr_statutory.v1", "gl.opening_balance_rp06a", "FINANCE", "DIRECT_COMMIT",
-            mapOf("opening" to "RP06A"), listOf("1030" to 10_000_000L, "3110" to -10_000_000L),
-        )
-        commitEvent(
-            "ar_sale_12", LocalDate.of(fiscalYear, 12, 15), "$fiscalYear-12", "kr_statutory.v1", "ar.sales_invoice", "FINANCE", "DIRECT_COMMIT",
-            mapOf("inv" to "INV-2025-12"), listOf("1080" to 1_100_000L, "4010" to -1_000_000L, "2550" to -100_000L), partyId = "CUST_01",
-        )
-        val perRowId = detId("per_12")
-        val perSeq = recSeq + 1L
-        val perClosedSeq = recSeq
-        commitEvent(
-            "sys_per_12", LocalDate.of(fiscalYear, 12, 31), "$fiscalYear-12", "sys.core", "sys.period_transition", "GOV", "STATUTORY_GOVERNANCE",
-            mapOf("row_id" to perRowId.toString(), "book_id" to "STATUTORY", "period_id" to "$fiscalYear-12", "start_on" to "$fiscalYear-12-01", "end_on" to "$fiscalYear-12-31", "state" to "CLOSED_CORRECTION_WINDOW", "closed_at_seq" to perClosedSeq, "valid_from_seq" to perSeq, "valid_to_seq" to null),
-        )
-        conn.prepareStatement("INSERT INTO period (row_id, entity_id, book_id, period_id, start_on, end_on, state, closed_at_seq, valid_from_seq) VALUES (?,?,'STATUTORY',?,?,?,?,?,?)").use { ps ->
-            ps.setObject(1, perRowId); ps.setString(2, eid); ps.setString(3, "$fiscalYear-12"); ps.setObject(4, LocalDate.of(fiscalYear, 12, 1)); ps.setObject(5, LocalDate.of(fiscalYear, 12, 31)); ps.setString(6, "CLOSED_CORRECTION_WINDOW"); ps.setLong(7, perClosedSeq); ps.setLong(8, recSeq); ps.executeUpdate()
-        }
+        assertEquals("COMMITTED", glOb.outcome)
 
-        val logTs = Instant.parse("$fiscalYear-12-31T08:05:00Z")
-        val logMicros = Sw01CanonicalHash.toEpochMicros(logTs)
-        val hourBucket = "$fiscalYear-12-31T08"
-        val logId = detId("ra_1")
-        val raSha = PiiVault.computeReadLogEntryHash(logId.toString(), eid, hourBucket, actor.actorId, actor.principalKeyId, "PERSON_PII", listOf("pii_none"), listOf("pii_none"), "VIEW", "AUDIT", "room1_proxy", logMicros)
-        conn.prepareStatement("INSERT INTO pii_vault.read_access_log (log_id, entity_id, sealed_hour_bucket, actor_ref_json, principal_key_id, target_kind, target_ids, pii_vault_refs, access_action, reason_code, session_or_ip, accessed_at_utc, entry_sha256) VALUES (?,?,?,?::jsonb,?, 'PERSON_PII', ARRAY['pii_none'], ARRAY['pii_none'], 'VIEW', 'AUDIT', 'room1_proxy', ?, ?)").use { ps ->
-            ps.setObject(1, logId); ps.setString(2, eid); ps.setString(3, hourBucket); ps.setString(4, CanonicalJson.serialize(actor.toCanonicalMap())); ps.setString(5, actor.principalKeyId); ps.setTimestamp(6, Timestamp.from(logTs)); ps.setString(7, raSha); ps.executeUpdate()
-        }
-        val exportDigest = Sw01CanonicalHash.computeReadAccessExportLeafDigest(logId.toString(), eid, hourBucket, logTs.toString(), logMicros, raSha)
-        val raMeta = mapOf("hour_bucket" to hourBucket, "log_count" to 1, "merkle_root_sha256" to PiiVault.computeMerkleRoot(listOf(raSha)), "smt_root_sha256" to SparseMerkleTree256(listOf(raSha)).rootSha256, "exported_leaves_merkle_root_sha256" to PiiVault.computeMerkleRoot(listOf(exportDigest)), "prev_batch_merkle_root" to Sw01CanonicalHash.GENESIS_HASH)
-        val raMetaSha = CanonicalJson.sha256Tagged(CanonicalJson.serialize(raMeta))
-        ts = ts.plusSeconds(60)
-        appendHardenedAct(detId("t3_ra"), detId("bnd_ra"), raMetaSha, "SYS:READ_ACCESS_MERKLE_SEAL", "SEALED", "DIRECT", emptyList(), "SYSTEM_NOTARY", raMeta, notary, raMetaSha, emptyList(), null, ts)
-
-        val genesisRoot = SparseMerkleTree256(emptyList()).rootSha256
-        val keyMeta = mapOf("active_statutory_key_count" to 0, "statutory_key_tokens_smt_root_sha256" to genesisRoot, "statutory_key_manifest_smt_root_sha256" to genesisRoot, "all_entity_dek_smt_root_sha256" to genesisRoot)
-        val keyMetaSha = CanonicalJson.sha256Tagged(CanonicalJson.serialize(keyMeta))
-        ts = ts.plusSeconds(60)
-        appendHardenedAct(detId("t3_key"), detId("bnd_key"), keyMetaSha, "SYS:STATUTORY_KEY_SMT_SEAL", "SEALED", "DIRECT", emptyList(), "SYSTEM_NOTARY", keyMeta, notary, keyMetaSha, emptyList(), null, ts)
-        conn.prepareStatement("UPDATE t3.entity_chain_head SET key_state_smt_root_sha256 = ? WHERE entity_id = ? AND chain_id = 'default'").use { ps ->
-            ps.setString(1, genesisRoot); ps.setString(2, eid); ps.executeUpdate()
-        }
-        conn.commit()
+        step += 10L
+        val invOb = writeGate.submit(
+            SubmitBundle(
+                entityId = entityId,
+                actor = cfo,
+                packId = Layer1AccountingModule.PACK_ID_STATUTORY,
+                moduleId = Layer1AccountingModule.MOD_TX03A_COGS,
+                recordType = "inv.opening_balance_rp06a",
+                occurredOn = LocalDate.of(2026, 1, 1),
+                attributedPeriod = periodJan,
+                bookId = "PHYSICAL",
+                compartmentId = "PLANT",
+                uiLaneLabel = "DIRECT",
+                payload = mapOf("opening" to "RP06A_PHYSICAL_E2E_2026", "item_id" to "SKU_E2E_OPENING"),
+                legs = listOf(
+                    LedgerLegInput(
+                        bookId = "PHYSICAL",
+                        compartmentId = "PLANT",
+                        resourceClass = "INVENTORY_LOT",
+                        itemId = "SKU_E2E_OPENING",
+                        lotId = "LOT_OPENING_01",
+                        accountOrBinId = KoreanAccounts.PHYSICAL_WAREHOUSE_MAIN,
+                        stockStatus = "AVAILABLE",
+                        amount = MinorAmount(1L, "EA", 0),
+                        functionalAmount = 0L,
+                    ),
+                    LedgerLegInput(
+                        bookId = "PHYSICAL",
+                        compartmentId = "PLANT",
+                        resourceClass = "INVENTORY_LOT",
+                        itemId = "SKU_E2E_OPENING",
+                        lotId = "LOT_OPENING_01",
+                        accountOrBinId = KoreanAccounts.PHYSICAL_VENDOR_SUPPLY_BIN,
+                        stockStatus = "AVAILABLE",
+                        amount = MinorAmount(-1L, "EA", 0),
+                        functionalAmount = 0L,
+                        allowNegativeBin = true,
+                    ),
+                ),
+                nowUtc = t0.plusSeconds(step),
+            ),
+        )
+        assertEquals("COMMITTED", invOb.outcome)
     }
 
     private fun runSw01CliSubprocess(bundleDir: Path): Pair<Int, String> {

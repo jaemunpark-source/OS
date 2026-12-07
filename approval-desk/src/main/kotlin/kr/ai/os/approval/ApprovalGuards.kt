@@ -497,7 +497,7 @@ object StaffAiAndSplittingGuard {
     ) {
         val targetSeatId = when (actor.actorKind) {
             ActorKind.HUMAN -> {
-                T3AtomicHelper.verifyActiveHumanSeat(conn, entityId, actor, nowUtc)
+                kr.ai.os.core.WriteGate.verifyActiveHumanSeat(conn, entityId, actor, nowUtc)
                 actor.seatId!!
             }
             ActorKind.AGENT -> {

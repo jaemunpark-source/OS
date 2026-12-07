@@ -6,6 +6,7 @@ import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
 import kr.ai.os.core.PeriodId
+import kr.ai.os.core.WriteGate
 import org.xml.sax.InputSource
 import java.io.StringReader
 import java.nio.ByteBuffer
@@ -30,7 +31,10 @@ import javax.xml.parsers.DocumentBuilderFactory
  * - OIDC SSO default + opt-in isolated SAML 2.0 bridge validator (XXE-hardened + replay-guarded).
  * - 2-of-3 Executive Recovery Quorum state machine on `t1_recovery_quorum` with >=24h timelock.
  */
-class T1AuthAndRecoveryService(private val writerPool: HikariDataSource) {
+class T1AuthAndRecoveryService(
+    private val writerPool: HikariDataSource,
+    private val writeGate: WriteGate = WriteGate(writerPool),
+) {
     companion object {
         const val MIN_ML_DSA_HEADROOM_BYTES = 4096
         const val MAX_AUTH_HEADER_BYTES = 8192
@@ -165,82 +169,68 @@ class T1AuthAndRecoveryService(private val writerPool: HikariDataSource) {
         credentialId: String,
         actor: ActorRef,
         nowUtc: Instant = Instant.now(),
-    ): UUID {
-        writerPool.connection.use { conn ->
-            conn.autoCommit = false
-            try {
-                val head = T3AtomicHelper.lockChainHead(conn, entityId.value)
-                val effNow = T3AtomicHelper.clampMonotonicNow(nowUtc, T3AtomicHelper.dbClockNow(conn), head.lastRecordedAt)
-                val seatInfo = T3AtomicHelper.verifyActiveHumanSeatInfo(conn, entityId, actor, effNow)
-                val verifiedPrincipal = seatInfo.principalKeyId
+    ): UUID = writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
+        val conn = tx.conn
+        val effNow = tx.effNow
+        val seatInfo = tx.verifyActiveHumanSeatInfo(actor)
+        val verifiedPrincipal = seatInfo.principalKeyId
 
-                val existing = conn.prepareStatement(
-                    """
-                    SELECT person_token_id, principal_key_id, status
-                    FROM approval_desk.t1_webauthn_passkey
-                    WHERE entity_id = ? AND credential_id = ?
-                    FOR UPDATE
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setString(1, entityId.value)
-                    ps.setString(2, credentialId)
-                    ps.executeQuery().use { rs ->
-                        if (!rs.next()) null else Triple(rs.getString(1), rs.getString(2), rs.getString(3))
-                    }
-                } ?: throw Layer0Error("ERR_WEBAUTHN_CREDENTIAL_NOT_FOUND", "Passkey '$credentialId' not found for entity '${entityId.value}'")
-
-                val (ownerPersonTok, ownerPrincipal, status) = existing
-                val isOwner = actor.personTokenId == ownerPersonTok && verifiedPrincipal == ownerPrincipal
-                val isAdminSeat = actor.seatId in setOf("SEAT_CFO", "SEAT_CEO", "SEAT_CISO") ||
-                    seatInfo.seatCode.uppercase() in setOf("CFO", "CEO", "CISO") ||
-                    seatInfo.roleTags.any { it.uppercase() in setOf("CFO", "CEO", "CISO") }
-                if (!isOwner && !isAdminSeat) {
-                    throw Layer0Error(
-                        "ERR_WEBAUTHN_REVOKE_UNAUTHORIZED",
-                        "Seat '${actor.seatId}' cannot revoke another principal's Passkey '$credentialId'",
-                    )
-                }
-                if (status != "ACTIVE") {
-                    throw Layer0Error("ERR_WEBAUTHN_CREDENTIAL_REVOKED", "Passkey '$credentialId' is already status=$status")
-                }
-
-                conn.prepareStatement(
-                    """
-                    UPDATE approval_desk.t1_webauthn_passkey
-                    SET status = 'REVOKED', updated_at_utc = ?
-                    WHERE entity_id = ? AND credential_id = ? AND status = 'ACTIVE'
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setTimestamp(1, Timestamp.from(effNow))
-                    ps.setString(2, entityId.value)
-                    ps.setString(3, credentialId)
-                    ps.executeUpdate()
-                }
-                val payloadSha = CanonicalJson.sha256Tagged(
-                    CanonicalJson.serialize(mapOf("action" to "WEBAUTHN_REVOKE", "credential_id" to credentialId)),
-                )
-                val (actId, _, _) = T3AtomicHelper.insertSealedAct(
-                    conn = conn,
-                    head = head,
-                    bundleSha256 = payloadSha,
-                    actKind = "SYS:WEBAUTHN_REVOKE",
-                    outcome = "SEALED",
-                    uiLaneLabel = "5D",
-                    committedIds = listOf(credentialId),
-                    authorityBasis = "T1_CREDENTIAL_REVOKE",
-                    actor = actor.copy(principalKeyId = verifiedPrincipal),
-                    actPayloadSha256 = payloadSha,
-                    effNow = effNow,
-                    bumpRecordedSeq = false,
-                )
-                T3AtomicHelper.persistChainHead(conn, head)
-                conn.commit()
-                return actId
-            } catch (e: Throwable) {
-                runCatching { conn.rollback() }
-                throw e
+        val existing = conn.prepareStatement(
+            """
+            SELECT person_token_id, principal_key_id, status
+            FROM approval_desk.t1_webauthn_passkey
+            WHERE entity_id = ? AND credential_id = ?
+            FOR UPDATE
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, entityId.value)
+            ps.setString(2, credentialId)
+            ps.executeQuery().use { rs ->
+                if (!rs.next()) null else Triple(rs.getString(1), rs.getString(2), rs.getString(3))
             }
+        } ?: throw Layer0Error("ERR_WEBAUTHN_CREDENTIAL_NOT_FOUND", "Passkey '$credentialId' not found for entity '${entityId.value}'")
+
+        val (ownerPersonTok, ownerPrincipal, status) = existing
+        val isOwner = actor.personTokenId == ownerPersonTok && verifiedPrincipal == ownerPrincipal
+        val isAdminSeat = actor.seatId in setOf("SEAT_CFO", "SEAT_CEO", "SEAT_CISO") ||
+            seatInfo.seatCode.uppercase() in setOf("CFO", "CEO", "CISO") ||
+            seatInfo.roleTags.any { it.uppercase() in setOf("CFO", "CEO", "CISO") }
+        if (!isOwner && !isAdminSeat) {
+            throw Layer0Error(
+                "ERR_WEBAUTHN_REVOKE_UNAUTHORIZED",
+                "Seat '${actor.seatId}' cannot revoke another principal's Passkey '$credentialId'",
+            )
         }
+        if (status != "ACTIVE") {
+            throw Layer0Error("ERR_WEBAUTHN_CREDENTIAL_REVOKED", "Passkey '$credentialId' is already status=$status")
+        }
+
+        conn.prepareStatement(
+            """
+            UPDATE approval_desk.t1_webauthn_passkey
+            SET status = 'REVOKED', updated_at_utc = ?
+            WHERE entity_id = ? AND credential_id = ? AND status = 'ACTIVE'
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setTimestamp(1, Timestamp.from(effNow))
+            ps.setString(2, entityId.value)
+            ps.setString(3, credentialId)
+            ps.executeUpdate()
+        }
+        val payloadSha = CanonicalJson.sha256Tagged(
+            CanonicalJson.serialize(mapOf("action" to "WEBAUTHN_REVOKE", "credential_id" to credentialId)),
+        )
+        tx.sealAct(
+            bundleSha256 = payloadSha,
+            actKind = "SYS:WEBAUTHN_REVOKE",
+            outcome = "SEALED",
+            uiLaneLabel = "5D",
+            committedIds = listOf(credentialId),
+            authorityBasis = "T1_CREDENTIAL_REVOKE",
+            actor = actor.copy(principalKeyId = verifiedPrincipal),
+            actPayloadSha256 = payloadSha,
+            bumpRecordedSeq = false,
+        ).actId
     }
 
     /**
@@ -369,7 +359,7 @@ class T1AuthAndRecoveryService(private val writerPool: HikariDataSource) {
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
-                val (verifiedPrincipal, _) = T3AtomicHelper.verifyActiveHumanSeat(conn, entityId, actor, nowUtc)
+                val (verifiedPrincipal, _) = WriteGate.verifyActiveHumanSeat(conn, entityId, actor, nowUtc)
                 val count = verifyWebAuthnWysiwysInTx(
                     conn, entityId, actor, verifiedPrincipal, expectedWysiwysSha256, assertion, expectedRpId, expectedOrigin, tlsVersion,
                 )
@@ -523,7 +513,7 @@ class T1AuthAndRecoveryService(private val writerPool: HikariDataSource) {
                 val seatId = claims.get("seat_id")?.asText()?.takeIf { it.isNotBlank() }
                     ?: throw Layer0Error("ERR_OIDC_SEAT_CLAIM_MISSING", "Missing seat_id claim")
 
-                val (principalKey, _) = T3AtomicHelper.verifyActiveHumanSeat(
+                val (principalKey, _) = WriteGate.verifyActiveHumanSeat(
                     conn,
                     req.entityId,
                     ActorRef(kr.ai.os.core.ActorKind.HUMAN, "oidc:$sub", seatId, personTok, claims.get("principal_key_id")?.asText()),
@@ -679,7 +669,7 @@ class T1AuthAndRecoveryService(private val writerPool: HikariDataSource) {
 
                 consumeReplayTokenInTx(conn, req.entityId, "SAML_ASSERTION_ID", assertionId, notOnOrAfter)
 
-                val (principalKey, _) = T3AtomicHelper.verifyActiveHumanSeat(
+                val (principalKey, _) = WriteGate.verifyActiveHumanSeat(
                     conn,
                     req.entityId,
                     ActorRef(kr.ai.os.core.ActorKind.HUMAN, "saml:$nameId", seatId, personTok, attrs["principal_key_id"]),
@@ -744,7 +734,7 @@ class T1AuthAndRecoveryService(private val writerPool: HikariDataSource) {
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
-                T3AtomicHelper.verifyActiveHumanSeat(conn, entityId, initiator, nowUtc)
+                WriteGate.verifyActiveHumanSeat(conn, entityId, initiator, nowUtc)
                 val quorum = loadActiveRecoveryQuorum(conn, entityId, quorumId)
                 if (initiator.seatId !in quorum.recoverySeatIds) {
                     throw Layer0Error(
@@ -805,131 +795,118 @@ class T1AuthAndRecoveryService(private val writerPool: HikariDataSource) {
         expectedOrigin: String,
         tlsVersion: String = "TLSv1.3",
         nowUtc: Instant = Instant.now(),
-    ): RecoveryQuorumRequestView {
-        writerPool.connection.use { conn ->
-            conn.autoCommit = false
-            try {
-                val head = T3AtomicHelper.lockChainHead(conn, entityId.value)
-                val effNow = T3AtomicHelper.clampMonotonicNow(nowUtc, T3AtomicHelper.dbClockNow(conn), head.lastRecordedAt)
-                val (verifiedPrincipal, _) = T3AtomicHelper.verifyActiveHumanSeat(conn, entityId, voter, effNow)
+    ): RecoveryQuorumRequestView = writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
+        val conn = tx.conn
+        val effNow = tx.effNow
+        val (verifiedPrincipal, _) = tx.verifyActiveHumanSeat(voter)
 
-                val reqRow = loadRecoveryRequestForUpdate(conn, entityId, requestId)
-                if (reqRow.state != RecoveryQuorumState.PENDING_VOTES) {
-                    throw Layer0Error("ERR_RECOVERY_INVALID_STATE", "Cannot vote on recovery request in state ${reqRow.state}")
-                }
-                val quorum = loadActiveRecoveryQuorum(conn, entityId, reqRow.quorumId)
-                if (voter.seatId !in quorum.recoverySeatIds) {
-                    throw Layer0Error("ERR_RECOVERY_SEAT_NOT_IN_QUORUM", "Seat '${voter.seatId}' is not in recovery quorum '${reqRow.quorumId}'")
-                }
+        val reqRow = loadRecoveryRequestForUpdate(conn, entityId, requestId)
+        if (reqRow.state != RecoveryQuorumState.PENDING_VOTES) {
+            throw Layer0Error("ERR_RECOVERY_INVALID_STATE", "Cannot vote on recovery request in state ${reqRow.state}")
+        }
+        val quorum = loadActiveRecoveryQuorum(conn, entityId, reqRow.quorumId)
+        if (voter.seatId !in quorum.recoverySeatIds) {
+            throw Layer0Error("ERR_RECOVERY_SEAT_NOT_IN_QUORUM", "Seat '${voter.seatId}' is not in recovery quorum '${reqRow.quorumId}'")
+        }
 
-                // Check duplicate signer across seat, person_token_id, AND principal_key_id.
-                val dupCount = conn.prepareStatement(
-                    """
-                    SELECT COUNT(*) FROM approval_desk.recovery_quorum_vote
-                    WHERE request_id = ?
-                      AND (voter_seat_id = ? OR voter_person_token_id = ? OR voter_principal_key_id = ?)
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setObject(1, requestId)
-                    ps.setString(2, voter.seatId!!)
-                    ps.setString(3, voter.personTokenId!!)
-                    ps.setString(4, verifiedPrincipal)
-                    ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
-                }
-                if (dupCount > 0) {
-                    throw Layer0Error("ERR_RECOVERY_DUPLICATE_SIGNER", "Duplicate recovery signer rejected (seat/person/principal must be distinct)")
-                }
+        // Check duplicate signer across seat, person_token_id, AND principal_key_id.
+        val dupCount = conn.prepareStatement(
+            """
+            SELECT COUNT(*) FROM approval_desk.recovery_quorum_vote
+            WHERE request_id = ?
+              AND (voter_seat_id = ? OR voter_person_token_id = ? OR voter_principal_key_id = ?)
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setObject(1, requestId)
+            ps.setString(2, voter.seatId!!)
+            ps.setString(3, voter.personTokenId!!)
+            ps.setString(4, verifiedPrincipal)
+            ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
+        }
+        if (dupCount > 0) {
+            throw Layer0Error("ERR_RECOVERY_DUPLICATE_SIGNER", "Duplicate recovery signer rejected (seat/person/principal must be distinct)")
+        }
 
-                val wysiwysDoc = CanonicalJson.serialize(
-                    mapOf(
-                        "schema" to "SignerSawCanonicalDoc_V1",
-                        "kind" to "RECOVERY_QUORUM_VOTE",
-                        "entity_id" to entityId.value,
-                        "request_id" to requestId.toString(),
-                        "quorum_id" to reqRow.quorumId,
-                        "target_seat_id" to reqRow.targetSeatId,
-                        "recovery_action" to reqRow.recoveryAction,
-                    ),
-                )
-                val wysiwysSha = CanonicalJson.sha256Tagged(wysiwysDoc)
-                verifyWebAuthnWysiwysInTx(
-                    conn, entityId, voter, verifiedPrincipal, wysiwysSha, passkeyAssertion, expectedRpId, expectedOrigin, tlsVersion,
-                )
+        val wysiwysDoc = CanonicalJson.serialize(
+            mapOf(
+                "schema" to "SignerSawCanonicalDoc_V1",
+                "kind" to "RECOVERY_QUORUM_VOTE",
+                "entity_id" to entityId.value,
+                "request_id" to requestId.toString(),
+                "quorum_id" to reqRow.quorumId,
+                "target_seat_id" to reqRow.targetSeatId,
+                "recovery_action" to reqRow.recoveryAction,
+            ),
+        )
+        val wysiwysSha = CanonicalJson.sha256Tagged(wysiwysDoc)
+        verifyWebAuthnWysiwysInTx(
+            conn, entityId, voter, verifiedPrincipal, wysiwysSha, passkeyAssertion, expectedRpId, expectedOrigin, tlsVersion,
+        )
 
-                val (voteActId, _, _) = T3AtomicHelper.insertSealedAct(
-                    conn = conn,
-                    head = head,
-                    bundleSha256 = wysiwysSha,
-                    actKind = "SIGN:RECOVERY_VOTE",
-                    outcome = "SEALED",
-                    uiLaneLabel = "5D",
-                    committedIds = listOf(requestId.toString()),
-                    signatureScope = "SINGLE_ITEM",
-                    authorityBasis = "T1_RECOVERY_QUORUM",
-                    signerSawText = wysiwysDoc,
-                    signerSawSha256 = wysiwysSha,
-                    actor = voter.copy(principalKeyId = verifiedPrincipal, hw2faVerified = true),
-                    actPayloadSha256 = wysiwysSha,
-                    effNow = effNow,
-                    bumpRecordedSeq = false,
-                )
+        val voteActId = tx.sealAct(
+            bundleSha256 = wysiwysSha,
+            actKind = "SIGN:RECOVERY_VOTE",
+            outcome = "SEALED",
+            uiLaneLabel = "5D",
+            committedIds = listOf(requestId.toString()),
+            signatureScope = "SINGLE_ITEM",
+            authorityBasis = "T1_RECOVERY_QUORUM",
+            signerSawText = wysiwysDoc,
+            signerSawSha256 = wysiwysSha,
+            actor = voter.copy(principalKeyId = verifiedPrincipal, hw2faVerified = true),
+            actPayloadSha256 = wysiwysSha,
+            bumpRecordedSeq = false,
+        ).actId
 
-                conn.prepareStatement(
-                    """
-                    INSERT INTO approval_desk.recovery_quorum_vote
-                        (vote_id, request_id, entity_id, voter_seat_id, voter_person_token_id,
-                         voter_principal_key_id, credential_id, wysiwys_sha256, vote_act_id, voted_at_utc)
-                    VALUES (?,?,?,?,?,?,?,?,?,?)
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setObject(1, UUID.randomUUID())
-                    ps.setObject(2, requestId)
-                    ps.setString(3, entityId.value)
-                    ps.setString(4, voter.seatId!!)
-                    ps.setString(5, voter.personTokenId!!)
-                    ps.setString(6, verifiedPrincipal)
-                    ps.setString(7, passkeyAssertion.credentialId)
-                    ps.setString(8, wysiwysSha)
-                    ps.setObject(9, voteActId)
-                    ps.setTimestamp(10, Timestamp.from(effNow))
-                    ps.executeUpdate()
-                }
+        conn.prepareStatement(
+            """
+            INSERT INTO approval_desk.recovery_quorum_vote
+                (vote_id, request_id, entity_id, voter_seat_id, voter_person_token_id,
+                 voter_principal_key_id, credential_id, wysiwys_sha256, vote_act_id, voted_at_utc)
+            VALUES (?,?,?,?,?,?,?,?,?,?)
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setObject(1, UUID.randomUUID())
+            ps.setObject(2, requestId)
+            ps.setString(3, entityId.value)
+            ps.setString(4, voter.seatId!!)
+            ps.setString(5, voter.personTokenId!!)
+            ps.setString(6, verifiedPrincipal)
+            ps.setString(7, passkeyAssertion.credentialId)
+            ps.setString(8, wysiwysSha)
+            ps.setObject(9, voteActId)
+            ps.setTimestamp(10, Timestamp.from(effNow))
+            ps.executeUpdate()
+        }
 
-                val newVoteCount = reqRow.votesCast + 1
-                var nextState = RecoveryQuorumState.PENDING_VOTES
-                var reachedAt: Instant? = null
-                var execAfter: Instant? = null
-                if (newVoteCount >= reqRow.minApprovals) {
-                    nextState = RecoveryQuorumState.TIMELOCK_ACTIVE
-                    reachedAt = effNow
-                    execAfter = effNow.plusSeconds(reqRow.timelockHours.toLong() * 3600L)
-                    conn.prepareStatement(
-                        """
-                        UPDATE approval_desk.recovery_quorum_request
-                        SET state = 'TIMELOCK_ACTIVE', quorum_reached_at_utc = ?, executable_after_utc = ?, updated_at_utc = ?
-                        WHERE request_id = ?
-                        """.trimIndent(),
-                    ).use { ps ->
-                        ps.setTimestamp(1, Timestamp.from(reachedAt))
-                        ps.setTimestamp(2, Timestamp.from(execAfter))
-                        ps.setTimestamp(3, Timestamp.from(effNow))
-                        ps.setObject(4, requestId)
-                        ps.executeUpdate()
-                    }
-                }
-                T3AtomicHelper.persistChainHead(conn, head)
-                conn.commit()
-                return reqRow.copy(
-                    state = nextState,
-                    votesCast = newVoteCount,
-                    quorumReachedAtUtc = reachedAt,
-                    executableAfterUtc = execAfter,
-                )
-            } catch (e: Throwable) {
-                runCatching { conn.rollback() }
-                throw e
+        val newVoteCount = reqRow.votesCast + 1
+        var nextState = RecoveryQuorumState.PENDING_VOTES
+        var reachedAt: Instant? = null
+        var execAfter: Instant? = null
+        if (newVoteCount >= reqRow.minApprovals) {
+            nextState = RecoveryQuorumState.TIMELOCK_ACTIVE
+            reachedAt = effNow
+            execAfter = effNow.plusSeconds(reqRow.timelockHours.toLong() * 3600L)
+            conn.prepareStatement(
+                """
+                UPDATE approval_desk.recovery_quorum_request
+                SET state = 'TIMELOCK_ACTIVE', quorum_reached_at_utc = ?, executable_after_utc = ?, updated_at_utc = ?
+                WHERE request_id = ?
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setTimestamp(1, Timestamp.from(reachedAt))
+                ps.setTimestamp(2, Timestamp.from(execAfter))
+                ps.setTimestamp(3, Timestamp.from(effNow))
+                ps.setObject(4, requestId)
+                ps.executeUpdate()
             }
         }
+        reqRow.copy(
+            state = nextState,
+            votesCast = newVoteCount,
+            quorumReachedAtUtc = reachedAt,
+            executableAfterUtc = execAfter,
+        )
     }
 
     fun executeRecoveryAfterTimelock(
@@ -942,130 +919,97 @@ class T1AuthAndRecoveryService(private val writerPool: HikariDataSource) {
         expectedOrigin: String = "https://approval.os.kr",
         tlsVersion: String = "TLSv1.3",
         nowUtc: Instant = Instant.now(),
-    ): RecoveryQuorumRequestView {
-        writerPool.connection.use { conn ->
-            conn.autoCommit = false
-            try {
-                val head = T3AtomicHelper.lockChainHead(conn, entityId.value)
-                val effNow = T3AtomicHelper.clampMonotonicNow(nowUtc, T3AtomicHelper.dbClockNow(conn), head.lastRecordedAt)
-                val (verifiedPrincipal, _) = T3AtomicHelper.verifyActiveHumanSeat(conn, entityId, executor, effNow)
-                T3AtomicHelper.assertPeriodProvisioned(conn, attributedPeriod)
+    ): RecoveryQuorumRequestView = writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
+        val conn = tx.conn
+        val effNow = tx.effNow
+        val (verifiedPrincipal, _) = tx.verifyActiveHumanSeat(executor)
+        tx.assertPeriodProvisioned(attributedPeriod)
 
-                val reqRow = loadRecoveryRequestForUpdate(conn, entityId, requestId)
-                if (reqRow.state != RecoveryQuorumState.TIMELOCK_ACTIVE) {
-                    throw Layer0Error("ERR_RECOVERY_INVALID_STATE", "Recovery request must be TIMELOCK_ACTIVE to execute, got ${reqRow.state}")
-                }
-                val quorum = loadActiveRecoveryQuorum(conn, entityId, reqRow.quorumId)
-                if (executor.seatId !in quorum.recoverySeatIds) {
-                    throw Layer0Error(
-                        "ERR_RECOVERY_SEAT_NOT_IN_QUORUM",
-                        "Executor seat '${executor.seatId}' is not an active member of recovery quorum '${reqRow.quorumId}'",
-                    )
-                }
-                if (reqRow.votesCast < reqRow.minApprovals || reqRow.votesCast < quorum.minApprovals) {
-                    throw Layer0Error(
-                        "ERR_RECOVERY_QUORUM_UNMET",
-                        "Recovery quorum requires >= ${maxOf(reqRow.minApprovals, quorum.minApprovals)} votes, got ${reqRow.votesCast}",
-                    )
-                }
-                val execAfter = reqRow.executableAfterUtc
-                    ?: throw Layer0Error("ERR_RECOVERY_INVALID_STATE", "Missing executable_after_utc")
-                if (effNow.isBefore(execAfter)) {
-                    throw Layer0Error(
-                        "ERR_RECOVERY_TIMELOCK_ACTIVE",
-                        "24h recovery timelock still active until $execAfter (now=$effNow)",
-                    )
-                }
-
-                val wysiwysDoc = CanonicalJson.serialize(
-                    mapOf(
-                        "schema" to "SignerSawCanonicalDoc_V1",
-                        "kind" to "RECOVERY_QUORUM_EXECUTE",
-                        "entity_id" to entityId.value,
-                        "request_id" to requestId.toString(),
-                        "quorum_id" to reqRow.quorumId,
-                        "target_seat_id" to reqRow.targetSeatId,
-                        "recovery_action" to reqRow.recoveryAction,
-                    ),
-                )
-                val wysiwysSha = CanonicalJson.sha256Tagged(wysiwysDoc)
-                verifyWebAuthnWysiwysInTx(
-                    conn, entityId, executor, verifiedPrincipal, wysiwysSha, passkeyAssertion, expectedRpId, expectedOrigin, tlsVersion,
-                )
-
-                val eventId = UUID.randomUUID()
-                val payload = mapOf(
-                    "request_id" to requestId.toString(),
-                    "quorum_id" to reqRow.quorumId,
-                    "target_seat_id" to reqRow.targetSeatId,
-                    "recovery_action" to reqRow.recoveryAction,
-                    "votes_cast" to reqRow.votesCast,
-                )
-                val payloadJson = CanonicalJson.serialize(payload)
-                val contentSha = CanonicalJson.sha256Tagged(payloadJson)
-                val b1Hashes = CanonicalJson.serialize(listOf(mapOf("table" to "event", "id" to eventId.toString(), "sha256" to contentSha)))
-
-                val (actId, recSeq, _) = T3AtomicHelper.insertSealedAct(
-                    conn = conn,
-                    head = head,
-                    bundleSha256 = contentSha,
-                    actKind = "SYS:SOVEREIGN_RECOVERY",
-                    outcome = "COMMITTED",
-                    uiLaneLabel = "5D",
-                    committedIds = listOf(eventId.toString()),
-                    signatureScope = "SINGLE_ITEM",
-                    authorityBasis = "T1_RECOVERY_QUORUM_24H",
-                    signerSawText = wysiwysDoc,
-                    signerSawSha256 = wysiwysSha,
-                    actor = executor.copy(principalKeyId = verifiedPrincipal, hw2faVerified = true),
-                    actPayloadSha256 = contentSha,
-                    b1RowHashesJson = b1Hashes,
-                    effNow = effNow,
-                    bumpRecordedSeq = true,
-                )
-
-                T3AtomicHelper.insertEventAndLegs(
-                    conn = conn,
-                    entityId = entityId.value,
-                    recordedSeq = recSeq!!,
-                    recordedAt = effNow,
-                    occurredOn = effNow.atZone(KST).toLocalDate(),
-                    attributedPeriod = attributedPeriod.value,
-                    bookId = "STATUTORY",
-                    packId = "sys.core",
-                    recordType = "sys.sovereign_recovery",
-                    recordId = requestId,
-                    versionNo = T3AtomicHelper.lookupRecordVersion(conn, entityId.value, "sys.sovereign_recovery", requestId) + 1,
-                    status = "EXECUTED",
-                    compartmentId = "GOV",
-                    payloadJson = payloadJson,
-                    contentSha256 = contentSha,
-                    actor = executor.copy(principalKeyId = verifiedPrincipal, hw2faVerified = true),
-                    authorityActId = actId,
-                    eventId = eventId,
-                )
-
-                conn.prepareStatement(
-                    """
-                    UPDATE approval_desk.recovery_quorum_request
-                    SET state = 'EXECUTED', executed_act_id = ?, updated_at_utc = ?
-                    WHERE request_id = ?
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setObject(1, actId)
-                    ps.setTimestamp(2, Timestamp.from(effNow))
-                    ps.setObject(3, requestId)
-                    ps.executeUpdate()
-                }
-                head.policyEpoch += 1L
-                T3AtomicHelper.persistChainHead(conn, head)
-                conn.commit()
-                return reqRow.copy(state = RecoveryQuorumState.EXECUTED, executedActId = actId)
-            } catch (e: Throwable) {
-                runCatching { conn.rollback() }
-                throw e
-            }
+        val reqRow = loadRecoveryRequestForUpdate(conn, entityId, requestId)
+        if (reqRow.state != RecoveryQuorumState.TIMELOCK_ACTIVE) {
+            throw Layer0Error("ERR_RECOVERY_INVALID_STATE", "Recovery request must be TIMELOCK_ACTIVE to execute, got ${reqRow.state}")
         }
+        val quorum = loadActiveRecoveryQuorum(conn, entityId, reqRow.quorumId)
+        if (executor.seatId !in quorum.recoverySeatIds) {
+            throw Layer0Error(
+                "ERR_RECOVERY_SEAT_NOT_IN_QUORUM",
+                "Executor seat '${executor.seatId}' is not an active member of recovery quorum '${reqRow.quorumId}'",
+            )
+        }
+        if (reqRow.votesCast < reqRow.minApprovals || reqRow.votesCast < quorum.minApprovals) {
+            throw Layer0Error(
+                "ERR_RECOVERY_QUORUM_UNMET",
+                "Recovery quorum requires >= ${maxOf(reqRow.minApprovals, quorum.minApprovals)} votes, got ${reqRow.votesCast}",
+            )
+        }
+        val execAfter = reqRow.executableAfterUtc
+            ?: throw Layer0Error("ERR_RECOVERY_INVALID_STATE", "Missing executable_after_utc")
+        if (effNow.isBefore(execAfter)) {
+            throw Layer0Error(
+                "ERR_RECOVERY_TIMELOCK_ACTIVE",
+                "24h recovery timelock still active until $execAfter (now=$effNow)",
+            )
+        }
+
+        val wysiwysDoc = CanonicalJson.serialize(
+            mapOf(
+                "schema" to "SignerSawCanonicalDoc_V1",
+                "kind" to "RECOVERY_QUORUM_EXECUTE",
+                "entity_id" to entityId.value,
+                "request_id" to requestId.toString(),
+                "quorum_id" to reqRow.quorumId,
+                "target_seat_id" to reqRow.targetSeatId,
+                "recovery_action" to reqRow.recoveryAction,
+            ),
+        )
+        val wysiwysSha = CanonicalJson.sha256Tagged(wysiwysDoc)
+        verifyWebAuthnWysiwysInTx(
+            conn, entityId, executor, verifiedPrincipal, wysiwysSha, passkeyAssertion, expectedRpId, expectedOrigin, tlsVersion,
+        )
+
+        val payload = mapOf(
+            "request_id" to requestId.toString(),
+            "quorum_id" to reqRow.quorumId,
+            "target_seat_id" to reqRow.targetSeatId,
+            "recovery_action" to reqRow.recoveryAction,
+            "votes_cast" to reqRow.votesCast,
+        )
+        val payloadJson = CanonicalJson.serialize(payload)
+        val signedExecutor = executor.copy(principalKeyId = verifiedPrincipal, hw2faVerified = true)
+        val actId = tx.commitEventWithAct(
+            actKind = "SIGN:SOVEREIGN_RECOVERY",
+            outcome = "COMMITTED",
+            uiLaneLabel = "5D",
+            signatureScope = "SINGLE_ITEM",
+            authorityBasis = "T1_RECOVERY_QUORUM_24H",
+            signerSawText = wysiwysDoc,
+            signerSawSha256 = wysiwysSha,
+            actor = signedExecutor,
+            occurredOn = effNow.atZone(KST).toLocalDate(),
+            attributedPeriod = attributedPeriod,
+            bookId = "STATUTORY",
+            packId = "sys.core",
+            recordType = "sys.sovereign_recovery",
+            recordId = requestId,
+            status = "EXECUTED",
+            compartmentId = "GOV",
+            payloadJson = payloadJson,
+        ).actId
+
+        conn.prepareStatement(
+            """
+            UPDATE approval_desk.recovery_quorum_request
+            SET state = 'EXECUTED', executed_act_id = ?, updated_at_utc = ?
+            WHERE request_id = ?
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setObject(1, actId)
+            ps.setTimestamp(2, Timestamp.from(effNow))
+            ps.setObject(3, requestId)
+            ps.executeUpdate()
+        }
+        tx.bumpPolicyEpoch()
+        reqRow.copy(state = RecoveryQuorumState.EXECUTED, executedActId = actId)
     }
 
     fun cancelRecoveryRequest(
@@ -1077,68 +1021,55 @@ class T1AuthAndRecoveryService(private val writerPool: HikariDataSource) {
         expectedOrigin: String = "https://approval.os.kr",
         tlsVersion: String = "TLSv1.3",
         nowUtc: Instant = Instant.now(),
-    ): RecoveryQuorumRequestView {
-        writerPool.connection.use { conn ->
-            conn.autoCommit = false
-            try {
-                val head = T3AtomicHelper.lockChainHead(conn, entityId.value)
-                val effNow = T3AtomicHelper.clampMonotonicNow(nowUtc, T3AtomicHelper.dbClockNow(conn), head.lastRecordedAt)
-                val (verifiedPrincipal, _) = T3AtomicHelper.verifyActiveHumanSeat(conn, entityId, canceller, effNow)
-                val reqRow = loadRecoveryRequestForUpdate(conn, entityId, requestId)
-                if (reqRow.state !in setOf(RecoveryQuorumState.PENDING_VOTES, RecoveryQuorumState.TIMELOCK_ACTIVE)) {
-                    throw Layer0Error("ERR_RECOVERY_INVALID_STATE", "Cannot cancel recovery request in state ${reqRow.state}")
-                }
-                val quorum = loadActiveRecoveryQuorum(conn, entityId, reqRow.quorumId)
-                if (canceller.seatId !in quorum.recoverySeatIds) {
-                    throw Layer0Error("ERR_RECOVERY_SEAT_NOT_IN_QUORUM", "Only active quorum seats may veto recovery")
-                }
-                val wysiwysDoc = CanonicalJson.serialize(
-                    mapOf(
-                        "schema" to "SignerSawCanonicalDoc_V1",
-                        "kind" to "RECOVERY_QUORUM_CANCEL",
-                        "entity_id" to entityId.value,
-                        "request_id" to requestId.toString(),
-                        "quorum_id" to reqRow.quorumId,
-                    ),
-                )
-                val wysiwysSha = CanonicalJson.sha256Tagged(wysiwysDoc)
-                verifyWebAuthnWysiwysInTx(
-                    conn, entityId, canceller, verifiedPrincipal, wysiwysSha, passkeyAssertion, expectedRpId, expectedOrigin, tlsVersion,
-                )
-
-                val (cancelActId, _, _) = T3AtomicHelper.insertSealedAct(
-                    conn = conn,
-                    head = head,
-                    bundleSha256 = wysiwysSha,
-                    actKind = "SYS:SOVEREIGN_RECOVERY_CANCEL",
-                    outcome = "SEALED",
-                    uiLaneLabel = "5D",
-                    committedIds = listOf(requestId.toString()),
-                    signatureScope = "SINGLE_ITEM",
-                    authorityBasis = "T1_RECOVERY_QUORUM_VETO",
-                    signerSawText = wysiwysDoc,
-                    signerSawSha256 = wysiwysSha,
-                    actor = canceller.copy(principalKeyId = verifiedPrincipal, hw2faVerified = true),
-                    actPayloadSha256 = wysiwysSha,
-                    effNow = effNow,
-                    bumpRecordedSeq = false,
-                )
-                conn.prepareStatement(
-                    "UPDATE approval_desk.recovery_quorum_request SET state = 'CANCELLED', cancelled_act_id = ?, updated_at_utc = ? WHERE request_id = ?",
-                ).use { ps ->
-                    ps.setObject(1, cancelActId)
-                    ps.setTimestamp(2, Timestamp.from(effNow))
-                    ps.setObject(3, requestId)
-                    ps.executeUpdate()
-                }
-                T3AtomicHelper.persistChainHead(conn, head)
-                conn.commit()
-                return reqRow.copy(state = RecoveryQuorumState.CANCELLED)
-            } catch (e: Throwable) {
-                runCatching { conn.rollback() }
-                throw e
-            }
+    ): RecoveryQuorumRequestView = writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
+        val conn = tx.conn
+        val effNow = tx.effNow
+        val (verifiedPrincipal, _) = tx.verifyActiveHumanSeat(canceller)
+        val reqRow = loadRecoveryRequestForUpdate(conn, entityId, requestId)
+        if (reqRow.state !in setOf(RecoveryQuorumState.PENDING_VOTES, RecoveryQuorumState.TIMELOCK_ACTIVE)) {
+            throw Layer0Error("ERR_RECOVERY_INVALID_STATE", "Cannot cancel recovery request in state ${reqRow.state}")
         }
+        val quorum = loadActiveRecoveryQuorum(conn, entityId, reqRow.quorumId)
+        if (canceller.seatId !in quorum.recoverySeatIds) {
+            throw Layer0Error("ERR_RECOVERY_SEAT_NOT_IN_QUORUM", "Only active quorum seats may veto recovery")
+        }
+        val wysiwysDoc = CanonicalJson.serialize(
+            mapOf(
+                "schema" to "SignerSawCanonicalDoc_V1",
+                "kind" to "RECOVERY_QUORUM_CANCEL",
+                "entity_id" to entityId.value,
+                "request_id" to requestId.toString(),
+                "quorum_id" to reqRow.quorumId,
+            ),
+        )
+        val wysiwysSha = CanonicalJson.sha256Tagged(wysiwysDoc)
+        verifyWebAuthnWysiwysInTx(
+            conn, entityId, canceller, verifiedPrincipal, wysiwysSha, passkeyAssertion, expectedRpId, expectedOrigin, tlsVersion,
+        )
+
+        val cancelActId = tx.sealAct(
+            bundleSha256 = wysiwysSha,
+            actKind = "SIGN:SOVEREIGN_RECOVERY_CANCEL",
+            outcome = "SEALED",
+            uiLaneLabel = "5D",
+            committedIds = listOf(requestId.toString()),
+            signatureScope = "SINGLE_ITEM",
+            authorityBasis = "T1_RECOVERY_QUORUM_VETO",
+            signerSawText = wysiwysDoc,
+            signerSawSha256 = wysiwysSha,
+            actor = canceller.copy(principalKeyId = verifiedPrincipal, hw2faVerified = true),
+            actPayloadSha256 = wysiwysSha,
+            bumpRecordedSeq = false,
+        ).actId
+        conn.prepareStatement(
+            "UPDATE approval_desk.recovery_quorum_request SET state = 'CANCELLED', cancelled_act_id = ?, updated_at_utc = ? WHERE request_id = ?",
+        ).use { ps ->
+            ps.setObject(1, cancelActId)
+            ps.setTimestamp(2, Timestamp.from(effNow))
+            ps.setObject(3, requestId)
+            ps.executeUpdate()
+        }
+        reqRow.copy(state = RecoveryQuorumState.CANCELLED)
     }
 
     private data class QuorumDef(val recoverySeatIds: Set<String>, val minApprovals: Int, val timelockHours: Int)

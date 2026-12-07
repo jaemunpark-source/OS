@@ -336,7 +336,9 @@ SELECT
     eo.redacted_derivative_of_evidence_id,
     eo.bank_settled_at_utc,
     eo.attestation_json,
-    eo.authority_act_id
+    eo.authority_act_id,
+    eo.document_link_uri,
+    eo.retention_until_on
 FROM public.evidence_object eo
 JOIN t3.sealed_act a
   ON a.act_id = eo.authority_act_id

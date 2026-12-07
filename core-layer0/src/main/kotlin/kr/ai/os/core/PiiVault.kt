@@ -44,6 +44,26 @@ data class HourBatchMerkleResult(
     val tamperedRows: Int,
     val minTsUtc: String?,
     val maxTsUtc: String?,
+    val smtRootSha256: String = CoreSealHash.GENESIS_HASH,
+    val exportedLeavesMerkleRootSha256: String = CoreSealHash.GENESIS_HASH,
+)
+
+data class StatutoryKeySmtSnapshot(
+    val activeStatutoryKeyCount: Int,
+    val statutoryKeyTokensSmtRootSha256: String,
+    val statutoryKeyManifestSmtRootSha256: String,
+    val allEntityDekSmtRootSha256: String,
+)
+
+data class PreparedErasure(
+    val certId: UUID,
+    val targetKind: String,
+    val tokenId: String,
+    val smtRootSha256: String?,
+    val smtProofJson: String?,
+    val subjectKind: String? = null,
+    val targetEventId: UUID? = null,
+    val targetEvidenceId: UUID? = null,
 )
 
 data class DeletionProofV1(
@@ -274,6 +294,9 @@ object PiiVault {
         return piiTokenId
     }
 
+    private val LOCAL_EPOCH_WRAP_KEY_V1: ByteArray =
+        CanonicalJson.sha256Bytes("os-layer0-local-epoch-wrap-key-v1".toByteArray(StandardCharsets.UTF_8))
+
     private fun insertKeyAndDek(
         conn: Connection,
         entityId: EntityId,
@@ -291,10 +314,16 @@ object PiiVault {
             ps.setString(3, keyKind)
             ps.executeUpdate()
         }
+        val wrapAad = "${entityId.value}:$keyKind:$keyTokenId:EPOCH_1".toByteArray(StandardCharsets.UTF_8)
+        val wrappedDekBytes = encryptAesGcm(LOCAL_EPOCH_WRAP_KEY_V1, keyBytes, wrapAad)
+        val wrappedByEpochB64 = Base64.getEncoder().encodeToString(wrappedDekBytes)
+        val createdAtMicros = CoreSealHash.truncateToMicros(Instant.now())
         conn.prepareStatement(
             """
-            INSERT INTO pii_vault.dek (key_token_id, entity_id, key_kind, target_id, slot_name, key_material_b64)
-            VALUES (?,?,?,?,?,?)
+            INSERT INTO pii_vault.dek
+              (key_token_id, entity_id, key_kind, target_id, slot_name,
+               kek_id, wrap_alg, key_material_b64, backup_wrap_epoch_id, wrapped_by_epoch_key_b64, created_at_utc)
+            VALUES (?,?,?,?,?,'kek-local-dev-v1','AES-256-GCM',?,1,?,?)
             """.trimIndent(),
         ).use { ps ->
             ps.setString(1, keyTokenId)
@@ -303,6 +332,8 @@ object PiiVault {
             if (targetId != null) ps.setObject(4, targetId) else ps.setNull(4, java.sql.Types.OTHER)
             if (slotName != null) ps.setString(5, slotName) else ps.setNull(5, java.sql.Types.VARCHAR)
             ps.setString(6, Base64.getEncoder().encodeToString(keyBytes))
+            ps.setString(7, wrappedByEpochB64)
+            ps.setTimestamp(8, Timestamp.from(createdAtMicros))
             ps.executeUpdate()
         }
     }
@@ -526,66 +557,23 @@ object PiiVault {
         }
     }
 
-    private fun updateKeySmtAndIssueCert(
-        conn: Connection,
-        entityId: EntityId,
-        targetKind: String,
-        tokenId: String,
-        legalBasis: String,
-        deletedByActor: String,
-        authorityActId: UUID,
-        withSmtProof: Boolean,
-    ): UUID {
-        var proofJson: String? = null
-        if (withSmtProof) {
-            val activeTokens = mutableListOf<String>()
-            conn.prepareStatement("SELECT key_token_id FROM pii_vault.dek WHERE entity_id = ?").use { ps ->
-                ps.setString(1, entityId.value)
-                ps.executeQuery().use { rs ->
-                    while (rs.next()) activeTokens.add(rs.getString(1))
-                }
-            }
-            val smt = SparseMerkleTree256(activeTokens)
-            val proof = smt.proveNonInclusion(tokenId)
-            proofJson = CanonicalJson.serialize(proof.toCanonicalMap())
-            conn.prepareStatement(
-                "UPDATE t3.entity_chain_head SET key_state_smt_root_sha256 = ? WHERE entity_id = ? AND chain_id = 'default'",
-            ).use { ps ->
-                ps.setString(1, smt.rootSha256)
-                ps.setString(2, entityId.value)
-                ps.executeUpdate()
+    private fun computeAllEntityDekSmt(conn: Connection, entityId: EntityId): SparseMerkleTree256 {
+        val activeTokens = mutableListOf<String>()
+        conn.prepareStatement("SELECT key_token_id FROM pii_vault.dek WHERE entity_id = ?").use { ps ->
+            ps.setString(1, entityId.value)
+            ps.executeQuery().use { rs ->
+                while (rs.next()) activeTokens.add(rs.getString(1))
             }
         }
-        val certId = UUID.randomUUID()
-        conn.prepareStatement(
-            """
-            INSERT INTO pii_vault.deletion_certificate
-              (cert_id, entity_id, target_kind, token_id, legal_basis, deleted_by_actor, smt_proof_json, authority_act_id)
-            VALUES (?,?,?,?,?,?,?::jsonb,?)
-            """.trimIndent(),
-        ).use { ps ->
-            ps.setObject(1, certId)
-            ps.setString(2, entityId.value)
-            ps.setString(3, targetKind)
-            ps.setString(4, tokenId)
-            ps.setString(5, legalBasis)
-            ps.setString(6, deletedByActor)
-            if (proofJson != null) ps.setString(7, proofJson) else ps.setNull(7, java.sql.Types.OTHER)
-            ps.setObject(8, authorityActId)
-            ps.executeUpdate()
-        }
-        return certId
+        return SparseMerkleTree256(activeTokens)
     }
 
-    fun shredFieldKeyInTx(
+    fun prepareFieldKeyShredInTx(
         conn: Connection,
         entityId: EntityId,
         eventId: UUID,
         slotName: String,
-        legalBasis: String,
-        deletedByActor: String,
-        authorityActId: UUID,
-    ): Pair<UUID, String> {
+    ): PreparedErasure {
         assertNoLegalHold(conn, entityId, "EVENT", eventId.toString())
         var keyTok: String? = null
         conn.prepareStatement(
@@ -606,21 +594,38 @@ object PiiVault {
             ps.setString(2, tok)
             ps.executeUpdate()
         }
-        val certId = updateKeySmtAndIssueCert(
-            conn, entityId, "FIELD_KEY", tok, legalBasis, deletedByActor, authorityActId, withSmtProof = true,
+        val smt = computeAllEntityDekSmt(conn, entityId)
+        val proof = smt.proveNonInclusion(tok)
+        return PreparedErasure(
+            certId = UUID.randomUUID(),
+            targetKind = "FIELD_KEY",
+            tokenId = tok,
+            smtRootSha256 = smt.rootSha256,
+            smtProofJson = CanonicalJson.serialize(proof.toCanonicalMap()),
+            targetEventId = eventId,
         )
-        return certId to tok
     }
 
-    fun shredBlobKeyInTx(
+    fun prepareBlobKeyShredInTx(
         conn: Connection,
         entityId: EntityId,
         keyTokenId: String,
-        legalBasis: String,
-        deletedByActor: String,
-        authorityActId: UUID,
-    ): UUID {
+    ): PreparedErasure {
         assertNoLegalHold(conn, entityId, "EVIDENCE", keyTokenId)
+        var linkedEvidenceId: UUID? = null
+        conn.prepareStatement(
+            "SELECT evidence_id FROM public.evidence_object WHERE entity_id = ? AND encryption_key_token_id = ?",
+        ).use { ps ->
+            ps.setString(1, entityId.value)
+            ps.setString(2, keyTokenId)
+            ps.executeQuery().use { rs ->
+                while (rs.next()) {
+                    val evId = rs.getObject(1) as UUID
+                    if (linkedEvidenceId == null) linkedEvidenceId = evId
+                    assertNoLegalHold(conn, entityId, "EVIDENCE", evId.toString())
+                }
+            }
+        }
         val deleted = conn.prepareStatement(
             "DELETE FROM pii_vault.dek WHERE entity_id = ? AND key_kind = 'BLOB_KEY' AND key_token_id = ?",
         ).use { ps ->
@@ -631,9 +636,110 @@ object PiiVault {
         if (deleted != 1) {
             throw Layer0Error("ERR_BLOB_KEY_NOT_FOUND", "No active blob key $keyTokenId")
         }
-        return updateKeySmtAndIssueCert(
-            conn, entityId, "BLOB_KEY", keyTokenId, legalBasis, deletedByActor, authorityActId, withSmtProof = true,
+        val smt = computeAllEntityDekSmt(conn, entityId)
+        val proof = smt.proveNonInclusion(keyTokenId)
+        return PreparedErasure(
+            certId = UUID.randomUUID(),
+            targetKind = "BLOB_KEY",
+            tokenId = keyTokenId,
+            smtRootSha256 = smt.rootSha256,
+            smtProofJson = CanonicalJson.serialize(proof.toCanonicalMap()),
+            targetEvidenceId = linkedEvidenceId,
         )
+    }
+
+    fun preparePersonPiiErasureInTx(
+        conn: Connection,
+        entityId: EntityId,
+        piiTokenId: String,
+    ): PreparedErasure {
+        assertNoLegalHold(conn, entityId, "PERSON_PII", piiTokenId)
+        var subjectKind: String? = null
+        conn.prepareStatement(
+            "DELETE FROM pii_vault.person_pii WHERE entity_id = ? AND pii_token_id = ? RETURNING subject_kind",
+        ).use { ps ->
+            ps.setString(1, entityId.value)
+            ps.setString(2, piiTokenId)
+            ps.executeQuery().use { rs ->
+                if (rs.next()) subjectKind = rs.getString(1)
+            }
+        }
+        val sk = subjectKind ?: throw Layer0Error("ERR_PERSON_PII_NOT_FOUND", "No active person_pii row for $piiTokenId")
+        return PreparedErasure(
+            certId = UUID.randomUUID(),
+            targetKind = "PERSON_PII",
+            tokenId = piiTokenId,
+            smtRootSha256 = null,
+            smtProofJson = null,
+            subjectKind = sk,
+        )
+    }
+
+    fun finalizeErasureCertificateInTx(
+        conn: Connection,
+        entityId: EntityId,
+        prepared: PreparedErasure,
+        legalBasis: String,
+        deletedByActor: String,
+        authorityActId: UUID,
+        deletedAtUtc: Instant,
+    ) {
+        if (prepared.smtRootSha256 != null) {
+            conn.prepareStatement(
+                "UPDATE t3.entity_chain_head SET key_state_smt_root_sha256 = ? WHERE entity_id = ? AND chain_id = 'default'",
+            ).use { ps ->
+                ps.setString(1, prepared.smtRootSha256)
+                ps.setString(2, entityId.value)
+                ps.executeUpdate()
+            }
+        }
+        conn.prepareStatement(
+            """
+            INSERT INTO pii_vault.deletion_certificate
+              (cert_id, entity_id, target_kind, token_id, deleted_at_utc, legal_basis, deleted_by_actor, smt_proof_json, authority_act_id)
+            VALUES (?,?,?,?,?,?,?,?::jsonb,?)
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setObject(1, prepared.certId)
+            ps.setString(2, entityId.value)
+            ps.setString(3, prepared.targetKind)
+            ps.setString(4, prepared.tokenId)
+            ps.setTimestamp(5, Timestamp.from(CoreSealHash.truncateToMicros(deletedAtUtc)))
+            ps.setString(6, legalBasis)
+            ps.setString(7, deletedByActor)
+            if (prepared.smtProofJson != null) ps.setString(8, prepared.smtProofJson) else ps.setNull(8, java.sql.Types.OTHER)
+            ps.setObject(9, authorityActId)
+            ps.executeUpdate()
+        }
+    }
+
+    fun shredFieldKeyInTx(
+        conn: Connection,
+        entityId: EntityId,
+        eventId: UUID,
+        slotName: String,
+        legalBasis: String,
+        deletedByActor: String,
+        authorityActId: UUID,
+        deletedAtUtc: Instant = Instant.now(),
+    ): Pair<UUID, String> {
+        val prep = prepareFieldKeyShredInTx(conn, entityId, eventId, slotName)
+        finalizeErasureCertificateInTx(conn, entityId, prep, legalBasis, deletedByActor, authorityActId, deletedAtUtc)
+        return prep.certId to prep.tokenId
+    }
+
+    fun shredBlobKeyInTx(
+        conn: Connection,
+        entityId: EntityId,
+        keyTokenId: String,
+        legalBasis: String,
+        deletedByActor: String,
+        authorityActId: UUID,
+        deletedAtUtc: Instant = Instant.now(),
+    ): UUID {
+        val prep = prepareBlobKeyShredInTx(conn, entityId, keyTokenId)
+        finalizeErasureCertificateInTx(conn, entityId, prep, legalBasis, deletedByActor, authorityActId, deletedAtUtc)
+        return prep.certId
     }
 
     fun erasePersonPiiInTx(
@@ -643,20 +749,134 @@ object PiiVault {
         legalBasis: String,
         deletedByActor: String,
         authorityActId: UUID,
+        deletedAtUtc: Instant = Instant.now(),
     ): UUID {
-        assertNoLegalHold(conn, entityId, "PERSON_PII", piiTokenId)
-        val deleted = conn.prepareStatement(
-            "DELETE FROM pii_vault.person_pii WHERE entity_id = ? AND pii_token_id = ?",
-        ).use { ps ->
+        val prep = preparePersonPiiErasureInTx(conn, entityId, piiTokenId)
+        finalizeErasureCertificateInTx(conn, entityId, prep, legalBasis, deletedByActor, authorityActId, deletedAtUtc)
+        return prep.certId
+    }
+
+    fun computeStatutoryKeySmtSnapshot(conn: Connection, entityId: EntityId): StatutoryKeySmtSnapshot {
+        val allEntityDekSmt = computeAllEntityDekSmt(conn, entityId)
+        val sql = """
+            SELECT d.key_token_id, d.entity_id, d.key_kind, d.target_id, d.slot_name,
+                   d.kek_id, d.wrap_alg, d.backup_wrap_epoch_id, d.wrapped_by_epoch_key_b64,
+                   d.vault_state, d.created_at_utc
+            FROM pii_vault.dek d
+            WHERE d.entity_id = ?
+              AND d.vault_state = 'ACTIVE'
+              AND d.wrapped_by_epoch_key_b64 IS NOT NULL
+              AND (
+                  (
+                      d.key_kind = 'FIELD_KEY'
+                      AND EXISTS (
+                          SELECT 1
+                          FROM public.event e
+                          WHERE e.entity_id = d.entity_id
+                            AND e.event_id = d.target_id
+                            AND lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
+                            AND e.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
+                            AND NOT (e.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
+                            AND NOT (COALESCE(e.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED'])
+                      )
+                  )
+                  OR (
+                      d.key_kind = 'BLOB_KEY'
+                      AND EXISTS (
+                          SELECT 1
+                          FROM public.evidence_object eo
+                          JOIN t3.sealed_act a
+                            ON a.act_id = eo.authority_act_id
+                           AND a.entity_id = eo.entity_id
+                          WHERE eo.entity_id = d.entity_id
+                            AND eo.encryption_key_token_id = d.key_token_id
+                            AND lower(a.chain_id) NOT LIKE 'hr_%' AND lower(a.chain_id) NOT LIKE 'class0_hr%'
+                            AND eo.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
+                            AND NOT (eo.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
+                            AND (
+                                eo.linked_event_id IS NULL
+                                OR NOT EXISTS (
+                                    SELECT 1
+                                    FROM public.event e_hr
+                                    WHERE e_hr.entity_id = eo.entity_id
+                                      AND e_hr.event_id = eo.linked_event_id
+                                      AND (
+                                          lower(e_hr.chain_id) LIKE 'hr_%'
+                                          OR lower(e_hr.chain_id) LIKE 'class0_hr%'
+                                          OR e_hr.compartment_id IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
+                                          OR e_hr.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED']
+                                          OR COALESCE(e_hr.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED']
+                                      )
+                                )
+                            )
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM public.evidence_object eo_hr
+                          LEFT JOIN t3.sealed_act a_hr
+                            ON a_hr.act_id = eo_hr.authority_act_id
+                           AND a_hr.entity_id = eo_hr.entity_id
+                          WHERE eo_hr.entity_id = d.entity_id
+                            AND eo_hr.encryption_key_token_id = d.key_token_id
+                            AND (
+                                a_hr.chain_id IS NULL
+                                OR lower(a_hr.chain_id) LIKE 'hr_%'
+                                OR lower(a_hr.chain_id) LIKE 'class0_hr%'
+                                OR eo_hr.compartment_id IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
+                                OR eo_hr.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED']
+                                OR (
+                                    eo_hr.linked_event_id IS NOT NULL
+                                    AND EXISTS (
+                                        SELECT 1
+                                        FROM public.event e_hr2
+                                        WHERE e_hr2.entity_id = eo_hr.entity_id
+                                          AND e_hr2.event_id = eo_hr.linked_event_id
+                                          AND (
+                                              lower(e_hr2.chain_id) LIKE 'hr_%'
+                                              OR lower(e_hr2.chain_id) LIKE 'class0_hr%'
+                                              OR e_hr2.compartment_id IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
+                                              OR e_hr2.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED']
+                                              OR COALESCE(e_hr2.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED']
+                                          )
+                                    )
+                                )
+                            )
+                      )
+                  )
+              )
+            ORDER BY d.key_token_id ASC
+        """.trimIndent()
+        val keyTokens = mutableListOf<String>()
+        val manifestDigests = mutableListOf<String>()
+        conn.prepareStatement(sql).use { ps ->
             ps.setString(1, entityId.value)
-            ps.setString(2, piiTokenId)
-            ps.executeUpdate()
+            ps.executeQuery().use { rs ->
+                while (rs.next()) {
+                    val tok = rs.getString("key_token_id")
+                    val wrappedB64 = rs.getString("wrapped_by_epoch_key_b64")
+                    val entry = linkedMapOf<String, Any?>(
+                        "key_token_id" to tok,
+                        "entity_id" to rs.getString("entity_id"),
+                        "key_kind" to rs.getString("key_kind"),
+                        "target_id" to rs.getObject("target_id")?.toString(),
+                        "slot_name" to rs.getString("slot_name"),
+                        "kek_id" to rs.getString("kek_id"),
+                        "wrap_alg" to rs.getString("wrap_alg"),
+                        "backup_wrap_epoch_id" to rs.getInt("backup_wrap_epoch_id"),
+                        "wrapped_dek_digest_sha256" to CanonicalJson.sha256Tagged("DEK_WRAP_V1:$wrappedB64"),
+                        "vault_state" to rs.getString("vault_state"),
+                        "created_at_utc" to rs.getTimestamp("created_at_utc").toInstant().toString(),
+                    )
+                    keyTokens.add(tok)
+                    manifestDigests.add(CoreSealHash.computeWrappedKeyEntryDigest(entry))
+                }
+            }
         }
-        if (deleted != 1) {
-            throw Layer0Error("ERR_PERSON_PII_NOT_FOUND", "No active person_pii row for $piiTokenId")
-        }
-        return updateKeySmtAndIssueCert(
-            conn, entityId, "PERSON_PII", piiTokenId, legalBasis, deletedByActor, authorityActId, withSmtProof = false,
+        return StatutoryKeySmtSnapshot(
+            activeStatutoryKeyCount = keyTokens.size,
+            statutoryKeyTokensSmtRootSha256 = SparseMerkleTree256(keyTokens).rootSha256,
+            statutoryKeyManifestSmtRootSha256 = SparseMerkleTree256(manifestDigests).rootSha256,
+            allEntityDekSmtRootSha256 = allEntityDekSmt.rootSha256,
         )
     }
 
@@ -670,6 +890,7 @@ object PiiVault {
             ORDER BY accessed_at_utc ASC, log_id ASC
         """.trimIndent()
         val leafHashes = mutableListOf<String>()
+        val exportLeafDigests = mutableListOf<String>()
         var tampered = 0
         var minTs: Instant? = null
         var maxTs: Instant? = null
@@ -678,17 +899,21 @@ object PiiVault {
             ps.setString(2, hourBucket)
             ps.executeQuery().use { rs ->
                 while (rs.next()) {
+                    val logIdStr = rs.getObject("log_id").toString()
+                    val rowEntityId = rs.getString("entity_id")
+                    val rowBucket = rs.getString("sealed_hour_bucket")
                     val ts = rs.getTimestamp("accessed_at_utc").toInstant()
                     if (minTs == null) minTs = ts
                     maxTs = ts
+                    val tsMicros = toEpochMicros(ts)
                     @Suppress("UNCHECKED_CAST")
                     val tIds = (rs.getArray("target_ids").array as Array<String>).toList()
                     @Suppress("UNCHECKED_CAST")
                     val pRefs = (rs.getArray("pii_vault_refs").array as Array<String>).toList()
                     val recomp = computeReadLogEntryHash(
-                        logId = rs.getObject("log_id").toString(),
-                        entityId = rs.getString("entity_id"),
-                        sealedHourBucket = rs.getString("sealed_hour_bucket"),
+                        logId = logIdStr,
+                        entityId = rowEntityId,
+                        sealedHourBucket = rowBucket,
                         actorId = rs.getString("actor_id"),
                         principalKeyId = rs.getString("principal_key_id"),
                         targetKind = rs.getString("target_kind"),
@@ -697,10 +922,20 @@ object PiiVault {
                         accessAction = rs.getString("access_action"),
                         reasonCode = rs.getString("reason_code"),
                         sessionOrIp = rs.getString("session_or_ip"),
-                        accessedAtEpochMicros = toEpochMicros(ts),
+                        accessedAtEpochMicros = tsMicros,
                     )
                     if (recomp != rs.getString("entry_sha256")) tampered++
                     leafHashes.add(recomp)
+                    exportLeafDigests.add(
+                        CoreSealHash.computeReadAccessExportLeafDigest(
+                            logId = logIdStr,
+                            entityId = rowEntityId,
+                            sealedHourBucket = rowBucket,
+                            accessedAtUtc = ts.toString(),
+                            accessedAtEpochMicros = tsMicros,
+                            entrySha256 = recomp,
+                        ),
+                    )
                 }
             }
         }
@@ -711,6 +946,8 @@ object PiiVault {
             tamperedRows = tampered,
             minTsUtc = minTs?.toString(),
             maxTsUtc = maxTs?.toString(),
+            smtRootSha256 = SparseMerkleTree256(leafHashes).rootSha256,
+            exportedLeavesMerkleRootSha256 = computeMerkleRoot(exportLeafDigests),
         )
     }
 }

@@ -168,7 +168,7 @@ object Sw01OfflineVerifier {
         "source_channel", "plaintext_sha256", "ciphertext_sha256", "storage_uri", "object_handle_ref",
         "origin_taint", "security_fence_tags", "paper_original_retained", "retention_class",
         "encryption_key_token_id", "redacted_derivative_of_evidence_id", "bank_settled_at_utc",
-        "attestation_json", "authority_act_id",
+        "attestation_json", "authority_act_id", "document_link_uri", "retention_until_on",
     )
     private val KEYS_T3_ACT = setOf(
         "act_id", "core_schema_version", "entity_id", "chain_id", "bundle_id", "bundle_sha256", "timeline_epoch",
@@ -258,6 +258,7 @@ object Sw01OfflineVerifier {
         "evidence_id", "entity_id", "recorded_seq", "compartment_id", "linked_event_id", "source_channel",
         "origin_taint", "plaintext_sha256", "ciphertext_sha256", "storage_uri", "object_handle_ref",
         "paper_original_retained", "retention_class", "encryption_key_token_id", "authority_act_id",
+        "document_link_uri", "retention_until_on",
     )
     private val KEYS_B1_ROW_HASH = setOf("table", "id", "sha256")
 
@@ -2048,6 +2049,7 @@ object Sw01OfflineVerifier {
                 "entity_id", "recorded_seq", "compartment_id", "linked_event_id", "source_channel",
                 "origin_taint", "plaintext_sha256", "ciphertext_sha256", "storage_uri", "object_handle_ref",
                 "paper_original_retained", "retention_class", "encryption_key_token_id", "authority_act_id",
+                "document_link_uri", "retention_until_on",
             )
             for ((eoid, eo) in eobjsById) {
                 val bm = manifestById[eoid] ?: continue

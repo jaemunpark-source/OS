@@ -441,14 +441,6 @@ fun findSqlGovernanceViolations(rel: String, text: String, isSql: Boolean): List
     val partitionedFkRx = Regex("""REFERENCES\s+(?:public\.)?(event|ledger_leg|lot_genealogy)\s*\(([^)]+)\)""", RegexOption.IGNORE_CASE)
     val runtimeDdlRx = Regex("""\b(?:CREATE\s+TABLE|ALTER\s+TABLE|LOCK\s+TABLE)\b""", RegexOption.IGNORE_CASE)
 
-    // KNOWN_DEFECT_2_REMOVE_IN_PR12: pre-existing legacy ALL TABLES DELETE grants deferred to PR #12
-    val knownLegacyDeleteGrants = setOf(
-        "core-layer0/src/main/kotlin/kr/ai/os/core/DatabasePool.kt",
-        "layer1-accounting/src/main/kotlin/kr/ai/os/accounting/Layer1AccountingModule.kt",
-        "approval-desk/src/main/kotlin/kr/ai/os/approval/ApprovalDeskModule.kt",
-        "memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryDatabaseBootstrap.kt",
-    )
-
     val strippedComments = stripCommentsPreservingLineNumbers(text, isSql)
     val scanText = if (isSql) {
         strippedComments
@@ -471,7 +463,7 @@ fun findSqlGovernanceViolations(rel: String, text: String, isSql: Boolean): List
     for (m in deleteGrantRx.findAll(scanText)) {
         if (deleteOrAllPrivRx.containsMatchIn(m.groupValues[1])) {
             val targetClause = m.groupValues[2].trim()
-            if (!erasureTargetRx.matches(targetClause) && rel !in knownLegacyDeleteGrants) {
+            if (!erasureTargetRx.matches(targetClause)) {
                 val lineNo = scanText.substring(0, m.range.first).count { it == '\n' } + 1
                 hits.add("$rel:L$lineNo:FORBIDDEN_DELETE_GRANT")
             }

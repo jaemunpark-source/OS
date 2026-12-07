@@ -1,5 +1,6 @@
 package kr.ai.os.accounting
 
+import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.PgConfig
 import java.sql.DriverManager
 
@@ -68,8 +69,9 @@ object Layer1AccountingSchema {
                 }
                 st.execute(ddl)
                 st.execute("REVOKE ALL ON SCHEMA l1_acct FROM PUBLIC")
+                st.execute("REVOKE ALL ON ALL TABLES IN SCHEMA l1_acct FROM PUBLIC, ${cfg.writerRole}")
                 st.execute("GRANT USAGE ON SCHEMA l1_acct TO ${cfg.writerRole}")
-                st.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA l1_acct TO ${cfg.writerRole}")
+                st.execute("GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA l1_acct TO ${cfg.writerRole}")
 
                 st.execute("REVOKE ALL ON SCHEMA l1_acct FROM ${cfg.readerRole}")
                 st.execute("GRANT USAGE ON SCHEMA l1_acct TO ${cfg.readerRole}")
@@ -84,6 +86,7 @@ object Layer1AccountingSchema {
                     TO ${cfg.readerRole}
                     """.trimIndent(),
                 )
+                DatabasePool.enforcePostExtensionPrivilegeLockdown(st, cfg)
             }
             adminConn.commit()
         }

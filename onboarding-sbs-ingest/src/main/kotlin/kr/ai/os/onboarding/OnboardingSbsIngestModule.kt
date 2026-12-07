@@ -1,5 +1,6 @@
 package kr.ai.os.onboarding
 
+import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.PgConfig
 import java.sql.Connection
 import java.sql.DriverManager
@@ -51,6 +52,7 @@ object OnboardingDatabaseBootstrap {
         st.execute("REVOKE ALL ON ALL TABLES IN SCHEMA onboarding FROM ${cfg.writerRole}")
         st.execute("GRANT USAGE ON SCHEMA onboarding TO ${cfg.writerRole}")
         st.execute("GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA onboarding TO ${cfg.writerRole}")
+        DatabasePool.enforcePostExtensionPrivilegeLockdown(st, cfg)
     }
 
     /**
