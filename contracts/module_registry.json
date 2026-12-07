@@ -25,6 +25,7 @@
     {
       "id": "KNOWN_DEFECT_2_REMOVE_IN_PR12",
       "files": [
+        "core-layer0/src/main/kotlin/kr/ai/os/core/DatabasePool.kt",
         "layer1-accounting/src/main/kotlin/kr/ai/os/accounting/Layer1AccountingModule.kt",
         "approval-desk/src/main/kotlin/kr/ai/os/approval/ApprovalDeskModule.kt",
         "memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryDatabaseBootstrap.kt"

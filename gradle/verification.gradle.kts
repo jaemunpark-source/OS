@@ -115,6 +115,125 @@ fun parseJsonObject(file: File): Map<String, Any?> {
         ?: throw GradleException("Expected JSON object at ${file.name}")
 }
 
+fun stripCommentsPreservingLineNumbers(src: String, isSql: Boolean): String {
+    val out = StringBuilder(src.length)
+    var i = 0
+    val n = src.length
+    while (i < n) {
+        val c = src[i]
+        if (isSql) {
+            if (i + 1 < n && c == '-' && src[i + 1] == '-') {
+                while (i < n && src[i] != '\n') {
+                    out.append(' ')
+                    i++
+                }
+            } else if (i + 1 < n && c == '/' && src[i + 1] == '*') {
+                out.append("  ")
+                i += 2
+                while (i < n && !(i + 1 < n && src[i] == '*' && src[i + 1] == '/')) {
+                    out.append(if (src[i] == '\n') '\n' else ' ')
+                    i++
+                }
+                if (i < n) {
+                    out.append("  ")
+                    i += 2
+                }
+            } else if (c == '\'') {
+                out.append('\'')
+                i++
+                while (i < n) {
+                    if (src[i] == '\'' && i + 1 < n && src[i + 1] == '\'') {
+                        out.append("''")
+                        i += 2
+                    } else if (src[i] == '\'') {
+                        out.append('\'')
+                        i++
+                        break
+                    } else {
+                        out.append(src[i])
+                        i++
+                    }
+                }
+            } else {
+                out.append(c)
+                i++
+            }
+        } else {
+            if (i + 1 < n && c == '/' && src[i + 1] == '/') {
+                while (i < n && src[i] != '\n') {
+                    out.append(' ')
+                    i++
+                }
+            } else if (i + 1 < n && c == '/' && src[i + 1] == '*') {
+                var depth = 1
+                out.append("  ")
+                i += 2
+                while (i < n && depth > 0) {
+                    if (i + 1 < n && src[i] == '/' && src[i + 1] == '*') {
+                        depth++
+                        out.append("  ")
+                        i += 2
+                    } else if (i + 1 < n && src[i] == '*' && src[i + 1] == '/') {
+                        depth--
+                        out.append("  ")
+                        i += 2
+                    } else {
+                        out.append(if (src[i] == '\n') '\n' else ' ')
+                        i++
+                    }
+                }
+            } else if (i + 2 < n && c == '"' && src[i + 1] == '"' && src[i + 2] == '"') {
+                out.append("\"\"\"")
+                i += 3
+                while (i < n && !(i + 2 < n && src[i] == '"' && src[i + 1] == '"' && src[i + 2] == '"')) {
+                    out.append(src[i])
+                    i++
+                }
+                if (i < n) {
+                    out.append("\"\"\"")
+                    i += 3
+                }
+            } else if (c == '"') {
+                out.append('"')
+                i++
+                while (i < n && src[i] != '"') {
+                    if (src[i] == '\\' && i + 1 < n) {
+                        out.append(src[i]).append(src[i + 1])
+                        i += 2
+                    } else {
+                        out.append(src[i])
+                        i++
+                    }
+                }
+                if (i < n) {
+                    out.append('"')
+                    i++
+                }
+            } else if (c == '\'') {
+                out.append('\'')
+                i++
+                while (i < n && src[i] != '\'') {
+                    if (src[i] == '\\' && i + 1 < n) {
+                        out.append(src[i]).append(src[i + 1])
+                        i += 2
+                    } else {
+                        out.append(src[i])
+                        i++
+                    }
+                }
+                if (i < n) {
+                    out.append('\'')
+                    i++
+                }
+            } else {
+                out.append(c)
+                i++
+            }
+        }
+    }
+    return out.toString()
+}
+
 fun findSilentCatchViolations(rel: String, raw: String): List<String> {
     val hits = mutableListOf<String>()
     val masked = maskKotlinStringsAndComments(raw)
@@ -129,9 +248,8 @@ fun findSilentCatchViolations(rel: String, raw: String): List<String> {
         val closeIdx = findMatchingBraceIndex(masked, openIdx)
         if (closeIdx < 0) continue
         val bodyMasked = masked.substring(openIdx + 1, closeIdx).trim()
-        val bodyRaw = raw.substring(openIdx + 1, closeIdx).trim()
         val lineNo = raw.substring(0, m.range.first).count { it == '\n' } + 1
-        if (bodyMasked.isEmpty() || validCatchTokens.none { bodyRaw.contains(it) }) {
+        if (bodyMasked.isEmpty() || validCatchTokens.none { bodyMasked.contains(it) }) {
             hits.add("$rel:L$lineNo:SILENT_CATCH")
         }
     }
@@ -146,12 +264,12 @@ fun findSilentCatchViolations(rel: String, raw: String): List<String> {
         val openIdx = m.range.last
         val closeIdx = findMatchingBraceIndex(masked, openIdx)
         if (closeIdx < 0) continue
-        val bodyRaw = raw.substring(openIdx + 1, closeIdx).trim()
-        val tail = raw.substring(closeIdx + 1, minOf(raw.length, closeIdx + 140))
-        val prefix = raw.substring(maxOf(0, m.range.first - 40), m.range.first)
-        val ok = validTailTokens.any { tail.contains(it) } ||
-            (prefix.contains("return ") && tail.contains(".getOrNull")) ||
-            validCleanupBodies.any { bodyRaw.contains(it) }
+        val bodyMasked = masked.substring(openIdx + 1, closeIdx).trim()
+        val tailMasked = masked.substring(closeIdx + 1, minOf(masked.length, closeIdx + 160))
+        val prefixMasked = masked.substring(maxOf(0, m.range.first - 40), m.range.first)
+        val ok = validTailTokens.any { tailMasked.contains(it) } ||
+            (prefixMasked.contains("return ") && tailMasked.contains(".getOrNull")) ||
+            validCleanupBodies.any { bodyMasked.contains(it) }
         if (!ok) {
             val lineNo = raw.substring(0, m.range.first).count { it == '\n' } + 1
             hits.add("$rel:L$lineNo:UNHANDLED_RUNCATCHING")
@@ -163,7 +281,7 @@ fun findSilentCatchViolations(rel: String, raw: String): List<String> {
 fun findFloatMoneyViolations(rel: String, mod: String, raw: String): List<String> {
     val hits = mutableListOf<String>()
     val masked = maskKotlinStringsAndComments(raw)
-    val floatRx = Regex("""\b(Float|Double|BigDecimal|toFloat|toDouble)\b""")
+    val floatRx = Regex("""\b(Float|Double|BigDecimal|DoubleArray|FloatArray|toFloat|toDouble)\b""")
     val typeCheckRx = Regex("""\bis\s+(?:java\.math\.)?(?:Float|Double|BigDecimal)\b""")
     val importBdRx = Regex("""^\s*import\s+java\.math\.BigDecimal\s*$""")
     val moneyIdRx = Regex(
@@ -271,15 +389,31 @@ fun findSqlFloatColumnViolations(rel: String, sqlText: String): List<String> {
     val hits = mutableListOf<String>()
     val colFloatRx = Regex("""\b(FLOAT|FLOAT4|FLOAT8|REAL|DOUBLE\s+PRECISION|NUMERIC|DECIMAL)\b""", RegexOption.IGNORE_CASE)
     for ((tbl, body) in extractCreateTableBlocks(sqlText)) {
-        for (line in body.lines()) {
-            val cleanLine = line.replace(Regex("""--.*$"""), "")
-            if (colFloatRx.containsMatchIn(cleanLine)) {
+        val cleanBody = maskSqlCommentsAndStrings(body)
+        for (line in cleanBody.lines()) {
+            if (colFloatRx.containsMatchIn(line)) {
                 if (rel == "memory-engine/src/main/resources/sql/schema_memory_v1.sql" &&
-                    cleanLine.contains("embedding") && cleanLine.contains("DOUBLE PRECISION[]")
+                    line.contains("embedding") && line.contains("DOUBLE PRECISION[]")
                 ) {
                     continue
                 }
                 hits.add("$rel:$tbl:FLOAT_COLUMN")
+            }
+        }
+    }
+    val maskedSql = maskSqlCommentsAndStrings(sqlText)
+    val alterHeaderRx = Regex("""^\s*ALTER\s+TABLE(?:\s+IF\s+EXISTS)?\s+([a-zA-Z0-9_."]+)([\s\S]*)""", RegexOption.IGNORE_CASE)
+    val alterColRx = Regex(
+        """\b(?:ADD(?:\s+COLUMN)?(?:\s+IF\s+NOT\s+EXISTS)?\s+[a-zA-Z0-9_."]+|ALTER(?:\s+COLUMN)?\s+[a-zA-Z0-9_."]+\s+(?:SET\s+DATA\s+)?TYPE)\s+([^\n,;]+)""",
+        RegexOption.IGNORE_CASE,
+    )
+    for (stmt in maskedSql.split(';')) {
+        val m = alterHeaderRx.find(stmt) ?: continue
+        val tbl = m.groupValues[1]
+        val tail = m.groupValues[2]
+        for (cm in alterColRx.findAll(tail)) {
+            if (colFloatRx.containsMatchIn(cm.groupValues[1])) {
+                hits.add("$rel:$tbl:FLOAT_COLUMN_ALTER")
             }
         }
     }
@@ -288,16 +422,22 @@ fun findSqlFloatColumnViolations(rel: String, sqlText: String): List<String> {
 
 fun findSqlGovernanceViolations(rel: String, text: String, isSql: Boolean): List<String> {
     val hits = mutableListOf<String>()
+    val sep = if (isSql) """[^;']""" else """[^;"]"""
     val badRoleGrantRx = Regex(
-        """\bGRANT\s+([^;\n]*?)\s+(?:ON\b[^;\n]*?)?\bTO\s+(?:PUBLIC|l0_pack_reader|l0_auditor_readonly)\b""",
+        """\bGRANT\s+($sep*?)\s+(?:ON\b$sep*?\s+)?\bTO\s+(?:PUBLIC|l0_pack_reader|l0_auditor_readonly)\b""",
         RegexOption.IGNORE_CASE,
     )
-    val writePrivRx = Regex("""\b(?:INSERT|UPDATE|DELETE|CREATE|TRUNCATE|TRIGGER|ALL)\b""", RegexOption.IGNORE_CASE)
+    val writePrivRx = Regex("""\b(?:INSERT|UPDATE|DELETE|CREATE|TRUNCATE|TRIGGER|ALL(?:\s+PRIVILEGES)?)\b""", RegexOption.IGNORE_CASE)
     val badTempGrantRx = Regex(
-        """\bGRANT\s+TEMP\b[^;\n]*\bTO\s+(?:PUBLIC|l0_auditor_readonly)\b""",
+        """\bGRANT\s+TEMP\b$sep*?\bTO\s+(?:PUBLIC|l0_auditor_readonly)\b""",
         RegexOption.IGNORE_CASE,
     )
-    val deleteGrantRx = Regex("""\bGRANT\s+([^;\n]*?)\s+ON\b""", RegexOption.IGNORE_CASE)
+    val deleteGrantRx = Regex("""\bGRANT\s+($sep*?)\s+ON\b($sep*?)\bTO\b""", RegexOption.IGNORE_CASE)
+    val deleteOrAllPrivRx = Regex("""\b(?:DELETE|ALL(?:\s+PRIVILEGES)?)\b""", RegexOption.IGNORE_CASE)
+    val erasureTargetRx = Regex(
+        """^\s*(?:TABLE\s+)?(?:pii_vault\."?[a-zA-Z0-9_]+"?|brain\."?[a-zA-Z0-9_]+"?|(?:"?public"?\.)?"?(?:staged_proposal|brain_[a-zA-Z0-9_]+)"?|ALL\s+TABLES\s+IN\s+SCHEMA\s+(?:pii_vault|brain))\s*$""",
+        RegexOption.IGNORE_CASE,
+    )
     val partitionedFkRx = Regex("""REFERENCES\s+(?:public\.)?(event|ledger_leg|lot_genealogy)\s*\(([^)]+)\)""", RegexOption.IGNORE_CASE)
     val runtimeDdlRx = Regex("""\b(?:CREATE\s+TABLE|ALTER\s+TABLE|LOCK\s+TABLE)\b""", RegexOption.IGNORE_CASE)
 
@@ -309,39 +449,47 @@ fun findSqlGovernanceViolations(rel: String, text: String, isSql: Boolean): List
         "memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryDatabaseBootstrap.kt",
     )
 
-    val strippedComments = if (isSql) {
-        text.replace(Regex("""--[^\n]*"""), "")
+    val strippedComments = stripCommentsPreservingLineNumbers(text, isSql)
+    val scanText = if (isSql) {
+        strippedComments
     } else {
-        Regex("""/\*.*?\*/""", setOf(RegexOption.DOT_MATCHES_ALL))
-            .replace(text) { m -> m.value.replace(Regex("""[^\n]"""), " ") }
-            .replace(Regex("""//[^\n]*"""), "")
-    }
-    val lines = strippedComments.lines()
-    for ((idx, clean) in lines.withIndex()) {
-        val roleGrantHit = badRoleGrantRx.findAll(clean).any { writePrivRx.containsMatchIn(it.groupValues[1]) }
-        if (roleGrantHit || badTempGrantRx.containsMatchIn(clean)) {
-            hits.add("$rel:L${idx + 1}:PRIVILEGE_ESCALATION_GRANT")
+        strippedComments.replace(Regex("\"\\s*\\+\\s*(\\r?\\n)?\\s*\"")) { mr ->
+            mr.groupValues[1]
         }
-        val deleteGrantHit = deleteGrantRx.findAll(clean).any { Regex("""\bDELETE\b""", RegexOption.IGNORE_CASE).containsMatchIn(it.groupValues[1]) }
-        if (deleteGrantHit) {
-            val erasureAllowed = clean.contains("pii_vault", ignoreCase = true) ||
-                clean.contains("brain", ignoreCase = true) ||
-                clean.contains("staged_proposal", ignoreCase = true)
-            if (!erasureAllowed && rel !in knownLegacyDeleteGrants) {
-                hits.add("$rel:L${idx + 1}:FORBIDDEN_DELETE_GRANT")
+    }
+
+    for (m in badRoleGrantRx.findAll(scanText)) {
+        if (writePrivRx.containsMatchIn(m.groupValues[1])) {
+            val lineNo = scanText.substring(0, m.range.first).count { it == '\n' } + 1
+            hits.add("$rel:L$lineNo:PRIVILEGE_ESCALATION_GRANT")
+        }
+    }
+    for (m in badTempGrantRx.findAll(scanText)) {
+        val lineNo = scanText.substring(0, m.range.first).count { it == '\n' } + 1
+        hits.add("$rel:L$lineNo:PRIVILEGE_ESCALATION_GRANT")
+    }
+    for (m in deleteGrantRx.findAll(scanText)) {
+        if (deleteOrAllPrivRx.containsMatchIn(m.groupValues[1])) {
+            val targetClause = m.groupValues[2].trim()
+            if (!erasureTargetRx.matches(targetClause) && rel !in knownLegacyDeleteGrants) {
+                val lineNo = scanText.substring(0, m.range.first).count { it == '\n' } + 1
+                hits.add("$rel:L$lineNo:FORBIDDEN_DELETE_GRANT")
             }
         }
-        if (!isSql && runtimeDdlRx.containsMatchIn(clean)) {
-            val isBootstrap = rel.endsWith("Bootstrap.kt") || rel.endsWith("Module.kt") || rel.endsWith("DatabasePool.kt")
-            if (!isBootstrap) {
-                hits.add("$rel:L${idx + 1}:HOT_PATH_RUNTIME_DDL")
+    }
+    if (!isSql) {
+        for ((idx, clean) in strippedComments.lines().withIndex()) {
+            if (runtimeDdlRx.containsMatchIn(clean)) {
+                val isBootstrap = rel.endsWith("Bootstrap.kt") || rel.endsWith("Module.kt") || rel.endsWith("DatabasePool.kt")
+                if (!isBootstrap) {
+                    hits.add("$rel:L${idx + 1}:HOT_PATH_RUNTIME_DDL")
+                }
             }
         }
     }
 
     if (isSql) {
-        val noComments = text.replace(Regex("""--[^\n]*"""), "")
-        for (m in partitionedFkRx.findAll(noComments)) {
+        for (m in partitionedFkRx.findAll(strippedComments)) {
             val cols = m.groupValues[2].lowercase()
             if (!cols.contains("entity_id") || !cols.contains("attributed_period")) {
                 hits.add("$rel:SINGLE_COL_FK_TO_PARTITIONED:${m.groupValues[1]}")
@@ -379,10 +527,11 @@ tasks.register("auditGateIntegrity") {
                 testDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { f ->
                     val rel = f.relativeTo(repoRoot).path
                     val text = f.readText()
-                    val count = testCountRx.findAll(text).count()
+                    val masked = maskKotlinStringsAndComments(text)
+                    val count = testCountRx.findAll(masked).count()
                     totalTests += count
                     if (!f.name.endsWith("StubTest.kt")) integTests += count
-                    for ((idx, line) in text.lines().withIndex()) {
+                    for ((idx, line) in masked.lines().withIndex()) {
                         if (testDisableRx.containsMatchIn(line)) {
                             hits.add("$rel:L${idx + 1}:DISABLED_TEST")
                         }
@@ -445,10 +594,19 @@ tasks.register("auditNoSilentCatches") {
         }
         val selfBad = findSilentCatchViolations(
             "SELF_PROBE.kt",
-            "fun x() { try { a() } catch (e: Exception) {} ; try { b() } catch (e: Exception) { val z = 1 } ; runCatching { c() } }",
+            """
+            fun x() {
+                try { a() } catch (e: Exception) {}
+                try { b() } catch (e: Exception) { val z = 1 }
+                runCatching { c() }
+                try { d() } catch (e: Exception) { /* throw e */ }
+                try { e() } catch (e: Exception) { val s = "return false" }
+                runCatching { f() } /* .getOrThrow() */
+            }
+            """.trimIndent(),
         )
-        if (selfBad.size != 3) {
-            throw GradleException("auditNoSilentCatches self-check expected 3 failures, got: $selfBad")
+        if (selfBad.size != 6) {
+            throw GradleException("auditNoSilentCatches self-check expected 6 failures, got: $selfBad")
         }
         println("NO_SILENT_CATCHES_FILES=$scanned VIOLATIONS=${hits.size}")
         if (hits.isNotEmpty()) throw GradleException("Silent catch violations: $hits")
@@ -477,10 +635,10 @@ tasks.register("auditNoFloatMoney") {
                 }
             }
         }
-        val ktSelf = findFloatMoneyViolations("PROBE.kt", "layer1-accounting", "val fee: Double = 1.5")
-        val sqlSelf = findSqlFloatColumnViolations("probe.sql", "CREATE TABLE t (amt NUMERIC);")
-        if (ktSelf.isEmpty() || sqlSelf.isEmpty()) {
-            throw GradleException("auditNoFloatMoney self-check failed")
+        val ktSelf = findFloatMoneyViolations("PROBE.kt", "layer1-accounting", "val fee: Double = 1.5; val arr = DoubleArray(2)")
+        val sqlSelf = findSqlFloatColumnViolations("probe.sql", "CREATE TABLE t (amt NUMERIC); ALTER TABLE public.x ADD COLUMN fee FLOAT8;")
+        if (ktSelf.size != 2 || sqlSelf.size != 2) {
+            throw GradleException("auditNoFloatMoney self-check failed: kt=$ktSelf sql=$sqlSelf")
         }
         println("NO_FLOAT_MONEY_FILES=$scanned VIOLATIONS=${hits.size}")
         if (hits.isNotEmpty()) throw GradleException("Float money violations: $hits")
@@ -505,8 +663,15 @@ tasks.register("auditSqlGovernanceAndGrants") {
         val s1 = findSqlGovernanceViolations("probe/TestModule.kt", """st.execute("GRANT DELETE ON ALL TABLES IN SCHEMA gateway TO gw_writer")""", false)
         val s2 = findSqlGovernanceViolations("probe/schema.sql", "CREATE TABLE x (ev UUID REFERENCES public.event(event_id));", true)
         val s3 = findSqlGovernanceViolations("probe/Service.kt", """conn.createStatement().execute("CREATE TABLE bad (id INT)")""", false)
-        if (s1.isEmpty() || s2.isEmpty() || s3.isEmpty()) {
-            throw GradleException("auditSqlGovernanceAndGrants self-check failed: $s1 $s2 $s3")
+        val s4 = findSqlGovernanceViolations("probe/Multi.sql", "GRANT DELETE\n  ON public.event\n  TO brain_svc;", true)
+        val s5 = findSqlGovernanceViolations("probe/All.sql", "GRANT ALL ON public.event TO app_writer;", true)
+        val s6 = findSqlGovernanceViolations("probe/GrantModule.kt", """st.execute("GRANT DELETE ON TABLE public.event TO brain_writer")""", false)
+        if (listOf(s1, s2, s3, s4, s5, s6).any { it.isEmpty() }) {
+            throw GradleException("auditSqlGovernanceAndGrants self-check failed: $s1 $s2 $s3 $s4 $s5 $s6")
+        }
+        val sOk = findSqlGovernanceViolations("probe/Erasure.sql", "GRANT DELETE ON TABLE pii_vault.dek TO l0_core_writer;", true)
+        if (sOk.isNotEmpty()) {
+            throw GradleException("auditSqlGovernanceAndGrants false positive on pii_vault erasure: $sOk")
         }
         println("SQL_GOVERNANCE_FILES=$scanned VIOLATIONS=${hits.size}")
         if (hits.isNotEmpty()) throw GradleException("SQL governance/grant violations: $hits")
@@ -539,40 +704,152 @@ tasks.register("auditModelResidencyAndTelemetry") {
             "model-gateway-harness/src/main/resources/sql/schema_gateway_v1.sql",
             "contracts/store3_telemetry_allowlist.json",
         )
-        val allowGuardLineRx = Regex(
-            """^\s*(?://|\*|/\*|--)|BANNED_|SURVEILLANCE_KEYS|FORBIDDEN_|PHASE2_HELD_KEYS|MODEL_QWEN|!~\*?|rejected:|banned|assertNotBanned|startsWith\("keystroke_|kl\.contains\(""",
+        val allowedGuardDeclRx = Regex(
+            """\bval\s+(?:SURVEILLANCE_KEYS|BANNED_CN_MODEL_TOKENS|FORBIDDEN_KEY_SUBSTRINGS|BANNED_MODEL_TOKENS|BANNED_COMPACT_TOKENS|BANNED_CN_AND_DERIVATIVE_COMPACT_TOKENS|BANNED_US_LOGGING_SAAS_TOKENS|FORBIDDEN_BOX2_KEY_SUBSTRINGS|EXTRA_BANNED_DERIVATIVES|PHASE2_HELD_KEYS)\b""",
         )
+
+        fun collectAllowedGuardLines(rel: String, noComments: String): Set<Int> {
+            val allowed = mutableSetOf<Int>()
+            if (rel !in guardBlockFiles) return allowed
+            val lines = noComments.lines()
+            if (rel.endsWith(".sql")) {
+                lines.forEachIndexed { idx, line ->
+                    if (Regex("""!~\*?""").containsMatchIn(line)) allowed.add(idx + 1)
+                }
+                return allowed
+            }
+            if (rel == "contracts/store3_telemetry_allowlist.json") {
+                val m = Regex(""""banned_never_leave_seoul"\s*:\s*\{""").find(noComments)
+                if (m != null) {
+                    val closeIdx = findMatchingBraceIndex(noComments, m.range.last)
+                    if (closeIdx > m.range.last) {
+                        val startLine = noComments.substring(0, m.range.first).count { it == '\n' } + 1
+                        val endLine = noComments.substring(0, closeIdx).count { it == '\n' } + 1
+                        for (ln in startLine..endLine) allowed.add(ln)
+                    }
+                }
+                return allowed
+            }
+            for (m in allowedGuardDeclRx.findAll(noComments)) {
+                val eqIdx = noComments.indexOf('=', m.range.last)
+                if (eqIdx < 0) continue
+                val openParen = noComments.indexOf('(', eqIdx)
+                if (openParen < 0) continue
+                var depth = 0
+                var closeParen = -1
+                var i = openParen
+                val n = noComments.length
+                while (i < n) {
+                    val ch = noComments[i]
+                    if (ch == '"') {
+                        i++
+                        while (i < n && noComments[i] != '"') {
+                            if (noComments[i] == '\\' && i + 1 < n) i += 2 else i++
+                        }
+                        if (i < n) i++
+                        continue
+                    } else if (ch == '(') {
+                        depth++
+                    } else if (ch == ')') {
+                        depth--
+                        if (depth == 0) {
+                            closeParen = i
+                            break
+                        }
+                    }
+                    i++
+                }
+                if (closeParen > openParen) {
+                    val startLine = noComments.substring(0, m.range.first).count { it == '\n' } + 1
+                    val endLine = noComments.substring(0, closeParen).count { it == '\n' } + 1
+                    for (ln in startLine..endLine) allowed.add(ln)
+                }
+            }
+            lines.forEachIndexed { idx, line ->
+                val ln = idx + 1
+                if (rel.endsWith("CardRenderSanitizer.kt") && line.contains(""""MODEL_QWEN_DEEPSEEK"""")) allowed.add(ln)
+                if (rel.endsWith("DomainTypes.kt") && line.contains("""startsWith("keystroke_"""")) allowed.add(ln)
+                if (rel.endsWith("TwoBoxTelemetryService.kt") && line.contains("""kl.contains("screen_time")""")) allowed.add(ln)
+                if (rel.endsWith("HarnessProfile.kt") &&
+                    line.trim() == """"A1/FB-1.6 banned Chinese open-weight, wrapped derivative, or Upstage model rejected: origin='${'$'}modelOrigin' snapshot='${'$'}modelSnapshotId'","""
+                ) {
+                    allowed.add(ln)
+                }
+            }
+            return allowed
+        }
+
+        fun findResidencyViolations(rel: String, raw: String): List<String> {
+            val cleaned = when {
+                rel.endsWith(".kt") -> stripCommentsPreservingLineNumbers(raw, false)
+                rel.endsWith(".sql") -> stripCommentsPreservingLineNumbers(raw, true)
+                rel.endsWith(".yml") || rel.endsWith(".yaml") -> raw.lines().joinToString("\n") { l -> l.replace(Regex("""^\s*#.*$"""), "") }
+                else -> raw
+            }
+            val allowLines = collectAllowedGuardLines(rel, cleaned)
+            val fileHits = mutableListOf<String>()
+            cleaned.lines().forEachIndexed { idx, line ->
+                val ln = idx + 1
+                if (rx.containsMatchIn(line) && ln !in allowLines) {
+                    fileHits.add("$rel:L$ln:MODEL_OR_TELEMETRY_VIOLATION")
+                }
+            }
+            return fileHits
+        }
 
         val hits = mutableListOf<String>()
         var scanned = 0
         for (mod in parseSettingsModules(repoRoot)) {
             val mainDir = File(repoRoot, "$mod/src/main")
-            if (!mainDir.exists()) continue
-            mainDir.walkTopDown().filter { it.isFile && it.extension in setOf("kt", "sql", "yml", "yaml", "json") }.forEach { f ->
-                scanned++
-                val rel = f.relativeTo(repoRoot).path
-                f.readLines().forEachIndexed { idx, line ->
-                    if (rx.containsMatchIn(line)) {
-                        val isGuardLine = rel in guardBlockFiles && (allowGuardLineRx.containsMatchIn(line) ||
-                            line.trimStart().startsWith("\""))
-                        if (!isGuardLine) {
-                            hits.add("$rel:L${idx + 1}:MODEL_OR_TELEMETRY_VIOLATION")
-                        }
-                    }
+            if (mainDir.exists()) {
+                mainDir.walkTopDown().filter { it.isFile && it.extension in setOf("kt", "sql", "yml", "yaml", "json") }.forEach { f ->
+                    scanned++
+                    val rel = f.relativeTo(repoRoot).path
+                    hits.addAll(findResidencyViolations(rel, f.readText()))
                 }
+            }
+            val modBuild = File(repoRoot, "$mod/build.gradle.kts")
+            if (modBuild.exists()) {
+                scanned++
+                hits.addAll(findResidencyViolations("$mod/build.gradle.kts", modBuild.readText()))
             }
         }
         File(repoRoot, "contracts").listFiles()?.filter { it.isFile && it.extension == "json" }?.forEach { f ->
             scanned++
             val rel = f.relativeTo(repoRoot).path
-            if (rel !in guardBlockFiles) {
-                f.readLines().forEachIndexed { idx, line ->
-                    if (rx.containsMatchIn(line)) hits.add("$rel:L${idx + 1}:CONTRACT_RESIDENCY_VIOLATION")
-                }
-            }
+            hits.addAll(findResidencyViolations(rel, f.readText()))
         }
-        if (!rx.containsMatchIn("q" + "wen-3") || !rx.containsMatchIn("lang" + "smith") || !rx.containsMatchIn("TLS" + "v1.2")) {
-            throw GradleException("auditModelResidencyAndTelemetry self-check failed")
+        val rootBuildFile = File(repoRoot, "build.gradle.kts")
+        if (rootBuildFile.exists()) {
+            scanned++
+            hits.addAll(findResidencyViolations("build.gradle.kts", rootBuildFile.readText()))
+        }
+        File(repoRoot, ".github/workflows").listFiles()?.filter { it.isFile && (it.extension == "yml" || it.extension == "yaml") }?.forEach { f ->
+            scanned++
+            hits.addAll(findResidencyViolations(f.relativeTo(repoRoot).path, f.readText()))
+        }
+
+        // Negative self-check probes proving spoofed guard comments/quotes inside guardBlockFiles and CI/build scripts FAIL
+        val spoofQuote = findResidencyViolations(
+            "core-layer0/src/main/kotlin/kr/ai/os/core/DomainTypes.kt",
+            "package p\n\"https://us-" + "east-1.api.example.com\"",
+        )
+        val spoofComment = findResidencyViolations(
+            "core-layer0/src/main/kotlin/kr/ai/os/core/DomainTypes.kt",
+            "val ep = \"https://us-" + "east-1.api.example.com\" // BANNED_",
+        )
+        val spoofCi = findResidencyViolations(
+            ".github/workflows/ci.yml",
+            "env:\n  AWS_REGION: us-" + "east-1",
+        )
+        val spoofJson = findResidencyViolations(
+            "contracts/store3_telemetry_allowlist.json",
+            """{"allowed_keys": ["us-""" + """east-1"], "banned_never_leave_seoul": {}}""",
+        )
+        if (!rx.containsMatchIn("q" + "wen-3") || !rx.containsMatchIn("lang" + "smith") || !rx.containsMatchIn("TLS" + "v1.2") ||
+            spoofQuote.isEmpty() || spoofComment.isEmpty() || spoofCi.isEmpty() || spoofJson.isEmpty()
+        ) {
+            throw GradleException("auditModelResidencyAndTelemetry self-check failed: q=$spoofQuote c=$spoofComment ci=$spoofCi j=$spoofJson")
         }
         println("MODEL_RESIDENCY_FILES=$scanned VIOLATIONS=${hits.size}")
         if (hits.isNotEmpty()) throw GradleException("Model/residency/telemetry violations: $hits")
@@ -748,13 +1025,25 @@ tasks.register("auditContractsRegistry") {
         fun findMissingUnwindTables(sqlText: String, registeredTables: Map<String, Map<String, Any?>>): List<String> {
             val missing = mutableListOf<String>()
             val txColRx = Regex("""\b(?:event_id|act_id|approval_act_id|leg_id|lot_id|alloc_id|proposal_id|outbox_id|batch_id|transaction_id|is_reversal)\b""")
-            val refRx = Regex("""\bREFERENCES\b""", RegexOption.IGNORE_CASE)
+            val refRx = Regex("""\bREFERENCES\s+([a-zA-Z0-9_.]+)""", RegexOption.IGNORE_CASE)
             for ((rawTbl, body) in extractCreateTableBlocks(sqlText)) {
                 var tbl = rawTbl.lowercase()
                 if (tbl.endsWith("_")) continue
                 if (!tbl.contains(".")) tbl = "public.$tbl"
-                if ((refRx.containsMatchIn(body) || txColRx.containsMatchIn(body)) && tbl !in registeredTables) {
+                val cleanBody = maskSqlCommentsAndStrings(body)
+                val sqlRefs = refRx.findAll(cleanBody).map { m ->
+                    val r = m.groupValues[1].lowercase()
+                    if ('.' in r) r else "public.$r"
+                }.toSet()
+                val entry = registeredTables[tbl]
+                if ((sqlRefs.isNotEmpty() || txColRx.containsMatchIn(cleanBody)) && entry == null) {
                     missing.add(tbl)
+                } else if (entry != null && sqlRefs.isNotEmpty()) {
+                    @Suppress("UNCHECKED_CAST")
+                    val manifestRefs = ((entry["references"] as? List<*>) ?: emptyList<Any>()).map { it.toString().lowercase() }.toSet()
+                    if (manifestRefs != sqlRefs) {
+                        missing.add("$tbl(refs:$manifestRefs!=sql:$sqlRefs)")
+                    }
                 }
             }
             return missing
