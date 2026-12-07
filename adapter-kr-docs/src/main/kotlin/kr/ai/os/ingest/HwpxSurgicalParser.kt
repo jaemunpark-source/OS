@@ -1,6 +1,7 @@
 package kr.ai.os.ingest
 
 import kr.ai.os.core.CanonicalJson
+import kr.ai.os.core.Layer0Error
 import kr.dogfoot.hwpxlib.reader.HWPXReader
 import kr.dogfoot.hwpxlib.tool.textextractor.TextExtractMethod
 import kr.dogfoot.hwpxlib.tool.textextractor.TextExtractor
@@ -8,19 +9,12 @@ import kr.dogfoot.hwpxlib.tool.textextractor.TextMarks
 import org.w3c.dom.Document
 import org.w3c.dom.Element
 import org.w3c.dom.Node
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
-import javax.xml.parsers.DocumentBuilderFactory
-import javax.xml.transform.OutputKeys
-import javax.xml.transform.TransformerFactory
-import javax.xml.transform.dom.DOMSource
-import javax.xml.transform.stream.StreamResult
 
 data class HwpxTableGeom(val rowCnt: Int, val colCnt: Int, val cells: Int, val merged: Int)
 
@@ -63,28 +57,14 @@ data class HwpxRoundTripReport(
 object HwpxSurgicalParser {
     private val SECTION_REGEX = Regex("^Contents/section\\d+\\.xml$")
 
-    private fun newDocumentBuilder(): javax.xml.parsers.DocumentBuilder {
-        val dbf = DocumentBuilderFactory.newInstance()
-        dbf.isNamespaceAware = true
-        dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-        dbf.setFeature("http://xml.org/sax/features/external-general-entities", false)
-        dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false)
-        return dbf.newDocumentBuilder()
-    }
+    private fun parseXml(
+        bytes: ByteArray,
+        entryName: String,
+        limits: ArchiveSecurityLimits,
+    ): Document = ArchiveXmlSecurityGuard.parseXmlStrict(bytes, entryName, limits)
 
-    private fun parseXml(bytes: ByteArray): Document =
-        newDocumentBuilder().parse(ByteArrayInputStream(bytes))
-
-    private fun serializeXml(doc: Document): ByteArray {
-        val tf = TransformerFactory.newInstance()
-        val transformer = tf.newTransformer()
-        transformer.setOutputProperty(OutputKeys.ENCODING, "UTF-8")
-        transformer.setOutputProperty(OutputKeys.STANDALONE, "yes")
-        transformer.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, "no")
-        val baos = ByteArrayOutputStream()
-        transformer.transform(DOMSource(doc), StreamResult(baos))
-        return baos.toByteArray()
-    }
+    private fun serializeXml(doc: Document): ByteArray =
+        ArchiveXmlSecurityGuard.serializeXmlHardened(doc)
 
     private fun hasAncestorLocalName(node: Node, names: Set<String>): Boolean {
         var cur = node.parentNode
@@ -95,7 +75,11 @@ object HwpxSurgicalParser {
         return false
     }
 
-    private fun extractHwpxlibText(file: File): Pair<Boolean, String> {
+    internal fun extractHwpxlibText(
+        file: File,
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
+    ): Pair<Boolean, String> {
+        ArchiveXmlSecurityGuard.validateZipArchive(file, limits)
         val hwpx = HWPXReader.fromFile(file)
         val txt = TextExtractor.extract(
             hwpx,
@@ -106,7 +90,42 @@ object HwpxSurgicalParser {
         return true to CanonicalJson.normalizeNfc(txt)
     }
 
-    fun inspect(file: File, docId: String): HwpxInspection {
+    internal fun extractDirectOwpmlBodyText(
+        file: File,
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
+    ): String {
+        ArchiveXmlSecurityGuard.validateZipArchive(file, limits)
+        val budget = ArchiveBudget(limits)
+        val sb = StringBuilder()
+        ZipFile(file).use { zf ->
+            val sectionNames = zf.entries().toList()
+                .map { ArchiveXmlSecurityGuard.validateZipEntryPath(it.name) }
+                .filter { SECTION_REGEX.matches(it) }
+                .sorted()
+            for (sn in sectionNames) {
+                val entry = zf.getEntry(sn) ?: continue
+                val doc = parseXml(ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, entry, budget), sn, limits)
+                val tNodes = doc.getElementsByTagNameNS("*", "t")
+                for (i in 0 until tNodes.length) {
+                    val node = tNodes.item(i)
+                    if (hasAncestorLocalName(node, setOf("header", "footer"))) continue
+                    val txt = node.textContent
+                    if (!txt.isNullOrBlank()) {
+                        if (sb.isNotEmpty()) sb.append('\n')
+                        sb.append(CanonicalJson.normalizeNfc(txt))
+                    }
+                }
+            }
+        }
+        return CanonicalJson.normalizeNfc(sb.toString())
+    }
+
+    fun inspect(
+        file: File,
+        docId: String,
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
+    ): HwpxInspection {
+        ArchiveXmlSecurityGuard.validateZipArchive(file, limits)
         val badXml = mutableListOf<String>()
         val binDataCrcs = linkedMapOf<String, Long>()
         val tablesGeom = mutableListOf<HwpxTableGeom>()
@@ -117,27 +136,34 @@ object HwpxSurgicalParser {
         val sectionNames = mutableListOf<String>()
         val xmlText = StringBuilder()
 
+        val scanBudget = ArchiveBudget(limits)
         ZipFile(file).use { zf ->
             val allEntries = zf.entries().toList()
             if (allEntries.isNotEmpty() && allEntries[0].name == "mimetype") {
                 mimetypeFirstStored = allEntries[0].method == ZipEntry.STORED
             }
             for (e in allEntries) {
-                val n = e.name
+                val n = ArchiveXmlSecurityGuard.validateZipEntryPath(e.name)
                 if (n.startsWith("BinData/")) binDataCrcs[n] = e.crc
                 if (SECTION_REGEX.matches(n)) sectionNames.add(n)
                 val lower = n.lowercase()
-                if (lower.endsWith(".xml") || lower.endsWith(".hpf") || lower.endsWith(".rdf")) {
+                if (!e.isDirectory && (lower.endsWith(".xml") || lower.endsWith(".hpf") || lower.endsWith(".rdf"))) {
                     try {
-                        parseXml(zf.getInputStream(e).use { it.readBytes() })
+                        val bytes = ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, e, scanBudget)
+                        parseXml(bytes, n, limits)
+                    } catch (ex: Layer0Error) {
+                        throw ex
                     } catch (ex: Exception) {
                         badXml.add("$n: ${ex.message}")
                     }
                 }
             }
             sectionNames.sort()
+            val sectionBudget = ArchiveBudget(limits)
             for (sn in sectionNames) {
-                val doc = parseXml(zf.getInputStream(zf.getEntry(sn)).use { it.readBytes() })
+                val secEntry = zf.getEntry(sn)
+                    ?: throw Layer0Error("ERR_HWPX_MISSING_SECTION", "Missing HWPX section '$sn'")
+                val doc = parseXml(ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, secEntry, sectionBudget), sn, limits)
                 val pNodes = doc.getElementsByTagNameNS("*", "p")
                 paragraphs += pNodes.length
                 val tNodes = doc.getElementsByTagNameNS("*", "t")
@@ -182,7 +208,7 @@ object HwpxSurgicalParser {
             }
         }
 
-        val (hwpxOk, hwpxTxt) = extractHwpxlibText(file)
+        val (hwpxOk, hwpxTxt) = extractHwpxlibText(file, limits)
         return HwpxInspection(
             docId = docId,
             sections = sectionNames.size,
@@ -204,16 +230,18 @@ object HwpxSurgicalParser {
 
     /**
      * Surgical OWPML edit explicitly excluding `<hp:header>` and `<hp:footer>` ancestors
-     * (because `hwpxlib.TextExtractor` ignores page-header tables), preserving OCF `mimetype` entry-0 STORED ordering.
+     * (because `hwpxlib.TextExtractor` ignores page-header tables), preserving OCF `mimetype`
+     * entry-0 STORED ordering under strict Zip-Slip, XXE, and bounded streaming caps.
      */
     fun surgicalRoundTrip(
         inputFile: File,
         outputFile: File,
         docId: String,
         marker: String,
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
     ): HwpxRoundTripReport {
         val normMarker = CanonicalJson.normalizeNfc(marker)
-        val before = inspect(inputFile, docId)
+        val before = inspect(inputFile, docId, limits)
         outputFile.parentFile?.mkdirs()
 
         var editLocation = "none"
@@ -222,11 +250,21 @@ object HwpxSurgicalParser {
         lateinit var editedSectionBytes: ByteArray
 
         ZipFile(inputFile).use { zin ->
-            val secNames = zin.entries().toList().map { it.name }.filter { SECTION_REGEX.matches(it) }.sorted()
+            val editBudget = ArchiveBudget(limits)
+            val secNames = zin.entries().toList()
+                .map { ArchiveXmlSecurityGuard.validateZipEntryPath(it.name) }
+                .filter { SECTION_REGEX.matches(it) }
+                .sorted()
             require(secNames.isNotEmpty()) { "No Contents/section*.xml found in ${inputFile.name}" }
             targetSection = secNames.first()
 
-            val doc = parseXml(zin.getInputStream(zin.getEntry(targetSection)).use { it.readBytes() })
+            val targetEntry = zin.getEntry(targetSection)
+                ?: throw Layer0Error("ERR_HWPX_MISSING_SECTION", "Missing target section '$targetSection'")
+            val doc = parseXml(
+                ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zin, targetEntry, editBudget),
+                targetSection,
+                limits,
+            )
             val pNodes = doc.getElementsByTagNameNS("*", "p")
             val hpNs = (if (pNodes.length > 0) pNodes.item(0).namespaceURI else null)
                 ?: "http://www.hancom.co.kr/hwpml/2011/paragraph"
@@ -327,12 +365,22 @@ object HwpxSurgicalParser {
 
             val allEntries = zin.entries().toList()
             val ordered = allEntries.filter { it.name == "mimetype" } + allEntries.filter { it.name != "mimetype" }
+            val copyBudget = ArchiveBudget(limits)
             ZipOutputStream(FileOutputStream(outputFile)).use { zout ->
                 for (e in ordered) {
-                    val data = if (e.name == targetSection) editedSectionBytes else zin.getInputStream(e).use { it.readBytes() }
-                    val outEntry = ZipEntry(e.name)
+                    val safeName = ArchiveXmlSecurityGuard.validateZipEntryPath(e.name)
+                    copyBudget.recordEntry(safeName)
+                    val data = if (safeName == targetSection) {
+                        copyBudget.recordBytes(editedSectionBytes.size.toLong(), safeName)
+                        editedSectionBytes
+                    } else if (e.isDirectory) {
+                        ByteArray(0)
+                    } else {
+                        ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zin, e, copyBudget)
+                    }
+                    val outEntry = ZipEntry(safeName)
                     outEntry.time = e.time
-                    if (e.name == "mimetype") {
+                    if (safeName == "mimetype") {
                         outEntry.method = ZipEntry.STORED
                         outEntry.size = data.size.toLong()
                         outEntry.compressedSize = data.size.toLong()
@@ -342,17 +390,23 @@ object HwpxSurgicalParser {
                         outEntry.method = ZipEntry.DEFLATED
                     }
                     zout.putNextEntry(outEntry)
-                    zout.write(data)
+                    if (!e.isDirectory) {
+                        zout.write(data)
+                    }
                     zout.closeEntry()
                 }
             }
         }
 
-        val after = inspect(outputFile, docId)
+        val after = inspect(outputFile, docId, limits)
         val xmlContainsMarker = ZipFile(outputFile).use { zf ->
-            String(zf.getInputStream(zf.getEntry(targetSection)).use { it.readBytes() }, Charsets.UTF_8).contains(normMarker)
+            val verifyBudget = ArchiveBudget(limits)
+            val secEntry = zf.getEntry(targetSection)
+                ?: throw Layer0Error("ERR_HWPX_MISSING_SECTION", "Missing output section '$targetSection'")
+            String(ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, secEntry, verifyBudget), Charsets.UTF_8)
+                .contains(normMarker)
         }
-        val (_, hwpxTextAfter) = extractHwpxlibText(outputFile)
+        val (_, hwpxTextAfter) = extractHwpxlibText(outputFile, limits)
         val hwpxContainsMarker = hwpxTextAfter.contains(normMarker)
         val geomIntact = before.tablesGeom == after.tablesGeom && before.nestedTables == after.nestedTables
         val binIntact = before.binDataCrcs == after.binDataCrcs

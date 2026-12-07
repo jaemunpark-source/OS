@@ -1,11 +1,10 @@
 package kr.ai.os.ingest
 
 import kr.ai.os.core.CanonicalJson
+import kr.ai.os.core.Layer0Error
 import org.w3c.dom.Document
 import org.w3c.dom.Element
 import org.w3c.dom.Node
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
@@ -13,11 +12,6 @@ import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
-import javax.xml.parsers.DocumentBuilderFactory
-import javax.xml.transform.OutputKeys
-import javax.xml.transform.TransformerFactory
-import javax.xml.transform.dom.DOMSource
-import javax.xml.transform.stream.StreamResult
 
 data class OoxmlInspection(
     val docId: String,
@@ -62,42 +56,31 @@ object OoxmlSurgicalParser {
     private const val SPREADSHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     private const val REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
-    private fun newDocumentBuilder(): javax.xml.parsers.DocumentBuilder {
-        val dbf = DocumentBuilderFactory.newInstance()
-        dbf.isNamespaceAware = true
-        dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-        dbf.setFeature("http://xml.org/sax/features/external-general-entities", false)
-        dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false)
-        return dbf.newDocumentBuilder()
+    private fun parseXml(
+        bytes: ByteArray,
+        entryName: String,
+        limits: ArchiveSecurityLimits,
+    ): Document = ArchiveXmlSecurityGuard.parseXmlStrict(bytes, entryName, limits)
+
+    private fun serializeXml(doc: Document): ByteArray =
+        ArchiveXmlSecurityGuard.serializeXmlHardened(doc)
+
+    private fun readEntryBytes(zf: ZipFile, name: String, budget: ArchiveBudget): ByteArray {
+        val entry = zf.getEntry(name)
+            ?: throw Layer0Error("ERR_OOXML_MISSING_ENTRY", "Missing required OOXML entry '$name'")
+        return ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, entry, budget)
     }
 
-    private fun parseXml(bytes: ByteArray): Document =
-        newDocumentBuilder().parse(ByteArrayInputStream(bytes))
-
-    private fun serializeXml(doc: Document): ByteArray {
-        val tf = TransformerFactory.newInstance()
-        val transformer = tf.newTransformer()
-        transformer.setOutputProperty(OutputKeys.ENCODING, "UTF-8")
-        transformer.setOutputProperty(OutputKeys.STANDALONE, "yes")
-        transformer.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, "no")
-        val baos = ByteArrayOutputStream()
-        transformer.transform(DOMSource(doc), StreamResult(baos))
-        return baos.toByteArray()
-    }
-
-    private fun readEntryBytes(zf: ZipFile, name: String): ByteArray =
-        zf.getInputStream(zf.getEntry(name)).use { it.readBytes() }
-
-    private fun resolveWorkbookSheets(zf: ZipFile): List<Pair<String, String>> {
-        val wbDoc = parseXml(readEntryBytes(zf, "xl/workbook.xml"))
-        val relsDoc = parseXml(readEntryBytes(zf, "xl/_rels/workbook.xml.rels"))
+    private fun resolveWorkbookSheets(zf: ZipFile, budget: ArchiveBudget): List<Pair<String, String>> {
+        val wbDoc = parseXml(readEntryBytes(zf, "xl/workbook.xml", budget), "xl/workbook.xml", budget.limits)
+        val relsDoc = parseXml(readEntryBytes(zf, "xl/_rels/workbook.xml.rels", budget), "xl/_rels/workbook.xml.rels", budget.limits)
         val relMap = linkedMapOf<String, String>()
         val relNodes = relsDoc.getElementsByTagName("Relationship")
         for (i in 0 until relNodes.length) {
             val el = relNodes.item(i) as Element
             val id = el.getAttribute("Id")
-            val target = el.getAttribute("Target").removePrefix("/")
-            relMap[id] = if (target.startsWith("xl/")) target else "xl/$target"
+            val rawTarget = el.getAttribute("Target")
+            relMap[id] = ArchiveXmlSecurityGuard.resolveContainedArchiveRelativeTarget("xl", rawTarget)
         }
         val sheets = mutableListOf<Pair<String, String>>()
         val sheetNodes = wbDoc.getElementsByTagNameNS("*", "sheet")
@@ -111,9 +94,13 @@ object OoxmlSurgicalParser {
         return sheets
     }
 
-    private fun readSharedStrings(zf: ZipFile): List<String> {
+    private fun readSharedStrings(zf: ZipFile, budget: ArchiveBudget): List<String> {
         val entry = zf.getEntry("xl/sharedStrings.xml") ?: return emptyList()
-        val doc = parseXml(zf.getInputStream(entry).use { it.readBytes() })
+        val doc = parseXml(
+            ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, entry, budget),
+            "xl/sharedStrings.xml",
+            budget.limits,
+        )
         val siNodes = doc.getElementsByTagNameNS("*", "si")
         val out = ArrayList<String>(siNodes.length)
         for (i in 0 until siNodes.length) {
@@ -128,7 +115,13 @@ object OoxmlSurgicalParser {
         return out
     }
 
-    fun inspect(file: File, docId: String): OoxmlInspection {
+    fun inspect(
+        file: File,
+        docId: String,
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
+    ): OoxmlInspection {
+        ArchiveXmlSecurityGuard.validateZipArchive(file, limits)
+        val budget = ArchiveBudget(limits)
         ZipFile(file).use { zf ->
             val badXml = mutableListOf<String>()
             var xmlChecked = 0
@@ -138,31 +131,41 @@ object OoxmlSurgicalParser {
             val entries = zf.entries()
             while (entries.hasMoreElements()) {
                 val e = entries.nextElement()
-                val name = e.name
+                val name = ArchiveXmlSecurityGuard.validateZipEntryPath(e.name)
                 val lower = name.lowercase()
                 if (name.startsWith("xl/drawings/") || name.startsWith("xl/media/") || name.endsWith(".rels")) {
                     drawingCrcs[name] = e.crc
                 }
-                if (lower.endsWith(".xml") || lower.endsWith(".rels")) {
+                if (!e.isDirectory && (lower.endsWith(".xml") || lower.endsWith(".rels"))) {
                     xmlChecked++
                     try {
-                        val doc = parseXml(zf.getInputStream(e).use { it.readBytes() })
+                        val xmlBytes = ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, e, budget)
+                        val doc = parseXml(xmlBytes, name, limits)
                         if (lower.endsWith(".rels")) {
                             val rNodes = doc.getElementsByTagName("Relationship")
                             val targets = mutableListOf<String>()
+                            val relBaseDir = name.substringBefore("/_rels/", missingDelimiterValue = "")
                             for (i in 0 until rNodes.length) {
-                                targets.add((rNodes.item(i) as Element).getAttribute("Target"))
+                                val target = (rNodes.item(i) as Element).getAttribute("Target")
+                                val targetMode = (rNodes.item(i) as Element).getAttribute("TargetMode")
+                                if (!targetMode.equals("External", ignoreCase = true) && target.isNotBlank()) {
+                                    ArchiveXmlSecurityGuard.resolveContainedArchiveRelativeTarget(relBaseDir, target)
+                                }
+                                targets.add(target)
                             }
                             relsTargets[name] = targets
                         }
+                    } catch (ex: Layer0Error) {
+                        throw ex
                     } catch (ex: Exception) {
                         badXml.add("$name: ${ex.message}")
                     }
                 }
             }
 
-            val sharedStrings = readSharedStrings(zf)
-            val sheets = resolveWorkbookSheets(zf)
+            val parseBudget = ArchiveBudget(limits)
+            val sharedStrings = readSharedStrings(zf, parseBudget)
+            val sheets = resolveWorkbookSheets(zf, parseBudget)
             val sheetNames = sheets.map { it.first }
             val formulasBySheet = linkedMapOf<String, Map<String, String>>()
             var totalFormulas = 0
@@ -173,7 +176,11 @@ object OoxmlSurgicalParser {
 
             for ((sheetName, sheetPath) in sheets) {
                 val entry = zf.getEntry(sheetPath) ?: continue
-                val doc = parseXml(zf.getInputStream(entry).use { it.readBytes() })
+                val doc = parseXml(
+                    ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, entry, parseBudget),
+                    sheetPath,
+                    limits,
+                )
                 val sheetFormulas = linkedMapOf<String, String>()
                 val cells = doc.getElementsByTagNameNS("*", "c")
                 for (i in 0 until cells.length) {
@@ -241,7 +248,8 @@ object OoxmlSurgicalParser {
 
     /**
      * Surgical OOXML edit modifying one inlineStr cell in the target worksheet XML while copying
-     * drawings, embedded media, `.rels`, and untouched formula/cached-value XML byte-for-byte.
+     * drawings, embedded media, `.rels`, and untouched formula/cached-value XML byte-for-byte
+     * under bounded streaming caps.
      */
     fun surgicalRoundTrip(
         inputFile: File,
@@ -249,8 +257,9 @@ object OoxmlSurgicalParser {
         docId: String,
         marker: String,
         runQuickLookCheck: Boolean = false,
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
     ): OoxmlRoundTripReport {
-        val before = inspect(inputFile, docId)
+        val before = inspect(inputFile, docId, limits)
         outputFile.parentFile?.mkdirs()
 
         var targetSheetName = ""
@@ -258,13 +267,14 @@ object OoxmlSurgicalParser {
         var targetCoord = ""
 
         ZipFile(inputFile).use { zin ->
-            val sheets = resolveWorkbookSheets(zin)
+            val editBudget = ArchiveBudget(limits)
+            val sheets = resolveWorkbookSheets(zin, editBudget)
             require(sheets.isNotEmpty()) { "No worksheets resolved in ${inputFile.name}" }
             val chosen = sheets.first()
             targetSheetName = chosen.first
             targetSheetPath = chosen.second
 
-            val wsDoc = parseXml(readEntryBytes(zin, targetSheetPath))
+            val wsDoc = parseXml(readEntryBytes(zin, targetSheetPath, editBudget), targetSheetPath, limits)
             val sheetData = wsDoc.getElementsByTagNameNS("*", "sheetData").item(0) as Element
             val rows = sheetData.getElementsByTagNameNS("*", "row")
             var maxRowNum = 0
@@ -292,27 +302,33 @@ object OoxmlSurgicalParser {
             sheetData.appendChild(rowEl)
 
             val modifiedSheetBytes = serializeXml(wsDoc)
+            val copyBudget = ArchiveBudget(limits)
 
             ZipOutputStream(FileOutputStream(outputFile)).use { zout ->
                 val entries = zin.entries()
                 while (entries.hasMoreElements()) {
                     val e = entries.nextElement()
-                    val outEntry = ZipEntry(e.name)
+                    val safeName = ArchiveXmlSecurityGuard.validateZipEntryPath(e.name)
+                    copyBudget.recordEntry(safeName)
+                    val outEntry = ZipEntry(safeName)
                     outEntry.time = e.time
                     zout.putNextEntry(outEntry)
-                    if (e.name == targetSheetPath) {
+                    if (safeName == targetSheetPath) {
+                        copyBudget.recordBytes(modifiedSheetBytes.size.toLong(), safeName)
                         zout.write(modifiedSheetBytes)
-                    } else {
-                        zin.getInputStream(e).use { it.copyTo(zout) }
+                    } else if (!e.isDirectory) {
+                        ArchiveXmlSecurityGuard.copyBoundedZipEntry(zin, e, zout, copyBudget)
                     }
                     zout.closeEntry()
                 }
             }
         }
 
-        val after = inspect(outputFile, docId)
+        val after = inspect(outputFile, docId, limits)
         val markerFound = ZipFile(outputFile).use { zf ->
-            String(readEntryBytes(zf, targetSheetPath), StandardCharsets.UTF_8).contains(CanonicalJson.normalizeNfc(marker))
+            val verifyBudget = ArchiveBudget(limits)
+            String(readEntryBytes(zf, targetSheetPath, verifyBudget), StandardCharsets.UTF_8)
+                .contains(CanonicalJson.normalizeNfc(marker))
         }
 
         var brokenFormulas = 0
