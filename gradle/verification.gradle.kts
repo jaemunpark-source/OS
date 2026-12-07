@@ -194,13 +194,83 @@ fun findFloatMoneyViolations(rel: String, mod: String, raw: String): List<String
     return hits
 }
 
+fun maskSqlCommentsAndStrings(sql: String): String {
+    val out = StringBuilder(sql.length)
+    var i = 0
+    val n = sql.length
+    while (i < n) {
+        if (i + 1 < n && sql[i] == '-' && sql[i + 1] == '-') {
+            while (i < n && sql[i] != '\n') {
+                out.append(' ')
+                i++
+            }
+        } else if (i + 1 < n && sql[i] == '/' && sql[i + 1] == '*') {
+            out.append("  ")
+            i += 2
+            while (i < n && !(i + 1 < n && sql[i] == '*' && sql[i + 1] == '/')) {
+                out.append(if (sql[i] == '\n') '\n' else ' ')
+                i++
+            }
+            if (i < n) {
+                out.append("  ")
+                i += 2
+            }
+        } else if (sql[i] == '\'') {
+            out.append('\'')
+            i++
+            while (i < n) {
+                if (sql[i] == '\'' && i + 1 < n && sql[i + 1] == '\'') {
+                    out.append("  ")
+                    i += 2
+                } else if (sql[i] == '\'') {
+                    out.append('\'')
+                    i++
+                    break
+                } else {
+                    out.append(if (sql[i] == '\n') '\n' else ' ')
+                    i++
+                }
+            }
+        } else {
+            out.append(sql[i])
+            i++
+        }
+    }
+    return out.toString()
+}
+
+fun extractCreateTableBlocks(sqlText: String): List<Pair<String, String>> {
+    val masked = maskSqlCommentsAndStrings(sqlText)
+    val hdrRx = Regex("""CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+([a-zA-Z0-9_.]+)\s*\(""", RegexOption.IGNORE_CASE)
+    val blocks = mutableListOf<Pair<String, String>>()
+    for (m in hdrRx.findAll(masked)) {
+        val tbl = m.groupValues[1]
+        val openParen = m.range.last
+        var depth = 0
+        var closeParen = -1
+        for (j in openParen until masked.length) {
+            when (masked[j]) {
+                '(' -> depth++
+                ')' -> {
+                    depth--
+                    if (depth == 0) {
+                        closeParen = j
+                        break
+                    }
+                }
+            }
+        }
+        if (closeParen > openParen) {
+            blocks.add(tbl to sqlText.substring(openParen + 1, closeParen))
+        }
+    }
+    return blocks
+}
+
 fun findSqlFloatColumnViolations(rel: String, sqlText: String): List<String> {
     val hits = mutableListOf<String>()
-    val tblRx = Regex("""CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+([a-zA-Z0-9_.]+)\s*\((.*?)\n\)\s*(?:PARTITION\s+BY\s+[^;]+)?;""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
     val colFloatRx = Regex("""\b(FLOAT|FLOAT4|FLOAT8|REAL|DOUBLE\s+PRECISION|NUMERIC|DECIMAL)\b""", RegexOption.IGNORE_CASE)
-    for (m in tblRx.findAll(sqlText)) {
-        val tbl = m.groupValues[1]
-        val body = m.groupValues[2]
+    for ((tbl, body) in extractCreateTableBlocks(sqlText)) {
         for (line in body.lines()) {
             val cleanLine = line.replace(Regex("""--.*$"""), "")
             if (colFloatRx.containsMatchIn(cleanLine)) {
@@ -274,7 +344,7 @@ fun findSqlGovernanceViolations(rel: String, text: String, isSql: Boolean): List
 
 tasks.register("auditGateIntegrity") {
     group = "verification"
-    description = "B3 gate integrity: blocks @Disabled/@Ignore/ignoreFailures/||true, enforces minimum test counts, zero empty suites"
+    description = "B3 gate integrity: blocks disabled tests, soft-fail build flags, enforces minimum test counts, zero empty suites"
     doLast {
         val hits = mutableListOf<String>()
         val testDisableRx = Regex("""@Disab""" + """led|@Ign""" + """ore|enabled\s*=\s*fa""" + """lse|Assume\.""" + """assume|Skip""" + """Exception""")
@@ -668,17 +738,12 @@ tasks.register("auditContractsRegistry") {
 
         fun findMissingUnwindTables(sqlText: String, registeredTables: Map<String, Map<String, Any?>>): List<String> {
             val missing = mutableListOf<String>()
-            val tblBlockRx = Regex(
-                """CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+([a-zA-Z0-9_.]+)\s*\((.*?)\n\)\s*(?:PARTITION\s+BY\s+[^;]+)?;""",
-                setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
-            )
             val txColRx = Regex("""\b(?:event_id|act_id|approval_act_id|leg_id|lot_id|alloc_id|proposal_id|outbox_id|batch_id|transaction_id|is_reversal)\b""")
             val refRx = Regex("""\bREFERENCES\b""", RegexOption.IGNORE_CASE)
-            for (m in tblBlockRx.findAll(sqlText)) {
-                var tbl = m.groupValues[1].lowercase()
+            for ((rawTbl, body) in extractCreateTableBlocks(sqlText)) {
+                var tbl = rawTbl.lowercase()
                 if (tbl.endsWith("_")) continue
                 if (!tbl.contains(".")) tbl = "public.$tbl"
-                val body = m.groupValues[2]
                 if ((refRx.containsMatchIn(body) || txColRx.containsMatchIn(body)) && tbl !in registeredTables) {
                     missing.add(tbl)
                 }
