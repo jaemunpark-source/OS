@@ -89,10 +89,42 @@ object Tx05aPbcPackager {
         "8010" to AccountMeta("급여", "EXPENSE"),
         "8180" to AccountMeta("감가상각비", "EXPENSE"),
         "8310" to AccountMeta("지급수수료", "EXPENSE"),
+        // Layer-1 Korean K-GAAP 5-digit accounts (KoreanAccounts)
+        "10100_CASH_BANK" to AccountMeta("보통예금(현금및현금성자산)", "ASSET"),
+        "10800_AR_TRADE" to AccountMeta("외상매출금", "ASSET"),
+        "11400_ADVANCE_OVERPAYMENT_AR" to AccountMeta("선급금(과오지급채권)", "ASSET"),
+        "13500_VAT_INPUT" to AccountMeta("부가가치세대급금", "ASSET"),
+        "14600_INVENTORY" to AccountMeta("상품(재고자산)", "ASSET"),
+        "25100_AP_TRADE" to AccountMeta("외상매입금", "LIABILITY"),
+        "25400_WITHHOLDING_NAT_PAYABLE" to AccountMeta("원천징수예수금(소득세)", "LIABILITY"),
+        "25410_WITHHOLDING_LOCAL_PAYABLE" to AccountMeta("원천징수예수금(지방소득세)", "LIABILITY"),
+        "25500_VAT_OUTPUT" to AccountMeta("부가가치세예수금", "LIABILITY"),
+        "40100_SALES_REVENUE" to AccountMeta("상품매출", "REVENUE"),
+        "40200_EXPORT_REVENUE_ZERO_VAT" to AccountMeta("수출매출(영세율)", "REVENUE"),
+        "50100_COGS" to AccountMeta("상품매출원가", "COGS"),
+        "51100_INVENTORY_SHRINKAGE_LOSS" to AccountMeta("재고자산감모손실", "COGS"),
+        "51200_INVENTORY_SURPLUS_GAIN" to AccountMeta("재고자산수증이익", "REVENUE"),
+        "61100_CONTRACTOR_SERVICE_EXPENSE" to AccountMeta("외주용역비", "EXPENSE"),
+        "71100_FX_GAIN_REALIZED" to AccountMeta("외환차익", "REVENUE"),
+        "71200_FX_GAIN_UNREALIZED" to AccountMeta("외화환산이익", "REVENUE"),
+        "71900_OVERPAYMENT_RECOVERY_OFFSET" to AccountMeta("과오지급환입", "REVENUE"),
+        "72100_FX_LOSS_REALIZED" to AccountMeta("외환차손", "EXPENSE"),
+        "72200_FX_LOSS_UNREALIZED" to AccountMeta("외화환산손실", "EXPENSE"),
     )
 
-    private val BASE_INVENTORY_ACCOUNTS = setOf("1140", "1150", "1160")
-    private val BASE_COGS_ACCOUNTS = setOf("5010", "5020")
+    private val AR_ACCOUNTS = setOf("1080", "10800_AR_TRADE")
+    private val AP_ACCOUNTS = setOf("2510", "25100_AP_TRADE")
+    private val BASE_INVENTORY_ACCOUNTS = setOf("1140", "1150", "1160", "14600_INVENTORY")
+    private val BASE_COGS_ACCOUNTS = setOf(
+        "5010",
+        "5020",
+        "50100_COGS",
+        "51100_INVENTORY_SHRINKAGE_LOSS",
+        "51200_INVENTORY_SURPLUS_GAIN",
+    )
+
+    private fun absDiffExact(a: Long, b: Long): Long =
+        BigInteger.valueOf(a).subtract(BigInteger.valueOf(b)).abs().longValueExact()
 
     private data class GlLegRow(
         val legId: String,
@@ -227,20 +259,20 @@ object Tx05aPbcPackager {
         var tbVsGlDrift = 0L
         for ((acct, acc) in tbMap) {
             val meta = ACCOUNT_CATALOG[acct] ?: AccountMeta(acct, inferAccountClass(acct))
-            val endNet = (acc.openDr - acc.openCr) + (acc.perDr - acc.perCr)
+            val endNet = Math.addExact(Math.subtractExact(acc.openDr, acc.openCr), Math.subtractExact(acc.perDr, acc.perCr))
             val endDr = if (endNet > 0L) endNet else 0L
-            val endCr = if (endNet < 0L) -endNet else 0L
-            sumOpenDr += acc.openDr
-            sumOpenCr += acc.openCr
-            sumPerDr += acc.perDr
-            sumPerCr += acc.perCr
-            sumEndDr += endDr
-            sumEndCr += endCr
-            sumEndNet += endNet
+            val endCr = if (endNet < 0L) Math.negateExact(endNet) else 0L
+            sumOpenDr = Math.addExact(sumOpenDr, acc.openDr)
+            sumOpenCr = Math.addExact(sumOpenCr, acc.openCr)
+            sumPerDr = Math.addExact(sumPerDr, acc.perDr)
+            sumPerCr = Math.addExact(sumPerCr, acc.perCr)
+            sumEndDr = Math.addExact(sumEndDr, endDr)
+            sumEndCr = Math.addExact(sumEndCr, endCr)
+            sumEndNet = Math.addExact(sumEndNet, endNet)
             if (meta.accountClass == "ASSET" || meta.accountClass == "CONTRA_ASSET") {
-                closingAssetsKrw += endNet
+                closingAssetsKrw = Math.addExact(closingAssetsKrw, endNet)
             }
-            tbVsGlDrift += kotlin.math.abs(endNet - (glEndingByAccount[acct] ?: 0L))
+            tbVsGlDrift = Math.addExact(tbVsGlDrift, absDiffExact(endNet, glEndingByAccount[acct] ?: 0L))
             tbCsv.appendLine(
                 csvRow(
                     acct,
@@ -276,10 +308,10 @@ object Tx05aPbcPackager {
                 "Closing assets $closingAssetsKrw KRW >= ₩500B K-SOX threshold (TX-05b required)",
             )
         }
-        val tbNetDrift = kotlin.math.abs(sumOpenDr - sumOpenCr) +
-            kotlin.math.abs(sumPerDr - sumPerCr) +
-            kotlin.math.abs(sumEndDr - sumEndCr) +
-            kotlin.math.abs(sumEndNet)
+        val tbNetDrift = Math.addExact(
+            Math.addExact(absDiffExact(sumOpenDr, sumOpenCr), absDiffExact(sumPerDr, sumPerCr)),
+            Math.addExact(absDiffExact(sumEndDr, sumEndCr), BigInteger.valueOf(sumEndNet).abs().longValueExact()),
+        )
 
         generatedFiles["01_trial_balance_합계잔액시산표.csv"] = utf8NfcBytes(tbCsv.toString())
         generatedFiles["02_general_ledger_총계정원장.csv"] = utf8NfcBytes(glCsv.toString())
@@ -301,50 +333,51 @@ object Tx05aPbcPackager {
                 }
             }
 
-            fun total(): Long = b0to30 + b31to60 + b61to90 + bOver90
+            fun total(): Long = Math.addExact(Math.addExact(b0to30, b31to60), Math.addExact(b61to90, bOver90))
         }
         val arAging = sortedMapOf<String, AgingBucket>()
         val apAging = sortedMapOf<String, AgingBucket>()
         for (l in statutoryLegs) {
-            if (l.accountOrBinId != "1080" && l.accountOrBinId != "2510") continue
+            if (l.accountOrBinId !in AR_ACCOUNTS && l.accountOrBinId !in AP_ACCOUNTS) continue
             val pid = l.partyId
                 ?: throw CpaVerifierError("ERR_MISSING_SUBLEDGER_PARTY", "Subledger leg ${l.legId} on ${l.accountOrBinId} missing party_id")
             val ageDays = ChronoUnit.DAYS.between(l.occurredOn, asOfDate)
-            if (l.accountOrBinId == "1080") {
+            val key = "${l.accountOrBinId}|$pid"
+            if (l.accountOrBinId in AR_ACCOUNTS) {
                 if (l.functionalAmount > 0L) {
                     val settled = allocBySettledLeg[l.legId] ?: 0L
-                    val open = l.functionalAmount - settled
+                    val open = Math.subtractExact(l.functionalAmount, settled)
                     if (open != 0L) {
-                        val b = arAging.getOrPut(pid) { AgingBucket() }
+                        val b = arAging.getOrPut(key) { AgingBucket() }
                         b.addToBucket(ageDays, open)
                         if (open > 0L) b.openInvoiceCount++
                     }
                 } else if (l.functionalAmount < 0L) {
-                    val grossCredit = -l.functionalAmount
+                    val grossCredit = Math.negateExact(l.functionalAmount)
                     val applied = allocBySettlingLeg[l.legId] ?: 0L
-                    val unappliedCredit = grossCredit - applied
+                    val unappliedCredit = Math.subtractExact(grossCredit, applied)
                     if (unappliedCredit != 0L) {
-                        val b = arAging.getOrPut(pid) { AgingBucket() }
-                        b.addToBucket(ageDays, -unappliedCredit)
+                        val b = arAging.getOrPut(key) { AgingBucket() }
+                        b.addToBucket(ageDays, Math.negateExact(unappliedCredit))
                     }
                 }
             } else {
                 if (l.functionalAmount < 0L) {
-                    val gross = -l.functionalAmount
+                    val gross = Math.negateExact(l.functionalAmount)
                     val settled = allocBySettledLeg[l.legId] ?: 0L
-                    val open = gross - settled
+                    val open = Math.subtractExact(gross, settled)
                     if (open != 0L) {
-                        val b = apAging.getOrPut(pid) { AgingBucket() }
+                        val b = apAging.getOrPut(key) { AgingBucket() }
                         b.addToBucket(ageDays, open)
                         if (open > 0L) b.openInvoiceCount++
                     }
                 } else if (l.functionalAmount > 0L) {
                     val grossDebit = l.functionalAmount
                     val applied = allocBySettlingLeg[l.legId] ?: 0L
-                    val unappliedDebit = grossDebit - applied
+                    val unappliedDebit = Math.subtractExact(grossDebit, applied)
                     if (unappliedDebit != 0L) {
-                        val b = apAging.getOrPut(pid) { AgingBucket() }
-                        b.addToBucket(ageDays, -unappliedDebit)
+                        val b = apAging.getOrPut(key) { AgingBucket() }
+                        b.addToBucket(ageDays, Math.negateExact(unappliedDebit))
                     }
                 }
             }
@@ -359,41 +392,47 @@ object Tx05aPbcPackager {
         var sumArConf = 0L
         var sumApConf = 0L
         var confSeq = 0
-        for ((pid, b) in arAging) {
+        for ((key, b) in arAging) {
+            val sep = key.indexOf('|')
+            val acct = key.substring(0, sep)
+            val pid = key.substring(sep + 1)
             val cp = counterparties[pid]
             val tot = b.total()
-            sumArOpen += tot
+            sumArOpen = Math.addExact(sumArOpen, tot)
             agingCsv.appendLine(
-                csvRow("1080", "AR", pid, cp?.canonicalName ?: pid, b.b0to30.toString(), b.b31to60.toString(), b.b61to90.toString(), b.bOver90.toString(), tot.toString(), "TRUE"),
+                csvRow(acct, "AR", pid, cp?.canonicalName ?: pid, b.b0to30.toString(), b.b31to60.toString(), b.b61to90.toString(), b.bOver90.toString(), tot.toString(), "TRUE"),
             )
             if (tot != 0L) {
                 confSeq++
-                sumArConf += tot
+                sumArConf = Math.addExact(sumArConf, tot)
                 confCsv.appendLine(
-                    csvRow("CONF-AR-${String.format("%03d", confSeq)}", "AR", "1080", pid, cp?.canonicalName ?: pid, cp?.bizRegNo ?: "", asOfDate.toString(), tot.toString(), b.openInvoiceCount.toString(), "TRUE"),
+                    csvRow("CONF-AR-${String.format("%03d", confSeq)}", "AR", acct, pid, cp?.canonicalName ?: pid, cp?.bizRegNo ?: "", asOfDate.toString(), tot.toString(), b.openInvoiceCount.toString(), "TRUE"),
                 )
             }
         }
-        for ((pid, b) in apAging) {
+        for ((key, b) in apAging) {
+            val sep = key.indexOf('|')
+            val acct = key.substring(0, sep)
+            val pid = key.substring(sep + 1)
             val cp = counterparties[pid]
             val tot = b.total()
-            sumApOpen += tot
+            sumApOpen = Math.addExact(sumApOpen, tot)
             agingCsv.appendLine(
-                csvRow("2510", "AP", pid, cp?.canonicalName ?: pid, b.b0to30.toString(), b.b31to60.toString(), b.b61to90.toString(), b.bOver90.toString(), tot.toString(), "TRUE"),
+                csvRow(acct, "AP", pid, cp?.canonicalName ?: pid, b.b0to30.toString(), b.b31to60.toString(), b.b61to90.toString(), b.bOver90.toString(), tot.toString(), "TRUE"),
             )
             if (tot != 0L) {
                 confSeq++
-                sumApConf += tot
+                sumApConf = Math.addExact(sumApConf, tot)
                 confCsv.appendLine(
-                    csvRow("CONF-AP-${String.format("%03d", confSeq)}", "AP", "2510", pid, cp?.canonicalName ?: pid, cp?.bizRegNo ?: "", asOfDate.toString(), tot.toString(), b.openInvoiceCount.toString(), "TRUE"),
+                    csvRow("CONF-AP-${String.format("%03d", confSeq)}", "AP", acct, pid, cp?.canonicalName ?: pid, cp?.bizRegNo ?: "", asOfDate.toString(), tot.toString(), b.openInvoiceCount.toString(), "TRUE"),
                 )
             }
         }
-        val arGl = glEndingByAccount["1080"] ?: 0L
-        val apGl = -(glEndingByAccount["2510"] ?: 0L)
-        val arAgingVsGlDrift = kotlin.math.abs(sumArOpen - arGl)
-        val apAgingVsGlDrift = kotlin.math.abs(sumApOpen - apGl)
-        val confVsAgingDrift = kotlin.math.abs(sumArConf - sumArOpen) + kotlin.math.abs(sumApConf - sumApOpen)
+        val arGl = AR_ACCOUNTS.fold(0L) { acc, acct -> Math.addExact(acc, glEndingByAccount[acct] ?: 0L) }
+        val apGl = Math.negateExact(AP_ACCOUNTS.fold(0L) { acc, acct -> Math.addExact(acc, glEndingByAccount[acct] ?: 0L) })
+        val arAgingVsGlDrift = absDiffExact(sumArOpen, arGl)
+        val apAgingVsGlDrift = absDiffExact(sumApOpen, apGl)
+        val confVsAgingDrift = Math.addExact(absDiffExact(sumArConf, sumArOpen), absDiffExact(sumApConf, sumApOpen))
 
         generatedFiles["03_ar_ap_aging_채권채무연령분석.csv"] = utf8NfcBytes(agingCsv.toString())
         generatedFiles["04_ar_ap_confirmations_채권채무조회서.csv"] = utf8NfcBytes(confCsv.toString())
@@ -411,7 +450,7 @@ object Tx05aPbcPackager {
             if (first.recordType == "gl.opening_balance_rp06a") continue
             for (pid in rpPartyIds) {
                 val cp = counterparties.getValue(pid)
-                val gross = evLegs.filter { it.functionalAmount > 0L }.sumOf { it.functionalAmount }
+                val gross = evLegs.filter { it.functionalAmount > 0L }.fold(0L) { acc, r -> Math.addExact(acc, r.functionalAmount) }
                 val board = rpLinks[evId to pid]
                 if (board != null) rpBoardLinked++
                 rpEventsSeen.add("$evId:$pid")
@@ -442,7 +481,7 @@ object Tx05aPbcPackager {
             val first = evLegs.first()
             if (first.interventionTag in adjTags || first.attributedPeriod.contains("-ADJ")) {
                 postCloseCount++
-                val debitTotal = evLegs.filter { it.functionalAmount > 0L }.sumOf { it.functionalAmount }
+                val debitTotal = evLegs.filter { it.functionalAmount > 0L }.fold(0L) { acc, r -> Math.addExact(acc, r.functionalAmount) }
                 val signer = actSignerMap[first.authorityActId]
                 adjCsv.appendLine(
                     csvRow(
@@ -478,12 +517,20 @@ object Tx05aPbcPackager {
             var cogsKrw: Long = 0L,
             var shrinkKrw: Long = 0L,
         ) {
-            fun endQty(): Long = openQty + purchQty + bomProdQty - bomConsQty - soldQty - shrinkQty
-            fun endKrw(): Long = openKrw + purchKrw + bomConvKrw - cogsKrw - shrinkKrw
+            fun endQty(): Long {
+                val plus = Math.addExact(Math.addExact(openQty, purchQty), bomProdQty)
+                val minus = Math.addExact(Math.addExact(bomConsQty, soldQty), shrinkQty)
+                return Math.subtractExact(plus, minus)
+            }
+            fun endKrw(): Long {
+                val plus = Math.addExact(Math.addExact(openKrw, purchKrw), bomConvKrw)
+                val minus = Math.addExact(cogsKrw, shrinkKrw)
+                return Math.subtractExact(plus, minus)
+            }
             fun avgUnitCostKrw(): Long {
-                val denom = openQty + purchQty + bomProdQty
+                val denom = Math.addExact(Math.addExact(openQty, purchQty), bomProdQty)
                 if (denom <= 0L) return 0L
-                val num = openKrw + purchKrw + if (bomConvKrw > 0L) bomConvKrw else 0L
+                val num = Math.addExact(Math.addExact(openKrw, purchKrw), if (bomConvKrw > 0L) bomConvKrw else 0L)
                 return BigInteger.valueOf(num).divide(BigInteger.valueOf(denom)).longValueExact()
             }
         }
@@ -493,19 +540,27 @@ object Tx05aPbcPackager {
             if (pl.accountOrBinId.startsWith("WH_")) {
                 val r = invRoll.getOrPut(pl.itemId) { InvSkuRoll() }
                 when (pl.recordType) {
-                    "inv.opening_balance_rp06a" -> if (pl.txnAmount > 0L) r.openQty += pl.txnAmount
-                    "inv.purchase_receipt" -> if (pl.txnAmount > 0L) r.purchQty += pl.txnAmount
+                    "inv.opening_balance_rp06a", "inv.physical_opening" -> if (pl.txnAmount > 0L) r.openQty = Math.addExact(r.openQty, pl.txnAmount)
+                    "inv.purchase_receipt", "inv.physical_receipt" -> if (pl.txnAmount > 0L) r.purchQty = Math.addExact(r.purchQty, pl.txnAmount)
                     "inv.bom_conversion" -> {
-                        if (pl.txnAmount < 0L) r.bomConsQty += -pl.txnAmount else r.bomProdQty += pl.txnAmount
+                        if (pl.txnAmount < 0L) r.bomConsQty = Math.addExact(r.bomConsQty, Math.negateExact(pl.txnAmount)) else r.bomProdQty = Math.addExact(r.bomProdQty, pl.txnAmount)
                     }
-                    "inv.sales_shipment" -> if (pl.txnAmount < 0L) r.soldQty += -pl.txnAmount
-                    "inv.stock_count_shrinkage" -> if (pl.txnAmount < 0L) r.shrinkQty += -pl.txnAmount
+                    "inv.sales_shipment", "inv.physical_shipment" -> if (pl.txnAmount < 0L) r.soldQty = Math.addExact(r.soldQty, Math.negateExact(pl.txnAmount))
+                    "inv.stock_count_shrinkage" -> if (pl.txnAmount < 0L) r.shrinkQty = Math.addExact(r.shrinkQty, Math.negateExact(pl.txnAmount))
+                    "fin.tx03a_month_end_cogs_close" -> {
+                        if (pl.txnAmount < 0L) {
+                            r.shrinkQty = Math.addExact(r.shrinkQty, Math.negateExact(pl.txnAmount))
+                        } else if (pl.txnAmount > 0L) {
+                            r.shrinkQty = Math.subtractExact(r.shrinkQty, pl.txnAmount)
+                        }
+                    }
                 }
             }
         }
         val inventoryAccounts = BASE_INVENTORY_ACCOUNTS + items.values.map { it.inventoryAccount }
         val cogsAccounts = BASE_COGS_ACCOUNTS + items.values.map { it.cogsAccount }
         val itemsByInvAccount = items.values.groupBy { it.inventoryAccount }
+        val tx03aShrinkRemainingByEvent = linkedMapOf<String, Long>()
         for (sl in statutoryLegs) {
             if (sl.accountOrBinId in inventoryAccounts) {
                 val explicitSku = sl.itemId.ifBlank { extractPayloadString(sl.payloadJson, "item_id") }
@@ -527,13 +582,34 @@ object Tx05aPbcPackager {
                 }
                 val r = invRoll.getOrPut(skuId) { InvSkuRoll() }
                 when (sl.recordType) {
-                    "gl.opening_balance_rp06a" -> r.openKrw += sl.functionalAmount
-                    "ap.inventory_purchase" -> r.purchKrw += sl.functionalAmount
-                    "inv.bom_cost_transfer" -> r.bomConvKrw += sl.functionalAmount
-                    "tx03a.monthly_cogs_close" -> r.cogsKrw += -sl.functionalAmount
-                    "inv.stock_count_shrinkage" -> r.shrinkKrw += -sl.functionalAmount
+                    "gl.opening_balance_rp06a" -> r.openKrw = Math.addExact(r.openKrw, sl.functionalAmount)
+                    "ap.inventory_purchase" -> r.purchKrw = Math.addExact(r.purchKrw, sl.functionalAmount)
+                    "inv.bom_cost_transfer" -> r.bomConvKrw = Math.addExact(r.bomConvKrw, sl.functionalAmount)
+                    "tx03a.monthly_cogs_close" -> r.cogsKrw = Math.addExact(r.cogsKrw, Math.negateExact(sl.functionalAmount))
+                    "inv.stock_count_shrinkage" -> r.shrinkKrw = Math.addExact(r.shrinkKrw, Math.negateExact(sl.functionalAmount))
+                    "fin.tx03a_month_end_cogs_close" -> {
+                        if (sl.functionalAmount > 0L) {
+                            r.shrinkKrw = Math.subtractExact(r.shrinkKrw, sl.functionalAmount)
+                        } else if (sl.functionalAmount < 0L) {
+                            val absOut = Math.negateExact(sl.functionalAmount)
+                            val shrinkHint = tx03aShrinkRemainingByEvent.getOrPut(sl.eventId) {
+                                val rawShrink = extractPayloadString(sl.payloadJson, "shrinkage_loss_krw")
+                                rawShrink.toLongOrNull() ?: 0L
+                            }
+                            if (shrinkHint > 0L && absOut == shrinkHint) {
+                                r.shrinkKrw = Math.addExact(r.shrinkKrw, absOut)
+                                tx03aShrinkRemainingByEvent[sl.eventId] = 0L
+                            } else {
+                                r.cogsKrw = Math.addExact(r.cogsKrw, absOut)
+                            }
+                        }
+                    }
                     else -> {
-                        if (sl.functionalAmount >= 0L) r.purchKrw += sl.functionalAmount else r.cogsKrw += -sl.functionalAmount
+                        if (sl.functionalAmount >= 0L) {
+                            r.purchKrw = Math.addExact(r.purchKrw, sl.functionalAmount)
+                        } else {
+                            r.cogsKrw = Math.addExact(r.cogsKrw, Math.negateExact(sl.functionalAmount))
+                        }
                     }
                 }
             }
@@ -557,19 +633,19 @@ object Tx05aPbcPackager {
             val info = items[itemId] ?: ItemInfo(itemId, itemId, "1140", "5010", "PERIODIC_AVG")
             val eq = r.endQty()
             val ek = r.endKrw()
-            totOpenQ += r.openQty
-            totPurchQ += r.purchQty
-            totBomConsQ += r.bomConsQty
-            totBomProdQ += r.bomProdQty
-            totSoldQ += r.soldQty
-            totShrinkQ += r.shrinkQty
-            totEndQ += eq
-            totOpenK += r.openKrw
-            totPurchK += r.purchKrw
-            totBomConvK += r.bomConvKrw
-            totCogsK += r.cogsKrw
-            totShrinkK += r.shrinkKrw
-            totEndK += ek
+            totOpenQ = Math.addExact(totOpenQ, r.openQty)
+            totPurchQ = Math.addExact(totPurchQ, r.purchQty)
+            totBomConsQ = Math.addExact(totBomConsQ, r.bomConsQty)
+            totBomProdQ = Math.addExact(totBomProdQ, r.bomProdQty)
+            totSoldQ = Math.addExact(totSoldQ, r.soldQty)
+            totShrinkQ = Math.addExact(totShrinkQ, r.shrinkQty)
+            totEndQ = Math.addExact(totEndQ, eq)
+            totOpenK = Math.addExact(totOpenK, r.openKrw)
+            totPurchK = Math.addExact(totPurchK, r.purchKrw)
+            totBomConvK = Math.addExact(totBomConvK, r.bomConvKrw)
+            totCogsK = Math.addExact(totCogsK, r.cogsKrw)
+            totShrinkK = Math.addExact(totShrinkK, r.shrinkKrw)
+            totEndK = Math.addExact(totEndK, ek)
             invCsv.appendLine(
                 csvRow(
                     itemId,
@@ -613,10 +689,10 @@ object Tx05aPbcPackager {
                 "0",
             ),
         )
-        val glInvEnding = inventoryAccounts.sumOf { glEndingByAccount[it] ?: 0L }
-        val glCogsTotal = cogsAccounts.sumOf { glEndingByAccount[it] ?: 0L }
-        val invEndingVsGlDrift = kotlin.math.abs(totEndK - glInvEnding)
-        val cogsVsGlDrift = kotlin.math.abs((totCogsK + totShrinkK) - glCogsTotal)
+        val glInvEnding = inventoryAccounts.fold(0L) { acc, acct -> Math.addExact(acc, glEndingByAccount[acct] ?: 0L) }
+        val glCogsTotal = cogsAccounts.fold(0L) { acc, acct -> Math.addExact(acc, glEndingByAccount[acct] ?: 0L) }
+        val invEndingVsGlDrift = absDiffExact(totEndK, glInvEnding)
+        val cogsVsGlDrift = absDiffExact(Math.addExact(totCogsK, totShrinkK), glCogsTotal)
         generatedFiles["07_inventory_cogs_tx03a_재고자산수불원가명세서.csv"] = utf8NfcBytes(invCsv.toString())
 
         // 08 Fixed Assets Rollforward (dynamically discovers all 20xx cost/accum pairs present in GL)
@@ -628,9 +704,9 @@ object Tx05aPbcPackager {
             var periodDepr: Long = 0L,
             var dispAccum: Long = 0L,
         ) {
-            fun endCost(): Long = openCost + additions - disposals
-            fun endAccum(): Long = openAccum + periodDepr - dispAccum
-            fun nbv(): Long = endCost() - endAccum()
+            fun endCost(): Long = Math.subtractExact(Math.addExact(openCost, additions), disposals)
+            fun endAccum(): Long = Math.subtractExact(Math.addExact(openAccum, periodDepr), dispAccum)
+            fun nbv(): Long = Math.subtractExact(endCost(), endAccum())
         }
         val discoveredCostAccts = sortedSetOf<String>()
         for (acct in tbMap.keys) {
@@ -653,17 +729,17 @@ object Tx05aPbcPackager {
             if (sl.accountOrBinId in faCostToAccum) {
                 val r = faRolls.getValue(sl.accountOrBinId)
                 when {
-                    sl.recordType == "gl.opening_balance_rp06a" -> r.openCost += sl.functionalAmount
-                    sl.functionalAmount > 0L -> r.additions += sl.functionalAmount
-                    else -> r.disposals += -sl.functionalAmount
+                    sl.recordType == "gl.opening_balance_rp06a" -> r.openCost = Math.addExact(r.openCost, sl.functionalAmount)
+                    sl.functionalAmount > 0L -> r.additions = Math.addExact(r.additions, sl.functionalAmount)
+                    else -> r.disposals = Math.addExact(r.disposals, Math.negateExact(sl.functionalAmount))
                 }
             } else if (sl.accountOrBinId in accumToCost) {
                 val costAcct = accumToCost.getValue(sl.accountOrBinId)
                 val r = faRolls.getValue(costAcct)
                 when {
-                    sl.recordType == "gl.opening_balance_rp06a" -> r.openAccum += -sl.functionalAmount
-                    sl.functionalAmount < 0L -> r.periodDepr += -sl.functionalAmount
-                    else -> r.dispAccum += sl.functionalAmount
+                    sl.recordType == "gl.opening_balance_rp06a" -> r.openAccum = Math.addExact(r.openAccum, Math.negateExact(sl.functionalAmount))
+                    sl.functionalAmount < 0L -> r.periodDepr = Math.addExact(r.periodDepr, Math.negateExact(sl.functionalAmount))
+                    else -> r.dispAccum = Math.addExact(r.dispAccum, sl.functionalAmount)
                 }
             }
         }
@@ -683,15 +759,15 @@ object Tx05aPbcPackager {
             val ec = r.endCost()
             val ea = r.endAccum()
             val nbv = r.nbv()
-            faTotOpenC += r.openCost
-            faTotAdd += r.additions
-            faTotDisp += r.disposals
-            faTotEndC += ec
-            faTotOpenA += r.openAccum
-            faTotDepr += r.periodDepr
-            faTotDispA += r.dispAccum
-            faTotEndA += ea
-            faTotNbv += nbv
+            faTotOpenC = Math.addExact(faTotOpenC, r.openCost)
+            faTotAdd = Math.addExact(faTotAdd, r.additions)
+            faTotDisp = Math.addExact(faTotDisp, r.disposals)
+            faTotEndC = Math.addExact(faTotEndC, ec)
+            faTotOpenA = Math.addExact(faTotOpenA, r.openAccum)
+            faTotDepr = Math.addExact(faTotDepr, r.periodDepr)
+            faTotDispA = Math.addExact(faTotDispA, r.dispAccum)
+            faTotEndA = Math.addExact(faTotEndA, ea)
+            faTotNbv = Math.addExact(faTotNbv, nbv)
             faCsv.appendLine(
                 csvRow(
                     costAcct,
@@ -725,12 +801,12 @@ object Tx05aPbcPackager {
                 faTotNbv.toString(),
             ),
         )
-        val glFaCost = faCostToAccum.keys.sumOf { glEndingByAccount[it] ?: 0L }
-        val glFaAccum = faCostToAccum.values.sumOf { -(glEndingByAccount[it] ?: 0L) }
+        val glFaCost = faCostToAccum.keys.fold(0L) { acc, k -> Math.addExact(acc, glEndingByAccount[k] ?: 0L) }
+        val glFaAccum = faCostToAccum.values.fold(0L) { acc, v -> Math.addExact(acc, Math.negateExact(glEndingByAccount[v] ?: 0L)) }
         val glFaDeprExp = glEndingByAccount["8180"] ?: 0L
-        val faCostDrift = kotlin.math.abs(faTotEndC - glFaCost)
-        val faAccumDrift = kotlin.math.abs(faTotEndA - glFaAccum)
-        val faDeprExpDrift = kotlin.math.abs(faTotDepr - glFaDeprExp)
+        val faCostDrift = absDiffExact(faTotEndC, glFaCost)
+        val faAccumDrift = absDiffExact(faTotEndA, glFaAccum)
+        val faDeprExpDrift = absDiffExact(faTotDepr, glFaDeprExp)
         generatedFiles["08_fixed_assets_rollforward_유형자산명세서.csv"] = utf8NfcBytes(faCsv.toString())
 
         // 09 White-Box Layer-2 Custom Rules Snapshot
@@ -937,7 +1013,7 @@ object Tx05aPbcPackager {
         val bySettled = linkedMapOf<String, Long>()
         val bySettling = linkedMapOf<String, Long>()
         val settledSql = """
-            SELECT settled_leg_id, COALESCE(SUM(allocated_functional_amount), 0) AS total_alloc
+            SELECT settled_leg_id, COALESCE(SUM(CASE WHEN is_reversal AND allocated_functional_amount > 0 THEN -allocated_functional_amount ELSE allocated_functional_amount END), 0) AS total_alloc
             FROM audit_ro.v_statutory_settlement_alloc
             WHERE entity_id = ? AND attributed_period LIKE ? AND settled_leg_period LIKE ?
             GROUP BY settled_leg_id
@@ -954,7 +1030,7 @@ object Tx05aPbcPackager {
             }
         }
         val settlingSql = """
-            SELECT settling_leg_id, COALESCE(SUM(allocated_functional_amount), 0) AS total_alloc
+            SELECT settling_leg_id, COALESCE(SUM(CASE WHEN is_reversal AND allocated_functional_amount > 0 THEN -allocated_functional_amount ELSE allocated_functional_amount END), 0) AS total_alloc
             FROM audit_ro.v_statutory_settlement_alloc
             WHERE entity_id = ? AND attributed_period LIKE ? AND settling_leg_period LIKE ?
             GROUP BY settling_leg_id
@@ -984,6 +1060,15 @@ object Tx05aPbcPackager {
              AND b.record_type = 'lg.board_resolution_s398'
              AND b.record_id = r.to_record_id
             WHERE r.entity_id = ? AND r.link_kind = 'BOARD_RESOLUTION_S398' AND r.attributed_period LIKE ?
+              AND r.is_reversal = FALSE
+              AND b.status <> 'REVERSED'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM audit_ro.v_statutory_record_links r_rev
+                  WHERE r_rev.entity_id = r.entity_id
+                    AND r_rev.is_reversal = TRUE
+                    AND r_rev.reversal_of_link_id = r.link_id
+              )
             ORDER BY r.event_id ASC
         """.trimIndent()
         conn.prepareStatement(sql).use { ps ->
@@ -1051,7 +1136,7 @@ object Tx05aPbcPackager {
                 val outNode = prov.get("output_minor")
                 if (outNode != null && !outNode.isNull) {
                     val expectedOut = Sw01CanonicalHash.requireIntegralLong(outNode, "context_provenance_json.output_minor")
-                    outputSumByCalc[calcId] = (outputSumByCalc[calcId] ?: 0L) + expectedOut
+                    outputSumByCalc[calcId] = Math.addExact(outputSumByCalc[calcId] ?: 0L, expectedOut)
                 }
             }
         }
@@ -1111,10 +1196,10 @@ object Tx05aPbcPackager {
 
     private fun inferAccountClass(acct: String): String = when {
         acct.length == 4 && acct.startsWith("20") && acct.all { it.isDigit() } && acct.toInt() % 2 == 1 -> "CONTRA_ASSET"
-        acct.startsWith("1") || acct.startsWith("20") -> "ASSET"
+        acct.startsWith("1") || (acct.length == 4 && acct.startsWith("20")) -> "ASSET"
         acct.startsWith("2") -> "LIABILITY"
         acct.startsWith("3") -> "EQUITY"
-        acct.startsWith("4") -> "REVENUE"
+        acct.startsWith("4") || acct.startsWith("512") || acct.startsWith("71") -> "REVENUE"
         acct.startsWith("5") -> "COGS"
         else -> "EXPENSE"
     }

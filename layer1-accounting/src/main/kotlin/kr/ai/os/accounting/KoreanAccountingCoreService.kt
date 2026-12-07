@@ -12,6 +12,8 @@ import kr.ai.os.core.PeriodId
 import kr.ai.os.core.SubmitBundle
 import kr.ai.os.core.WriteGate
 import java.math.BigInteger
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.sql.Connection
 import java.time.Instant
 import java.time.LocalDate
@@ -230,6 +232,8 @@ data class JournalEntryRequest(
     val payload: Map<String, Any?> = emptyMap(),
     val isRelatedPartySelfDealing: Boolean = false,
     val boardApprovalS398: BoardApprovalS398? = null,
+    val reversesClosedPeriod: PeriodId? = null,
+    val reversesClosedEventId: UUID? = null,
     val memo: String? = null,
     val nowUtc: Instant = Instant.now(),
 )
@@ -295,7 +299,17 @@ data class ArSalesInvoiceRequest(
     val zeroRateDocRef: String? = null,
     val issueDate: LocalDate = occurredOn,
     val compartmentId: String = "FINANCE",
+    val phase1DraftOnlyTaxInvoice: Boolean = true,
+    val requestLivePopbillIssuance: Boolean = false,
     val nowUtc: Instant = Instant.now(),
+)
+
+data class TaxInvoiceDraftArtifact(
+    val format: String = "TAX_INVOICE_DRAFT_XML",
+    val portalStagingChannel: String = "TAX_INVOICE_DRAFT_XML",
+    val xmlContent: String,
+    val sha256: String,
+    val portalStagingBatchKey: String,
 )
 
 data class ArSalesInvoiceResult(
@@ -308,6 +322,8 @@ data class ArSalesInvoiceResult(
     val vatAmountKrw: Long,
     val totalReceivableKrw: Long,
     val ntsHandoffMode: String,
+    val outboxChannel: String,
+    val draftArtifact: TaxInvoiceDraftArtifact?,
 )
 
 data class SettlementAllocationTarget(
@@ -345,7 +361,16 @@ data class QuarterlyVatReturnPack(
 class KoreanAccountingCoreService(
     private val writerPool: HikariDataSource,
     private val writeGate: WriteGate,
+    private val phase1DraftOnlyTaxInvoice: Boolean = true,
 ) {
+    init {
+        if (!phase1DraftOnlyTaxInvoice) {
+            throw Layer0Error(
+                "ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY",
+                "WR-01 Phase 1 locks KoreanAccountingCoreService to draft-only tax invoices in Room 1",
+            )
+        }
+    }
     /**
      * TX-01 Period state transitions (`OPEN -> CLOSING -> CLOSED_CORRECTION_WINDOW -> FILED_LOCKED`).
      * Enforces strictly forward monotonic transitions, CFO 5D 2FA, exact ₩0 TB conservation, and
@@ -426,12 +451,19 @@ class KoreanAccountingCoreService(
     }
 
     /**
-     * TX-01 General Journal Posting enforcing atomic period locks (`FILED_LOCKED` / `CLOSED_CORRECTION_WINDOW`),
+     * TX-01 General Journal Posting enforcing zero-exception closed-month locks (WR-01),
+     * next-open-period reversing/adjusting entries (`역분개`) referencing closed entries,
      * `상법 §398` related-party `>=2/3` board quorum + recusal, and exact `₩0` double-entry conservation.
      */
     fun postJournalEntry(req: JournalEntryRequest): Pair<UUID, UUID> {
         if (req.actor.actorKind == ActorKind.AGENT) {
             throw Layer0Error("ERR_AGENT_NO_JEONGYEOL", "Agents cannot directly commit GL journal entries")
+        }
+        if ((req.reversesClosedPeriod == null) != (req.reversesClosedEventId == null)) {
+            throw Layer0Error(
+                "ERR_INVALID_ADJUSTMENT_REF",
+                "reversesClosedPeriod and reversesClosedEventId must either both be set or both be null",
+            )
         }
         if (req.isRelatedPartySelfDealing) {
             verifyCommAct398Quorum(req.boardApprovalS398)
@@ -446,8 +478,13 @@ class KoreanAccountingCoreService(
             if (req.isRelatedPartySelfDealing) {
                 put("comm_act_398_resolution_id", req.boardApprovalS398!!.resolutionEventId.toString())
             }
+            if (req.reversesClosedPeriod != null && req.reversesClosedEventId != null) {
+                put("reverses_closed_period", req.reversesClosedPeriod.value)
+                put("reverses_closed_event_id", req.reversesClosedEventId.toString())
+                put("adjustment_mode", "NEXT_OPEN_PERIOD_REVERSAL_OR_ADJUSTMENT")
+            }
         }
-        val uiLane = if (hintState == "CLOSED_CORRECTION_WINDOW" || req.isRelatedPartySelfDealing || req.actor.hw2faVerified) "5D" else "5C"
+        val uiLane = if (req.isRelatedPartySelfDealing || req.actor.hw2faVerified || req.reversesClosedEventId != null) "5D" else "5C"
         val res = writeGate.submit(
             SubmitBundle(
                 bundleId = req.bundleId,
@@ -461,6 +498,8 @@ class KoreanAccountingCoreService(
                 attributedPeriod = req.attributedPeriod,
                 bookId = req.bookId,
                 compartmentId = req.compartmentId,
+                status = if (req.reversesClosedEventId != null && req.payload["is_reversal"] == true) "REVERSED" else "COMMITTED",
+                targetRef = req.reversesClosedEventId,
                 uiLaneLabel = uiLane,
                 payload = effectivePayload,
                 freeTextSlots = req.memo?.let { mapOf("memo" to it) } ?: emptyMap(),
@@ -474,9 +513,18 @@ class KoreanAccountingCoreService(
                 bookId = req.bookId,
                 period = req.attributedPeriod,
                 actor = req.actor,
-                allowClosing = true,
-                allowCorrectionWindowWith2fa = true,
+                allowClosing = (req.reversesClosedPeriod == null),
             )
+            if (req.reversesClosedPeriod != null && req.reversesClosedEventId != null) {
+                Layer1PeriodLockGuard.assertClosedPeriodReferenceInTx(
+                    conn = conn,
+                    entityId = req.entityId,
+                    bookId = req.bookId,
+                    openPeriod = req.attributedPeriod,
+                    closedPeriod = req.reversesClosedPeriod,
+                    referencedEventId = req.reversesClosedEventId,
+                )
+            }
         }
         return res.eventId!! to res.t3ActId
     }
@@ -947,17 +995,52 @@ class KoreanAccountingCoreService(
             }
             else -> throw Layer0Error("ERR_INVALID_TAX_KIND", "Unknown tax_kind '${req.taxKind}'")
         }
-        val totalAr = req.supplyAmountKrw + vatKrw
-        val ntsCliff = KoreanHolidayCalendar.etaxDeadlineForSupplyDate(req.occurredOn)
-        val handoffMode = if (!req.issueDate.isBefore(ntsCliff.minusDays(2))) {
+        if (phase1DraftOnlyTaxInvoice && (req.requestLivePopbillIssuance || !req.phase1DraftOnlyTaxInvoice)) {
+            throw Layer0Error(
+                "ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY",
+                "WR-01 Phase 1 forbids direct Popbill/NTS tax-invoice issuance in Room 1; generate unsigned TAX_INVOICE_DRAFT_XML instead",
+            )
+        }
+        val useDraftOnly = phase1DraftOnlyTaxInvoice || req.phase1DraftOnlyTaxInvoice
+        val totalAr = Math.addExact(req.supplyAmountKrw, vatKrw)
+        val handoffMode = if (useDraftOnly) {
+            "PORTAL_DRAFT_EXPORT"
+        } else if (!req.issueDate.isBefore(KoreanHolidayCalendar.etaxDeadlineForSupplyDate(req.occurredOn).minusDays(2))) {
             "IMMEDIATE_SEND_TO_NTS"
         } else {
             "NEXT_BUSINESS_DAY_1500"
         }
-        val initialNtsState = if (handoffMode == "IMMEDIATE_SEND_TO_NTS") "TRANSMITTED_NTS" else "ISSUED_PRE_NTS"
+        val initialNtsState = when {
+            useDraftOnly -> "DRAFT_STAGED"
+            handoffMode == "IMMEDIATE_SEND_TO_NTS" -> "TRANSMITTED_NTS"
+            else -> "ISSUED_PRE_NTS"
+        }
 
         val generatedInvoiceId = UUID.randomUUID()
-        val exportKey = "ETAX_SL03:${req.entityId.value}:${req.bundleId}"
+        val exportKey = if (useDraftOnly) {
+            "ETAX_DRAFT_SL03:${req.entityId.value}:${req.bundleId}"
+        } else {
+            "ETAX_SL03:${req.entityId.value}:${req.bundleId}"
+        }
+        val outboxChannel = if (useDraftOnly) "TAX_INVOICE_DRAFT_XML" else "POPBILL_ETAX_SL03"
+        val draftArtifact = if (useDraftOnly) {
+            TaxInvoiceDraftStager.generateUnsignedDraftXml(
+                invoiceId = generatedInvoiceId,
+                entityId = req.entityId,
+                attributedPeriod = req.attributedPeriod,
+                counterpartyId = req.counterpartyId,
+                taxKind = req.taxKind,
+                writeDate = req.occurredOn,
+                issueDate = req.issueDate,
+                supplyAmountKrw = req.supplyAmountKrw,
+                vatAmountKrw = vatKrw,
+                totalAmountKrw = totalAr,
+                zeroRateDocRef = req.zeroRateDocRef,
+                portalStagingBatchKey = exportKey,
+            )
+        } else {
+            null
+        }
         val legs = buildList {
             add(
                 LedgerLegInput(
@@ -1007,17 +1090,21 @@ class KoreanAccountingCoreService(
                 attributedPeriod = req.attributedPeriod,
                 compartmentId = req.compartmentId,
                 uiLaneLabel = "5C",
-                payload = mapOf(
-                    "counterparty_id" to req.counterpartyId,
-                    "tax_kind" to req.taxKind,
-                    "supply_krw" to req.supplyAmountKrw,
-                    "vat_krw" to vatKrw,
-                    "total_ar_krw" to totalAr,
-                    "nts_handoff_mode" to handoffMode,
-                ),
+                payload = buildMap {
+                    put("counterparty_id", req.counterpartyId)
+                    put("tax_kind", req.taxKind)
+                    put("supply_krw", req.supplyAmountKrw)
+                    put("vat_krw", vatKrw)
+                    put("total_ar_krw", totalAr)
+                    put("nts_handoff_mode", handoffMode)
+                    put("tax_invoice_draft_only", useDraftOnly)
+                    if (draftArtifact != null) {
+                        put("draft_channel", draftArtifact.portalStagingChannel)
+                    }
+                },
                 legs = legs,
                 queueOutboxExportKey = exportKey,
-                queueOutboxChannel = "POPBILL_ETAX_SL03",
+                queueOutboxChannel = outboxChannel,
                 nowUtc = req.nowUtc,
             ),
         ) { conn, eventId ->
@@ -1068,8 +1155,8 @@ class KoreanAccountingCoreService(
                 INSERT INTO l1_acct.vat_invoice_registry
                     (invoice_id, entity_id, attributed_period, vat_quarter, direction, tax_kind,
                      counterparty_id, write_date, issue_date, supply_amount_krw, vat_amount_krw, zero_rate_doc_ref,
-                     nts_handoff_mode, nts_state, event_id, outbox_id, authority_act_id)
-                VALUES (?,?,?,?,'SALES_OUTPUT',?,?,?,?,?,?,?,?,?,?,?,?)
+                     nts_handoff_mode, nts_state, draft_mode, draft_xml_sha256, event_id, outbox_id, authority_act_id)
+                VALUES (?,?,?,?,'SALES_OUTPUT',?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """.trimIndent(),
             ).use { ps ->
                 ps.setObject(1, generatedInvoiceId)
@@ -1085,9 +1172,11 @@ class KoreanAccountingCoreService(
                 ps.setString(11, req.zeroRateDocRef)
                 ps.setString(12, handoffMode)
                 ps.setString(13, initialNtsState)
-                ps.setObject(14, eventId)
-                if (outboxId != null) ps.setObject(15, outboxId) else ps.setNull(15, java.sql.Types.OTHER)
-                ps.setObject(16, actId)
+                ps.setString(14, if (useDraftOnly) "PHASE1_DRAFT_ONLY" else "PHASE2_LIVE_ISSUANCE")
+                ps.setString(15, draftArtifact?.sha256)
+                ps.setObject(16, eventId)
+                if (outboxId != null) ps.setObject(17, outboxId) else ps.setNull(17, java.sql.Types.OTHER)
+                ps.setObject(18, actId)
                 ps.executeUpdate()
             }
             persistedInvoiceId = generatedInvoiceId
@@ -1116,6 +1205,8 @@ class KoreanAccountingCoreService(
             vatAmountKrw = vatKrw,
             totalReceivableKrw = totalAr,
             ntsHandoffMode = handoffMode,
+            outboxChannel = outboxChannel,
+            draftArtifact = draftArtifact,
         )
     }
 
@@ -1718,7 +1809,7 @@ class KoreanAccountingCoreService(
     private fun sumAllocatedForSettledLeg(conn: Connection, entityId: EntityId, period: PeriodId, legId: UUID): Long {
         conn.prepareStatement(
             """
-            SELECT COALESCE(SUM(CASE WHEN is_reversal THEN -allocated_txn_amount ELSE allocated_txn_amount END), 0)
+            SELECT COALESCE(SUM(CASE WHEN is_reversal AND allocated_txn_amount > 0 THEN -allocated_txn_amount ELSE allocated_txn_amount END), 0)
             FROM public.leg_settlement_alloc
             WHERE entity_id = ? AND settled_leg_period = ? AND settled_leg_id = ?
             """.trimIndent(),
@@ -1733,7 +1824,7 @@ class KoreanAccountingCoreService(
     private fun sumAllocatedForSettlingLeg(conn: Connection, entityId: EntityId, period: PeriodId, legId: UUID): Long {
         conn.prepareStatement(
             """
-            SELECT COALESCE(SUM(CASE WHEN is_reversal THEN -allocated_txn_amount ELSE allocated_txn_amount END), 0)
+            SELECT COALESCE(SUM(CASE WHEN is_reversal AND allocated_txn_amount > 0 THEN -allocated_txn_amount ELSE allocated_txn_amount END), 0)
             FROM public.leg_settlement_alloc
             WHERE entity_id = ? AND settling_leg_period = ? AND settling_leg_id = ?
             """.trimIndent(),

@@ -44,6 +44,13 @@ object Sw01BundleExporter {
         val links = exportRecordLinks(auditorConn, eid)
         val eobjs = exportEvidenceObjects(auditorConn, eid)
         val acts = exportT3SealedActs(auditorConn, eid)
+        val distinctSigAlgs = acts.map { it["sig_alg"]?.toString().orEmpty() }.toSet()
+        if (acts.isNotEmpty() && distinctSigAlgs != setOf(CpaVerifierModule.HARDENED_SIG_ALG)) {
+            throw CpaVerifierError(
+                "ERR_UNHARDENED_T3_SIG_ALG",
+                "SW01_HARDENED_V2 export requires '${CpaVerifierModule.HARDENED_SIG_ALG}' T3 seals; found $distinctSigAlgs",
+            )
+        }
         val chainHeads = exportT3ChainHeads(auditorConn, eid)
         val t1Masters = exportT1MastersAndPeriods(auditorConn, eid, chainHeads)
         val rp06a = buildRp06aOpeningBridge(eid, fiscalYear, events, legs)
@@ -162,6 +169,7 @@ object Sw01BundleExporter {
             "layer2_rules" to l2Rules.size,
         )
 
+        val netDriftMinor = totalDebitBig.subtract(totalCreditBig).longValueExact()
         val manifest = linkedMapOf<String, Any>(
             "export_schema_version" to CpaVerifierModule.SW01_EXPORT_SCHEMA_VERSION,
             "sig_alg" to CpaVerifierModule.HARDENED_SIG_ALG,
@@ -171,7 +179,7 @@ object Sw01BundleExporter {
             "statutory_totals" to mapOf(
                 "statutory_debit_total_minor" to totalDebitMinor,
                 "statutory_credit_total_minor" to totalCreditMinor,
-                "net_drift_minor" to (totalDebitMinor - totalCreditMinor),
+                "net_drift_minor" to netDriftMinor,
             ),
             "files" to fileDescriptors,
         )
@@ -773,7 +781,7 @@ object Sw01BundleExporter {
             for (l in legs) {
                 if (l["event_id"] == evId && l["book_id"] == "STATUTORY" && l["resource_class"] == "CURRENCY") {
                     val acct = l["account_or_bin_id"].toString()
-                    currencyOpening[acct] = (currencyOpening[acct] ?: 0L) + (l["functional_amount"] as Long)
+                    currencyOpening[acct] = Math.addExact(currencyOpening[acct] ?: 0L, l["functional_amount"] as Long)
                 }
             }
         }
@@ -786,7 +794,7 @@ object Sw01BundleExporter {
                     val amt = l["txn_amount"] as Long
                     if (bin.startsWith("WH_") && amt > 0L) {
                         val key = "${l["item_id"]}|${l["unit_code"]}|${l["unit_scale"]}"
-                        physicalOpening[key] = (physicalOpening[key] ?: 0L) + amt
+                        physicalOpening[key] = Math.addExact(physicalOpening[key] ?: 0L, amt)
                     }
                 }
             }
@@ -818,7 +826,7 @@ object Sw01BundleExporter {
             val calcId = prov["calc_id"]?.toString() ?: continue
             invocCount[calcId] = (invocCount[calcId] ?: 0) + 1
             val outMinor = Sw01CanonicalHash.requireLong(prov["output_minor"], "context_provenance_json.output_minor")
-            outputSum[calcId] = (outputSum[calcId] ?: 0L) + outMinor
+            outputSum[calcId] = Math.addExact(outputSum[calcId] ?: 0L, outMinor)
         }
         val out = mutableListOf<Map<String, Any?>>()
         val sql = """

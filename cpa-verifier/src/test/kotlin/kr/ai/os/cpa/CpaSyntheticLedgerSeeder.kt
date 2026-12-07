@@ -709,15 +709,17 @@ class CpaSyntheticLedgerSeeder(
                     costBySku["SKU_MERCH_A"] = costBySku.getValue("SKU_MERCH_A") - shrinkKrw
                 }
 
+                if (m == 12) {
+                    // Bounded Batch Approval (SIGN:BATCH_ROOT + SIGN:BATCH_ITEM_COMMIT) on 2025-12-20 before period close
+                    seedBoundedBatchExample()
+                }
+
                 // Close period (months 1..11 FILED_LOCKED; month 12 CLOSED_CORRECTION_WINDOW)
                 val targetState = if (m <= 11) "FILED_LOCKED" else "CLOSED_CORRECTION_WINDOW"
                 val closedSeq = recSeq
                 recordPeriodTransition("STATUTORY", period, LocalDate.of(fiscalYear, m, 1), LocalDate.of(fiscalYear, m, 28), targetState, closedSeq)
                 recordPeriodTransition("PHYSICAL", period, LocalDate.of(fiscalYear, m, 1), LocalDate.of(fiscalYear, m, 28), targetState, closedSeq)
             }
-
-            // Bounded Batch Approval (SIGN:BATCH_ROOT + SIGN:BATCH_ITEM_COMMIT) exercising folded batch WYSIWYS
-            seedBoundedBatchExample()
 
             // Post-Close Adjustment in 2025-12-ADJ1 (K-GAAS 240 + CFO WYSIWYS + PDF_UPLOAD evidence)
             val adjRes = commitFullEvent(
@@ -1639,6 +1641,7 @@ class CpaSyntheticLedgerSeeder(
                 "deleted_at_utc" to deletedAt.toString(),
                 "legal_basis" to legalBasis,
                 "deleted_by_actor" to cfoActor.actorId,
+                "subject_kind" to "FORMER_CONTACT",
             ),
             payload = mapOf(
                 "cert_id" to certId.toString(),

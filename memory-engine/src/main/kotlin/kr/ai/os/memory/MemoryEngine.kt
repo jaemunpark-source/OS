@@ -168,10 +168,18 @@ class MemoryEngine(
                             )
                 }
 
+                val reqWorkflowUpper = CanonicalJson.normalizeNfc(request.workflowType).trim().uppercase()
                 val tierBCandidates = activeCards.filter { card ->
+                    val oneTapWorkflowOk = if (card.ratificationChannel == RatificationChannel.APPROVAL_CARD_ONETAP) {
+                        B07PrecedentValidator.isAllowedNonStatutoryWorkflow(reqWorkflowUpper) &&
+                            card.workflowTypes.any { it.trim().uppercase() == reqWorkflowUpper }
+                    } else {
+                        true
+                    }
                     card.tier == PlaybookTier.TIER_B_RATIFIED_PRECEDENT &&
                         card.compartmentIds.any { it in verifiedWallSet } &&
                         matchesCardScope(card, request.scopeContext) &&
+                        oneTapWorkflowOk &&
                         !isTierBHeldOut(request.featureFlags.liveTierBHoldoutEnabled, request.session.sessionId, card.cardId)
                 }.filter { card ->
                     val ownRetires = card.retiresTerms.map { it.lowercase() }.toSet()
@@ -200,6 +208,7 @@ class MemoryEngine(
                 val conflictStubs = activeCards
                     .filter { card ->
                         card.tier == PlaybookTier.TIER_B_RATIFIED_PRECEDENT &&
+                            card.ratificationChannel != RatificationChannel.APPROVAL_CARD_ONETAP &&
                             card.compartmentIds.none { it in verifiedWallSet } &&
                             card.compartmentIds.none { confidentialCompartmentRe.containsMatchIn(it) } &&
                             matchesCardScope(card, request.scopeContext) &&

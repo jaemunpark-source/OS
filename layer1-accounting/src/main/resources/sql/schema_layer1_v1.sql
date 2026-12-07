@@ -229,16 +229,23 @@ CREATE TABLE IF NOT EXISTS l1_acct.vat_invoice_registry (
     ),
     nts_modify_code TEXT CHECK (nts_modify_code IS NULL OR nts_modify_code IN ('01', '02', '03', '04', '05', '06')),
     zero_rate_doc_ref TEXT,
-    nts_handoff_mode TEXT NOT NULL DEFAULT 'NEXT_BUSINESS_DAY_1500' CHECK (
-        nts_handoff_mode IN ('NEXT_BUSINESS_DAY_1500', 'IMMEDIATE_SEND_TO_NTS')
+    nts_handoff_mode TEXT NOT NULL DEFAULT 'PORTAL_DRAFT_EXPORT' CHECK (
+        nts_handoff_mode IN ('NEXT_BUSINESS_DAY_1500', 'IMMEDIATE_SEND_TO_NTS', 'PORTAL_DRAFT_EXPORT')
     ),
-    nts_state TEXT NOT NULL DEFAULT 'ISSUED_PRE_NTS' CHECK (
-        nts_state IN ('ISSUED_PRE_NTS', 'CANCELLED_PRE_NTS', 'TRANSMITTED_NTS', 'AMENDMENT_STAGED')
+    nts_state TEXT NOT NULL DEFAULT 'DRAFT_STAGED' CHECK (
+        nts_state IN ('DRAFT_STAGED', 'DRAFT_CANCELLED', 'ISSUED_PRE_NTS', 'CANCELLED_PRE_NTS', 'TRANSMITTED_NTS', 'AMENDMENT_STAGED')
     ),
+    draft_mode TEXT NOT NULL DEFAULT 'PHASE1_DRAFT_ONLY' CHECK (
+        draft_mode IN ('PHASE1_DRAFT_ONLY', 'PHASE2_LIVE_ISSUANCE')
+    ),
+    draft_xml_sha256 TEXT,
     event_id UUID NOT NULL,
     outbox_id UUID,
     authority_act_id UUID NOT NULL REFERENCES t3.sealed_act(act_id),
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT chk_draft_mode_nts_state CHECK (
+        direction <> 'SALES_OUTPUT' OR draft_mode <> 'PHASE1_DRAFT_ONLY' OR nts_state IN ('DRAFT_STAGED', 'DRAFT_CANCELLED')
+    ),
     CONSTRAINT chk_zero_rate_requires_doc CHECK (
         tax_kind <> 'ZERO_RATED_EXPORT' OR (vat_amount_krw = 0 AND zero_rate_doc_ref IS NOT NULL AND btrim(zero_rate_doc_ref) <> '')
     ),
@@ -365,7 +372,7 @@ SELECT
     SUM(supply_amount_krw)::BIGINT AS total_supply_krw,
     SUM(vat_amount_krw)::BIGINT AS total_vat_krw
 FROM l1_acct.vat_invoice_registry
-WHERE nts_state <> 'CANCELLED_PRE_NTS'
+WHERE nts_state NOT IN ('CANCELLED_PRE_NTS', 'DRAFT_CANCELLED')
 GROUP BY entity_id, vat_quarter, direction, tax_kind;
 
 CREATE OR REPLACE VIEW l1_acct.v_withholding_monthly_summary AS

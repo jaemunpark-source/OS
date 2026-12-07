@@ -2110,8 +2110,8 @@ object Sw01OfflineVerifier {
                 if (ev["record_type"].toString().startsWith("sys.")) continue
                 val key = ev["book_id"].toString() to ev["attributed_period"].toString()
                 val (st, closedAt) = activeExpectedPeriods[key] ?: continue
-                if (st == "FILED_LOCKED" && closedAt != null && toLong(ev["recorded_seq"]) > closedAt) {
-                    errs.add(VerificationDefect("CHK-09", "ERR_POST_FILED_LOCK_WRITE", "Event ${ev["event_id"]} written after FILED_LOCKED seq $closedAt", ev["event_id"].toString()))
+                if (st in setOf("CLOSED", "CLOSED_CORRECTION_WINDOW", "FILED_LOCKED") && closedAt != null && toLong(ev["recorded_seq"]) > closedAt) {
+                    errs.add(VerificationDefect("CHK-09", "ERR_POST_FILED_LOCK_WRITE", "Event ${ev["event_id"]} written after $st lock seq $closedAt", ev["event_id"].toString()))
                 }
             }
 
@@ -2324,7 +2324,7 @@ object Sw01OfflineVerifier {
                 .toSet()
 
             val boardEventsByRecordId = events
-                .filter { it["record_type"] == "lg.board_resolution_s398" }
+                .filter { it["record_type"] == "lg.board_resolution_s398" && it["status"] != "REVERSED" }
                 .associateBy { it["record_id"].toString() }
             val linksByEvent = links.groupBy { it["event_id"].toString() }
             val legsByEvent = legs.groupBy { it["event_id"].toString() }
