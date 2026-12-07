@@ -100,7 +100,10 @@ data class Sw00ScanResult(
     val buyerSafeSummaryKo: String,
     val scorecardSha256: String,
     val scannedAtUtc: Instant,
-)
+    val discoveredProfileId: String? = null,
+) {
+    fun effectiveProfileId(): String = discoveredProfileId ?: erpProfile.name
+}
 
 object KoreanStatutoryCalendar {
     // 2025-2026 Korean public holidays (statutory + substitute holidays) for 국세기본법 §5 deadline shifts.
@@ -258,6 +261,7 @@ object Sw00FreeScanAnalyzer {
         asOfDate: LocalDate = LocalDate.of(2026, 12, 5),
         profileOverride: Sw00ErpProfile? = null,
         nowUtc: Instant = Instant.now(),
+        frozenMapper: FrozenDeterministicErpMapper? = null,
     ): Sw00ScanResult {
         if (audienceRoles.isEmpty() || !audienceRoles.all { it == Sw00AudienceRole.CFO || it == Sw00AudienceRole.ACCOUNTING_MANAGER }) {
             throw OnboardingError(
@@ -265,7 +269,11 @@ object Sw00FreeScanAnalyzer {
                 "WR-01 restricts SW00 scan audience strictly to CFO and ACCOUNTING_MANAGER",
             )
         }
-        val ledger = Sw00ErpNormalizer.normalizeScrubbedArtifact(artifact, profileOverride)
+        val ledger = if (frozenMapper != null) {
+            Bt17UnseenSchemaMapper.applyFrozenMapper(artifact, frozenMapper)
+        } else {
+            Sw00ErpNormalizer.normalizeScrubbedArtifact(artifact, profileOverride)
+        }
         val bouncer = evaluateBouncer(ledger)
         val findings = mutableListOf<Sw00DiagnosticFinding>()
         val byVoucher = ledger.lines.groupBy { it.voucherNo }
@@ -344,6 +352,9 @@ object Sw00FreeScanAnalyzer {
         val tier2Sum = tier2ByDoc.values.sum()
         val tier3Sum = tier3ByDoc.values.sum()
 
+        val resolvedDiscoveredProfileId = ledger.discoveredProfileId ?: artifact.certificate.discoveredProfileId
+        val effectiveProfileName = resolvedDiscoveredProfileId ?: ledger.erpProfile.name
+
         val summaryKo = renderBuyerSafeSummary(
             entityId = artifact.certificate.entityId,
             erpProfile = ledger.erpProfile,
@@ -362,7 +373,7 @@ object Sw00FreeScanAnalyzer {
                 linkedMapOf(
                     "scan_id" to artifact.certificate.scanId.toString(),
                     "entity_id" to artifact.certificate.entityId.value,
-                    "erp_profile" to ledger.erpProfile.name,
+                    "erp_profile" to effectiveProfileName,
                     "zero_pii_cert_sha256" to artifact.certificate.certificateSha256,
                     "bouncer_tier" to bouncer.tier.name,
                     "joinable_rate_bps" to bouncer.joinableRateBps,
@@ -399,6 +410,7 @@ object Sw00FreeScanAnalyzer {
             buyerSafeSummaryKo = summaryKo,
             scorecardSha256 = scorecardSha,
             scannedAtUtc = nowUtc,
+            discoveredProfileId = resolvedDiscoveredProfileId,
         )
     }
 
@@ -1060,6 +1072,7 @@ class Sw00FreeScanService(private val writerPool: HikariDataSource) {
         asOfDate: LocalDate = LocalDate.of(2026, 12, 5),
         profileOverride: Sw00ErpProfile? = null,
         nowUtc: Instant = Instant.now(),
+        frozenMapper: FrozenDeterministicErpMapper? = null,
     ): Sw00ScanResult {
         val result = Sw00FreeScanAnalyzer.analyze(
             artifact = artifact,
@@ -1068,12 +1081,14 @@ class Sw00FreeScanService(private val writerPool: HikariDataSource) {
             asOfDate = asOfDate,
             profileOverride = profileOverride,
             nowUtc = nowUtc,
+            frozenMapper = frozenMapper,
         )
 
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
                 val c = result.zeroPiiCertificate
+                val persistedProfileId = result.effectiveProfileId()
                 conn.prepareStatement(
                     """
                     INSERT INTO onboarding.sw00_zero_pii_certificate (
@@ -1087,7 +1102,7 @@ class Sw00FreeScanService(private val writerPool: HikariDataSource) {
                     ps.setString(2, c.entityId.value)
                     ps.setObject(3, c.scanId)
                     ps.setString(4, c.inputFormat.name)
-                    ps.setString(5, c.erpProfile.name)
+                    ps.setString(5, c.discoveredProfileId ?: persistedProfileId)
                     ps.setString(6, c.inputSha256)
                     ps.setString(7, c.scrubbedOutputSha256)
                     ps.setString(8, CanonicalJson.serialize(c.redactionCountsByKind))
@@ -1119,7 +1134,7 @@ class Sw00FreeScanService(private val writerPool: HikariDataSource) {
                 ).use { ps ->
                     ps.setObject(1, result.scanId)
                     ps.setString(2, result.entityId.value)
-                    ps.setString(3, result.erpProfile.name)
+                    ps.setString(3, persistedProfileId)
                     ps.setObject(4, c.certId)
                     ps.setArray(5, conn.createArrayOf("text", result.audienceRoles.map { it.name }.sorted().toTypedArray()))
                     ps.setString(6, b.tier.name)

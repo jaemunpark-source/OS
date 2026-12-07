@@ -68,7 +68,10 @@ data class Sw00ZeroPiiCertificate(
     val pipaBasis: String,
     val certificateSha256: String,
     val issuedAtUtc: Instant,
-)
+    val discoveredProfileId: String? = null,
+) {
+    fun effectiveProfileId(): String = discoveredProfileId ?: erpProfile.name
+}
 
 data class Sw00ScrubbedArtifact(
     val fileName: String,
@@ -376,7 +379,11 @@ object Sw00LocalPiiScrubber {
         scanId: UUID = UUID.randomUUID(),
         erpProfileHint: Sw00ErpProfile? = null,
         nowUtc: Instant = Instant.now(),
+        discoveredProfileId: String? = null,
     ): Sw00ScrubbedArtifact {
+        if (discoveredProfileId != null) {
+            ErpProfileId(discoveredProfileId)
+        }
         if (localSalt.length < 16) {
             throw OnboardingError("ERR_SW00_WEAK_LOCAL_SALT", "Customer-local scrubber salt must be >= 16 characters")
         }
@@ -465,6 +472,7 @@ object Sw00LocalPiiScrubber {
             residualLeakCount = 0,
             pipaBasis = "PIPA_58_2_LOCAL_ZERO_PII",
             issuedAtUtc = nowUtc,
+            discoveredProfileId = discoveredProfileId,
         )
         val cert = Sw00ZeroPiiCertificate(
             certId = certId,
@@ -480,6 +488,7 @@ object Sw00LocalPiiScrubber {
             pipaBasis = "PIPA_58_2_LOCAL_ZERO_PII",
             certificateSha256 = certSha,
             issuedAtUtc = nowUtc,
+            discoveredProfileId = discoveredProfileId,
         )
         return Sw00ScrubbedArtifact(
             fileName = descriptor.fileName,
@@ -532,6 +541,7 @@ object Sw00LocalPiiScrubber {
             residualLeakCount = c.residualLeakCount,
             pipaBasis = c.pipaBasis,
             issuedAtUtc = c.issuedAtUtc,
+            discoveredProfileId = c.discoveredProfileId,
         )
         if (expectedCertSha != c.certificateSha256) {
             throw OnboardingError(
@@ -570,6 +580,7 @@ object Sw00LocalPiiScrubber {
         residualLeakCount: Int,
         pipaBasis: String,
         issuedAtUtc: Instant,
+        discoveredProfileId: String? = null,
     ): String = CanonicalJson.sha256Tagged(
         CanonicalJson.serialize(
             linkedMapOf(
@@ -577,7 +588,7 @@ object Sw00LocalPiiScrubber {
                 "entity_id" to entityId.value,
                 "scan_id" to scanId.toString(),
                 "input_format" to inputFormat.name,
-                "erp_profile" to erpProfile.name,
+                "erp_profile" to (discoveredProfileId ?: erpProfile.name),
                 "input_sha256" to inputSha256,
                 "scrubbed_output_sha256" to scrubbedOutputSha256,
                 "redaction_counts" to redactionCountsByKind.toSortedMap(),

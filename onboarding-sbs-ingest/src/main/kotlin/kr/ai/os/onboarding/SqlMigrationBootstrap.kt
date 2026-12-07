@@ -1,0 +1,270 @@
+package kr.ai.os.onboarding
+
+import kr.ai.os.core.CanonicalJson
+import kr.ai.os.core.PgConfig
+import java.sql.Connection
+import java.sql.DriverManager
+import java.time.Instant
+
+data class SqlMigrationSpec(
+    val version: Int,
+    val migrationId: String,
+    val description: String,
+    val resourcePath: String,
+) {
+    init {
+        if (version <= 0) {
+            throw OnboardingError("ERR_MIGRATION_INVALID_VERSION", "Migration version must be > 0, got $version")
+        }
+        if (!MIGRATION_ID_REGEX.matches(migrationId)) {
+            throw OnboardingError("ERR_MIGRATION_INVALID_ID", "Invalid migrationId '$migrationId'")
+        }
+        if (description.isBlank()) {
+            throw OnboardingError("ERR_MIGRATION_INVALID_DESCRIPTION", "Blank description for migration $migrationId")
+        }
+        if (!resourcePath.startsWith("/")) {
+            throw OnboardingError("ERR_MIGRATION_INVALID_RESOURCE", "Resource path must start with '/': '$resourcePath'")
+        }
+    }
+
+    companion object {
+        private val MIGRATION_ID_REGEX = Regex("""^V[0-9]{3}__[a-z0-9_]+$""")
+    }
+}
+
+data class AppliedMigrationRecord(
+    val version: Int,
+    val migrationId: String,
+    val description: String,
+    val checksumSha256: String,
+    val executionMs: Long,
+    val appliedAtUtc: Instant,
+)
+
+data class ForwardMigrationReport(
+    val schemaName: String,
+    val newlyApplied: List<AppliedMigrationRecord>,
+    val alreadyAppliedCount: Int,
+    val currentVersion: Int,
+    val totalElapsedMs: Long,
+)
+
+/**
+ * Forward-only, checksummed numbered SQL migration runner (`F7`).
+ * Production migration execution is strictly additive (`expand -> migrate -> verify`) with zero schema drops,
+ * bounded `lock_timeout = '2s'` / `statement_timeout = '30s'`, and fail-closed SHA-256 tamper detection.
+ */
+object SqlMigrationBootstrap {
+    private val SCHEMA_NAME_REGEX = Regex("""^[a-z][a-z0-9_]{1,47}$""")
+    private val FORBIDDEN_PROD_MIGRATION_SQL = Regex("""\bDROP\s+SCHEMA\b""", RegexOption.IGNORE_CASE)
+
+    fun applyForwardMigrations(
+        cfg: PgConfig,
+        schemaName: String,
+        migrations: List<SqlMigrationSpec>,
+        resourceLoader: Class<*>,
+        postApplyGrants: (java.sql.Statement, PgConfig) -> Unit,
+    ): ForwardMigrationReport {
+        validateSchemaName(schemaName)
+        validateMigrationOrder(migrations)
+
+        val startNanos = System.nanoTime()
+        val newlyApplied = mutableListOf<AppliedMigrationRecord>()
+        var alreadyAppliedCount = 0
+
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { adminConn ->
+            adminConn.autoCommit = false
+            try {
+                ensureMigrationLedgerTable(adminConn, schemaName)
+                val existing = loadAppliedMigrations(adminConn, schemaName)
+
+                val maxExistingVersion = existing.keys.maxOrNull() ?: 0
+                val maxTargetVersion = migrations.maxOfOrNull { it.version } ?: 0
+                if (maxTargetVersion < maxExistingVersion) {
+                    throw OnboardingError(
+                        "ERR_MIGRATION_VERSION_REGRESSION",
+                        "Target max version $maxTargetVersion is lower than applied DB version $maxExistingVersion in schema '$schemaName'",
+                    )
+                }
+
+                for (spec in migrations) {
+                    val sqlText = loadMigrationSql(resourceLoader, spec.resourcePath)
+                    if (FORBIDDEN_PROD_MIGRATION_SQL.containsMatchIn(sqlText)) {
+                        throw OnboardingError(
+                            "ERR_MIGRATION_DESTRUCTIVE_DROP_FORBIDDEN",
+                            "Forward migration ${spec.migrationId} in '$schemaName' must never contain DROP SCHEMA",
+                        )
+                    }
+                    val checksum = CanonicalJson.sha256Tagged(sqlText)
+                    val prior = existing[spec.version]
+                    if (prior != null) {
+                        if (prior.migrationId != spec.migrationId || prior.checksumSha256 != checksum) {
+                            throw OnboardingError(
+                                "ERR_MIGRATION_CHECKSUM_MISMATCH",
+                                "Applied migration V${spec.version} in '$schemaName' checksum/id drift detected " +
+                                    "(db=${prior.migrationId}/${prior.checksumSha256}, expected=${spec.migrationId}/$checksum)",
+                            )
+                        }
+                        alreadyAppliedCount++
+                        continue
+                    }
+                    if (spec.version < maxExistingVersion) {
+                        throw OnboardingError(
+                            "ERR_MIGRATION_OUT_OF_ORDER",
+                            "Refusing out-of-order unapplied migration V${spec.version} below applied max V$maxExistingVersion in '$schemaName'",
+                        )
+                    }
+
+                    val migStart = System.nanoTime()
+                    adminConn.createStatement().use { st ->
+                        st.execute("SET LOCAL lock_timeout = '2s'")
+                        st.execute("SET LOCAL statement_timeout = '30s'")
+                        st.execute(sqlText)
+                    }
+                    val execMs = maxOf(0L, (System.nanoTime() - migStart) / 1_000_000L)
+                    val appliedAt = recordAppliedMigration(adminConn, schemaName, spec, checksum, execMs)
+                    newlyApplied.add(
+                        AppliedMigrationRecord(
+                            version = spec.version,
+                            migrationId = spec.migrationId,
+                            description = spec.description,
+                            checksumSha256 = checksum,
+                            executionMs = execMs,
+                            appliedAtUtc = appliedAt,
+                        ),
+                    )
+                }
+
+                adminConn.createStatement().use { st ->
+                    postApplyGrants(st, cfg)
+                }
+                adminConn.commit()
+            } catch (e: Throwable) {
+                runCatching { adminConn.rollback() }
+                throw e
+            }
+        }
+
+        val totalMs = maxOf(0L, (System.nanoTime() - startNanos) / 1_000_000L)
+        return ForwardMigrationReport(
+            schemaName = schemaName,
+            newlyApplied = newlyApplied,
+            alreadyAppliedCount = alreadyAppliedCount,
+            currentVersion = migrations.maxOfOrNull { it.version } ?: 0,
+            totalElapsedMs = totalMs,
+        )
+    }
+
+    fun listAppliedMigrations(cfg: PgConfig, schemaName: String): List<AppliedMigrationRecord> {
+        validateSchemaName(schemaName)
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { adminConn ->
+            adminConn.autoCommit = true
+            return loadAppliedMigrations(adminConn, schemaName).values.sortedBy { it.version }
+        }
+    }
+
+    private fun validateSchemaName(schemaName: String) {
+        if (!SCHEMA_NAME_REGEX.matches(schemaName) || schemaName in setOf("public", "t3", "pii_vault", "pg_catalog")) {
+            throw OnboardingError(
+                "ERR_MIGRATION_INVALID_SCHEMA",
+                "Forward migration runner is restricted to non-core schemas; rejected '$schemaName'",
+            )
+        }
+    }
+
+    private fun validateMigrationOrder(migrations: List<SqlMigrationSpec>) {
+        if (migrations.isEmpty()) {
+            throw OnboardingError("ERR_MIGRATION_EMPTY_LIST", "At least one migration specification is required")
+        }
+        val seenIds = mutableSetOf<String>()
+        var prevVersion = 0
+        for (m in migrations) {
+            if (m.version <= prevVersion) {
+                throw OnboardingError(
+                    "ERR_MIGRATION_UNSORTED",
+                    "Migrations must be strictly ascending by version (saw ${m.version} after $prevVersion)",
+                )
+            }
+            if (!seenIds.add(m.migrationId)) {
+                throw OnboardingError("ERR_MIGRATION_DUPLICATE_ID", "Duplicate migrationId '${m.migrationId}'")
+            }
+            prevVersion = m.version
+        }
+    }
+
+    private fun loadMigrationSql(loader: Class<*>, resourcePath: String): String =
+        requireNotNull(loader.getResourceAsStream(resourcePath)) {
+            "Missing SQL migration resource '$resourcePath'"
+        }.bufferedReader().readText()
+
+    private fun ensureMigrationLedgerTable(conn: Connection, schemaName: String) {
+        conn.createStatement().use { st ->
+            st.execute("CREATE SCHEMA IF NOT EXISTS $schemaName")
+            st.execute(
+                """
+                CREATE TABLE IF NOT EXISTS $schemaName.schema_migrations (
+                    version INTEGER PRIMARY KEY CHECK (version > 0),
+                    migration_id TEXT NOT NULL UNIQUE,
+                    description TEXT NOT NULL,
+                    checksum_sha256 TEXT NOT NULL,
+                    execution_ms BIGINT NOT NULL CHECK (execution_ms >= 0),
+                    status TEXT NOT NULL DEFAULT 'APPLIED' CHECK (status = 'APPLIED'),
+                    applied_at_utc TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+                """.trimIndent(),
+            )
+        }
+    }
+
+    private fun loadAppliedMigrations(conn: Connection, schemaName: String): Map<Int, AppliedMigrationRecord> {
+        val out = linkedMapOf<Int, AppliedMigrationRecord>()
+        conn.prepareStatement(
+            """
+            SELECT version, migration_id, description, checksum_sha256, execution_ms, applied_at_utc
+            FROM $schemaName.schema_migrations
+            ORDER BY version ASC
+            """.trimIndent(),
+        ).use { ps ->
+            ps.executeQuery().use { rs ->
+                while (rs.next()) {
+                    val rec = AppliedMigrationRecord(
+                        version = rs.getInt("version"),
+                        migrationId = rs.getString("migration_id"),
+                        description = rs.getString("description"),
+                        checksumSha256 = rs.getString("checksum_sha256"),
+                        executionMs = rs.getLong("execution_ms"),
+                        appliedAtUtc = rs.getTimestamp("applied_at_utc").toInstant(),
+                    )
+                    out[rec.version] = rec
+                }
+            }
+        }
+        return out
+    }
+
+    private fun recordAppliedMigration(
+        conn: Connection,
+        schemaName: String,
+        spec: SqlMigrationSpec,
+        checksumSha256: String,
+        executionMs: Long,
+    ): Instant {
+        val sql = """
+            INSERT INTO $schemaName.schema_migrations (
+                version, migration_id, description, checksum_sha256, execution_ms, status
+            ) VALUES (?, ?, ?, ?, ?, 'APPLIED')
+            RETURNING applied_at_utc
+        """.trimIndent()
+        conn.prepareStatement(sql).use { ps ->
+            ps.setInt(1, spec.version)
+            ps.setString(2, spec.migrationId)
+            ps.setString(3, spec.description)
+            ps.setString(4, checksumSha256)
+            ps.setLong(5, executionMs)
+            ps.executeQuery().use { rs ->
+                rs.next()
+                return rs.getTimestamp(1).toInstant()
+            }
+        }
+    }
+}

@@ -49,7 +49,10 @@ data class Sw00NormalizedLedger(
     val skippedPreambleLines: Int,
     val skippedSubtotalLines: Int,
     val headerLineNo: Int,
-)
+    val discoveredProfileId: String? = null,
+) {
+    fun effectiveProfileId(): String = discoveredProfileId ?: erpProfile.name
+}
 
 object Sw00ErpNormalizer {
     private val EXCEL_EPOCH: LocalDate = LocalDate.of(1899, 12, 30)
@@ -688,6 +691,26 @@ object Sw00ErpNormalizer {
             accountName.contains("현금") || accountName.contains("보통예금") ||
             accountName.contains("부가세") || accountName.contains("감가상각")
     }
+
+    internal fun readXlsxAllRowsInternal(xlsxBytes: ByteArray): List<Pair<Int, List<String>>> =
+        readXlsxAllRows(xlsxBytes)
+
+    internal fun isSubtotalOrPageBreakRowInternal(cols: List<String>, dateColIdx: Int?): Boolean =
+        isSubtotalOrPageBreakRow(cols, dateColIdx)
+
+    internal fun resolveDebitCreditInternal(
+        debitRaw: String,
+        creditRaw: String,
+        dcFlag: String,
+        singleAmountRaw: String,
+        lineNo: Int,
+    ): Pair<Long, Long> = resolveDebitCredit(debitRaw, creditRaw, dcFlag, singleAmountRaw, lineNo)
+
+    internal fun detectLumpedSummaryInternal(memo: String, counterpartyCode: String, evidenceType: String): Boolean =
+        detectLumpedSummary(memo, counterpartyCode, evidenceType)
+
+    internal fun isInternalOrSystemAccountInternal(accountCode: String, accountName: String): Boolean =
+        isInternalOrSystemAccount(accountCode, accountName)
 
     private fun childText(parent: Element, tagName: String): String {
         val nl = parent.getElementsByTagNameNS("*", tagName)
