@@ -7,4 +7,7 @@ include(
     ":layer1-accounting",
     ":cpa-verifier",
     ":memory-engine",
+    ":approval-desk",
+    ":model-gateway-harness",
+    ":onboarding-sbs-ingest",
 )

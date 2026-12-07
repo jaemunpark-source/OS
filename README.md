@@ -12,8 +12,11 @@ Clean-room Kotlin/JVM + PostgreSQL 18 monorepo implementing the Spec 4A v5.2 41-
 | `:layer1-accounting` | *(Wave-1 Stub Ready)* Pre-registered Kotlin/JVM module for Korean Layer-1 statutory close, VAT, inventory/COGS, AP/AR matching (`TX-01/02/03a`, `FN-01/05`), and `Spec 11 v1.1` ASP outbox/custody boundaries. |
 | `:cpa-verifier` | *(Wave-1 Stub Ready)* Pre-registered Kotlin/JVM module for `F6` external-auditor read-only inspection (`l0_auditor_readonly`), `TX-05a` PBC packager, and offline `SW01` verification closing `B-01`–`B-06`. |
 | `:memory-engine` | *(Wave-1 Stub Ready)* Pre-registered Kotlin/JVM module for `Spec 4B v2.1` temporal `b3b_playbook_card` + `memory_docs`/`memory_embeddings` (`CS-016`, `FB-1.4`, `FB-1.3`, `regime_tag`, `retires_terms`). |
-| `docs/ENG_CANON.md` & `docs/BUILD_STATUS.md` | Scrubbed `Canon Sync #3` (`2026-12-06`) engineering rules, Wave-1 `:core-layer0` freeze rules, and per-module build status matrix. |
-| `docs/specs/` | Portable technical architecture reference specifications (`Spec 4A v5.2`, `Spec 4B v2.1`, `Spec 4C v1`, `Spec 4E v1`, `Spec 10 v1.1`, `Spec 11 v1.1`, `Spec Q4 v1`, `F6` CPA Workbench & Protocol). |
+| `:approval-desk` | *(Wave-2 Stub Ready)* Pre-registered Kotlin/JVM module for `Spec 4C v1` Approval & Attention Desk (`C1`–`C5`), `r2d` unwind, `HARD_BLOCK` on `전결`, `24h–30d` splitting blocks (`FB-1.3`), and `WR-01` accounting period/precedent locks. |
+| `:model-gateway-harness` | *(Wave-2 Stub Ready)* Pre-registered Kotlin/JVM module for `r8a`/`r8b` Seoul gateway (`HarnessProfile`, quarterly pinning w/ `1d` recall, `100%` Seoul live data, `ERR_CN_MODEL_BANNED`, zero provider state, `5`-bucket telemetry, Room-2 MCP fence, `CardRenderSanitizer`, `Spec 4E`, `07-sizing` / `WR-05` security hooks). |
+| `:onboarding-sbs-ingest` | *(Wave-2 Stub Ready)* Pre-registered Kotlin/JVM module for `SW00` zero-PII Free Scan (`E4`), `r15` / `IN10` Side-by-Side ERP transfer & `G7` reconciler (`SBS`), `IN07B` read-only plant ingest, and `Q4` `Rule Factory` (`Spec 13 v1`). |
+| `docs/ENG_CANON.md` & `docs/BUILD_STATUS.md` | Scrubbed `Canon Sync #4` (`2026-12-06`, `WR-01`–`WR-05`) engineering rules, Wave-1 & Wave-2 `:core-layer0` freeze rules, and `9`-module build status matrix. |
+| `docs/specs/` | Portable technical architecture reference specifications (`Spec 4A v5.2`, `Spec 4B v2.1`, `07-sizing v1.1`, `Spec 4C v1`, `Spec 4E v1`, `Spec 10 v1.1`, `Spec 11 v1.1`, `Spec Q4 v1`, `E4` `SW00` Scorecard, `F6` CPA Workbench & Protocol, `SBS` ERP Transfer Spec). |
 | `.agents/skills/pstack-eng/` | Engineering rigor, runtime proof, and diff-hygiene skill for Remote Agents. |
 | `.antigravity/setup.sh` | Cloud sandbox bootstrap script verifying/installing OpenJDK 21, Gradle, and PostgreSQL 18. |
 | `.github/workflows/ci.yml` | GitHub Actions CI running `./gradlew check` against a `postgres:18` service container on Temurin 21. |
@@ -47,7 +50,7 @@ Clean-room Kotlin/JVM + PostgreSQL 18 monorepo implementing the Spec 4A v5.2 41-
 - `OS_PG_ADMIN_PASSWORD` (default empty for local `trust` auth; set to `postgres` in CI)
 
 ## Cross-Module Checks Enforced by `./gradlew check`
-1. **Compilation & Tests:** Compiles all `6` Kotlin modules (`JVM 21`) and executes `:core-layer0`, `:adapter-kr-docs`, `:vertical-slice`, `:layer1-accounting`, `:cpa-verifier`, and `:memory-engine` unit + live PostgreSQL 18 integration tests.
+1. **Compilation & Tests:** Compiles all `9` Kotlin modules (`JVM 21`) and executes `:core-layer0`, `:adapter-kr-docs`, `:vertical-slice`, `:layer1-accounting`, `:cpa-verifier`, `:memory-engine`, `:approval-desk`, `:model-gateway-harness`, and `:onboarding-sbs-ingest` unit + live PostgreSQL 18 integration tests.
 2. **License Audit (`auditLicenses`):** Verifies `100%` Apache-2.0 / MIT / BSD dependencies (`0` AGPL/GPL/LGPL/EPL/UNKNOWN).
 3. **Zero-Python Gate (`auditNoPythonInProductModules`):** Verifies `0` Python files or dependency manifests exist inside product modules.
 4. **Layer-0 Domain Purity (`auditCorePurity`):** Verifies `0` domain, statute, or vendor tokens exist inside `:core-layer0`.
