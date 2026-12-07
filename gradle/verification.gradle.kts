@@ -708,27 +708,45 @@ tasks.register("auditModelResidencyAndTelemetry") {
             """\bval\s+(?:SURVEILLANCE_KEYS|BANNED_CN_MODEL_TOKENS|FORBIDDEN_KEY_SUBSTRINGS|BANNED_MODEL_TOKENS|BANNED_COMPACT_TOKENS|BANNED_CN_AND_DERIVATIVE_COMPACT_TOKENS|BANNED_US_LOGGING_SAAS_TOKENS|FORBIDDEN_BOX2_KEY_SUBSTRINGS|EXTRA_BANNED_DERIVATIVES|PHASE2_HELD_KEYS)\b""",
         )
 
-        fun collectAllowedGuardLines(rel: String, noComments: String): Set<Int> {
-            val allowed = mutableSetOf<Int>()
-            if (rel !in guardBlockFiles) return allowed
-            val lines = noComments.lines()
+        fun collectAllowedGuardSpans(rel: String, noComments: String): List<IntRange> {
+            val spans = mutableListOf<IntRange>()
+            if (rel !in guardBlockFiles) return spans
             if (rel.endsWith(".sql")) {
-                lines.forEachIndexed { idx, line ->
-                    if (Regex("""!~\*?""").containsMatchIn(line)) allowed.add(idx + 1)
+                for (m in Regex("""!~\*?\s*'[^']*'""").findAll(noComments)) {
+                    spans.add(m.range)
                 }
-                return allowed
+                return spans
             }
             if (rel == "contracts/store3_telemetry_allowlist.json") {
                 val m = Regex(""""banned_never_leave_seoul"\s*:\s*\{""").find(noComments)
                 if (m != null) {
-                    val closeIdx = findMatchingBraceIndex(noComments, m.range.last)
-                    if (closeIdx > m.range.last) {
-                        val startLine = noComments.substring(0, m.range.first).count { it == '\n' } + 1
-                        val endLine = noComments.substring(0, closeIdx).count { it == '\n' } + 1
-                        for (ln in startLine..endLine) allowed.add(ln)
+                    var depth = 0
+                    var i = m.range.last
+                    val n = noComments.length
+                    var closeIdx = -1
+                    while (i < n) {
+                        val ch = noComments[i]
+                        if (ch == '"') {
+                            i++
+                            while (i < n && noComments[i] != '"') {
+                                if (noComments[i] == '\\' && i + 1 < n) i += 2 else i++
+                            }
+                            if (i < n) i++
+                            continue
+                        } else if (ch == '{') {
+                            depth++
+                        } else if (ch == '}') {
+                            depth--
+                            if (depth == 0) {
+                                closeIdx = i
+                                break
+                            }
+                        }
+                        i++
                     }
+                    if (closeIdx > m.range.last) spans.add(m.range.last..closeIdx)
                 }
-                return allowed
+                return spans
             }
             for (m in allowedGuardDeclRx.findAll(noComments)) {
                 val eqIdx = noComments.indexOf('=', m.range.last)
@@ -760,23 +778,27 @@ tasks.register("auditModelResidencyAndTelemetry") {
                     i++
                 }
                 if (closeParen > openParen) {
-                    val startLine = noComments.substring(0, m.range.first).count { it == '\n' } + 1
-                    val endLine = noComments.substring(0, closeParen).count { it == '\n' } + 1
-                    for (ln in startLine..endLine) allowed.add(ln)
+                    spans.add(openParen..closeParen)
                 }
             }
-            lines.forEachIndexed { idx, line ->
-                val ln = idx + 1
-                if (rel.endsWith("CardRenderSanitizer.kt") && line.contains(""""MODEL_QWEN_DEEPSEEK"""")) allowed.add(ln)
-                if (rel.endsWith("DomainTypes.kt") && line.contains("""startsWith("keystroke_"""")) allowed.add(ln)
-                if (rel.endsWith("TwoBoxTelemetryService.kt") && line.contains("""kl.contains("screen_time")""")) allowed.add(ln)
-                if (rel.endsWith("HarnessProfile.kt") &&
-                    line.trim() == """"A1/FB-1.6 banned Chinese open-weight, wrapped derivative, or Upstage model rejected: origin='${'$'}modelOrigin' snapshot='${'$'}modelSnapshotId'","""
-                ) {
-                    allowed.add(ln)
+            if (rel.endsWith("CardRenderSanitizer.kt")) {
+                Regex(""""MODEL_QWEN_DEEPSEEK"\s+to\s+Regex\([^\n]+\)""").findAll(noComments).forEach { spans.add(it.range) }
+            }
+            if (rel.endsWith("DomainTypes.kt")) {
+                Regex("""if\s*\(\s*ks\s+in\s+SURVEILLANCE_KEYS\s*\|\|\s*ks\.startsWith\("keystroke_"\)""").findAll(noComments).forEach { spans.add(it.range) }
+            }
+            if (rel.endsWith("TwoBoxTelemetryService.kt")) {
+                Regex("""kl\.contains\("screen_time"\)\s*\|\|\s*kl\.contains\("keystroke"\)""").findAll(noComments).forEach { spans.add(it.range) }
+            }
+            if (rel.endsWith("HarnessProfile.kt")) {
+                val exactLit = """"A1/FB-1.6 banned Chinese open-weight, wrapped derivative, or Upstage model rejected: origin='${'$'}modelOrigin' snapshot='${'$'}modelSnapshotId'""""
+                var pos = noComments.indexOf(exactLit)
+                while (pos >= 0) {
+                    spans.add(pos until (pos + exactLit.length))
+                    pos = noComments.indexOf(exactLit, pos + exactLit.length)
                 }
             }
-            return allowed
+            return spans
         }
 
         fun findResidencyViolations(rel: String, raw: String): List<String> {
@@ -786,11 +808,12 @@ tasks.register("auditModelResidencyAndTelemetry") {
                 rel.endsWith(".yml") || rel.endsWith(".yaml") -> raw.lines().joinToString("\n") { l -> l.replace(Regex("""^\s*#.*$"""), "") }
                 else -> raw
             }
-            val allowLines = collectAllowedGuardLines(rel, cleaned)
+            val allowSpans = collectAllowedGuardSpans(rel, cleaned)
             val fileHits = mutableListOf<String>()
-            cleaned.lines().forEachIndexed { idx, line ->
-                val ln = idx + 1
-                if (rx.containsMatchIn(line) && ln !in allowLines) {
+            for (m in rx.findAll(cleaned)) {
+                val isAllowed = allowSpans.any { span -> m.range.first in span && m.range.last in span }
+                if (!isAllowed) {
+                    val ln = cleaned.substring(0, m.range.first).count { it == '\n' } + 1
                     fileHits.add("$rel:L$ln:MODEL_OR_TELEMETRY_VIOLATION")
                 }
             }
