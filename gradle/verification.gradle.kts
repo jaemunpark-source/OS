@@ -635,7 +635,7 @@ tasks.register("auditNoFloatMoney") {
                 }
             }
         }
-        val ktSelf = findFloatMoneyViolations("PROBE.kt", "layer1-accounting", "val fee: Double = 1.5; val arr = DoubleArray(2)")
+        val ktSelf = findFloatMoneyViolations("PROBE.kt", "layer1-accounting", "val fee: Double = 1.5\nval arr = DoubleArray(2)")
         val sqlSelf = findSqlFloatColumnViolations("probe.sql", "CREATE TABLE t (amt NUMERIC); ALTER TABLE public.x ADD COLUMN fee FLOAT8;")
         if (ktSelf.size != 2 || sqlSelf.size != 2) {
             throw GradleException("auditNoFloatMoney self-check failed: kt=$ktSelf sql=$sqlSelf")
