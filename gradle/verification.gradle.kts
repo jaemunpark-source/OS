@@ -988,10 +988,26 @@ tasks.register("auditContractsRegistry") {
         val liveMods = modReg["live_modules"] as List<Map<String, Any?>>
         @Suppress("UNCHECKED_CAST")
         val plannedMods = modReg["planned_modules"] as List<Map<String, Any?>>
-        if (liveMods.size != 9 || plannedMods.size != 4 || (modReg["total_modules"] as Number).toInt() != 13) {
-            hits.add("MODULE_REGISTRY_COUNTS_INVALID(live=${liveMods.size},planned=${plannedMods.size})")
+        val settingsMods = parseSettingsModules(repoRoot).toSet()
+        val liveDirs = liveMods.map { it["directory"] as String }.toSet()
+        val expectedTotal = liveMods.size + plannedMods.size
+        val declaredTotal = (modReg["total_modules"] as? Number)?.toInt()
+        val declaredLive = (modReg["live_modules_count"] as? Number)?.toInt()
+        val declaredPlanned = (modReg["planned_modules_count"] as? Number)?.toInt()
+        if (liveMods.isEmpty() ||
+            liveDirs != settingsMods ||
+            declaredTotal != expectedTotal ||
+            (declaredLive != null && declaredLive != liveMods.size) ||
+            (declaredPlanned != null && declaredPlanned != plannedMods.size)
+        ) {
+            hits.add(
+                "MODULE_REGISTRY_COUNTS_INVALID(live=${liveMods.size},planned=${plannedMods.size},total=$declaredTotal,settings=${settingsMods.size})",
+            )
         }
         val allRegisteredGradlePaths = (liveMods + plannedMods).map { it["gradle_path"] as String }.toSet()
+        if (allRegisteredGradlePaths.size != expectedTotal) {
+            hits.add("MODULE_REGISTRY_DUPLICATE_GRADLE_PATH(unique=${allRegisteredGradlePaths.size},expected=$expectedTotal)")
+        }
 
         // 2. store3_telemetry_allowlist.json
         val store3 = parseJsonObject(File(contractsDir, "store3_telemetry_allowlist.json"))
@@ -1004,20 +1020,39 @@ tasks.register("auditContractsRegistry") {
         val rp = parseJsonObject(File(contractsDir, "release_profiles_60.json"))
         @Suppress("UNCHECKED_CAST")
         val profiles = rp["profiles"] as List<Map<String, Any?>>
-        if (profiles.size != 9) hits.add("RELEASE_PROFILES_COUNT_NOT_9:${profiles.size}")
+        val declaredProfiles = (rp["total_profiles"] as? Number)?.toInt()
+        if (profiles.isEmpty() || (declaredProfiles != null && profiles.size != declaredProfiles)) {
+            hits.add("RELEASE_PROFILES_COUNT_MISMATCH(actual=${profiles.size},declared=$declaredProfiles)")
+        }
+        val seenProfileIds = mutableSetOf<String>()
         val seenIds = mutableSetOf<String>()
         val allowedStatuses = setOf("NOT_RUN", "PASS", "FAIL", "DISABLED_VERIFIED")
         for (p in profiles) {
+            val pid = p["profile_id"] as? String ?: ""
+            if (pid.isBlank() || !seenProfileIds.add(pid)) {
+                hits.add("INVALID_OR_DUPLICATE_PROFILE_ID:$pid")
+            }
+            @Suppress("UNCHECKED_CAST")
+            val ownerMods = (p["owner_modules"] as? List<*>)?.map { it.toString() } ?: emptyList()
+            for (om in ownerMods) {
+                if (om !in allRegisteredGradlePaths) {
+                    hits.add("RELEASE_PROFILE_UNKNOWN_OWNER:$pid:$om")
+                }
+            }
             @Suppress("UNCHECKED_CAST")
             val tests = p["tests"] as List<Map<String, Any?>>
+            if (tests.isEmpty()) hits.add("EMPTY_RELEASE_PROFILE:$pid")
             for (t in tests) {
                 val tid = t["id"] as String
                 val st = t["status"] as String
-                if (!seenIds.add(tid)) hits.add("DUPLICATE_RELEASE_TEST_ID:$tid")
+                if (tid.isBlank() || !seenIds.add(tid)) hits.add("DUPLICATE_RELEASE_TEST_ID:$tid")
                 if (st !in allowedStatuses) hits.add("INVALID_RELEASE_TEST_STATUS:$tid:$st")
             }
         }
-        if (seenIds.size != 60) hits.add("RELEASE_REGISTER_TOTAL_NOT_60:${seenIds.size}")
+        val declaredTests = (rp["total_tests_in_register"] as? Number)?.toInt()
+        if (seenIds.isEmpty() || (declaredTests != null && seenIds.size != declaredTests)) {
+            hits.add("RELEASE_REGISTER_TOTAL_MISMATCH(actual=${seenIds.size},declared=$declaredTests)")
+        }
         val rpRaw = File(contractsDir, "release_profiles_60.json").readText()
         if (!rpRaw.contains("BT-02_image_pdf_ocr_intake") || !rpRaw.contains("DISABLED_VERIFIED") || !rpRaw.contains("fixed_assets")) {
             hits.add("RELEASE_PROFILES_MISSING_BT02_OR_BT05_DISABLED_VERIFIED")

@@ -14,3 +14,6 @@
 **/CoreLayer0Test.kt                @jaemunpark-source
 **/AdapterKrDocsTest.kt             @jaemunpark-source
 **/*Golden*                         @jaemunpark-source
+**/Wave1Pr12CoreRedTests.kt        @jaemunpark-source
+**/*RedTests.kt                     @jaemunpark-source
+**/*CoreRedTests.kt                 @jaemunpark-source
