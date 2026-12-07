@@ -1,0 +1,1184 @@
+package kr.ai.os.onboarding
+
+import com.zaxxer.hikari.HikariDataSource
+import kr.ai.os.core.CanonicalJson
+import kr.ai.os.core.EntityId
+import java.sql.Timestamp
+import java.time.DayOfWeek
+import java.time.Instant
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.temporal.ChronoUnit
+import java.util.UUID
+import kotlin.math.abs
+
+enum class BouncerTier { GREEN, YELLOW, RED }
+
+enum class ReportingTier {
+    TIER1_SETTLED_HARD_WON,
+    TIER2_WORKING_CAPITAL_SPEED,
+    TIER3_STATUTORY_CONTROL_FLOOR,
+    TIER4_STATEMENT_BRIDGE,
+}
+
+data class Sw00BankStatementRow(
+    val bankTxRef: String,
+    val txDate: LocalDate,
+    val counterpartyCode: String,
+    val depositKrw: Long,
+    val withdrawalKrw: Long,
+    val memo: String = "",
+)
+
+data class Sw00BouncerScore(
+    val tier: BouncerTier,
+    val abstainedForLumpedBooks: Boolean,
+    val joinableRateBps: Int,
+    val lumpedSummaryRateBps: Int,
+    val unexplainedResidualRateBps: Int,
+    val totalVouchers: Int,
+    val joinableVouchers: Int,
+    val lumpedVouchers: Int,
+    val residualVouchers: Int,
+    val trialBalanceDriftKrw: Long,
+    val reasons: List<String>,
+)
+
+data class Sw00DiagnosticFinding(
+    val findingId: UUID = UUID.randomUUID(),
+    val workflowRowNo: Int,
+    val workflowCode: String,
+    val reportingTier: ReportingTier,
+    val sourceDocId: String,
+    val amountKrw: Long,
+    val lagDays: Int? = null,
+    val isMisconductOrStatutory: Boolean = false,
+    val collapsedByBrakeB: Boolean = false,
+    val brakeBClusterKey: String? = null,
+    val detail: Map<String, Any?> = emptyMap(),
+)
+
+data class BrakeBClusterCard(
+    val clusterKey: String,
+    val collapsedCount: Int,
+    val sampleDocIds: List<String>,
+)
+
+data class Sw00FinancialBridge(
+    val totalDebitKrw: Long,
+    val totalCreditKrw: Long,
+    val trialBalanceDriftKrw: Long,
+    val accountNetBalancesKrw: Map<String, Long>,
+    val revenueKrw: Long,
+    val cogsKrw: Long,
+    val sgaKrw: Long,
+    val ebitKrw: Long,
+    val arNetKrw: Long,
+    val inventoryNetKrw: Long,
+    val apNetKrw: Long,
+    val cashNetKrw: Long,
+    val workingCapitalNetKrw: Long,
+    val bankReconVarianceKrw: Long,
+)
+
+data class Sw00ScanResult(
+    val scanId: UUID,
+    val entityId: EntityId,
+    val erpProfile: Sw00ErpProfile,
+    val zeroPiiCertificate: Sw00ZeroPiiCertificate,
+    val audienceRoles: Set<Sw00AudienceRole>,
+    val bouncer: Sw00BouncerScore,
+    val totalLineCount: Int,
+    val workflowsExecuted: List<Int>,
+    val findings: List<Sw00DiagnosticFinding>,
+    val brakeBClusters: List<BrakeBClusterCard>,
+    val tier1SettledHardWonKrw: Long,
+    val tier2WorkingCapitalKrw: Long,
+    val tier3ControlExposureKrw: Long,
+    val tier4StatementBridgeKrw: Long,
+    val financialBridge: Sw00FinancialBridge,
+    val buyerSafeSummaryKo: String,
+    val scorecardSha256: String,
+    val scannedAtUtc: Instant,
+)
+
+object KoreanStatutoryCalendar {
+    // 2025-2026 Korean public holidays (statutory + substitute holidays) for 국세기본법 §5 deadline shifts.
+    private val KR_HOLIDAYS: Set<LocalDate> = setOf(
+        // 2025
+        LocalDate.of(2025, 1, 1),
+        LocalDate.of(2025, 1, 28), LocalDate.of(2025, 1, 29), LocalDate.of(2025, 1, 30),
+        LocalDate.of(2025, 3, 1), LocalDate.of(2025, 3, 3),
+        LocalDate.of(2025, 5, 5), LocalDate.of(2025, 5, 6),
+        LocalDate.of(2025, 6, 6),
+        LocalDate.of(2025, 8, 15),
+        LocalDate.of(2025, 10, 3), LocalDate.of(2025, 10, 5), LocalDate.of(2025, 10, 6),
+        LocalDate.of(2025, 10, 7), LocalDate.of(2025, 10, 8), LocalDate.of(2025, 10, 9),
+        LocalDate.of(2025, 12, 25),
+        // 2026
+        LocalDate.of(2026, 1, 1),
+        LocalDate.of(2026, 2, 16), LocalDate.of(2026, 2, 17), LocalDate.of(2026, 2, 18),
+        LocalDate.of(2026, 3, 1), LocalDate.of(2026, 3, 2),
+        LocalDate.of(2026, 5, 5), LocalDate.of(2026, 5, 24), LocalDate.of(2026, 5, 25),
+        LocalDate.of(2026, 6, 6),
+        LocalDate.of(2026, 8, 15), LocalDate.of(2026, 8, 17),
+        LocalDate.of(2026, 9, 24), LocalDate.of(2026, 9, 25), LocalDate.of(2026, 9, 26),
+        LocalDate.of(2026, 10, 3), LocalDate.of(2026, 10, 5), LocalDate.of(2026, 10, 9),
+        LocalDate.of(2026, 12, 25),
+    )
+
+    fun isWeekendOrHoliday(date: LocalDate): Boolean =
+        date.dayOfWeek == DayOfWeek.SATURDAY || date.dayOfWeek == DayOfWeek.SUNDAY || date in KR_HOLIDAYS
+
+    fun nextBusinessDay(date: LocalDate): LocalDate {
+        var cur = date
+        while (isWeekendOrHoliday(cur)) {
+            cur = cur.plusDays(1)
+        }
+        return cur
+    }
+
+    /**
+     * 부가가치세법 §34(1) + 국세기본법 §5: 10th of next month, shifted forward if weekend or Korean public holiday.
+     */
+    fun etax10thCliffDeadline(supplyDate: LocalDate): LocalDate {
+        val nextMonth10 = YearMonth.from(supplyDate).plusMonths(1).atDay(10)
+        return nextBusinessDay(nextMonth10)
+    }
+
+    /**
+     * 부가가치세법 시행령 §70(1) 제4호: 25 days after end of VAT taxable period (Jun 30 / Dec 31), holiday-adjusted.
+     */
+    fun postLocalLcDeadline(supplyDate: LocalDate): LocalDate {
+        val periodEnd = if (supplyDate.monthValue <= 6) {
+            LocalDate.of(supplyDate.year, 6, 30)
+        } else {
+            LocalDate.of(supplyDate.year, 12, 31)
+        }
+        return nextBusinessDay(periodEnd.plusDays(25))
+    }
+}
+
+object Sw00FreeScanAnalyzer {
+    val DAY1_WORKFLOW_ROWS: List<Int> = listOf(4, 5, 6, 13, 14, 15, 16, 22, 29, 32, 36, 37)
+
+    private val RESTRICTED_CARD_MERCHANTS = listOf("골프", "유흥", "단란주점", "카지노", "룸살롱", "GOLF", "BAR", "CASINO")
+    private val NO_EVIDENCE_MARKERS = setOf("", "NONE", "SIMPLE_RECEIPT", "간이영수증", "무증빙", "영수증미수취")
+    private val INTERNAL_CODE_LEAK_PATTERNS = listOf(
+        Regex("""\bSW00\b"""),
+        Regex("""\bWF\d{2}_"""),
+        Regex("""\bFN\d{2}_"""),
+        Regex("""\bTX\d{2}_"""),
+        Regex("""\bSL\d{2}_"""),
+        Regex("""\bAI_WKCARD\w*\b"""),
+        Regex("""\bWR-01\b"""),
+        Regex("""\bCS-021\b"""),
+        Regex("""\bEX-H04\b"""),
+        Regex("""\bIN10\b"""),
+        Regex("""\bIN07B\b"""),
+        Regex("""\bSpec\s*4[A-E]\b""", RegexOption.IGNORE_CASE),
+        Regex("""\br16[a-c]\b"""),
+        Regex("""\bB-07\b"""),
+        Regex("""\bG9\b"""),
+    )
+
+    private const val CORP_TAX_116_THRESHOLD_KRW = 30_000L
+    private const val CARD_SPLIT_CAP_KRW = 500_000L
+    private const val BRAKE_B_COLLAPSE_FLOOR = 10
+
+    fun evaluateBouncer(ledger: Sw00NormalizedLedger): Sw00BouncerScore {
+        val byVoucher = ledger.lines.groupBy { it.voucherNo }
+        val totalVouchers = byVoucher.size
+        var lumpedVouchers = 0
+        var joinableVouchers = 0
+        var residualVouchers = 0
+        var unbalancedVouchers = 0
+
+        for ((_, vLines) in byVoucher) {
+            if (vLines.sumOf { it.debitKrw } != vLines.sumOf { it.creditKrw }) {
+                unbalancedVouchers++
+            }
+            val isLumped = vLines.any { it.isLumpedSummary }
+            val isJoinable = !isLumped && vLines.all { it.isJoinable }
+            when {
+                isLumped -> lumpedVouchers++
+                isJoinable -> joinableVouchers++
+                else -> residualVouchers++
+            }
+        }
+
+        val joinableBps = if (totalVouchers == 0) 0 else ((joinableVouchers.toLong() * 10_000L) / totalVouchers).toInt()
+        val lumpedBps = if (totalVouchers == 0) 0 else ((lumpedVouchers.toLong() * 10_000L) / totalVouchers).toInt()
+        val residualBps = if (totalVouchers == 0) 0 else ((residualVouchers.toLong() * 10_000L) / totalVouchers).toInt()
+        val totalDr = ledger.lines.sumOf { it.debitKrw }
+        val totalCr = ledger.lines.sumOf { it.creditKrw }
+        val tbDrift = totalDr - totalCr
+        val abstained = lumpedBps > 1500
+
+        val reasons = mutableListOf<String>()
+        if (tbDrift != 0L) reasons.add("TRIAL_BALANCE_BREAK:${abs(tbDrift)}_KRW")
+        if (unbalancedVouchers > 0) reasons.add("UNBALANCED_VOUCHERS:$unbalancedVouchers")
+        if (abstained) reasons.add("LUMPED_TAX_AGENT_BOOKS_ABSTAIN:${lumpedBps}_BPS")
+        if (joinableBps < 8000) reasons.add("LOW_JOINABILITY:${joinableBps}_BPS")
+        if (residualBps > 800) reasons.add("HIGH_UNEXPLAINED_RESIDUAL:${residualBps}_BPS")
+
+        val tier = when {
+            tbDrift != 0L || unbalancedVouchers > 0 || abstained || joinableBps < 8000 || residualBps > 800 -> BouncerTier.RED
+            joinableBps < 9200 || lumpedBps > 500 || residualBps > 300 -> {
+                if (joinableBps < 9200) reasons.add("MODERATE_JOINABILITY:${joinableBps}_BPS")
+                if (lumpedBps > 500) reasons.add("MODERATE_LUMPED_BOOKS:${lumpedBps}_BPS")
+                if (residualBps > 300) reasons.add("MODERATE_RESIDUAL:${residualBps}_BPS")
+                BouncerTier.YELLOW
+            }
+            else -> {
+                reasons.add("CLEAN_JOINABLE_AND_BALANCED")
+                BouncerTier.GREEN
+            }
+        }
+
+        return Sw00BouncerScore(
+            tier = tier,
+            abstainedForLumpedBooks = abstained,
+            joinableRateBps = joinableBps,
+            lumpedSummaryRateBps = lumpedBps,
+            unexplainedResidualRateBps = residualBps,
+            totalVouchers = totalVouchers,
+            joinableVouchers = joinableVouchers,
+            lumpedVouchers = lumpedVouchers,
+            residualVouchers = residualVouchers,
+            trialBalanceDriftKrw = tbDrift,
+            reasons = reasons,
+        )
+    }
+
+    fun analyze(
+        artifact: Sw00ScrubbedArtifact,
+        audienceRoles: Set<Sw00AudienceRole> = setOf(Sw00AudienceRole.CFO, Sw00AudienceRole.ACCOUNTING_MANAGER),
+        bankStatements: List<Sw00BankStatementRow> = emptyList(),
+        asOfDate: LocalDate = LocalDate.of(2026, 12, 5),
+        profileOverride: Sw00ErpProfile? = null,
+        nowUtc: Instant = Instant.now(),
+    ): Sw00ScanResult {
+        if (audienceRoles.isEmpty() || !audienceRoles.all { it == Sw00AudienceRole.CFO || it == Sw00AudienceRole.ACCOUNTING_MANAGER }) {
+            throw OnboardingError(
+                "ERR_SW00_PRIVATE_AUDIENCE_VIOLATION",
+                "WR-01 restricts SW00 scan audience strictly to CFO and ACCOUNTING_MANAGER",
+            )
+        }
+        val ledger = Sw00ErpNormalizer.normalizeScrubbedArtifact(artifact, profileOverride)
+        val bouncer = evaluateBouncer(ledger)
+        val findings = mutableListOf<Sw00DiagnosticFinding>()
+        val byVoucher = ledger.lines.groupBy { it.voucherNo }
+
+        // --- Workflow 4: Duplicate AP payments (same counterparty + same amount within <=7d OR duplicate taxInvoiceRef) ---
+        detectWorkflow04DuplicatePayments(byVoucher, findings)
+
+        // --- Workflow 5: Overbill / VAT math variance (supply * 10% != vat beyond ₩10 rounding, or supply+vat != total) ---
+        detectWorkflow05OverbillVatMath(byVoucher, findings)
+
+        // --- Workflow 6: 부가세법 §34(1) + 국세기본법 §5 holiday-adjusted 10th-cliff late e-tax trap ---
+        detectWorkflow06Vat10thCliff(byVoucher, findings)
+
+        // --- Workflow 13: 부가세법 시행령 §70(1) amended e-tax dating traps ---
+        detectWorkflow13AmendedEtaxDating(byVoucher, findings)
+
+        // --- Workflow 14: Overdue AR aging (>0 days past dueDate with unpaid receivable) ---
+        detectWorkflow14OverdueAr(ledger.lines, asOfDate, findings)
+
+        // --- Workflow 15: Early AP payout (>=7 days before dueDate without discount) ---
+        detectWorkflow15EarlyApPayout(ledger.lines, findings)
+
+        // --- Workflow 16: Cash/Bank tie-out vs external bank statement (strictly Tier 4 Statement Bridge) ---
+        val bankReconVarianceKrw = detectWorkflow16BankRecon(ledger.lines, bankStatements, findings)
+
+        // --- Workflow 22: 법인세법 §116 >₩30,000 missing qualifying evidence (2% statutory penalty exposure) ---
+        detectWorkflow22MissingEvidence(ledger.lines, findings)
+
+        // --- Workflow 29: 하도급법 §13 60-day payment cap breach ---
+        detectWorkflow29Subcontract60d(ledger.lines, asOfDate, findings)
+
+        // --- Workflow 32: Corporate card traps (weekend/holiday, late-night, golf/bar, same-day split billing) ---
+        detectWorkflow32CorpCardAnomalies(ledger.lines, findings)
+
+        // --- Workflow 36: 의제매입세액 (4/104 integer floor) + 상법 §398 unapproved related-party check ---
+        detectWorkflow36DeemedVatAndComm398(ledger.lines, findings)
+
+        // --- Workflow 37: Exact ₩0 Trial Balance, Account-Level P&L (EBIT) & Working-Capital Bridge ---
+        val bridge = computeWorkflow37FinancialBridge(ledger.lines, byVoucher, bankReconVarianceKrw, findings)
+
+        // Apply Brake B to collapse >10 routine non-misconduct convention alerts (missing cost center on SG&A) into 1 card.
+        val brakeBClusters = applyBrakeBAndRoutineConventions(ledger.lines, findings)
+
+        // Strictly unblended 4-tier sums with zero cross-tier or intra-tier double-counting across Tiers 1/2/3.
+        val tier1ByDoc = linkedMapOf<String, Long>()
+        for (f in findings) {
+            if (f.reportingTier == ReportingTier.TIER1_SETTLED_HARD_WON) {
+                val prev = tier1ByDoc[f.sourceDocId] ?: 0L
+                tier1ByDoc[f.sourceDocId] = maxOf(prev, f.amountKrw)
+            }
+        }
+        val tier2ByDoc = linkedMapOf<String, Long>()
+        for (f in findings) {
+            if (f.reportingTier == ReportingTier.TIER2_WORKING_CAPITAL_SPEED && f.sourceDocId !in tier1ByDoc) {
+                val prev = tier2ByDoc[f.sourceDocId] ?: 0L
+                tier2ByDoc[f.sourceDocId] = maxOf(prev, f.amountKrw)
+            }
+        }
+        val tier3ByDoc = linkedMapOf<String, Long>()
+        var tier4Sum = 0L
+        for (f in findings) {
+            when (f.reportingTier) {
+                ReportingTier.TIER1_SETTLED_HARD_WON, ReportingTier.TIER2_WORKING_CAPITAL_SPEED -> Unit
+                ReportingTier.TIER3_STATUTORY_CONTROL_FLOOR -> {
+                    if (f.sourceDocId !in tier1ByDoc && f.sourceDocId !in tier2ByDoc) {
+                        val prev = tier3ByDoc[f.sourceDocId] ?: 0L
+                        tier3ByDoc[f.sourceDocId] = maxOf(prev, f.amountKrw)
+                    }
+                }
+                ReportingTier.TIER4_STATEMENT_BRIDGE -> {
+                    tier4Sum += f.amountKrw
+                }
+            }
+        }
+        val tier1Sum = tier1ByDoc.values.sum()
+        val tier2Sum = tier2ByDoc.values.sum()
+        val tier3Sum = tier3ByDoc.values.sum()
+
+        val summaryKo = renderBuyerSafeSummary(
+            entityId = artifact.certificate.entityId,
+            erpProfile = ledger.erpProfile,
+            bouncer = bouncer,
+            bridge = bridge,
+            tier1Won = tier1Sum,
+            tier2Won = tier2Sum,
+            tier3Won = tier3Sum,
+            tier4Won = tier4Sum,
+            findingCount = findings.size,
+        )
+        assertBuyerSafeCopy(summaryKo)
+
+        val scorecardSha = CanonicalJson.sha256Tagged(
+            CanonicalJson.serialize(
+                linkedMapOf(
+                    "scan_id" to artifact.certificate.scanId.toString(),
+                    "entity_id" to artifact.certificate.entityId.value,
+                    "erp_profile" to ledger.erpProfile.name,
+                    "zero_pii_cert_sha256" to artifact.certificate.certificateSha256,
+                    "bouncer_tier" to bouncer.tier.name,
+                    "joinable_rate_bps" to bouncer.joinableRateBps,
+                    "lumped_summary_rate_bps" to bouncer.lumpedSummaryRateBps,
+                    "unexplained_residual_rate_bps" to bouncer.unexplainedResidualRateBps,
+                    "trial_balance_drift_krw" to bridge.trialBalanceDriftKrw,
+                    "tier1_krw" to tier1Sum,
+                    "tier2_krw" to tier2Sum,
+                    "tier3_krw" to tier3Sum,
+                    "tier4_krw" to tier4Sum,
+                    "ebit_krw" to bridge.ebitKrw,
+                    "working_capital_net_krw" to bridge.workingCapitalNetKrw,
+                    "workflows_executed" to DAY1_WORKFLOW_ROWS,
+                ),
+            ),
+        )
+
+        return Sw00ScanResult(
+            scanId = artifact.certificate.scanId,
+            entityId = artifact.certificate.entityId,
+            erpProfile = ledger.erpProfile,
+            zeroPiiCertificate = artifact.certificate,
+            audienceRoles = audienceRoles,
+            bouncer = bouncer,
+            totalLineCount = ledger.lines.size,
+            workflowsExecuted = DAY1_WORKFLOW_ROWS,
+            findings = findings,
+            brakeBClusters = brakeBClusters,
+            tier1SettledHardWonKrw = tier1Sum,
+            tier2WorkingCapitalKrw = tier2Sum,
+            tier3ControlExposureKrw = tier3Sum,
+            tier4StatementBridgeKrw = tier4Sum,
+            financialBridge = bridge,
+            buyerSafeSummaryKo = summaryKo,
+            scorecardSha256 = scorecardSha,
+            scannedAtUtc = nowUtc,
+        )
+    }
+
+    private fun detectWorkflow04DuplicatePayments(
+        byVoucher: Map<String, List<NormalizedJournalLine>>,
+        findings: MutableList<Sw00DiagnosticFinding>,
+    ) {
+        data class ApPayout(val voucherNo: String, val date: LocalDate, val cp: String, val amount: Long, val taxRef: String)
+        val payouts = mutableListOf<ApPayout>()
+        for ((vNo, lines) in byVoucher) {
+            val apClearingLines = lines.filter { it.accountCode == "25100" && it.debitKrw > 0L }
+            val cashOutLines = lines.filter { it.accountCode == "10300" && it.creditKrw > 0L }
+            if (apClearingLines.isNotEmpty() && cashOutLines.isNotEmpty()) {
+                val cp = apClearingLines.first().counterpartyCode
+                val amt = apClearingLines.sumOf { it.debitKrw }
+                val dt = apClearingLines.first().paidDate ?: apClearingLines.first().postingDate
+                val taxRef = lines.firstOrNull { it.taxInvoiceRef.isNotBlank() }?.taxInvoiceRef ?: ""
+                if (cp.isNotBlank() && amt > 0L) {
+                    payouts.add(ApPayout(vNo, dt, cp, amt, taxRef))
+                }
+            }
+        }
+        val sorted = payouts.sortedWith(compareBy<ApPayout> { it.date }.thenBy { it.voucherNo })
+        val seenByCpAmt = linkedMapOf<Pair<String, Long>, ApPayout>()
+        val seenByTaxRef = linkedMapOf<String, ApPayout>()
+
+        for (p in sorted) {
+            val prevSameTax = if (p.taxRef.isNotBlank()) seenByTaxRef[p.taxRef] else null
+            val prevSameCpAmt = seenByCpAmt[p.cp to p.amount]
+            val isDupTax = prevSameTax != null && prevSameTax.voucherNo != p.voucherNo
+            val isDupWindow = prevSameCpAmt != null &&
+                prevSameCpAmt.voucherNo != p.voucherNo &&
+                abs(ChronoUnit.DAYS.between(prevSameCpAmt.date, p.date)) <= 7L
+            if (isDupTax || isDupWindow) {
+                val original = prevSameTax ?: prevSameCpAmt!!
+                findings.add(
+                    Sw00DiagnosticFinding(
+                        workflowRowNo = 4,
+                        workflowCode = "WF04_DUPLICATE_PAYMENT",
+                        reportingTier = ReportingTier.TIER1_SETTLED_HARD_WON,
+                        sourceDocId = p.voucherNo,
+                        amountKrw = p.amount,
+                        isMisconductOrStatutory = true,
+                        detail = mapOf(
+                            "duplicate_of_voucher" to original.voucherNo,
+                            "counterparty_code" to p.cp,
+                            "tax_invoice_ref" to p.taxRef,
+                        ),
+                    ),
+                )
+            } else {
+                seenByCpAmt[p.cp to p.amount] = p
+                if (p.taxRef.isNotBlank()) seenByTaxRef[p.taxRef] = p
+            }
+        }
+    }
+
+    private fun detectWorkflow05OverbillVatMath(
+        byVoucher: Map<String, List<NormalizedJournalLine>>,
+        findings: MutableList<Sw00DiagnosticFinding>,
+    ) {
+        for ((vNo, lines) in byVoucher) {
+            val taxLine = lines.firstOrNull { it.supplyAmountKrw != null && it.vatAmountKrw != null } ?: continue
+            val evUpper = taxLine.evidenceType.uppercase()
+            if (evUpper.contains("ZERO") || evUpper.contains("영세") || evUpper.contains("EXEMPT") || evUpper.contains("면세")) {
+                continue
+            }
+            val supply = taxLine.supplyAmountKrw!!
+            val vat = taxLine.vatAmountKrw!!
+            val expectedVat = supply / 10L
+            val vatDiff = abs(vat - expectedVat)
+            val voucherTotal = lines.sumOf { it.debitKrw }
+            val expectedTotal = supply + vat
+            val totalDiff = if (voucherTotal > 0L && expectedTotal > 0L) abs(voucherTotal - expectedTotal) else 0L
+
+            if (vatDiff > 10L || (lines.any { it.accountCode == "13500" || it.accountCode == "25500" } && totalDiff > 10L)) {
+                val variance = maxOf(vatDiff, totalDiff)
+                findings.add(
+                    Sw00DiagnosticFinding(
+                        workflowRowNo = 5,
+                        workflowCode = "WF05_OVERBILL_ALIAS_VARIANCE",
+                        reportingTier = ReportingTier.TIER1_SETTLED_HARD_WON,
+                        sourceDocId = vNo,
+                        amountKrw = variance,
+                        isMisconductOrStatutory = true,
+                        detail = mapOf(
+                            "supply_krw" to supply,
+                            "stated_vat_krw" to vat,
+                            "expected_vat_krw" to expectedVat,
+                            "voucher_debit_total_krw" to voucherTotal,
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun detectWorkflow06Vat10thCliff(
+        byVoucher: Map<String, List<NormalizedJournalLine>>,
+        findings: MutableList<Sw00DiagnosticFinding>,
+    ) {
+        for ((vNo, lines) in byVoucher) {
+            val taxLine = lines.firstOrNull {
+                it.supplyDate != null &&
+                    (it.evidenceType.contains("TAX", ignoreCase = true) || it.evidenceType.contains("세금계산서")) &&
+                    it.amendReasonCode.isBlank()
+            } ?: continue
+            val deadline = KoreanStatutoryCalendar.etax10thCliffDeadline(taxLine.supplyDate!!)
+            if (taxLine.postingDate.isAfter(deadline)) {
+                val lateDays = ChronoUnit.DAYS.between(deadline, taxLine.postingDate).toInt()
+                val supply = taxLine.supplyAmountKrw ?: lines.filter { it.accountCode != "13500" && it.debitKrw > 0L }.sumOf { it.debitKrw }
+                // Late issuance penalty exposure (1% supply amount statutory floor reported in Tier 3, never Tier 1).
+                val penaltyExposure = abs(supply) / 100L
+                findings.add(
+                    Sw00DiagnosticFinding(
+                        workflowRowNo = 6,
+                        workflowCode = "WF06_VAT_10TH_CLIFF_TRAP",
+                        reportingTier = ReportingTier.TIER3_STATUTORY_CONTROL_FLOOR,
+                        sourceDocId = vNo,
+                        amountKrw = penaltyExposure,
+                        lagDays = lateDays,
+                        isMisconductOrStatutory = true,
+                        detail = mapOf(
+                            "supply_date" to taxLine.supplyDate.toString(),
+                            "statutory_deadline" to deadline.toString(),
+                            "issued_date" to taxLine.postingDate.toString(),
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun detectWorkflow13AmendedEtaxDating(
+        byVoucher: Map<String, List<NormalizedJournalLine>>,
+        findings: MutableList<Sw00DiagnosticFinding>,
+    ) {
+        val groundOccurrenceDateCodes = setOf("02", "2", "PRICE_CHANGE", "03", "3", "RETURN", "04", "4", "RESCISSION")
+        val originalSupplyDateCodes = setOf("01", "1", "ERROR_CORRECTION", "06", "6", "DUPLICATE")
+        val postLcCodes = setOf("05", "5", "POST_LOCAL_LC")
+
+        for ((vNo, lines) in byVoucher) {
+            val amendLine = lines.firstOrNull { it.amendReasonCode.isNotBlank() && it.supplyDate != null } ?: continue
+            val code = amendLine.amendReasonCode.trim().uppercase()
+            val supplyDate = amendLine.supplyDate!!
+            val writeDate = amendLine.postingDate
+            val violation: String? = when {
+                code in groundOccurrenceDateCodes && writeDate == supplyDate ->
+                    "AMEND_BACKDATED_TO_ORIGINAL_SUPPLY_DATE"
+                code in originalSupplyDateCodes && writeDate != supplyDate ->
+                    "AMEND_MUST_PRESERVE_ORIGINAL_SUPPLY_DATE"
+                code in postLcCodes && writeDate.isAfter(KoreanStatutoryCalendar.postLocalLcDeadline(supplyDate)) ->
+                    "POST_LOCAL_LC_EXCEEDED_25D_WINDOW"
+                else -> null
+            }
+            if (violation != null) {
+                val baseSupply = amendLine.supplyAmountKrw ?: lines.sumOf { abs(it.debitKrw) }
+                val exposure = abs(baseSupply) / 100L
+                findings.add(
+                    Sw00DiagnosticFinding(
+                        workflowRowNo = 13,
+                        workflowCode = "WF13_AMENDED_ETAX_DATING_TRAP",
+                        reportingTier = ReportingTier.TIER3_STATUTORY_CONTROL_FLOOR,
+                        sourceDocId = vNo,
+                        amountKrw = exposure,
+                        isMisconductOrStatutory = true,
+                        detail = mapOf(
+                            "amend_reason_code" to code,
+                            "violation" to violation,
+                            "supply_date" to supplyDate.toString(),
+                            "write_date" to writeDate.toString(),
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun detectWorkflow14OverdueAr(
+        lines: List<NormalizedJournalLine>,
+        asOfDate: LocalDate,
+        findings: MutableList<Sw00DiagnosticFinding>,
+    ) {
+        for (line in lines) {
+            val isArDebit = (line.accountCode == "10800" || line.accountName.contains("외상매출금")) && line.debitKrw > 0L
+            if (!isArDebit || line.dueDate == null || line.paidDate != null) continue
+            if (asOfDate.isAfter(line.dueDate)) {
+                val overdueDays = ChronoUnit.DAYS.between(line.dueDate, asOfDate).toInt()
+                findings.add(
+                    Sw00DiagnosticFinding(
+                        workflowRowNo = 14,
+                        workflowCode = "WF14_OVERDUE_AR_AGING",
+                        reportingTier = ReportingTier.TIER2_WORKING_CAPITAL_SPEED,
+                        sourceDocId = line.voucherNo,
+                        amountKrw = line.debitKrw,
+                        lagDays = overdueDays,
+                        detail = mapOf(
+                            "counterparty_code" to line.counterpartyCode,
+                            "due_date" to line.dueDate.toString(),
+                            "as_of_date" to asOfDate.toString(),
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun detectWorkflow15EarlyApPayout(
+        lines: List<NormalizedJournalLine>,
+        findings: MutableList<Sw00DiagnosticFinding>,
+    ) {
+        for (line in lines) {
+            val isApClearing = (line.accountCode == "25100" || line.accountName.contains("외상매입금")) && line.debitKrw > 0L
+            if (!isApClearing || line.dueDate == null || line.paidDate == null) continue
+            val earlyDays = ChronoUnit.DAYS.between(line.paidDate, line.dueDate).toInt()
+            if (earlyDays >= 7) {
+                findings.add(
+                    Sw00DiagnosticFinding(
+                        workflowRowNo = 15,
+                        workflowCode = "WF15_EARLY_AP_PAYOUT",
+                        reportingTier = ReportingTier.TIER2_WORKING_CAPITAL_SPEED,
+                        sourceDocId = line.voucherNo,
+                        amountKrw = line.debitKrw,
+                        lagDays = earlyDays,
+                        detail = mapOf(
+                            "counterparty_code" to line.counterpartyCode,
+                            "paid_date" to line.paidDate.toString(),
+                            "due_date" to line.dueDate.toString(),
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun detectWorkflow16BankRecon(
+        lines: List<NormalizedJournalLine>,
+        bankStatements: List<Sw00BankStatementRow>,
+        findings: MutableList<Sw00DiagnosticFinding>,
+    ): Long {
+        if (bankStatements.isEmpty()) return 0L
+        val allGlBankLines = lines.filter { it.accountCode == "10300" || it.accountName.contains("보통예금") }
+        val glBankByRef = allGlBankLines.filter { it.bankTxRef.isNotBlank() }.groupBy { it.bankTxRef }
+        val unreferencedGlBankLines = allGlBankLines.filter { it.bankTxRef.isBlank() }
+        val stmtByRef = bankStatements.groupBy { it.bankTxRef }
+
+        var totalVariance = 0L
+        for ((ref, stmtRows) in stmtByRef) {
+            val stmtNet = stmtRows.sumOf { it.depositKrw - it.withdrawalKrw }
+            val glRows = glBankByRef[ref]
+            if (glRows.isNullOrEmpty()) {
+                val absAmt = abs(stmtNet)
+                totalVariance += absAmt
+                findings.add(
+                    Sw00DiagnosticFinding(
+                        workflowRowNo = 16,
+                        workflowCode = "WF16_BANK_RECON_TIEOUT",
+                        reportingTier = ReportingTier.TIER4_STATEMENT_BRIDGE,
+                        sourceDocId = ref,
+                        amountKrw = absAmt,
+                        detail = mapOf("recon_gap_kind" to "ORPHAN_BANK_STATEMENT_ROW", "tx_date" to stmtRows.first().txDate.toString()),
+                    ),
+                )
+            } else {
+                val glNet = glRows.sumOf { it.debitKrw - it.creditKrw }
+                if (glNet != stmtNet) {
+                    val diff = abs(glNet - stmtNet)
+                    totalVariance += diff
+                    findings.add(
+                        Sw00DiagnosticFinding(
+                            workflowRowNo = 16,
+                            workflowCode = "WF16_BANK_RECON_TIEOUT",
+                            reportingTier = ReportingTier.TIER4_STATEMENT_BRIDGE,
+                            sourceDocId = ref,
+                            amountKrw = diff,
+                            detail = mapOf(
+                                "recon_gap_kind" to "BANK_GL_AMOUNT_MISMATCH",
+                                "gl_net_krw" to glNet,
+                                "stmt_net_krw" to stmtNet,
+                                "gl_row_count" to glRows.size,
+                            ),
+                        ),
+                    )
+                }
+            }
+        }
+        for ((ref, glRows) in glBankByRef) {
+            if (ref !in stmtByRef) {
+                val absAmt = abs(glRows.sumOf { it.debitKrw - it.creditKrw })
+                totalVariance += absAmt
+                findings.add(
+                    Sw00DiagnosticFinding(
+                        workflowRowNo = 16,
+                        workflowCode = "WF16_BANK_RECON_TIEOUT",
+                        reportingTier = ReportingTier.TIER4_STATEMENT_BRIDGE,
+                        sourceDocId = ref,
+                        amountKrw = absAmt,
+                        detail = mapOf("recon_gap_kind" to "ORPHAN_GL_CASH_ROW", "vouchers" to glRows.map { it.voucherNo }),
+                    ),
+                )
+            }
+        }
+        for (gl in unreferencedGlBankLines) {
+            val absAmt = abs(gl.debitKrw - gl.creditKrw)
+            if (absAmt == 0L) continue
+            totalVariance += absAmt
+            findings.add(
+                Sw00DiagnosticFinding(
+                    workflowRowNo = 16,
+                    workflowCode = "WF16_BANK_RECON_TIEOUT",
+                    reportingTier = ReportingTier.TIER4_STATEMENT_BRIDGE,
+                    sourceDocId = "UNREF_BANK:${gl.voucherNo}",
+                    amountKrw = absAmt,
+                    detail = mapOf("recon_gap_kind" to "UNREFERENCED_GL_CASH_ROW", "voucher_no" to gl.voucherNo),
+                ),
+            )
+        }
+        return totalVariance
+    }
+
+    private fun detectWorkflow22MissingEvidence(
+        lines: List<NormalizedJournalLine>,
+        findings: MutableList<Sw00DiagnosticFinding>,
+    ) {
+        for (line in lines) {
+            val isExpense = (line.accountCode.startsWith("8") || line.accountCode.startsWith("5")) &&
+                line.debitKrw > CORP_TAX_116_THRESHOLD_KRW &&
+                !line.accountName.contains("감가상각") &&
+                !line.accountName.contains("급여") &&
+                !line.isDeemedVatEligible
+            if (!isExpense) continue
+            val evNorm = line.evidenceType.trim().uppercase()
+            if (evNorm in NO_EVIDENCE_MARKERS) {
+                // 법인세법 §75의8: 2% statutory penalty exposure on missing qualifying evidence >₩30,000.
+                val penaltyExposure = (line.debitKrw * 2L) / 100L
+                findings.add(
+                    Sw00DiagnosticFinding(
+                        workflowRowNo = 22,
+                        workflowCode = "WF22_MISSING_QUALIFYING_EVIDENCE",
+                        reportingTier = ReportingTier.TIER3_STATUTORY_CONTROL_FLOOR,
+                        sourceDocId = line.voucherNo,
+                        amountKrw = penaltyExposure,
+                        isMisconductOrStatutory = true,
+                        detail = mapOf(
+                            "expense_krw" to line.debitKrw,
+                            "account_code" to line.accountCode,
+                            "evidence_type" to line.evidenceType,
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun detectWorkflow29Subcontract60d(
+        lines: List<NormalizedJournalLine>,
+        asOfDate: LocalDate,
+        findings: MutableList<Sw00DiagnosticFinding>,
+    ) {
+        val seenVouchers = linkedSetOf<String>()
+        for (line in lines) {
+            if (!line.isSubcontract || line.receiptDate == null || !seenVouchers.add(line.voucherNo)) continue
+            val settleDate = line.paidDate ?: asOfDate
+            val elapsedDays = ChronoUnit.DAYS.between(line.receiptDate, settleDate).toInt()
+            if (elapsedDays > 60) {
+                val baseAmt = maxOf(line.debitKrw, line.creditKrw)
+                findings.add(
+                    Sw00DiagnosticFinding(
+                        workflowRowNo = 29,
+                        workflowCode = "WF29_SUBCONTRACT_60D_CAP",
+                        reportingTier = ReportingTier.TIER3_STATUTORY_CONTROL_FLOOR,
+                        sourceDocId = line.voucherNo,
+                        amountKrw = baseAmt,
+                        lagDays = elapsedDays - 60,
+                        isMisconductOrStatutory = true,
+                        detail = mapOf(
+                            "receipt_date" to line.receiptDate.toString(),
+                            "settle_date" to settleDate.toString(),
+                            "elapsed_days" to elapsedDays,
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun detectWorkflow32CorpCardAnomalies(
+        lines: List<NormalizedJournalLine>,
+        findings: MutableList<Sw00DiagnosticFinding>,
+    ) {
+        val cardLines = lines.filter {
+            (it.evidenceType.contains("CARD", ignoreCase = true) || it.evidenceType.contains("법인카드")) && it.debitKrw > 0L
+        }
+        val flaggedVouchers = linkedSetOf<String>()
+
+        for (line in cardLines) {
+            val reasons = mutableListOf<String>()
+            if (KoreanStatutoryCalendar.isWeekendOrHoliday(line.postingDate)) {
+                reasons.add("WEEKEND_OR_KR_HOLIDAY")
+            }
+            val hhmm = line.cardTxTimeHhmm.replace(":", "").trim()
+            if (hhmm.length == 4 && hhmm.all { it.isDigit() }) {
+                val hh = hhmm.substring(0, 2).toInt()
+                if (hh >= 23 || hh < 5) reasons.add("LATE_NIGHT_$hhmm")
+            }
+            val combined = "${line.cardMerchantCategory} ${line.memo}".uppercase()
+            if (RESTRICTED_CARD_MERCHANTS.any { combined.contains(it.uppercase()) }) {
+                reasons.add("RESTRICTED_MERCHANT_CATEGORY")
+            }
+            if (reasons.isNotEmpty() && flaggedVouchers.add(line.voucherNo)) {
+                findings.add(
+                    Sw00DiagnosticFinding(
+                        workflowRowNo = 32,
+                        workflowCode = "WF32_CORP_CARD_POLICY_ANOMALY",
+                        reportingTier = ReportingTier.TIER1_SETTLED_HARD_WON,
+                        sourceDocId = line.voucherNo,
+                        amountKrw = line.debitKrw,
+                        isMisconductOrStatutory = true,
+                        detail = mapOf("anomalies" to reasons, "merchant_category" to line.cardMerchantCategory),
+                    ),
+                )
+            }
+        }
+
+        // Same-day, same-counterparty corporate card split-billing trap (never suppressed by individual flags).
+        val groupedByDayMerchant = cardLines.groupBy { it.postingDate to it.counterpartyCode }
+        for ((key, grp) in groupedByDayMerchant) {
+            if (key.second.isBlank() || grp.size < 2) continue
+            val totalDay = grp.sumOf { it.debitKrw }
+            if (totalDay > CARD_SPLIT_CAP_KRW && grp.all { it.debitKrw <= CARD_SPLIT_CAP_KRW }) {
+                val unflaggedSum = grp.filter { it.voucherNo !in flaggedVouchers }.sumOf { it.debitKrw }
+                val clusterDocId = "SPLIT:${key.first}:${key.second}"
+                findings.add(
+                    Sw00DiagnosticFinding(
+                        workflowRowNo = 32,
+                        workflowCode = "WF32_CORP_CARD_POLICY_ANOMALY",
+                        reportingTier = ReportingTier.TIER1_SETTLED_HARD_WON,
+                        sourceDocId = clusterDocId,
+                        amountKrw = unflaggedSum,
+                        isMisconductOrStatutory = true,
+                        detail = mapOf(
+                            "anomalies" to listOf("SAME_DAY_SPLIT_BILLING"),
+                            "split_tx_count" to grp.size,
+                            "total_cluster_krw" to totalDay,
+                            "incremental_unflagged_krw" to unflaggedSum,
+                            "vouchers" to grp.map { it.voucherNo },
+                        ),
+                    ),
+                )
+                grp.forEach { flaggedVouchers.add(it.voucherNo) }
+            }
+        }
+    }
+
+    private fun detectWorkflow36DeemedVatAndComm398(
+        lines: List<NormalizedJournalLine>,
+        findings: MutableList<Sw00DiagnosticFinding>,
+    ) {
+        val seenDeemed = linkedSetOf<String>()
+        val seen398 = linkedSetOf<String>()
+        for (line in lines) {
+            if (line.isDeemedVatEligible && line.debitKrw > 0L && seenDeemed.add(line.voucherNo)) {
+                val claimedVat = line.vatAmountKrw ?: 0L
+                // 부가가치세법 §42: 4/104 integer floor for SME manufacturing agricultural raw materials.
+                val eligibleCredit = (line.debitKrw * 4L) / 104L
+                if (claimedVat < eligibleCredit) {
+                    findings.add(
+                        Sw00DiagnosticFinding(
+                            workflowRowNo = 36,
+                            workflowCode = "WF36_DEEMED_INPUT_VAT_CHECK",
+                            reportingTier = ReportingTier.TIER1_SETTLED_HARD_WON,
+                            sourceDocId = line.voucherNo,
+                            amountKrw = eligibleCredit - claimedVat,
+                            isMisconductOrStatutory = true,
+                            detail = mapOf(
+                                "purchase_krw" to line.debitKrw,
+                                "eligible_4_104_krw" to eligibleCredit,
+                                "claimed_krw" to claimedVat,
+                            ),
+                        ),
+                    )
+                }
+            }
+            if (line.isRelatedParty && !line.boardApproved398 && seen398.add(line.voucherNo)) {
+                val amt = maxOf(line.debitKrw, line.creditKrw)
+                findings.add(
+                    Sw00DiagnosticFinding(
+                        workflowRowNo = 36,
+                        workflowCode = "WF36_COMM_ACT_398_UNAPPROVED",
+                        reportingTier = ReportingTier.TIER3_STATUTORY_CONTROL_FLOOR,
+                        sourceDocId = line.voucherNo,
+                        amountKrw = amt,
+                        isMisconductOrStatutory = true,
+                        detail = mapOf("counterparty_code" to line.counterpartyCode, "statute" to "COMM_ACT_398"),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun computeWorkflow37FinancialBridge(
+        lines: List<NormalizedJournalLine>,
+        byVoucher: Map<String, List<NormalizedJournalLine>>,
+        bankReconVarianceKrw: Long,
+        findings: MutableList<Sw00DiagnosticFinding>,
+    ): Sw00FinancialBridge {
+        val accountNets = linkedMapOf<String, Long>()
+        var totalDr = 0L
+        var totalCr = 0L
+        var revenue = 0L
+        var cogs = 0L
+        var sga = 0L
+        var arNet = 0L
+        var invNet = 0L
+        var apNet = 0L
+        var cashNet = 0L
+
+        for (line in lines) {
+            totalDr += line.debitKrw
+            totalCr += line.creditKrw
+            val net = line.debitKrw - line.creditKrw
+            accountNets[line.accountCode] = (accountNets[line.accountCode] ?: 0L) + net
+            when {
+                line.accountCode.startsWith("4") -> revenue += (line.creditKrw - line.debitKrw)
+                line.accountCode.startsWith("5") -> cogs += (line.debitKrw - line.creditKrw)
+                line.accountCode.startsWith("8") -> sga += (line.debitKrw - line.creditKrw)
+                line.accountCode == "10800" -> arNet += net
+                line.accountCode == "14600" || line.accountCode == "15300" -> invNet += net
+                line.accountCode == "25100" -> apNet += (line.creditKrw - line.debitKrw)
+                line.accountCode == "10100" || line.accountCode == "10300" -> cashNet += net
+            }
+        }
+
+        // Catch unbalanced vouchers explicitly into Tier 4 Statement Bridge without silent plugging.
+        for ((vNo, vLines) in byVoucher) {
+            val vDiff = vLines.sumOf { it.debitKrw } - vLines.sumOf { it.creditKrw }
+            if (vDiff != 0L) {
+                findings.add(
+                    Sw00DiagnosticFinding(
+                        workflowRowNo = 37,
+                        workflowCode = "WF37_PNL_WC_TB_BRIDGE",
+                        reportingTier = ReportingTier.TIER4_STATEMENT_BRIDGE,
+                        sourceDocId = vNo,
+                        amountKrw = abs(vDiff),
+                        isMisconductOrStatutory = true,
+                        detail = mapOf("voucher_imbalance_krw" to vDiff),
+                    ),
+                )
+            }
+        }
+
+        val tbDrift = totalDr - totalCr
+        val ebit = revenue - cogs - sga
+        val wcNet = arNet + invNet - apNet
+
+        return Sw00FinancialBridge(
+            totalDebitKrw = totalDr,
+            totalCreditKrw = totalCr,
+            trialBalanceDriftKrw = tbDrift,
+            accountNetBalancesKrw = accountNets.toSortedMap(),
+            revenueKrw = revenue,
+            cogsKrw = cogs,
+            sgaKrw = sga,
+            ebitKrw = ebit,
+            arNetKrw = arNet,
+            inventoryNetKrw = invNet,
+            apNetKrw = apNet,
+            cashNetKrw = cashNet,
+            workingCapitalNetKrw = wcNet,
+            bankReconVarianceKrw = bankReconVarianceKrw,
+        )
+    }
+
+    private fun applyBrakeBAndRoutineConventions(
+        lines: List<NormalizedJournalLine>,
+        findings: MutableList<Sw00DiagnosticFinding>,
+    ): List<BrakeBClusterCard> {
+        val missingCostCenterLines = lines.filter {
+            it.accountCode.startsWith("8") && it.debitKrw > 0L && it.costCenter.isBlank() && !it.isLumpedSummary
+        }
+        val clusters = mutableListOf<BrakeBClusterCard>()
+        if (missingCostCenterLines.size > BRAKE_B_COLLAPSE_FLOOR) {
+            val clusterKey = "CONV_MISSING_COST_CENTER"
+            for (line in missingCostCenterLines) {
+                findings.add(
+                    Sw00DiagnosticFinding(
+                        workflowRowNo = 37,
+                        workflowCode = "WF37_ROUTINE_COST_CENTER_CONVENTION",
+                        reportingTier = ReportingTier.TIER3_STATUTORY_CONTROL_FLOOR,
+                        sourceDocId = line.voucherNo,
+                        amountKrw = 0L,
+                        isMisconductOrStatutory = false,
+                        collapsedByBrakeB = true,
+                        brakeBClusterKey = clusterKey,
+                        detail = mapOf("account_code" to line.accountCode),
+                    ),
+                )
+            }
+            clusters.add(
+                BrakeBClusterCard(
+                    clusterKey = clusterKey,
+                    collapsedCount = missingCostCenterLines.size,
+                    sampleDocIds = missingCostCenterLines.take(3).map { it.voucherNo },
+                ),
+            )
+        }
+        return clusters
+    }
+
+    private fun renderBuyerSafeSummary(
+        entityId: EntityId,
+        erpProfile: Sw00ErpProfile,
+        bouncer: Sw00BouncerScore,
+        bridge: Sw00FinancialBridge,
+        tier1Won: Long,
+        tier2Won: Long,
+        tier3Won: Long,
+        tier4Won: Long,
+        findingCount: Int,
+    ): String {
+        val gradeKo = when (bouncer.tier) {
+            BouncerTier.GREEN -> "적합(표준 도입 가능)"
+            BouncerTier.YELLOW -> "검토 필요(복합 정합성 확인)"
+            BouncerTier.RED -> "도입 보류(사전 원장 정비 필요)"
+        }
+        return buildString {
+            appendLine("[비공개 재무 진단 요약 — CFO 및 회계팀장 전용]")
+            appendLine("대상 법인: ${entityId.value} | ERP 형식: ${erpProfile.name} | 데이터 정합성 등급: $gradeKo")
+            appendLine("개인정보 보호: 로컬 비식별화 완료(주민·외국인등록번호/전화/계좌 유출 0건, 홈페이지 개인정보 처리방침 변경 불필요)")
+            appendLine("시산표 대차 검증: 차변 합계 ₩${bridge.totalDebitKrw} / 대변 합계 ₩${bridge.totalCreditKrw} / 차액 ₩${bridge.trialBalanceDriftKrw}")
+            appendLine("손익·운전자본 요약: 영업이익 ₩${bridge.ebitKrw} | 순운전자본 ₩${bridge.workingCapitalNetKrw} | 보통예금 ₩${bridge.cashNetKrw}")
+            appendLine("분리 집계(교차 합산 금지) — 확인 손실성 항목: ₩$tier1Won | 운전자본 회수·지급 개선대상: ₩$tier2Won | 법정 통제·증빙 점검대상: ₩$tier3Won | 재무제표·은행대사 차이: ₩$tier4Won")
+            append("총 점검 건수: ${findingCount}건")
+        }
+    }
+
+    fun assertBuyerSafeCopy(text: String) {
+        for (rx in INTERNAL_CODE_LEAK_PATTERNS) {
+            val match = rx.find(text)
+            if (match != null) {
+                throw OnboardingError(
+                    "ERR_BUYER_COPY_INTERNAL_CODE_LEAK",
+                    "Buyer-safe scorecard leaked internal code token '${match.value}'",
+                )
+            }
+        }
+    }
+}
+
+class Sw00FreeScanService(private val writerPool: HikariDataSource) {
+    /**
+     * Executes Room-1 air-lock check, runs all 12 Day-1 Finance workflows + Joinability Bouncer,
+     * and persists the zero-PII certificate, scan run, and findings atomically to PostgreSQL 18.
+     */
+    fun executeAndPersistScan(
+        artifact: Sw00ScrubbedArtifact,
+        audienceRoles: Set<Sw00AudienceRole> = setOf(Sw00AudienceRole.CFO, Sw00AudienceRole.ACCOUNTING_MANAGER),
+        bankStatements: List<Sw00BankStatementRow> = emptyList(),
+        asOfDate: LocalDate = LocalDate.of(2026, 12, 5),
+        profileOverride: Sw00ErpProfile? = null,
+        nowUtc: Instant = Instant.now(),
+    ): Sw00ScanResult {
+        val result = Sw00FreeScanAnalyzer.analyze(
+            artifact = artifact,
+            audienceRoles = audienceRoles,
+            bankStatements = bankStatements,
+            asOfDate = asOfDate,
+            profileOverride = profileOverride,
+            nowUtc = nowUtc,
+        )
+
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            try {
+                val c = result.zeroPiiCertificate
+                conn.prepareStatement(
+                    """
+                    INSERT INTO onboarding.sw00_zero_pii_certificate (
+                        cert_id, entity_id, scan_id, input_format, erp_profile,
+                        input_sha256, scrubbed_output_sha256, redaction_counts_json,
+                        total_redactions, residual_leak_count, pipa_basis, certificate_sha256, created_at_utc
+                    ) VALUES (?,?,?,?,?,?,?,?::jsonb,?,?,?,?,?)
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, c.certId)
+                    ps.setString(2, c.entityId.value)
+                    ps.setObject(3, c.scanId)
+                    ps.setString(4, c.inputFormat.name)
+                    ps.setString(5, c.erpProfile.name)
+                    ps.setString(6, c.inputSha256)
+                    ps.setString(7, c.scrubbedOutputSha256)
+                    ps.setString(8, CanonicalJson.serialize(c.redactionCountsByKind))
+                    ps.setInt(9, c.totalRedactions)
+                    ps.setInt(10, c.residualLeakCount)
+                    ps.setString(11, c.pipaBasis)
+                    ps.setString(12, c.certificateSha256)
+                    ps.setTimestamp(13, Timestamp.from(c.issuedAtUtc))
+                    ps.executeUpdate()
+                }
+
+                val b = result.bouncer
+                val br = result.financialBridge
+                conn.prepareStatement(
+                    """
+                    INSERT INTO onboarding.sw00_scan_run (
+                        scan_id, entity_id, erp_profile, zero_pii_cert_id,
+                        audience_roles, public_privacy_policy_edit_required,
+                        bouncer_tier, abstained_for_lumped_books,
+                        joinable_rate_bps, lumped_summary_rate_bps, unexplained_residual_rate_bps,
+                        total_voucher_count, total_line_count,
+                        total_debit_krw, total_credit_krw, trial_balance_drift_krw,
+                        tier1_settled_hard_won_krw, tier2_working_capital_krw,
+                        tier3_control_exposure_krw, tier4_statement_bridge_krw,
+                        ebit_krw, working_capital_net_krw, workflows_executed_count,
+                        scorecard_sha256, created_at_utc
+                    ) VALUES (?,?,?,?,?,FALSE,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, result.scanId)
+                    ps.setString(2, result.entityId.value)
+                    ps.setString(3, result.erpProfile.name)
+                    ps.setObject(4, c.certId)
+                    ps.setArray(5, conn.createArrayOf("text", result.audienceRoles.map { it.name }.sorted().toTypedArray()))
+                    ps.setString(6, b.tier.name)
+                    ps.setBoolean(7, b.abstainedForLumpedBooks)
+                    ps.setInt(8, b.joinableRateBps)
+                    ps.setInt(9, b.lumpedSummaryRateBps)
+                    ps.setInt(10, b.unexplainedResidualRateBps)
+                    ps.setInt(11, b.totalVouchers)
+                    ps.setInt(12, result.totalLineCount)
+                    ps.setLong(13, br.totalDebitKrw)
+                    ps.setLong(14, br.totalCreditKrw)
+                    ps.setLong(15, br.trialBalanceDriftKrw)
+                    ps.setLong(16, result.tier1SettledHardWonKrw)
+                    ps.setLong(17, result.tier2WorkingCapitalKrw)
+                    ps.setLong(18, result.tier3ControlExposureKrw)
+                    ps.setLong(19, result.tier4StatementBridgeKrw)
+                    ps.setLong(20, br.ebitKrw)
+                    ps.setLong(21, br.workingCapitalNetKrw)
+                    ps.setShort(22, result.workflowsExecuted.size.toShort())
+                    ps.setString(23, result.scorecardSha256)
+                    ps.setTimestamp(24, Timestamp.from(result.scannedAtUtc))
+                    ps.executeUpdate()
+                }
+
+                val insFinding = """
+                    INSERT INTO onboarding.sw00_diagnostic_finding (
+                        finding_id, scan_id, entity_id, workflow_row_no, workflow_code,
+                        reporting_tier, source_doc_id, amount_krw, lag_days,
+                        is_misconduct_or_statutory, collapsed_by_brake_b, brake_b_cluster_key,
+                        detail_json, created_at_utc
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?)
+                """.trimIndent()
+                conn.prepareStatement(insFinding).use { ps ->
+                    for (f in result.findings) {
+                        ps.setObject(1, f.findingId)
+                        ps.setObject(2, result.scanId)
+                        ps.setString(3, result.entityId.value)
+                        ps.setShort(4, f.workflowRowNo.toShort())
+                        ps.setString(5, f.workflowCode)
+                        ps.setString(6, f.reportingTier.name)
+                        ps.setString(7, f.sourceDocId)
+                        ps.setLong(8, f.amountKrw)
+                        if (f.lagDays != null) ps.setInt(9, f.lagDays) else ps.setNull(9, java.sql.Types.INTEGER)
+                        ps.setBoolean(10, f.isMisconductOrStatutory)
+                        ps.setBoolean(11, f.collapsedByBrakeB)
+                        ps.setString(12, f.brakeBClusterKey)
+                        ps.setString(13, CanonicalJson.serialize(f.detail))
+                        ps.setTimestamp(14, Timestamp.from(result.scannedAtUtc))
+                        ps.addBatch()
+                    }
+                    ps.executeBatch()
+                }
+
+                conn.commit()
+                return result
+            } catch (e: Throwable) {
+                runCatching { conn.rollback() }
+                throw e
+            }
+        }
+    }
+}

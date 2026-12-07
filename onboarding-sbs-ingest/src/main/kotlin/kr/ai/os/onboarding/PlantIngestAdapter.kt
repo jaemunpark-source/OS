@@ -1,0 +1,832 @@
+package kr.ai.os.onboarding
+
+import com.fasterxml.jackson.databind.JsonNode
+import com.zaxxer.hikari.HikariDataSource
+import kr.ai.os.core.CanonicalJson
+import kr.ai.os.core.EntityId
+import kr.ai.os.core.Layer0Error
+import kr.ai.os.core.PeriodId
+import kr.ai.os.core.SourceChannel
+import java.nio.charset.StandardCharsets
+import java.sql.Date
+import java.sql.Timestamp
+import java.time.Instant
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.UUID
+
+enum class PlantInputFormat { CSV, SFTP_BATCH, REST_JSON, OPC_UA_JSON }
+
+enum class PlantMovementKind {
+    MATERIAL_ISSUE,
+    WIP_CONSUME,
+    FINISHED_GOODS_RECEIPT,
+    SCRAP_YIELD,
+    OVERHEAD_ALLOC,
+}
+
+enum class PlantIngestStatus { STAGED, IDEMPOTENT_REPLAY }
+
+data class PlantIngestRequest(
+    val entityId: EntityId,
+    val batchId: String,
+    val inputFormat: PlantInputFormat,
+    val transportVerb: String,
+    val sourceUri: String,
+    val payloadBytes: ByteArray,
+    val expectedDropSha256: String? = null,
+    val requestMetadata: Map<String, String> = emptyMap(),
+    val ingestedAtUtc: Instant = Instant.now(),
+)
+
+data class NormalizedPlantCogsLotRow(
+    val stagingId: UUID = UUID.randomUUID(),
+    val batchId: String,
+    val workOrderNo: String,
+    val plantCode: String,
+    val lineCode: String,
+    val occurredOn: LocalDate,
+    val attributedPeriod: PeriodId,
+    val itemId: String,
+    val lotId: String,
+    val parentLotId: String?,
+    val movementKind: PlantMovementKind,
+    val qtyMinor: Long,
+    val unitCode: String,
+    val unitScale: Short,
+    val scrapQtyMinor: Long,
+    val materialCostKrw: Long,
+    val laborCostKrw: Long,
+    val overheadCostKrw: Long,
+    val totalCogsKrw: Long,
+    val sourceLineNo: Int,
+)
+
+data class PlantIngestResult(
+    val ingestUuid: UUID,
+    val entityId: EntityId,
+    val batchId: String,
+    val inputFormat: PlantInputFormat,
+    val transportMode: String,
+    val sourceChannel: SourceChannel,
+    val status: PlantIngestStatus,
+    val payloadSha256: String,
+    val rows: List<NormalizedPlantCogsLotRow>,
+    val totalCogsKrw: Long,
+    val watermarkStampedUtc: Instant,
+)
+
+object PlantExH04WriteControlFirewall {
+    private val ALLOWED_READ_ONLY_VERBS_BY_FORMAT: Map<PlantInputFormat, Set<String>> = mapOf(
+        PlantInputFormat.CSV to setOf("READ_ONLY_FILE", "FILE_READ", "SNAPSHOT_READ"),
+        PlantInputFormat.SFTP_BATCH to setOf("SFTP_PULL_READONLY", "SFTP_GET", "SFTP_PULL"),
+        PlantInputFormat.REST_JSON to setOf("GET", "HTTP_GET_READONLY"),
+        PlantInputFormat.OPC_UA_JSON to setOf("OPCUA_READ_ONLY", "READ_RESPONSE", "SUBSCRIBE_READONLY", "SNAPSHOT_READ"),
+    )
+
+    private val FORBIDDEN_WRITE_VERBS = setOf(
+        "POST", "PUT", "PATCH", "DELETE", "SFTP_PUT", "SFTP_WRITE", "SFTP_UPLOAD",
+        "OPCUA_WRITE", "OPCUA_CALL_METHOD", "MODBUS_WRITE", "PLC_WRITE", "MES_WRITEBACK",
+        "WRITE", "CONTROL", "COMMAND", "EXECUTE", "MUTATE", "WRITEBACK",
+    )
+
+    private val FORBIDDEN_WRITE_COMPACT_MARKERS = listOf(
+        "writerequest", "callmethodrequest", "writenode", "writevalue",
+        "writeregister", "writecoil", "writeholdingregister", "setpoint",
+        "plcwrite", "meswriteback", "machinecommand", "actuator",
+        "startmachine", "stopmachine", "emergencystop", "overridespeed",
+        "controlcmd", "controlcommand", "recipepush", "valveopen",
+        "conveyorspeed", "targetrpm", "opcuawrite", "writebacktarget",
+        "modbuswrite", "sftpput", "sftpwrite", "sftpupload",
+        "plccommand", "plccmd", "mescommand", "writeback",
+    )
+
+    private val CONTROL_FIELD_KEYS_COMPACT = setOf(
+        "messagetype", "operation", "op", "action", "method", "command", "cmd", "mode", "direction", "verb",
+    )
+
+    private val FORBIDDEN_CSV_WRITE_HEADERS_COMPACT = setOf(
+        "command", "cmd", "action", "op", "operation", "writeback", "setpoint",
+        "actuator", "control", "controlcmd", "plc", "recipe", "targetrpm", "speedoverride",
+    )
+
+    private val COMPACT_SEP_REGEX = Regex("""[_\-\s]+""")
+
+    internal fun normalizeCompact(input: String): String =
+        CanonicalJson.normalizeNfc(input).lowercase().replace(COMPACT_SEP_REGEX, "")
+
+    fun enforceReadOnlyEnvelope(request: PlantIngestRequest): String {
+        val verbUpper = CanonicalJson.normalizeNfc(request.transportVerb).trim().uppercase()
+        val verbCompact = normalizeCompact(request.transportVerb)
+        if (verbUpper in FORBIDDEN_WRITE_VERBS || FORBIDDEN_WRITE_COMPACT_MARKERS.any { verbCompact.contains(it) }) {
+            throw OnboardingError(
+                "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                "EX-H04 hard-blocked non-read-only plant transport verb '$verbUpper' on format ${request.inputFormat}",
+            )
+        }
+        val allowedVerbs = ALLOWED_READ_ONLY_VERBS_BY_FORMAT.getValue(request.inputFormat)
+        if (verbUpper !in allowedVerbs) {
+            throw OnboardingError(
+                "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                "EX-H04 requires strict read-only transport verb in $allowedVerbs for ${request.inputFormat}; got '$verbUpper'",
+            )
+        }
+
+        val uriNorm = CanonicalJson.normalizeNfc(request.sourceUri).trim()
+        if (uriNorm.contains("..") || uriNorm.contains("\\")) {
+            throw OnboardingError("ERR_PLANT_UNSAFE_SOURCE_URI", "Unsafe path traversal in plant sourceUri: '$uriNorm'")
+        }
+        val uriCompact = normalizeCompact(uriNorm)
+        for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
+            if (uriCompact.contains(marker)) {
+                throw OnboardingError(
+                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                    "EX-H04 hard-blocked machine write-control / PLC / MES writeback marker '$marker' in sourceUri",
+                )
+            }
+        }
+        for ((k, v) in request.requestMetadata) {
+            val kCompact = normalizeCompact(k)
+            val vCompact = normalizeCompact(v)
+            val vUpper = CanonicalJson.normalizeNfc(v).trim().uppercase()
+            if (vUpper in FORBIDDEN_WRITE_VERBS) {
+                throw OnboardingError(
+                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                    "EX-H04 hard-blocked write-control verb '$k=$vUpper' in request metadata",
+                )
+            }
+            for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
+                if (kCompact.contains(marker) || vCompact.contains(marker)) {
+                    throw OnboardingError(
+                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                        "EX-H04 hard-blocked machine write-control / PLC / MES writeback marker '$marker' in request metadata",
+                    )
+                }
+            }
+        }
+
+        return when (request.inputFormat) {
+            PlantInputFormat.CSV -> "READ_ONLY_FILE"
+            PlantInputFormat.SFTP_BATCH -> "SFTP_PULL_READONLY"
+            PlantInputFormat.REST_JSON -> "HTTP_GET_READONLY"
+            PlantInputFormat.OPC_UA_JSON -> "OPCUA_READ_ONLY"
+        }
+    }
+
+    fun assertNoWriteControlInJson(node: JsonNode, path: String = "$") {
+        when {
+            node.isObject -> {
+                val fields = node.fields()
+                while (fields.hasNext()) {
+                    val (k, v) = fields.next()
+                    val kCompact = normalizeCompact(k)
+                    for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
+                        if (kCompact.contains(marker)) {
+                            throw OnboardingError(
+                                "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                                "EX-H04 hard-blocked write-control key '$k' at $path",
+                            )
+                        }
+                    }
+                    if (kCompact in CONTROL_FIELD_KEYS_COMPACT && v.isTextual) {
+                        val vl = CanonicalJson.normalizeNfc(v.asText()).trim().uppercase()
+                        val vlCompact = normalizeCompact(v.asText())
+                        if (vl in FORBIDDEN_WRITE_VERBS || FORBIDDEN_WRITE_COMPACT_MARKERS.any { vlCompact.contains(it) }) {
+                            throw OnboardingError(
+                                "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                                "EX-H04 hard-blocked write-control operation '$k=$vl' at $path",
+                            )
+                        }
+                    }
+                    assertNoWriteControlInJson(v, "$path.$k")
+                }
+            }
+            node.isArray -> {
+                for (i in 0 until node.size()) {
+                    assertNoWriteControlInJson(node[i], "$path[$i]")
+                }
+            }
+            node.isTextual -> {
+                val tCompact = normalizeCompact(node.asText())
+                for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
+                    if (tCompact.contains(marker)) {
+                        throw OnboardingError(
+                            "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                            "EX-H04 hard-blocked write-control payload token '$marker' at $path",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun assertNoWriteControlInFlatText(text: String) {
+        val textCompact = normalizeCompact(text)
+        for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
+            if (textCompact.contains(marker)) {
+                throw OnboardingError(
+                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                    "EX-H04 hard-blocked write-control command token '$marker' inside flat plant file",
+                )
+            }
+        }
+    }
+
+    fun assertNoWriteControlCsvHeaders(headers: List<String>) {
+        for (h in headers) {
+            val hc = normalizeCompact(h)
+            if (hc in FORBIDDEN_CSV_WRITE_HEADERS_COMPACT || FORBIDDEN_WRITE_COMPACT_MARKERS.any { hc.contains(it) }) {
+                throw OnboardingError(
+                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                    "EX-H04 hard-blocked write-control CSV header column '$h'",
+                )
+            }
+        }
+    }
+}
+
+object PlantPayloadNormalizer {
+    private val PERIOD_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM")
+
+    fun normalize(request: PlantIngestRequest): Pair<String, List<NormalizedPlantCogsLotRow>> {
+        val transportMode = PlantExH04WriteControlFirewall.enforceReadOnlyEnvelope(request)
+        if (request.batchId.isBlank() || request.batchId.length > 96) {
+            throw OnboardingError("ERR_PLANT_INVALID_BATCH_ID", "Invalid plant batchId '${request.batchId}'")
+        }
+        if (request.payloadBytes.isEmpty()) {
+            throw OnboardingError("ERR_PLANT_EMPTY_PAYLOAD", "Plant ingest payload is empty")
+        }
+        if (request.expectedDropSha256 != null) {
+            val actualSha = CanonicalJson.sha256Tagged(request.payloadBytes)
+            if (actualSha != request.expectedDropSha256) {
+                throw OnboardingError(
+                    "ERR_PLANT_DROP_CHECKSUM_MISMATCH",
+                    "SFTP/file drop SHA-256 mismatch (expected ${request.expectedDropSha256}, actual $actualSha)",
+                )
+            }
+        }
+
+        val rows = when (request.inputFormat) {
+            PlantInputFormat.CSV -> parsePlantCsv(request.batchId, request.payloadBytes)
+            PlantInputFormat.SFTP_BATCH -> {
+                val (text, _, _) = Sw00LocalPiiScrubber.decodeFlatTextStrict(request.payloadBytes)
+                val trimmed = text.trimStart()
+                if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+                    parseRestJson(request.batchId, request.payloadBytes)
+                } else {
+                    parsePlantCsv(request.batchId, request.payloadBytes)
+                }
+            }
+            PlantInputFormat.REST_JSON -> parseRestJson(request.batchId, request.payloadBytes)
+            PlantInputFormat.OPC_UA_JSON -> parseOpcUaJson(request.batchId, request.payloadBytes)
+        }
+
+        if (rows.isEmpty()) {
+            throw OnboardingError("ERR_PLANT_EMPTY_PAYLOAD", "Normalized plant payload produced 0 COGS/lot rows")
+        }
+        return transportMode to rows
+    }
+
+    private fun parsePlantCsv(batchId: String, bytes: ByteArray): List<NormalizedPlantCogsLotRow> {
+        val (text, _, _) = Sw00LocalPiiScrubber.decodeFlatTextStrict(bytes)
+        PlantExH04WriteControlFirewall.assertNoWriteControlInFlatText(text)
+        val rawLines = text.split("\r\n", "\n").filter { it.isNotBlank() }
+        if (rawLines.size < 2) {
+            throw OnboardingError("ERR_PLANT_EMPTY_PAYLOAD", "Plant CSV requires header and >=1 data row")
+        }
+        val headers = Sw00LocalPiiScrubber.parseDelimitedLine(rawLines[0], ',')
+            .map { CanonicalJson.normalizeNfc(it).trim().lowercase() }
+        PlantExH04WriteControlFirewall.assertNoWriteControlCsvHeaders(headers)
+        val idxByName = headers.withIndex().associate { (i, h) -> h to i }
+
+        fun cell(cols: List<String>, vararg keys: String): String {
+            for (k in keys) {
+                val idx = idxByName[k] ?: continue
+                val v = cols.getOrNull(idx)?.trim() ?: ""
+                if (v.isNotEmpty()) return CanonicalJson.normalizeNfc(v)
+            }
+            return ""
+        }
+
+        val out = ArrayList<NormalizedPlantCogsLotRow>(rawLines.size - 1)
+        for (i in 1 until rawLines.size) {
+            val cols = Sw00LocalPiiScrubber.parseDelimitedLine(rawLines[i], ',')
+            val lineNo = i + 1
+            val workOrder = cell(cols, "work_order_no", "work_order", "wo_no").ifBlank {
+                throw OnboardingError("ERR_PLANT_MISSING_FIELD", "Missing work_order_no at CSV line $lineNo")
+            }
+            val plantCode = cell(cols, "plant_code", "plant").ifBlank { "PLANT-01" }
+            val lineCode = cell(cols, "line_code", "line")
+            val occurredOn = Sw00ErpNormalizer.parseFlexibleDate(cell(cols, "occurred_on", "production_date", "date"))
+                ?: throw OnboardingError("ERR_PLANT_INVALID_DATE", "Invalid occurred_on at CSV line $lineNo")
+            val periodRaw = cell(cols, "attributed_period", "period").ifBlank { occurredOn.format(PERIOD_FMT) }
+            val period = PeriodId(periodRaw)
+            val itemId = cell(cols, "item_id", "sku_code", "item_code").ifBlank {
+                throw OnboardingError("ERR_PLANT_MISSING_FIELD", "Missing item_id at CSV line $lineNo")
+            }
+            val lotId = cell(cols, "lot_id", "lot_no").ifBlank {
+                throw OnboardingError("ERR_PLANT_MISSING_FIELD", "Missing lot_id at CSV line $lineNo")
+            }
+            val parentLot = cell(cols, "parent_lot_id", "consumed_lot_id").ifBlank { null }
+            val movementKind = parseMovementKind(cell(cols, "movement_kind", "event_kind"), lineNo)
+            val qtyMinor = Sw00ErpNormalizer.parseStrictIntegerKrw(cell(cols, "qty_minor", "qty"), "qty_minor@line:$lineNo")
+            val unitCode = cell(cols, "unit_code", "uom").ifBlank { "EA" }
+            val unitScale = parseStrictUnitScale(
+                Sw00ErpNormalizer.parseStrictIntegerKrw(
+                    cell(cols, "unit_scale").ifBlank { "0" },
+                    "unit_scale@line:$lineNo",
+                ),
+                "CSV line #$lineNo",
+            )
+            val scrapQty = Sw00ErpNormalizer.parseStrictIntegerKrw(
+                cell(cols, "scrap_qty_minor", "scrap_qty").ifBlank { "0" },
+                "scrap_qty_minor@line:$lineNo",
+            )
+            val matCost = Sw00ErpNormalizer.parseStrictIntegerKrw(
+                cell(cols, "material_cost_krw").ifBlank { "0" },
+                "material_cost_krw@line:$lineNo",
+            )
+            val laborCost = Sw00ErpNormalizer.parseStrictIntegerKrw(
+                cell(cols, "labor_cost_krw").ifBlank { "0" },
+                "labor_cost_krw@line:$lineNo",
+            )
+            val ovhCost = Sw00ErpNormalizer.parseStrictIntegerKrw(
+                cell(cols, "overhead_cost_krw").ifBlank { "0" },
+                "overhead_cost_krw@line:$lineNo",
+            )
+            val statedTotalRaw = cell(cols, "total_cogs_krw")
+            val computedTotal = matCost + laborCost + ovhCost
+            if (statedTotalRaw.isNotBlank()) {
+                val stated = Sw00ErpNormalizer.parseStrictIntegerKrw(statedTotalRaw, "total_cogs_krw@line:$lineNo")
+                if (stated != computedTotal) {
+                    throw OnboardingError(
+                        "ERR_PLANT_COGS_SUM_MISMATCH",
+                        "Line $lineNo total_cogs_krw=$stated != material+labor+overhead=$computedTotal",
+                    )
+                }
+            }
+            validateRowBounds(qtyMinor, unitScale, scrapQty, matCost, laborCost, ovhCost, lineNo)
+            out.add(
+                NormalizedPlantCogsLotRow(
+                    batchId = batchId,
+                    workOrderNo = workOrder,
+                    plantCode = plantCode,
+                    lineCode = lineCode,
+                    occurredOn = occurredOn,
+                    attributedPeriod = period,
+                    itemId = itemId,
+                    lotId = lotId,
+                    parentLotId = parentLot,
+                    movementKind = movementKind,
+                    qtyMinor = qtyMinor,
+                    unitCode = unitCode,
+                    unitScale = unitScale,
+                    scrapQtyMinor = scrapQty,
+                    materialCostKrw = matCost,
+                    laborCostKrw = laborCost,
+                    overheadCostKrw = ovhCost,
+                    totalCogsKrw = computedTotal,
+                    sourceLineNo = lineNo,
+                ),
+            )
+        }
+        return out
+    }
+
+    private fun parseRestJson(batchId: String, bytes: ByteArray): List<NormalizedPlantCogsLotRow> {
+        val root = parseAndGuardJson(bytes)
+        val recordsNode = when {
+            root.isArray -> root
+            root.has("records") && root["records"].isArray -> root["records"]
+            root.has("lots") && root["lots"].isArray -> root["lots"]
+            root.has("items") && root["items"].isArray -> root["items"]
+            else -> throw OnboardingError("ERR_PLANT_SCHEMA_INVALID", "REST JSON requires records[]/lots[]/items[] array")
+        }
+        val defaultPlant = root.path("plant_code").asText("PLANT-01")
+        val out = ArrayList<NormalizedPlantCogsLotRow>(recordsNode.size())
+        for (i in 0 until recordsNode.size()) {
+            val rec = recordsNode[i]
+            val lineNo = i + 1
+            val workOrder = requireText(rec, "work_order_no", lineNo)
+            val plantCode = rec.path("plant_code").asText(defaultPlant).ifBlank { defaultPlant }
+            val lineCode = rec.path("line_code").asText("")
+            val occurredOn = Sw00ErpNormalizer.parseFlexibleDate(requireText(rec, "occurred_on", lineNo))
+                ?: throw OnboardingError("ERR_PLANT_INVALID_DATE", "Invalid occurred_on at REST record #$lineNo")
+            val period = PeriodId(rec.path("attributed_period").asText(occurredOn.format(PERIOD_FMT)))
+            val itemId = requireText(rec, "item_id", lineNo)
+            val lotId = requireText(rec, "lot_id", lineNo)
+            val parentLot = rec.path("parent_lot_id").takeIf { !it.isMissingNode && !it.isNull && it.asText().isNotBlank() }?.asText()
+            val movementKind = parseMovementKind(rec.path("movement_kind").asText("FINISHED_GOODS_RECEIPT"), lineNo)
+            val (qtyMinor, unitScale) = extractExactQtyAndScale(rec, lineNo)
+            val unitCode = rec.path("unit_code").asText("EA").ifBlank { "EA" }
+            val scrapQty = extractOptionalLong(rec, "scrap_qty_minor", lineNo)
+            val matCost = extractOptionalLong(rec, "material_cost_krw", lineNo)
+            val laborCost = extractOptionalLong(rec, "labor_cost_krw", lineNo)
+            val ovhCost = extractOptionalLong(rec, "overhead_cost_krw", lineNo)
+            val computedTotal = matCost + laborCost + ovhCost
+            if (rec.has("total_cogs_krw") && !rec["total_cogs_krw"].isNull) {
+                val stated = extractOptionalLong(rec, "total_cogs_krw", lineNo)
+                if (stated != computedTotal) {
+                    throw OnboardingError("ERR_PLANT_COGS_SUM_MISMATCH", "REST record #$lineNo total_cogs_krw=$stated != $computedTotal")
+                }
+            }
+            validateRowBounds(qtyMinor, unitScale, scrapQty, matCost, laborCost, ovhCost, lineNo)
+            out.add(
+                NormalizedPlantCogsLotRow(
+                    batchId = batchId,
+                    workOrderNo = workOrder,
+                    plantCode = plantCode,
+                    lineCode = lineCode,
+                    occurredOn = occurredOn,
+                    attributedPeriod = period,
+                    itemId = itemId,
+                    lotId = lotId,
+                    parentLotId = parentLot,
+                    movementKind = movementKind,
+                    qtyMinor = qtyMinor,
+                    unitCode = unitCode,
+                    unitScale = unitScale,
+                    scrapQtyMinor = scrapQty,
+                    materialCostKrw = matCost,
+                    laborCostKrw = laborCost,
+                    overheadCostKrw = ovhCost,
+                    totalCogsKrw = computedTotal,
+                    sourceLineNo = lineNo,
+                ),
+            )
+        }
+        return out
+    }
+
+    private fun parseOpcUaJson(batchId: String, bytes: ByteArray): List<NormalizedPlantCogsLotRow> {
+        val root = parseAndGuardJson(bytes)
+        val msgType = root.path("messageType").asText(root.path("MessageType").asText("")).trim()
+        val allowedMsgTypes = setOf("ReadResponse", "DataSetMessage", "Snapshot", "ua-data")
+        if (msgType.isEmpty() || msgType !in allowedMsgTypes) {
+            throw OnboardingError(
+                "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                "OPC-UA JSON must declare read-only messageType in $allowedMsgTypes; got '$msgType'",
+            )
+        }
+
+        val defaultPlant = root.path("plantCode").asText(root.path("plant_code").asText("PLANT-OPCUA"))
+        val messagesNode = when {
+            root.has("messages") && root["messages"].isArray -> root["messages"]
+            root.has("Messages") && root["Messages"].isArray -> root["Messages"]
+            root.has("nodes") && root["nodes"].isArray -> root["nodes"]
+            else -> throw OnboardingError("ERR_PLANT_SCHEMA_INVALID", "OPC-UA JSON requires messages[]/nodes[] array")
+        }
+
+        val out = ArrayList<NormalizedPlantCogsLotRow>(messagesNode.size())
+        for (i in 0 until messagesNode.size()) {
+            val msg = messagesNode[i]
+            val lineNo = i + 1
+            val payload = if (msg.has("payload") && msg["payload"].isObject) msg["payload"] else msg
+            val values = flattenOpcUaPayload(payload)
+
+            val workOrder = values["work_order_no"] ?: values["workorder"]
+                ?: throw OnboardingError("ERR_PLANT_MISSING_FIELD", "OPC-UA message #$lineNo missing work_order_no")
+            val plantCode = values["plant_code"] ?: defaultPlant
+            val lineCode = values["line_code"] ?: ""
+            val occurredRaw = values["occurred_on"] ?: values["timestamp"]?.take(10)
+                ?: throw OnboardingError("ERR_PLANT_INVALID_DATE", "OPC-UA message #$lineNo missing occurred_on/timestamp")
+            val occurredOn = Sw00ErpNormalizer.parseFlexibleDate(occurredRaw)
+                ?: throw OnboardingError("ERR_PLANT_INVALID_DATE", "Invalid date '$occurredRaw' in OPC-UA message #$lineNo")
+            val period = PeriodId(values["attributed_period"] ?: occurredOn.format(PERIOD_FMT))
+            val itemId = values["item_id"] ?: values["sku"]
+                ?: throw OnboardingError("ERR_PLANT_MISSING_FIELD", "OPC-UA message #$lineNo missing item_id")
+            val lotId = values["lot_id"] ?: values["lot"]
+                ?: throw OnboardingError("ERR_PLANT_MISSING_FIELD", "OPC-UA message #$lineNo missing lot_id")
+            val parentLot = values["parent_lot_id"]?.takeIf { it.isNotBlank() }
+            val movementKind = parseMovementKind(values["movement_kind"] ?: "FINISHED_GOODS_RECEIPT", lineNo)
+            val qtyMinor = Sw00ErpNormalizer.parseStrictIntegerKrw(
+                values["qty_minor"] ?: values["good_qty_minor"] ?: values["qty"] ?: "0",
+                "opcua.qty_minor#$lineNo",
+            )
+            val unitCode = values["unit_code"] ?: "EA"
+            val unitScale = parseStrictUnitScale(
+                Sw00ErpNormalizer.parseStrictIntegerKrw(values["unit_scale"] ?: "0", "opcua.unit_scale#$lineNo"),
+                "OPC-UA message #$lineNo",
+            )
+            val scrapQty = Sw00ErpNormalizer.parseStrictIntegerKrw(values["scrap_qty_minor"] ?: "0", "opcua.scrap_qty#$lineNo")
+            val matCost = Sw00ErpNormalizer.parseStrictIntegerKrw(values["material_cost_krw"] ?: "0", "opcua.material_cost#$lineNo")
+            val laborCost = Sw00ErpNormalizer.parseStrictIntegerKrw(values["labor_cost_krw"] ?: "0", "opcua.labor_cost#$lineNo")
+            val ovhCost = Sw00ErpNormalizer.parseStrictIntegerKrw(values["overhead_cost_krw"] ?: "0", "opcua.overhead_cost#$lineNo")
+            val totalCogs = matCost + laborCost + ovhCost
+            val statedTotalRaw = values["total_cogs_krw"]
+            if (!statedTotalRaw.isNullOrBlank()) {
+                val statedTotal = Sw00ErpNormalizer.parseStrictIntegerKrw(statedTotalRaw, "opcua.total_cogs_krw#$lineNo")
+                if (statedTotal != totalCogs) {
+                    throw OnboardingError(
+                        "ERR_PLANT_COGS_SUM_MISMATCH",
+                        "OPC-UA message #$lineNo total_cogs_krw=$statedTotal != material+labor+overhead=$totalCogs",
+                    )
+                }
+            }
+            validateRowBounds(qtyMinor, unitScale, scrapQty, matCost, laborCost, ovhCost, lineNo)
+
+            out.add(
+                NormalizedPlantCogsLotRow(
+                    batchId = batchId,
+                    workOrderNo = workOrder,
+                    plantCode = plantCode,
+                    lineCode = lineCode,
+                    occurredOn = occurredOn,
+                    attributedPeriod = period,
+                    itemId = itemId,
+                    lotId = lotId,
+                    parentLotId = parentLot,
+                    movementKind = movementKind,
+                    qtyMinor = qtyMinor,
+                    unitCode = unitCode,
+                    unitScale = unitScale,
+                    scrapQtyMinor = scrapQty,
+                    materialCostKrw = matCost,
+                    laborCostKrw = laborCost,
+                    overheadCostKrw = ovhCost,
+                    totalCogsKrw = totalCogs,
+                    sourceLineNo = lineNo,
+                ),
+            )
+        }
+        return out
+    }
+
+    private fun parseAndGuardJson(bytes: ByteArray): JsonNode {
+        val text = String(bytes, StandardCharsets.UTF_8)
+        val root = try {
+            CanonicalJson.mapper.readTree(text)
+        } catch (ex: Exception) {
+            throw OnboardingError("ERR_PLANT_INVALID_JSON", "Malformed JSON payload: ${ex.message}")
+        }
+        PlantExH04WriteControlFirewall.assertNoWriteControlInJson(root)
+        try {
+            CanonicalJson.assertNoFloats(root)
+        } catch (ex: Layer0Error) {
+            throw OnboardingError(ex.code, ex.message)
+        }
+        return root
+    }
+
+    private fun flattenOpcUaPayload(payload: JsonNode): Map<String, String> {
+        val out = linkedMapOf<String, String>()
+        val fields = payload.fields()
+        while (fields.hasNext()) {
+            val (rawKey, node) = fields.next()
+            // Normalize OPC-UA NodeId keys like "ns=2;s=Line1.lot_id" -> "lot_id"
+            val normKey = rawKey.substringAfterLast(';').substringAfter("s=").substringAfterLast('.').lowercase()
+            val unwrapped = when {
+                node.isObject && node.has("Value") -> node["Value"]
+                node.isObject && node.has("value") -> node["value"]
+                else -> node
+            }
+            val valueStr = if (unwrapped.isObject && unwrapped.has("v") && unwrapped.has("scale")) {
+                if (normKey == "qty_minor" || normKey == "good_qty_minor" || normKey == "qty") {
+                    out["unit_scale"] = unwrapped["scale"].asText()
+                }
+                unwrapped["v"].asText()
+            } else {
+                unwrapped.asText()
+            }
+            out[normKey] = CanonicalJson.normalizeNfc(valueStr).trim()
+        }
+        return out
+    }
+
+    private fun extractExactQtyAndScale(rec: JsonNode, lineNo: Int): Pair<Long, Short> {
+        val qtyScaled = rec["qty_scaled"]
+        if (qtyScaled != null && qtyScaled.isObject) {
+            val vNode = qtyScaled["v"]
+            if (vNode == null || vNode.isNull || vNode.asText().isBlank()) {
+                throw OnboardingError("ERR_PLANT_MISSING_FIELD", "Missing non-blank qty_scaled.v at record #$lineNo")
+            }
+            val v = Sw00ErpNormalizer.parseStrictIntegerKrw(vNode.asText(), "qty_scaled.v#$lineNo")
+            val scaleRaw = qtyScaled.path("scale").asText("0").ifBlank { "0" }
+            val s = parseStrictUnitScale(
+                Sw00ErpNormalizer.parseStrictIntegerKrw(scaleRaw, "qty_scaled.scale#$lineNo"),
+                "REST record #$lineNo qty_scaled",
+            )
+            return v to s
+        }
+        val qty = extractOptionalLong(rec, "qty_minor", lineNo)
+        val scale = parseStrictUnitScale(extractOptionalLong(rec, "unit_scale", lineNo), "REST record #$lineNo")
+        return qty to scale
+    }
+
+    private fun parseStrictUnitScale(rawScale: Long, context: String): Short {
+        if (rawScale !in 0L..18L) {
+            throw OnboardingError("ERR_INVALID_UNIT_SCALE", "unit_scale must be 0..18 at $context, got $rawScale")
+        }
+        return rawScale.toShort()
+    }
+
+    private fun extractOptionalLong(rec: JsonNode, field: String, lineNo: Int): Long {
+        val node = rec[field] ?: return 0L
+        if (node.isNull || node.isMissingNode) return 0L
+        if (node.isFloatingPointNumber) {
+            throw OnboardingError("ERR_FLOAT_FORBIDDEN", "Floating-point value forbidden in $field at record #$lineNo")
+        }
+        if (node.isIntegralNumber) return node.asLong()
+        return Sw00ErpNormalizer.parseStrictIntegerKrw(node.asText(), "$field#$lineNo")
+    }
+
+    private fun requireText(rec: JsonNode, field: String, lineNo: Int): String {
+        val v = CanonicalJson.normalizeNfc(rec.path(field).asText("")).trim()
+        if (v.isEmpty()) throw OnboardingError("ERR_PLANT_MISSING_FIELD", "Missing required field '$field' at record #$lineNo")
+        return v
+    }
+
+    private fun parseMovementKind(raw: String, lineNo: Int): PlantMovementKind =
+        PlantMovementKind.entries.firstOrNull { it.name == raw.trim().uppercase() }
+            ?: throw OnboardingError("ERR_PLANT_INVALID_MOVEMENT_KIND", "Unknown movement_kind '$raw' at line #$lineNo")
+
+    private fun validateRowBounds(
+        qtyMinor: Long,
+        unitScale: Short,
+        scrapQty: Long,
+        matCost: Long,
+        laborCost: Long,
+        ovhCost: Long,
+        lineNo: Int,
+    ) {
+        if (qtyMinor < 0L || scrapQty < 0L || matCost < 0L || laborCost < 0L || ovhCost < 0L) {
+            throw OnboardingError("ERR_PLANT_NEGATIVE_VALUE", "Negative quantity or cost forbidden at line #$lineNo")
+        }
+        if (unitScale !in 0..18) {
+            throw OnboardingError("ERR_INVALID_UNIT_SCALE", "unit_scale must be 0..18 at line #$lineNo, got $unitScale")
+        }
+    }
+}
+
+class PlantIngestService(private val writerPool: HikariDataSource) {
+    /**
+     * Read-only IN07B plant ingest across CSV, SFTP_BATCH, REST_JSON, and OPC_UA_JSON.
+     * Enforces EX-H04 write-control hard block, atomic idempotent `(entity_id, batch_id)` deduplication,
+     * and monotonic UTC `mirror_sync_watermark('IN07B_PLANT_COGS')` stamping.
+     */
+    fun ingestReadOnlyBatch(request: PlantIngestRequest): PlantIngestResult {
+        val (transportMode, rows) = PlantPayloadNormalizer.normalize(request)
+        val payloadSha = CanonicalJson.sha256Tagged(request.payloadBytes)
+        val totalCogs = rows.sumOf { it.totalCogsKrw }
+        val sourceChannel = SourceChannel.EXTERNAL_SYSTEM_SNAPSHOT_READ
+
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            try {
+                val candidateUuid = UUID.randomUUID()
+                val insertedUuid = conn.prepareStatement(
+                    """
+                    INSERT INTO onboarding.plant_ingest_batch (
+                        ingest_uuid, entity_id, batch_id, input_format, transport_mode,
+                        source_channel, origin_taint, source_uri, payload_sha256,
+                        row_count, total_cogs_krw, ingested_at_utc
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT (entity_id, batch_id) DO NOTHING
+                    RETURNING ingest_uuid
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, candidateUuid)
+                    ps.setString(2, request.entityId.value)
+                    ps.setString(3, request.batchId)
+                    ps.setString(4, request.inputFormat.name)
+                    ps.setString(5, transportMode)
+                    ps.setString(6, sourceChannel.name)
+                    ps.setString(7, sourceChannel.originTaint.name)
+                    ps.setString(8, CanonicalJson.normalizeNfc(request.sourceUri))
+                    ps.setString(9, payloadSha)
+                    ps.setInt(10, rows.size)
+                    ps.setLong(11, totalCogs)
+                    ps.setTimestamp(12, Timestamp.from(request.ingestedAtUtc))
+                    ps.executeQuery().use { rs -> if (rs.next()) rs.getObject(1) as UUID else null }
+                }
+
+                if (insertedUuid == null) {
+                    val existing = conn.prepareStatement(
+                        """
+                        SELECT ingest_uuid, payload_sha256, ingested_at_utc
+                        FROM onboarding.plant_ingest_batch
+                        WHERE entity_id = ? AND batch_id = ?
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setString(1, request.entityId.value)
+                        ps.setString(2, request.batchId)
+                        ps.executeQuery().use { rs ->
+                            if (rs.next()) {
+                                Triple(
+                                    rs.getObject("ingest_uuid") as UUID,
+                                    rs.getString("payload_sha256"),
+                                    rs.getTimestamp("ingested_at_utc").toInstant(),
+                                )
+                            } else {
+                                null
+                            }
+                        }
+                    } ?: throw OnboardingError(
+                        "ERR_PLANT_BATCH_CONFLICT",
+                        "Concurrent batch '${request.batchId}' vanished after conflict",
+                    )
+
+                    val (existingUuid, existingSha, existingTs) = existing
+                    if (existingSha != payloadSha) {
+                        throw OnboardingError(
+                            "ERR_PLANT_BATCH_CONFLICT",
+                            "Batch '${request.batchId}' already staged with different payload SHA-256",
+                        )
+                    }
+                    val currentWatermark = conn.prepareStatement(
+                        """
+                        SELECT synced_through_ts
+                        FROM public.mirror_sync_watermark
+                        WHERE entity_id = ? AND subledger_domain = ?
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setString(1, request.entityId.value)
+                        ps.setString(2, OnboardingSbsIngestModule.SUBLEDGER_IN07B_PLANT_COGS)
+                        ps.executeQuery().use { rs ->
+                            if (rs.next()) rs.getTimestamp(1).toInstant() else existingTs
+                        }
+                    }
+                    conn.commit()
+                    return PlantIngestResult(
+                        ingestUuid = existingUuid,
+                        entityId = request.entityId,
+                        batchId = request.batchId,
+                        inputFormat = request.inputFormat,
+                        transportMode = transportMode,
+                        sourceChannel = sourceChannel,
+                        status = PlantIngestStatus.IDEMPOTENT_REPLAY,
+                        payloadSha256 = payloadSha,
+                        rows = rows,
+                        totalCogsKrw = totalCogs,
+                        watermarkStampedUtc = currentWatermark,
+                    )
+                }
+
+                val insRow = """
+                    INSERT INTO onboarding.plant_cogs_lot_staging (
+                        staging_id, ingest_uuid, entity_id, batch_id, work_order_no,
+                        plant_code, line_code, occurred_on, attributed_period,
+                        item_id, lot_id, parent_lot_id, movement_kind,
+                        qty_minor, unit_code, unit_scale, scrap_qty_minor,
+                        material_cost_krw, labor_cost_krw, overhead_cost_krw,
+                        total_cogs_krw, source_line_no, created_at_utc
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """.trimIndent()
+                conn.prepareStatement(insRow).use { ps ->
+                    for (r in rows) {
+                        ps.setObject(1, r.stagingId)
+                        ps.setObject(2, insertedUuid)
+                        ps.setString(3, request.entityId.value)
+                        ps.setString(4, r.batchId)
+                        ps.setString(5, r.workOrderNo)
+                        ps.setString(6, r.plantCode)
+                        ps.setString(7, r.lineCode)
+                        ps.setDate(8, Date.valueOf(r.occurredOn))
+                        ps.setString(9, r.attributedPeriod.value)
+                        ps.setString(10, r.itemId)
+                        ps.setString(11, r.lotId)
+                        ps.setString(12, r.parentLotId)
+                        ps.setString(13, r.movementKind.name)
+                        ps.setLong(14, r.qtyMinor)
+                        ps.setString(15, r.unitCode)
+                        ps.setShort(16, r.unitScale)
+                        ps.setLong(17, r.scrapQtyMinor)
+                        ps.setLong(18, r.materialCostKrw)
+                        ps.setLong(19, r.laborCostKrw)
+                        ps.setLong(20, r.overheadCostKrw)
+                        ps.setLong(21, r.totalCogsKrw)
+                        ps.setInt(22, r.sourceLineNo)
+                        ps.setTimestamp(23, Timestamp.from(request.ingestedAtUtc))
+                        ps.addBatch()
+                    }
+                    ps.executeBatch()
+                }
+
+                val stampedUtc = OnboardingDatabaseBootstrap.upsertMirrorSyncWatermarkUtc(
+                    conn = conn,
+                    entityId = request.entityId.value,
+                    subledgerDomain = OnboardingSbsIngestModule.SUBLEDGER_IN07B_PLANT_COGS,
+                    syncedThroughUtc = request.ingestedAtUtc,
+                )
+
+                conn.commit()
+                return PlantIngestResult(
+                    ingestUuid = insertedUuid,
+                    entityId = request.entityId,
+                    batchId = request.batchId,
+                    inputFormat = request.inputFormat,
+                    transportMode = transportMode,
+                    sourceChannel = sourceChannel,
+                    status = PlantIngestStatus.STAGED,
+                    payloadSha256 = payloadSha,
+                    rows = rows,
+                    totalCogsKrw = totalCogs,
+                    watermarkStampedUtc = stampedUtc,
+                )
+            } catch (e: Throwable) {
+                runCatching { conn.rollback() }
+                throw e
+            }
+        }
+    }
+}
