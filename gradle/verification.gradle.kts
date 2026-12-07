@@ -1,0 +1,728 @@
+import groovy.json.JsonSlurper
+import java.io.File
+import org.gradle.api.GradleException
+
+val repoRoot: File = layout.projectDirectory.asFile
+val ignoredBuildDirs = setOf(".git", ".gradle", "build", ".pgdata", ".idea", ".vscode")
+
+fun maskKotlinStringsAndComments(src: String): String {
+    val out = StringBuilder(src.length)
+    var i = 0
+    val n = src.length
+    while (i < n) {
+        val c = src[i]
+        if (c == '/' && i + 1 < n && src[i + 1] == '/') {
+            while (i < n && src[i] != '\n') {
+                out.append(' ')
+                i++
+            }
+        } else if (c == '/' && i + 1 < n && src[i + 1] == '*') {
+            var depth = 1
+            out.append("  ")
+            i += 2
+            while (i < n && depth > 0) {
+                if (src[i] == '/' && i + 1 < n && src[i + 1] == '*') {
+                    depth++
+                    out.append("  ")
+                    i += 2
+                } else if (src[i] == '*' && i + 1 < n && src[i + 1] == '/') {
+                    depth--
+                    out.append("  ")
+                    i += 2
+                } else {
+                    out.append(if (src[i] == '\n') '\n' else ' ')
+                    i++
+                }
+            }
+        } else if (i + 2 < n && src[i] == '"' && src[i + 1] == '"' && src[i + 2] == '"') {
+            out.append("   ")
+            i += 3
+            while (i < n && !(i + 2 < n && src[i] == '"' && src[i + 1] == '"' && src[i + 2] == '"')) {
+                out.append(if (src[i] == '\n') '\n' else ' ')
+                i++
+            }
+            if (i < n) {
+                out.append("   ")
+                i += 3
+            }
+        } else if (c == '"') {
+            out.append('"')
+            i++
+            while (i < n && src[i] != '"') {
+                if (src[i] == '\\' && i + 1 < n) {
+                    out.append("  ")
+                    i += 2
+                } else {
+                    out.append(if (src[i] == '\n') '\n' else ' ')
+                    i++
+                }
+            }
+            if (i < n) {
+                out.append('"')
+                i++
+            }
+        } else if (c == '\'') {
+            out.append('\'')
+            i++
+            while (i < n && src[i] != '\'') {
+                if (src[i] == '\\' && i + 1 < n) {
+                    out.append("  ")
+                    i += 2
+                } else {
+                    out.append(' ')
+                    i++
+                }
+            }
+            if (i < n) {
+                out.append('\'')
+                i++
+            }
+        } else {
+            out.append(c)
+            i++
+        }
+    }
+    return out.toString()
+}
+
+fun findMatchingBraceIndex(txt: String, openIdx: Int): Int {
+    var depth = 0
+    for (j in openIdx until txt.length) {
+        when (txt[j]) {
+            '{' -> depth++
+            '}' -> {
+                depth--
+                if (depth == 0) return j
+            }
+        }
+    }
+    return -1
+}
+
+fun parseSettingsModules(root: File): List<String> {
+    val settingsFile = File(root, "settings.gradle.kts")
+    if (!settingsFile.exists()) return emptyList()
+    return Regex(""":([a-zA-Z0-9_-]+)""")
+        .findAll(settingsFile.readText())
+        .map { it.groupValues[1] }
+        .toList()
+}
+
+@Suppress("UNCHECKED_CAST")
+fun parseJsonObject(file: File): Map<String, Any?> {
+    val parsed = JsonSlurper().parseText(file.readText())
+    return parsed as? Map<String, Any?>
+        ?: throw GradleException("Expected JSON object at ${file.name}")
+}
+
+fun findSilentCatchViolations(rel: String, raw: String): List<String> {
+    val hits = mutableListOf<String>()
+    val masked = maskKotlinStringsAndComments(raw)
+    val catchRx = Regex("""\bcatch\s*\([^)]*\)\s*\{""")
+    val validCatchTokens = listOf(
+        "throw ", "throw\n", ".add(", "rollback", "return ", "return\n", "continue",
+        "false", "blockDecision", "MemoryWriteGateDecision", "Sw01VerificationReport",
+        "out.println", "try {", "try{",
+    )
+    for (m in catchRx.findAll(masked)) {
+        val openIdx = m.range.last
+        val closeIdx = findMatchingBraceIndex(masked, openIdx)
+        if (closeIdx < 0) continue
+        val bodyMasked = masked.substring(openIdx + 1, closeIdx).trim()
+        val bodyRaw = raw.substring(openIdx + 1, closeIdx).trim()
+        val lineNo = raw.substring(0, m.range.first).count { it == '\n' } + 1
+        if (bodyMasked.isEmpty() || validCatchTokens.none { bodyRaw.contains(it) }) {
+            hits.add("$rel:L$lineNo:SILENT_CATCH")
+        }
+    }
+
+    val rcRx = Regex("""\brunCatching\s*\{""")
+    val validTailTokens = listOf(
+        ".getOrThrow", ".getOrElse", ".getOrDefault", ".isFailure", ".isSuccess",
+        ".onFailure", "?:", "?.let",
+    )
+    val validCleanupBodies = listOf("rollback()", "isReadOnly = false", "UUID.fromString", "ZoneId.of")
+    for (m in rcRx.findAll(masked)) {
+        val openIdx = m.range.last
+        val closeIdx = findMatchingBraceIndex(masked, openIdx)
+        if (closeIdx < 0) continue
+        val bodyRaw = raw.substring(openIdx + 1, closeIdx).trim()
+        val tail = raw.substring(closeIdx + 1, minOf(raw.length, closeIdx + 140))
+        val prefix = raw.substring(maxOf(0, m.range.first - 40), m.range.first)
+        val ok = validTailTokens.any { tail.contains(it) } ||
+            (prefix.contains("return ") && tail.contains(".getOrNull")) ||
+            validCleanupBodies.any { bodyRaw.contains(it) }
+        if (!ok) {
+            val lineNo = raw.substring(0, m.range.first).count { it == '\n' } + 1
+            hits.add("$rel:L$lineNo:UNHANDLED_RUNCATCHING")
+        }
+    }
+    return hits
+}
+
+fun findFloatMoneyViolations(rel: String, mod: String, raw: String): List<String> {
+    val hits = mutableListOf<String>()
+    val masked = maskKotlinStringsAndComments(raw)
+    val floatRx = Regex("""\b(Float|Double|BigDecimal|toFloat|toDouble)\b""")
+    val typeCheckRx = Regex("""\bis\s+(?:java\.math\.)?(?:Float|Double|BigDecimal)\b""")
+    val importBdRx = Regex("""^\s*import\s+java\.math\.BigDecimal\s*$""")
+    val moneyIdRx = Regex(
+        """\b(?:amount|money|won|krw|usd|fee|price|cost|tax|rate|qty|quantity|cap|balance|limit|budget|margin|vat|wht|minor|total)[A-Za-z0-9_]*\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    val lines = masked.lines()
+    val hasNonGuardBigDecimal = lines.any { l ->
+        !importBdRx.matches(l) && Regex("""\bBigDecimal\b""").containsMatchIn(typeCheckRx.replace(l, ""))
+    }
+    for ((idx, line) in lines.withIndex()) {
+        if (importBdRx.matches(line) && !hasNonGuardBigDecimal) continue
+        val cleaned = typeCheckRx.replace(line, "")
+        if (!floatRx.containsMatchIn(cleaned)) continue
+        if (rel == "core-layer0/src/main/kotlin/kr/ai/os/core/WriteGate.kt" &&
+            (line.contains("executionTimeMs") || line.contains("execMs"))
+        ) {
+            continue
+        }
+        if (rel == "core-layer0/src/main/kotlin/kr/ai/os/core/CardRenderSanitizer.kt" &&
+            line.contains("printable")
+        ) {
+            continue
+        }
+        if (mod == "memory-engine" && !moneyIdRx.containsMatchIn(cleaned)) continue
+        hits.add("$rel:L${idx + 1}:FLOAT_IN_KOTLIN")
+    }
+    return hits
+}
+
+fun findSqlFloatColumnViolations(rel: String, sqlText: String): List<String> {
+    val hits = mutableListOf<String>()
+    val tblRx = Regex("""CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+([a-zA-Z0-9_.]+)\s*\((.*?)\n\)\s*(?:PARTITION\s+BY\s+[^;]+)?;""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+    val colFloatRx = Regex("""\b(FLOAT|FLOAT4|FLOAT8|REAL|DOUBLE\s+PRECISION|NUMERIC|DECIMAL)\b""", RegexOption.IGNORE_CASE)
+    for (m in tblRx.findAll(sqlText)) {
+        val tbl = m.groupValues[1]
+        val body = m.groupValues[2]
+        for (line in body.lines()) {
+            val cleanLine = line.replace(Regex("""--.*$"""), "")
+            if (colFloatRx.containsMatchIn(cleanLine)) {
+                if (rel == "memory-engine/src/main/resources/sql/schema_memory_v1.sql" &&
+                    cleanLine.contains("embedding") && cleanLine.contains("DOUBLE PRECISION[]")
+                ) {
+                    continue
+                }
+                hits.add("$rel:$tbl:FLOAT_COLUMN")
+            }
+        }
+    }
+    return hits
+}
+
+fun findSqlGovernanceViolations(rel: String, text: String, isSql: Boolean): List<String> {
+    val hits = mutableListOf<String>()
+    val badRoleGrantRx = Regex(
+        """GRANT\s+[^;\n]*\b(?:INSERT|UPDATE|DELETE|CREATE|TRUNCATE|TRIGGER|ALL)\b[^;\n]*\bTO\s+(?:PUBLIC|l0_pack_reader|l0_auditor_readonly)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    val badTempGrantRx = Regex(
+        """GRANT\s+[^;\n]*\bTEMP\b[^;\n]*\bTO\s+(?:PUBLIC|l0_auditor_readonly)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    val deleteGrantRx = Regex("""GRANT\s+[^;\n]*\bDELETE\b""", RegexOption.IGNORE_CASE)
+    val partitionedFkRx = Regex("""REFERENCES\s+(?:public\.)?(event|ledger_leg|lot_genealogy)\s*\(([^)]+)\)""", RegexOption.IGNORE_CASE)
+    val runtimeDdlRx = Regex("""\b(?:CREATE\s+TABLE|ALTER\s+TABLE|LOCK\s+TABLE)\b""", RegexOption.IGNORE_CASE)
+
+    // KNOWN_DEFECT_2_REMOVE_IN_PR12: pre-existing legacy ALL TABLES DELETE grants deferred to PR #12
+    val knownLegacyDeleteGrants = setOf(
+        "core-layer0/src/main/kotlin/kr/ai/os/core/DatabasePool.kt",
+        "layer1-accounting/src/main/kotlin/kr/ai/os/accounting/Layer1AccountingModule.kt",
+        "approval-desk/src/main/kotlin/kr/ai/os/approval/ApprovalDeskModule.kt",
+        "memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryDatabaseBootstrap.kt",
+    )
+
+    val lines = text.lines()
+    for ((idx, line) in lines.withIndex()) {
+        val clean = if (isSql) line.replace(Regex("""--.*$"""), "") else line
+        if (badRoleGrantRx.containsMatchIn(clean) || badTempGrantRx.containsMatchIn(clean)) {
+            hits.add("$rel:L${idx + 1}:PRIVILEGE_ESCALATION_GRANT")
+        }
+        if (deleteGrantRx.containsMatchIn(clean)) {
+            val erasureAllowed = clean.contains("pii_vault", ignoreCase = true) ||
+                clean.contains("brain", ignoreCase = true) ||
+                clean.contains("staged_proposal", ignoreCase = true)
+            if (!erasureAllowed && rel !in knownLegacyDeleteGrants) {
+                hits.add("$rel:L${idx + 1}:FORBIDDEN_DELETE_GRANT")
+            }
+        }
+        if (!isSql && runtimeDdlRx.containsMatchIn(maskKotlinStringsAndComments(line))) {
+            val isBootstrap = rel.endsWith("Bootstrap.kt") || rel.endsWith("Module.kt") || rel.endsWith("DatabasePool.kt")
+            if (!isBootstrap) {
+                hits.add("$rel:L${idx + 1}:HOT_PATH_RUNTIME_DDL")
+            }
+        }
+    }
+
+    if (isSql) {
+        val noComments = text.replace(Regex("""--[^\n]*"""), "")
+        for (m in partitionedFkRx.findAll(noComments)) {
+            val cols = m.groupValues[2].lowercase()
+            if (!cols.contains("entity_id") || !cols.contains("attributed_period")) {
+                hits.add("$rel:SINGLE_COL_FK_TO_PARTITIONED:${m.groupValues[1]}")
+            }
+        }
+    }
+    return hits
+}
+
+tasks.register("auditGateIntegrity") {
+    group = "verification"
+    description = "B3 gate integrity: blocks @Disabled/@Ignore/ignoreFailures/||true, enforces minimum test counts, zero empty suites"
+    doLast {
+        val hits = mutableListOf<String>()
+        val testDisableRx = Regex("""@Disab""" + """led|@Ign""" + """ore|enabled\s*=\s*fa""" + """lse|Assume\.""" + """assume|Skip""" + """Exception""")
+        val gradleDisableRx = Regex("""ignoreFail""" + """ures\s*=\s*true|isFailOnNoMatchingTests\s*=\s*fa""" + """lse|continue-""" + """on-error:\s*true|\|\|\s*tr""" + """ue""")
+
+        val modules = parseSettingsModules(repoRoot)
+        val registryFile = File(repoRoot, "contracts/module_registry.json")
+        if (!registryFile.exists()) {
+            throw GradleException("Missing contracts/module_registry.json required for gate integrity check")
+        }
+        val registry = parseJsonObject(registryFile)
+        @Suppress("UNCHECKED_CAST")
+        val liveModules = (registry["live_modules"] as List<Map<String, Any?>>)
+        val minTotalByDir = liveModules.associate { (it["directory"] as String) to (it["min_total_tests"] as Number).toInt() }
+        val minIntegByDir = liveModules.associate { (it["directory"] as String) to (it["min_integration_tests"] as Number).toInt() }
+
+        val testCountRx = Regex("""@Test\b""")
+        for (mod in modules) {
+            val testDir = File(repoRoot, "$mod/src/test")
+            var totalTests = 0
+            var integTests = 0
+            if (testDir.exists()) {
+                testDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { f ->
+                    val rel = f.relativeTo(repoRoot).path
+                    val text = f.readText()
+                    val count = testCountRx.findAll(text).count()
+                    totalTests += count
+                    if (!f.name.endsWith("StubTest.kt")) integTests += count
+                    for ((idx, line) in text.lines().withIndex()) {
+                        if (testDisableRx.containsMatchIn(line)) {
+                            hits.add("$rel:L${idx + 1}:DISABLED_TEST")
+                        }
+                    }
+                }
+            }
+            if (totalTests == 0) hits.add("$mod:EMPTY_TEST_SUITE")
+            val minT = minTotalByDir[mod] ?: 1
+            val minI = minIntegByDir[mod] ?: 1
+            if (totalTests < minT) hits.add("$mod:TEST_COUNT_BELOW_MIN($totalTests<$minT)")
+            if (integTests < minI) hits.add("$mod:INTEG_TEST_COUNT_BELOW_MIN($integTests<$minI)")
+        }
+
+        repoRoot.walkTopDown()
+            .onEnter { d -> d.name !in ignoredBuildDirs }
+            .filter { it.isFile && (it.name.endsWith(".gradle.kts") || it.name.endsWith(".yml") || it.name.endsWith(".yaml") || it.extension == "sh") }
+            .forEach { f ->
+                val rel = f.relativeTo(repoRoot).path
+                f.readLines().forEachIndexed { idx, line ->
+                    if (gradleDisableRx.containsMatchIn(line)) {
+                        val allowPgLocal = rel == "scripts/pg18_local.sh" && line.contains("\"\$0\" stop")
+                        if (!allowPgLocal) {
+                            hits.add("$rel:L${idx + 1}:SOFT_FAIL_BUILD_OR_CI")
+                        }
+                    }
+                }
+            }
+
+        val rootBuild = File(repoRoot, "build.gradle.kts").readText()
+        if (!rootBuild.contains("isFailOnNoMatchingTests = true") || !rootBuild.contains("useTestNG()")) {
+            hits.add("build.gradle.kts:MISSING_TESTNG_FAIL_ON_NO_MATCHING_TESTS")
+        }
+
+        // Self-check negative probes
+        if (!testDisableRx.containsMatchIn("@Dis" + "abled fun bad()") ||
+            !gradleDisableRx.containsMatchIn("ignore" + "Failures = true")
+        ) {
+            throw GradleException("auditGateIntegrity self-check failed")
+        }
+
+        println("GATE_INTEGRITY_MODULES=${modules.size} VIOLATIONS=${hits.size}")
+        if (hits.isNotEmpty()) throw GradleException("Gate integrity violations: $hits")
+    }
+}
+
+tasks.register("auditNoSilentCatches") {
+    group = "verification"
+    description = "B3 zero silent catches: brace-aware Kotlin catch/runCatching scanner over */src/main/**/*.kt"
+    doLast {
+        val hits = mutableListOf<String>()
+        var scanned = 0
+        for (mod in parseSettingsModules(repoRoot)) {
+            val mainDir = File(repoRoot, "$mod/src/main/kotlin")
+            if (!mainDir.exists()) continue
+            mainDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { f ->
+                scanned++
+                val rel = f.relativeTo(repoRoot).path
+                hits.addAll(findSilentCatchViolations(rel, f.readText()))
+            }
+        }
+        val selfBad = findSilentCatchViolations(
+            "SELF_PROBE.kt",
+            "fun x() { try { a() } catch (e: Exception) {} ; try { b() } catch (e: Exception) { val z = 1 } ; runCatching { c() } }",
+        )
+        if (selfBad.size != 3) {
+            throw GradleException("auditNoSilentCatches self-check expected 3 failures, got: $selfBad")
+        }
+        println("NO_SILENT_CATCHES_FILES=$scanned VIOLATIONS=${hits.size}")
+        if (hits.isNotEmpty()) throw GradleException("Silent catch violations: $hits")
+    }
+}
+
+tasks.register("auditNoFloatMoney") {
+    group = "verification"
+    description = "B3 zero floats on money/qty/tax/cap in Kotlin and SQL CREATE/ALTER TABLE columns"
+    doLast {
+        val hits = mutableListOf<String>()
+        var scanned = 0
+        for (mod in parseSettingsModules(repoRoot)) {
+            val ktDir = File(repoRoot, "$mod/src/main/kotlin")
+            if (ktDir.exists()) {
+                ktDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { f ->
+                    scanned++
+                    hits.addAll(findFloatMoneyViolations(f.relativeTo(repoRoot).path, mod, f.readText()))
+                }
+            }
+            val sqlDir = File(repoRoot, "$mod/src/main/resources/sql")
+            if (sqlDir.exists()) {
+                sqlDir.walkTopDown().filter { it.isFile && it.extension == "sql" }.forEach { f ->
+                    scanned++
+                    hits.addAll(findSqlFloatColumnViolations(f.relativeTo(repoRoot).path, f.readText()))
+                }
+            }
+        }
+        val ktSelf = findFloatMoneyViolations("PROBE.kt", "layer1-accounting", "val fee: Double = 1.5")
+        val sqlSelf = findSqlFloatColumnViolations("probe.sql", "CREATE TABLE t (amt NUMERIC);")
+        if (ktSelf.isEmpty() || sqlSelf.isEmpty()) {
+            throw GradleException("auditNoFloatMoney self-check failed")
+        }
+        println("NO_FLOAT_MONEY_FILES=$scanned VIOLATIONS=${hits.size}")
+        if (hits.isNotEmpty()) throw GradleException("Float money violations: $hits")
+    }
+}
+
+tasks.register("auditSqlGovernanceAndGrants") {
+    group = "verification"
+    description = "B3 SQL grant & partitioning hygiene: blocks PUBLIC/reader write grants, non-erasure DELETE grants, single-col partition FKs, hot-path DDL"
+    doLast {
+        val hits = mutableListOf<String>()
+        var scanned = 0
+        for (mod in parseSettingsModules(repoRoot)) {
+            val mainDir = File(repoRoot, "$mod/src/main")
+            if (!mainDir.exists()) continue
+            mainDir.walkTopDown().filter { it.isFile && (it.extension == "sql" || it.extension == "kt") }.forEach { f ->
+                scanned++
+                val rel = f.relativeTo(repoRoot).path
+                hits.addAll(findSqlGovernanceViolations(rel, f.readText(), f.extension == "sql"))
+            }
+        }
+        val s1 = findSqlGovernanceViolations("probe/TestModule.kt", """st.execute("GRANT DELETE ON ALL TABLES IN SCHEMA gateway TO gw_writer")""", false)
+        val s2 = findSqlGovernanceViolations("probe/schema.sql", "CREATE TABLE x (ev UUID REFERENCES public.event(event_id));", true)
+        val s3 = findSqlGovernanceViolations("probe/Service.kt", """conn.createStatement().execute("CREATE TABLE bad (id INT)")""", false)
+        if (s1.isEmpty() || s2.isEmpty() || s3.isEmpty()) {
+            throw GradleException("auditSqlGovernanceAndGrants self-check failed: $s1 $s2 $s3")
+        }
+        println("SQL_GOVERNANCE_FILES=$scanned VIOLATIONS=${hits.size}")
+        if (hits.isNotEmpty()) throw GradleException("SQL governance/grant violations: $hits")
+    }
+}
+
+tasks.register("auditModelResidencyAndTelemetry") {
+    group = "verification"
+    description = "B3 model residency & telemetry wall: blocks CN/Upstage models, non-Seoul endpoints, surveillance keys, US logging SaaS, stateful APIs, TLS<1.3"
+    doLast {
+        val modelTokens = "qw" + "en|" + "gl" + "m|" + "deep" + "seek|" + "ki" + "mi|" + "moon" + "shot|" +
+            "bai" + "chuan|" + "mini" + "max|" + "dou" + "bao|" + "ern" + "ie|" +
+            "joey" + "-1|joey" + "1|cl" + "ef|swe" + "-1\\.7|swe" + "1\\.7|swe" + "-2|swe" + "2|up" + "stage|solar" + "-pro"
+        val endpointTokens = "us-" + "east-|us-" + "west-|eu-" + "west-|eu-" + "central-|ap-" + "northeast-1|asia-" + "northeast1|ap" + "ac\\.|glo" + "bal\\."
+        val survTokens = "dwell_" + "ms|review_" + "seconds|click_" + "latency|scroll_" + "pct|screen_" + "time|key" + "stroke_"
+        val saasTokens = "lang" + "smith|data" + "dog|sent" + "ry\\.io|new" + "relic"
+        val stateTokens = "/res" + "ponses|/thr" + "eads|/assis" + "tants|managed" + "-agents"
+        val tlsTokens = "TLS" + "v1\\.2|TLS" + "v1\\.1|TLS" + "v1\\.0|SS" + "Lv3"
+        val rx = Regex("($modelTokens|$endpointTokens|$survTokens|$saasTokens|$stateTokens|$tlsTokens)", RegexOption.IGNORE_CASE)
+
+        val guardBlockFiles = setOf(
+            "core-layer0/src/main/kotlin/kr/ai/os/core/CardRenderSanitizer.kt",
+            "core-layer0/src/main/kotlin/kr/ai/os/core/DomainTypes.kt",
+            "cpa-verifier/src/main/kotlin/kr/ai/os/cpa/Sw01CanonicalHash.kt",
+            "memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryGuards.kt",
+            "model-gateway-harness/src/main/kotlin/kr/ai/os/gateway/HarnessProfile.kt",
+            "model-gateway-harness/src/main/kotlin/kr/ai/os/gateway/TwoBoxTelemetryService.kt",
+            "approval-desk/src/main/kotlin/kr/ai/os/approval/ApprovalDeskEngine.kt",
+            "approval-desk/src/main/kotlin/kr/ai/os/approval/ApprovalGuards.kt",
+            "model-gateway-harness/src/main/resources/sql/schema_gateway_v1.sql",
+            "contracts/store3_telemetry_allowlist.json",
+        )
+        val allowGuardLineRx = Regex(
+            """^\s*(?://|\*|/\*|--)|BANNED_|SURVEILLANCE_KEYS|FORBIDDEN_|PHASE2_HELD_KEYS|MODEL_QWEN|!~\*?|rejected:|banned|assertNotBanned|startsWith\("keystroke_|kl\.contains\(""",
+        )
+
+        val hits = mutableListOf<String>()
+        var scanned = 0
+        for (mod in parseSettingsModules(repoRoot)) {
+            val mainDir = File(repoRoot, "$mod/src/main")
+            if (!mainDir.exists()) continue
+            mainDir.walkTopDown().filter { it.isFile && it.extension in setOf("kt", "sql", "yml", "yaml", "json") }.forEach { f ->
+                scanned++
+                val rel = f.relativeTo(repoRoot).path
+                f.readLines().forEachIndexed { idx, line ->
+                    if (rx.containsMatchIn(line)) {
+                        val isGuardLine = rel in guardBlockFiles && (allowGuardLineRx.containsMatchIn(line) ||
+                            line.trimStart().startsWith("\""))
+                        if (!isGuardLine) {
+                            hits.add("$rel:L${idx + 1}:MODEL_OR_TELEMETRY_VIOLATION")
+                        }
+                    }
+                }
+            }
+        }
+        File(repoRoot, "contracts").listFiles()?.filter { it.isFile && it.extension == "json" }?.forEach { f ->
+            scanned++
+            val rel = f.relativeTo(repoRoot).path
+            if (rel !in guardBlockFiles) {
+                f.readLines().forEachIndexed { idx, line ->
+                    if (rx.containsMatchIn(line)) hits.add("$rel:L${idx + 1}:CONTRACT_RESIDENCY_VIOLATION")
+                }
+            }
+        }
+        if (!rx.containsMatchIn("q" + "wen-3") || !rx.containsMatchIn("lang" + "smith") || !rx.containsMatchIn("TLS" + "v1.2")) {
+            throw GradleException("auditModelResidencyAndTelemetry self-check failed")
+        }
+        println("MODEL_RESIDENCY_FILES=$scanned VIOLATIONS=${hits.size}")
+        if (hits.isNotEmpty()) throw GradleException("Model/residency/telemetry violations: $hits")
+    }
+}
+
+tasks.register("auditInstructionHygieneAndStaleRefs") {
+    group = "verification"
+    description = "B3 instruction hygiene: blocks stale/retired refs, checks 9/9 module parity, enforces AGENTS.md & SKILL.md byte caps"
+    doLast {
+        val hits = mutableListOf<String>()
+        val staleRx = Regex(
+            """(Spec 4A v5\.1|Spec 4A v5\.0|read_access_head|Unified""" + """ Builder|<60s\s*RDS|57\.""" + """2%|20/""" + """80|Nov(?:ember)? 1\b(?!0).*Cut-?Over|Friend-""" + """ERP)""",
+            RegexOption.IGNORE_CASE,
+        )
+        val stepCommentRx = Regex("""//\s*Step\s+[0-9]+:""")
+
+        val scanRoots = listOf("AGENTS.md", "README.md", ".agents", "contracts") +
+            parseSettingsModules(repoRoot).map { "$it/src" }
+        var scanned = 0
+        for (entry in scanRoots) {
+            val target = File(repoRoot, entry)
+            if (!target.exists()) continue
+            val files = if (target.isFile) listOf(target) else target.walkTopDown().filter { it.isFile }.toList()
+            for (f in files) {
+                val rel = f.relativeTo(repoRoot).path
+                if (rel.startsWith("docs/specs/")) continue
+                if (f.extension !in setOf("md", "kt", "kts", "sql", "json", "yml", "yaml")) continue
+                scanned++
+                f.readLines().forEachIndexed { idx, line ->
+                    if (staleRx.containsMatchIn(line)) {
+                        val allowedLegacyNote = (rel == "core-layer0/src/main/resources/sql/schema_v52.sql" && line.contains("permanently removed")) ||
+                            (rel == "core-layer0/src/test/kotlin/kr/ai/os/core/CoreLayer0Test.kt" && line.contains("pii_vault.read_access_head"))
+                        if (!allowedLegacyNote) {
+                            hits.add("$rel:L${idx + 1}:STALE_OR_RETIRED_REF")
+                        }
+                    }
+                    if (f.extension == "kt" && rel.contains("/src/main/") && stepCommentRx.containsMatchIn(line)) {
+                        hits.add("$rel:L${idx + 1}:NARRATING_STEP_COMMENT")
+                    }
+                }
+            }
+        }
+
+        val agentsFile = File(repoRoot, "AGENTS.md")
+        val skillFile = File(repoRoot, ".agents/skills/pstack-eng/SKILL.md")
+        if (agentsFile.length() > 4500) hits.add("AGENTS.md:BYTE_CAP_EXCEEDED(${agentsFile.length()}>4500)")
+        if (skillFile.length() > 4500) hits.add("SKILL.md:BYTE_CAP_EXCEEDED(${skillFile.length()}>4500)")
+
+        val settingsMods = parseSettingsModules(repoRoot).toSet()
+        val rootBuildText = File(repoRoot, "build.gradle.kts").readText()
+        for (mod in settingsMods) {
+            if (!rootBuildText.contains("\":$mod:check\"")) {
+                hits.add("build.gradle.kts:MISSING_CHECK_DEPENDENCY_:$mod")
+            }
+        }
+        val registryMods = (parseJsonObject(File(repoRoot, "contracts/module_registry.json"))["live_modules"] as List<*>)
+            .map { ((it as Map<*, *>)["directory"] as String) }
+            .toSet()
+        if (settingsMods != registryMods) {
+            hits.add("MODULE_PARITY_MISMATCH:settings=$settingsMods vs registry=$registryMods")
+        }
+
+        if (!staleRx.containsMatchIn("Spec 4A " + "v5.1")) {
+            throw GradleException("auditInstructionHygieneAndStaleRefs self-check failed")
+        }
+        println("INSTRUCTION_HYGIENE_FILES=$scanned AGENTS_BYTES=${agentsFile.length()} SKILL_BYTES=${skillFile.length()} VIOLATIONS=${hits.size}")
+        if (hits.isNotEmpty()) throw GradleException("Instruction hygiene violations: $hits")
+    }
+}
+
+tasks.register("auditCiOidcOnly") {
+    group = "verification"
+    description = "B3 FB-1.2 OIDC-only CI/CD: blocks permanent static cloud/deploy credentials in GitHub workflows"
+    doLast {
+        val hits = mutableListOf<String>()
+        val staticCredRx = Regex("""AWS_ACCESS_""" + """KEY_ID|AWS_SECRET_""" + """ACCESS_KEY|AWS_SESSION_""" + """TOKEN|secrets\.AWS_|secrets\.DEPLOY_|secrets\.SSH_""")
+        val wfDir = File(repoRoot, ".github/workflows")
+        var scanned = 0
+        if (wfDir.exists()) {
+            wfDir.walkTopDown().filter { it.isFile && it.extension in setOf("yml", "yaml") }.forEach { f ->
+                scanned++
+                val rel = f.relativeTo(repoRoot).path
+                f.readLines().forEachIndexed { idx, line ->
+                    if (staticCredRx.containsMatchIn(line)) {
+                        hits.add("$rel:L${idx + 1}:STATIC_DEPLOY_SECRET_FORBIDDEN")
+                    }
+                }
+            }
+        }
+        if (!staticCredRx.containsMatchIn("AWS_SECRET_" + "ACCESS_KEY")) {
+            throw GradleException("auditCiOidcOnly self-check failed")
+        }
+        println("CI_OIDC_FILES=$scanned VIOLATIONS=${hits.size}")
+        if (hits.isNotEmpty()) throw GradleException("CI OIDC-only violations: $hits")
+    }
+}
+
+tasks.register("auditContractsRegistry") {
+    group = "verification"
+    description = "Validates contracts/ schemas, 13-module registry, BT-08 allowlist, 60-test release profiles, SQL unwind_manifest cross-check, and sealed eval isolation"
+    doLast {
+        val hits = mutableListOf<String>()
+        val contractsDir = File(repoRoot, "contracts")
+        val requiredFiles = listOf(
+            "README.md",
+            "module_registry.json",
+            "store3_telemetry_allowlist.json",
+            "release_profiles_60.json",
+            "unwind_manifest.json",
+            "sealed_evals_manifest.sha256",
+        )
+        for (rf in requiredFiles) {
+            if (!File(contractsDir, rf).exists()) hits.add("MISSING_CONTRACT:$rf")
+        }
+        if (hits.isNotEmpty()) throw GradleException("Missing contract files: $hits")
+
+        // 1. module_registry.json
+        val modReg = parseJsonObject(File(contractsDir, "module_registry.json"))
+        @Suppress("UNCHECKED_CAST")
+        val liveMods = modReg["live_modules"] as List<Map<String, Any?>>
+        @Suppress("UNCHECKED_CAST")
+        val plannedMods = modReg["planned_modules"] as List<Map<String, Any?>>
+        if (liveMods.size != 9 || plannedMods.size != 4 || (modReg["total_modules"] as Number).toInt() != 13) {
+            hits.add("MODULE_REGISTRY_COUNTS_INVALID(live=${liveMods.size},planned=${plannedMods.size})")
+        }
+        val allRegisteredGradlePaths = (liveMods + plannedMods).map { it["gradle_path"] as String }.toSet()
+
+        // 2. store3_telemetry_allowlist.json
+        val store3 = parseJsonObject(File(contractsDir, "store3_telemetry_allowlist.json"))
+        if (store3["opt_in_allowed"] != false) hits.add("BT08_OPT_IN_MUST_BE_FALSE")
+        @Suppress("UNCHECKED_CAST")
+        val fiveBuckets = store3["five_token_buckets_fb18"] as List<String>
+        if (fiveBuckets.size != 5) hits.add("BT08_FIVE_BUCKETS_MISMATCH")
+
+        // 3. release_profiles_60.json
+        val rp = parseJsonObject(File(contractsDir, "release_profiles_60.json"))
+        @Suppress("UNCHECKED_CAST")
+        val profiles = rp["profiles"] as List<Map<String, Any?>>
+        if (profiles.size != 9) hits.add("RELEASE_PROFILES_COUNT_NOT_9:${profiles.size}")
+        val seenIds = mutableSetOf<String>()
+        val allowedStatuses = setOf("NOT_RUN", "PASS", "FAIL", "DISABLED_VERIFIED")
+        for (p in profiles) {
+            @Suppress("UNCHECKED_CAST")
+            val tests = p["tests"] as List<Map<String, Any?>>
+            for (t in tests) {
+                val tid = t["id"] as String
+                val st = t["status"] as String
+                if (!seenIds.add(tid)) hits.add("DUPLICATE_RELEASE_TEST_ID:$tid")
+                if (st !in allowedStatuses) hits.add("INVALID_RELEASE_TEST_STATUS:$tid:$st")
+            }
+        }
+        if (seenIds.size != 60) hits.add("RELEASE_REGISTER_TOTAL_NOT_60:${seenIds.size}")
+        val rpRaw = File(contractsDir, "release_profiles_60.json").readText()
+        if (!rpRaw.contains("BT-02_image_pdf_ocr_intake") || !rpRaw.contains("DISABLED_VERIFIED") || !rpRaw.contains("fixed_assets")) {
+            hits.add("RELEASE_PROFILES_MISSING_BT02_OR_BT05_DISABLED_VERIFIED")
+        }
+
+        // 4. unwind_manifest.json cross-check against all SQL REFERENCES & tx-ID tables
+        val unwind = parseJsonObject(File(contractsDir, "unwind_manifest.json"))
+        @Suppress("UNCHECKED_CAST")
+        val unwindEntries = unwind["tables"] as List<Map<String, Any?>>
+        val unwindByTable = mutableMapOf<String, Map<String, Any?>>()
+        for (e in unwindEntries) {
+            val tbl = (e["table"] as String).lowercase()
+            val owner = e["owner_module"] as? String ?: ""
+            val mech = e["reversal_mechanism"] as? String ?: ""
+            if (owner !in allRegisteredGradlePaths) hits.add("UNWIND_UNKNOWN_OWNER:$tbl:$owner")
+            if (mech.isBlank()) hits.add("UNWIND_MISSING_MECHANISM:$tbl")
+            unwindByTable[tbl] = e
+        }
+
+        fun findMissingUnwindTables(sqlText: String, registeredTables: Map<String, Map<String, Any?>>): List<String> {
+            val missing = mutableListOf<String>()
+            val tblBlockRx = Regex(
+                """CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+([a-zA-Z0-9_.]+)\s*\((.*?)\n\)\s*(?:PARTITION\s+BY\s+[^;]+)?;""",
+                setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+            )
+            val txColRx = Regex("""\b(?:event_id|act_id|approval_act_id|leg_id|lot_id|alloc_id|proposal_id|outbox_id|batch_id|transaction_id|is_reversal)\b""")
+            val refRx = Regex("""\bREFERENCES\b""", RegexOption.IGNORE_CASE)
+            for (m in tblBlockRx.findAll(sqlText)) {
+                var tbl = m.groupValues[1].lowercase()
+                if (tbl.endsWith("_")) continue
+                if (!tbl.contains(".")) tbl = "public.$tbl"
+                val body = m.groupValues[2]
+                if ((refRx.containsMatchIn(body) || txColRx.containsMatchIn(body)) && tbl !in registeredTables) {
+                    missing.add(tbl)
+                }
+            }
+            return missing
+        }
+
+        var sqlChecked = 0
+        for (mod in parseSettingsModules(repoRoot)) {
+            val sqlDir = File(repoRoot, "$mod/src/main/resources/sql")
+            if (!sqlDir.exists()) continue
+            sqlDir.walkTopDown().filter { it.isFile && it.extension == "sql" }.forEach { f ->
+                sqlChecked++
+                for (missingTbl in findMissingUnwindTables(f.readText(), unwindByTable)) {
+                    hits.add("SQL_TX_OR_FK_TABLE_MISSING_FROM_UNWIND_MANIFEST:${f.name}:$missingTbl")
+                }
+            }
+        }
+        val selfUnwindProbe = findMissingUnwindTables(
+            "CREATE TABLE l1_acct.unregistered_tx (id UUID PRIMARY KEY, event_id UUID REFERENCES public.event(event_id));",
+            unwindByTable,
+        )
+        if (selfUnwindProbe != listOf("l1_acct.unregistered_tx")) {
+            throw GradleException("auditContractsRegistry unwind self-check failed: $selfUnwindProbe")
+        }
+
+        // 5. sealed_evals_manifest.sha256 & zero sealed eval leaks inside OS repo
+        val sealedManifest = File(contractsDir, "sealed_evals_manifest.sha256").readText()
+        if (!sealedManifest.contains("jaemunpark-source/OS-sealed-evals")) {
+            hits.add("SEALED_MANIFEST_MISSING_PRIVATE_REPO_POINTER")
+        }
+        val leakedSealedFiles = repoRoot.walkTopDown()
+            .onEnter { d -> d.name !in ignoredBuildDirs && d.name != "specs" }
+            .filter { f ->
+                f.isFile && f.name != "sealed_evals_manifest.sha256" &&
+                    Regex("""(sealed_eval|blind_key|answer_key|planted_bug)""", RegexOption.IGNORE_CASE).containsMatchIn(f.name)
+            }
+            .map { it.relativeTo(repoRoot).path }
+            .toList()
+        if (leakedSealedFiles.isNotEmpty()) {
+            hits.add("SEALED_MATERIAL_LEAKED_IN_OS:$leakedSealedFiles")
+        }
+
+        println("CONTRACTS_SQL_CHECKED=$sqlChecked UNWIND_TABLES=${unwindByTable.size} RELEASE_TESTS=${seenIds.size} VIOLATIONS=${hits.size}")
+        if (hits.isNotEmpty()) throw GradleException("Contract/registry verification failures: $hits")
+    }
+}

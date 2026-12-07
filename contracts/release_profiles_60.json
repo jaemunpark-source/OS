@@ -1,0 +1,184 @@
+{
+  "schema_version": "ReleaseProfilesRegisterV1",
+  "canon_sync": "Canon Sync #5 (2026-12-07)",
+  "total_profiles": 9,
+  "total_tests_in_register": 60,
+  "initial_status_invariant": "ALL_TESTS_NOT_RUN_UNTIL_EXECUTED",
+  "release_stages": ["UPLOAD", "AI_DISPLAY", "SHADOW_CLOSE", "DRAFT_EXPORT", "CUTOVER"],
+  "disabled_verified_gates": {
+    "BT-02_image_pdf_ocr_intake": {
+      "status": "DISABLED_VERIFIED",
+      "owner_module": ":adapter-kr-docs",
+      "rule": "Image/PDF intake & OCR remain visibly switched off (DISABLED_VERIFIED) until scan/photo evals pass behind Weeks 1-2 flat CSV/Excel/XML intake; pixel outputs MUST enter as TaintedPayload<T> / STAGED_UNVERIFIED."
+    },
+    "BT-05_firm1_shadow_scope_unsupported_branches": {
+      "status": "DISABLED_VERIFIED",
+      "owner_modules": [":onboarding-sbs-ingest", ":layer1-accounting", ":approval-desk"],
+      "enabled_shadow_scope": "1 entity, 1 export format, 1 purchase-to-pay (P2P) workflow",
+      "disabled_branches": [
+        "fixed_assets_ledger_and_depreciation_20xx_8180",
+        "multi_entity_rollup_consolidation",
+        "employee_wage_payroll_hr03",
+        "multi_stage_plant_standard_costing_tx03b",
+        "live_popbill_etax_issuance_keys"
+      ],
+      "rule": "Unsupported Firm #1 shadow branches (including fixed assets) stay visibly switched off (DISABLED_VERIFIED) while preserving full F-02 multi-module scope for Full Cut-Over."
+    }
+  },
+  "profiles": [
+    {
+      "profile_id": "RP-01-CORE-LEDGER-AND-SEAL",
+      "title": "Layer-0 Core 4-Store Isolation, T1-T5 Trust & PIPA §21 Erasure",
+      "owner_modules": [":core-layer0", ":vertical-slice"],
+      "release_stage_gate": "CUTOVER",
+      "disabled_verified_features": [],
+      "tests": [
+        {"id": "T01", "name": "domain_purity_0_of_52_tokens", "status": "NOT_RUN"},
+        {"id": "T02", "name": "minor_amount_zero_float_conservation_w0", "status": "NOT_RUN"},
+        {"id": "T03", "name": "nfc_rfc8785_canonical_hash_chain_t3", "status": "NOT_RUN"},
+        {"id": "T04", "name": "partitioned_b1_list_attributed_period_isolation", "status": "NOT_RUN"},
+        {"id": "T05", "name": "pii_vault_field_person_blob_key_erasure", "status": "NOT_RUN"},
+        {"id": "T06", "name": "active_seat_sponsor_and_maker_checker_dual_id", "status": "NOT_RUN"},
+        {"id": "T07", "name": "b2_core_layer0_t3_v2_seal_alignment", "status": "NOT_RUN"}
+      ]
+    },
+    {
+      "profile_id": "RP-02-DOC-INTAKE-FLAT-AND-OCR",
+      "title": "Deterministic Korean Document Intake & BT-02 OCR Quarantine",
+      "owner_modules": [":adapter-kr-docs"],
+      "release_stage_gate": "UPLOAD",
+      "disabled_verified_features": ["image_pdf_ocr_intake (BT-02)"],
+      "tests": [
+        {"id": "T08", "name": "xlsx_surgical_roundtrip_and_zip_slip_cap", "status": "NOT_RUN"},
+        {"id": "T09", "name": "hwpx_owpml_surgical_parse_and_decompression_cap", "status": "NOT_RUN"},
+        {"id": "T10", "name": "cp949_x_windows_949_20byte_truncation_safety", "status": "NOT_RUN"},
+        {"id": "T11", "name": "legacy_hwp_v5_xls_docx_adversarial_corpus", "status": "NOT_RUN"},
+        {"id": "T12", "name": "bt02_image_pdf_intake_disabled_verified_gate", "status": "NOT_RUN"},
+        {"id": "T13", "name": "bt02_ocr_pixel_output_tainted_payload_tagging", "status": "NOT_RUN"},
+        {"id": "T14", "name": "formula_injection_and_negative_triangle_sign_defense", "status": "NOT_RUN"}
+      ]
+    },
+    {
+      "profile_id": "RP-03-SW00-FREESCAN-AND-SBS",
+      "title": "SW00 Zero-PII Free Scan, SBS ERP Sync & BT-05 Firm #1 Shadow Scope",
+      "owner_modules": [":onboarding-sbs-ingest"],
+      "release_stage_gate": "SHADOW_CLOSE",
+      "disabled_verified_features": [
+        "fixed_assets_ledger_and_depreciation_20xx_8180 (BT-05)",
+        "multi_entity_rollup_consolidation (BT-05)",
+        "employee_wage_payroll_hr03 (BT-05)"
+      ],
+      "tests": [
+        {"id": "T15", "name": "sw00_flat_csv_excel_xml_wall_cs021", "status": "NOT_RUN"},
+        {"id": "T16", "name": "sw00_pipa_58_2_local_rrn_frn_zero_leak_cert", "status": "NOT_RUN"},
+        {"id": "T17", "name": "sw00_private_cfo_acct_mgr_audience_lock_wr01", "status": "NOT_RUN"},
+        {"id": "T18", "name": "sw00_joinability_and_lumped_books_bouncer_12wf", "status": "NOT_RUN"},
+        {"id": "T19", "name": "sbs_15byte_fb_fr_tag_cp949_export_roundtrip", "status": "NOT_RUN"},
+        {"id": "T20", "name": "sbs_1click_reconciler_delta_retry_and_contra_tb_w0", "status": "NOT_RUN"},
+        {"id": "T21", "name": "bt05_firm1_shadow_1_entity_1_format_1_p2p_scope", "status": "NOT_RUN"},
+        {"id": "T22", "name": "bt05_unsupported_branches_incl_fixed_assets_disabled_verified", "status": "NOT_RUN"}
+      ]
+    },
+    {
+      "profile_id": "RP-04-PLANT-INGEST-IN07B",
+      "title": "IN07B Read-Only Plant Data Ingest & Machine Write-Control Wall",
+      "owner_modules": [":onboarding-sbs-ingest"],
+      "release_stage_gate": "UPLOAD",
+      "disabled_verified_features": ["machine_write_control_ex_h04 (PERMANENT)"],
+      "tests": [
+        {"id": "T23", "name": "in07b_csv_sftp_rest_opcua_readonly_ingest", "status": "NOT_RUN"},
+        {"id": "T24", "name": "in07b_external_untrusted_taint_enforcement", "status": "NOT_RUN"},
+        {"id": "T25", "name": "in07b_ex_h04_machine_write_control_hard_block", "status": "NOT_RUN"},
+        {"id": "T26", "name": "in07b_cogs_lot_staging_exact_krw_tieout", "status": "NOT_RUN"},
+        {"id": "T27", "name": "in07b_duplicate_batch_idempotency", "status": "NOT_RUN"}
+      ]
+    },
+    {
+      "profile_id": "RP-05-LAYER1-STATUTORY-CLOSE",
+      "title": "Korean Statutory Accounting, VAT, WHT, FX, COGS & Outbox",
+      "owner_modules": [":layer1-accounting"],
+      "release_stage_gate": "DRAFT_EXPORT",
+      "disabled_verified_features": [
+        "fixed_assets_ledger_and_depreciation_20xx_8180 (BT-05)",
+        "live_popbill_etax_issuance_keys (WR-01)",
+        "unverified_dec2_withholding_2_2pct (PENDING_CPA_SIGNOFF)"
+      ],
+      "tests": [
+        {"id": "T28", "name": "tx01_hard_locked_closed_month_reversal_only", "status": "NOT_RUN"},
+        {"id": "T29", "name": "tx02_vat_9_revised_grounds_to_6_nts_codes", "status": "NOT_RUN"},
+        {"id": "T30", "name": "tx03a_cogs_moving_avg_fifo_physical_vs_statutory", "status": "NOT_RUN"},
+        {"id": "T31", "name": "wht_3_3_and_8_8_subtypes_60_80_0_dated_lookup", "status": "NOT_RUN"},
+        {"id": "T32", "name": "fx_smbs_reval_and_5000usd_regulatory_pack", "status": "NOT_RUN"},
+        {"id": "T33", "name": "unsigned_6bank_bulk_csv_and_zero_cert_firewall", "status": "NOT_RUN"},
+        {"id": "T34", "name": "draft_only_phase1_tax_invoice_zero_live_popbill", "status": "NOT_RUN"},
+        {"id": "T35", "name": "r2d_cascade_unwind_gl_ap_ar_vat_inventory_wht", "status": "NOT_RUN"},
+        {"id": "T36", "name": "sigkill_asp_outbox_crash_lease_recovery", "status": "NOT_RUN"}
+      ]
+    },
+    {
+      "profile_id": "RP-06-APPROVAL-DESK-AND-SHADOW",
+      "title": "4-Lane Approval Desk, Shadow Diff Review, Splitting & T1 Auth",
+      "owner_modules": [":approval-desk", ":web-workbench"],
+      "release_stage_gate": "SHADOW_CLOSE",
+      "disabled_verified_features": [
+        "daily_double_approval_in_shadow_mode (BT-03)",
+        "lane_5a_live_auto_posting_in_shadow_year (BT-01)",
+        "lane_5b_batched_digest_weeks_1_4 (C4)",
+        "b07_onetap_precedent_on_accounting (WR-01)"
+      ],
+      "tests": [
+        {"id": "T37", "name": "bt01_lane5a_simulation_only_and_untainted_allowlist", "status": "NOT_RUN"},
+        {"id": "T38", "name": "bt03_shadow_erp_diff_labels_zero_double_approval", "status": "NOT_RUN"},
+        {"id": "T39", "name": "jeongyeol_hard_block_and_24h_30d_splitting_cap", "status": "NOT_RUN"},
+        {"id": "T40", "name": "a04_15_6_split_autonomy_and_instant_auto_fallback", "status": "NOT_RUN"},
+        {"id": "T41", "name": "b07_accounting_hard_block_tier1_team_prefs_only", "status": "NOT_RUN"},
+        {"id": "T42", "name": "staff_ai_single_entity_and_write_work_unit_pin", "status": "NOT_RUN"},
+        {"id": "T43", "name": "t1_tls13_oidc_webauthn_and_2of3_24h_recovery", "status": "NOT_RUN"},
+        {"id": "T44", "name": "web_workbench_source_to_diff_review_smoke", "status": "NOT_RUN"}
+      ]
+    },
+    {
+      "profile_id": "RP-07-MEMORY-CONTEXT-AND-RULE-FACTORY",
+      "title": "Band-1/Brain Memory Separation, Retrieval & L1.5 Rule Factory",
+      "owner_modules": [":memory-engine", ":rule-factory-l15"],
+      "release_stage_gate": "AI_DISPLAY",
+      "disabled_verified_features": ["self_serve_rule_math_compilation_phase1 (D4)"],
+      "tests": [
+        {"id": "T45", "name": "b3b_temporal_immutability_and_5t_conflict_stubs", "status": "NOT_RUN"},
+        {"id": "T46", "name": "cs016_drop_brain_cascade_rebuild_zero_field_key_resurrection", "status": "NOT_RUN"},
+        {"id": "T47", "name": "pg_bigm_pgvector_hybrid_korean_shorthand_recall", "status": "NOT_RUN"},
+        {"id": "T48", "name": "d3_null_l1_commercial_defaults_fair_trade_fence", "status": "NOT_RUN"},
+        {"id": "T49", "name": "rule_factory_12mo_as_of_counterfactual_replay_diff", "status": "NOT_RUN"},
+        {"id": "T50", "name": "l2_isolated_screen_zero_core_fork_zero_ui_math", "status": "NOT_RUN"}
+      ]
+    },
+    {
+      "profile_id": "RP-08-MODEL-GATEWAY-AND-TELEMETRY",
+      "title": "Seoul Bedrock ZDR Gateway, MicroVMs & BT-08 Store 3 Wall",
+      "owner_modules": [":model-gateway-harness"],
+      "release_stage_gate": "AI_DISPLAY",
+      "disabled_verified_features": ["live_customer_kv_cache_pending_seoul_zdr (BT-04)"],
+      "tests": [
+        {"id": "T51", "name": "seoul_ap_northeast_2_only_quarterly_pin_and_1d_recall", "status": "NOT_RUN"},
+        {"id": "T52", "name": "cn_model_and_provider_state_api_hard_blocks", "status": "NOT_RUN"},
+        {"id": "T53", "name": "bt04_uncached_baseline_and_zero_pii_prefix_cache", "status": "NOT_RUN"},
+        {"id": "T54", "name": "cs001_tainted_security_risk_static_redaction", "status": "NOT_RUN"},
+        {"id": "T55", "name": "bt08_store3_fixed_enum_durations_5buckets_zero_leak", "status": "NOT_RUN"}
+      ]
+    },
+    {
+      "profile_id": "RP-09-CPA-AUDIT-AND-SOVEREIGN-OPS",
+      "title": "External CPA Verifier, Dual-Eval Veto & BT-06/07 Pre-Live Gates",
+      "owner_modules": [":cpa-verifier", ":evals-and-outcomes", ":infra-security-ops"],
+      "release_stage_gate": "CUTOVER",
+      "disabled_verified_features": [],
+      "tests": [
+        {"id": "T56", "name": "l0_auditor_readonly_force_rls_and_9file_pbc_tieout", "status": "NOT_RUN"},
+        {"id": "T57", "name": "sw01_offline_cli_50plus_tamper_vectors_and_3domain_keys", "status": "NOT_RUN"},
+        {"id": "T58", "name": "bt06_10yr_doc_link_and_10s_read_log_merkle_seal", "status": "NOT_RUN"},
+        {"id": "T59", "name": "eval1_all_must_veto_eval2_and_zero_self_crediting", "status": "NOT_RUN"},
+        {"id": "T60", "name": "bt07_independent_security_test_and_sre_runbook_drill", "status": "NOT_RUN"}
+      ]
+    }
+  ]
+}

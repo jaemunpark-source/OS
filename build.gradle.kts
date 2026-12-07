@@ -121,7 +121,7 @@ tasks.register("auditLicenses") {
 
 tasks.register("auditNoPythonInProductModules") {
     group = "verification"
-    description = "Enforces ZERO Python files or Python subprocess usage inside product code modules"
+    description = "Enforces ZERO Python and 100% Kotlin/JVM + SQL across all product code modules"
     doLast {
         val productDirs = listOf(
             "core-layer0",
@@ -135,8 +135,9 @@ tasks.register("auditNoPythonInProductModules") {
             "onboarding-sbs-ingest",
         )
         val forbiddenNames = setOf("pyproject.toml", "setup.py", "pipfile", "poetry.lock")
+        val forbiddenExts = setOf("py", "pyc", "pyi", "pyw", "java", "js", "ts", "tsx", "jsx", "go", "rs", "rb", "php", "c", "cpp", "cs")
         val violations = mutableListOf<String>()
-        val pyInvocation = Regex("""ProcessBuilder\([^)]*["']python[23]?["']""")
+        val pyInvocation = Regex("""(?:ProcessBuilder\([^)]*|Runtime\.getRuntime\(\)\.exec\([^)]*)["']python[23]?["']""")
 
         for (dirName in productDirs) {
             val base = layout.projectDirectory.dir(dirName).asFile
@@ -146,20 +147,22 @@ tasks.register("auditNoPythonInProductModules") {
                 .filter { it.isFile }
                 .forEach { file ->
                     val lower = file.name.lowercase()
+                    val ext = file.extension.lowercase()
                     val rel = file.relativeTo(layout.projectDirectory.asFile).path
-                    if (lower.endsWith(".py") || lower.endsWith(".pyc") || lower.endsWith(".pyi") ||
-                        lower in forbiddenNames || (lower.startsWith("requirements") && lower.endsWith(".txt"))
+                    if (ext in forbiddenExts ||
+                        lower in forbiddenNames ||
+                        (lower.startsWith("requirements") && lower.endsWith(".txt"))
                     ) {
-                        violations.add("PYTHON_FILE:$rel")
+                        violations.add("FORBIDDEN_LANG_OR_FILE:$rel")
                     }
-                    if (lower.endsWith(".kt") && pyInvocation.containsMatchIn(file.readText())) {
+                    if (ext == "kt" && pyInvocation.containsMatchIn(file.readText())) {
                         violations.add("PYTHON_SUBPROCESS:$rel")
                     }
                 }
         }
         println("ZERO_PYTHON_PRODUCT_MODULES VIOLATIONS=${violations.size}")
         if (violations.isNotEmpty()) {
-            throw GradleException("Python forbidden in product modules: $violations")
+            throw GradleException("Python or non-Kotlin/SQL source forbidden in product modules: $violations")
         }
     }
 }
@@ -205,8 +208,8 @@ tasks.register("auditRepoHygiene") {
     description = "Enforces zero secrets, personal emails, local host paths, or private data leaks across repo files"
     doLast {
         val ignoredDirs = setOf(".git", ".gradle", "build", ".pgdata", ".idea", ".vscode")
-        val textExtensions = setOf("kt", "kts", "sql", "md", "yml", "yaml", "sh", "properties", "txt", "xml")
-        val extraTextNames = setOf("gradlew", "gradlew.bat", ".gitignore")
+        val textExtensions = setOf("kt", "kts", "sql", "md", "yml", "yaml", "sh", "properties", "txt", "xml", "json", "toml", "gradle", "sha256")
+        val extraTextNames = setOf("gradlew", "gradlew.bat", ".gitignore", "CODEOWNERS")
         val secretAndPathPatterns = listOf(
             "HOST_USER_PATH" to Regex("/" + "(?:Users|home)/[A-Za-z0-9._-]+"),
             "INTERNAL_URI" to Regex("(?:file://" + "/|conversation://)[A-Za-z0-9._-]+"),
@@ -216,6 +219,8 @@ tasks.register("auditRepoHygiene") {
             "PRIVATE_KEY_BLOCK" to Regex("-----BEGIN [A-Z ]*PRIVATE " + "KEY-----"),
             "ANTHROPIC_KEY" to Regex("sk-ant-" + "[A-Za-z0-9_-]{12,}"),
             "GOOGLE_API_KEY" to Regex("AIza" + "[0-9A-Za-z_-]{20,}"),
+            "BEARER_TOKEN" to Regex("Bearer " + "(?!caller-must-be-stripped\\b)[A-Za-z0-9._-]{20,}"),
+            "SLACK_TOKEN" to Regex("xox[baprs]-" + "[A-Za-z0-9-]{10,}"),
         )
         val rootDir = layout.projectDirectory.asFile
         val hits = mutableListOf<String>()
@@ -240,12 +245,121 @@ tasks.register("auditRepoHygiene") {
     }
 }
 
+tasks.register("auditSingleWriterLedger") {
+    group = "verification"
+    description = "Fails build if any non-:core-layer0 src/main source writes core ledger/seal tables or defines duplicate T3Atomic* writers"
+    doLast {
+        // KNOWN_DEFECT_1_REMOVE_IN_PR12: Only this single pre-existing Wave-2 helper is allowlisted until PR #12 folds it into :core-layer0.
+        val knownDefectAllowlist = setOf(
+            "approval-desk/src/main/kotlin/kr/ai/os/approval/T3AtomicHelper.kt",
+        )
+        val coreWriteRx = Regex(
+            """\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?)\s+(?:t3\.[a-zA-Z0-9_]+|b1_[a-zA-Z0-9_]+|ledger_[a-zA-Z0-9_]+|seal(?:ed)?_[a-zA-Z0-9_]+|(?:public\.)?(?:event|ledger_leg|lot_genealogy|record_head|balance_current|balance_period|evidence_object|record_unique_lock)\b)""",
+            RegexOption.IGNORE_CASE,
+        )
+        val duplicateWriterDeclRx = Regex("""\b(?:object|class|interface|typealias)\s+T3Atomic[A-Za-z0-9_]*""")
+        val externalT3AtomicRefRx = Regex("""\bT3Atomic[A-Za-z0-9_]*""")
+
+        fun stripComments(text: String, isSql: Boolean): String {
+            var cleaned = text.replace(Regex("""/\*.*?\*/""", setOf(RegexOption.DOT_MATCHES_ALL)), " ")
+            cleaned = if (isSql) {
+                cleaned.replace(Regex("""--[^\n]*"""), "")
+            } else {
+                cleaned.replace(Regex("""//[^\n]*"""), "")
+            }
+            return cleaned
+        }
+
+        fun detectViolations(rel: String, raw: String, isSql: Boolean): List<String> {
+            val cleaned = stripComments(raw, isSql)
+            val found = mutableListOf<String>()
+            for (m in coreWriteRx.findAll(cleaned)) {
+                found.add("$rel:EXTERNAL_CORE_LEDGER_WRITE:${m.value.replace(Regex("""\s+"""), " ")}")
+            }
+            for (m in duplicateWriterDeclRx.findAll(cleaned)) {
+                found.add("$rel:DUPLICATE_T3_ATOMIC_WRITER:${m.value}")
+            }
+            if (!rel.startsWith("approval-desk/src/main/kotlin/kr/ai/os/approval/")) {
+                for (m in externalT3AtomicRefRx.findAll(cleaned)) {
+                    found.add("$rel:EXTERNAL_T3_ATOMIC_REF:${m.value}")
+                }
+            }
+            return found
+        }
+
+        val rootDir = layout.projectDirectory.asFile
+        val settingsText = File(rootDir, "settings.gradle.kts").readText()
+        val nonCoreModules = Regex(""":([a-zA-Z0-9_-]+)""")
+            .findAll(settingsText)
+            .map { it.groupValues[1] }
+            .filter { it != "core-layer0" }
+            .toList()
+
+        val hits = mutableListOf<String>()
+        var scanned = 0
+        var allowlistedSeen = 0
+        for (mod in nonCoreModules) {
+            val mainDir = File(rootDir, "$mod/src/main")
+            if (!mainDir.exists()) continue
+            mainDir.walkTopDown()
+                .filter { it.isFile && (it.extension == "kt" || it.extension == "sql") }
+                .forEach { f ->
+                    scanned++
+                    val rel = f.relativeTo(rootDir).path
+                    val fileHits = detectViolations(rel, f.readText(), f.extension == "sql")
+                    if (fileHits.isNotEmpty()) {
+                        if (rel in knownDefectAllowlist) {
+                            allowlistedSeen++
+                        } else {
+                            hits.addAll(fileHits)
+                        }
+                    }
+                }
+        }
+        if (allowlistedSeen != knownDefectAllowlist.size) {
+            hits.add("ALLOWLIST_DRIFT:expected=${knownDefectAllowlist.size},observed=$allowlistedSeen")
+        }
+
+        // Self-check negative probes proving un-allowlisted writes fail the guard
+        val negativeProbes = listOf(
+            "layer1-accounting/src/main/kotlin/FakeWriter.kt" to "conn.prepareStatement(\"INSERT INTO t3.sealed_act (act_id) VALUES (?)\")",
+            "onboarding-sbs-ingest/src/main/kotlin/FakeEvent.kt" to "conn.prepareStatement(\"UPDATE public.event SET status = 'X'\")",
+            "memory-engine/src/main/kotlin/FakeLedger.kt" to "conn.prepareStatement(\"DELETE FROM ledger_leg WHERE entity_id = ?\")",
+            "model-gateway-harness/src/main/kotlin/FakeB1.kt" to "conn.prepareStatement(\"TRUNCATE b1_ledger\")",
+            "cpa-verifier/src/main/kotlin/FakeSeal.kt" to "conn.prepareStatement(\"INSERT INTO seal_log VALUES (1)\")",
+            "approval-desk/src/main/kotlin/kr/ai/os/approval/SecondWriter.kt" to "internal object T3AtomicShadowWriter { fun write() {} }",
+        )
+        for ((probeRel, probeSrc) in negativeProbes) {
+            val detected = detectViolations(probeRel, probeSrc, false)
+            if (detected.isEmpty()) {
+                throw GradleException("auditSingleWriterLedger negative self-check failed to block $probeRel")
+            }
+        }
+
+        println("SINGLE_WRITER_SCANNED=$scanned ALLOWLISTED_KNOWN_DEFECT=$allowlistedSeen VIOLATIONS=${hits.size}")
+        if (hits.isNotEmpty()) {
+            throw GradleException("Single-writer core ledger/seal guard violations: $hits")
+        }
+    }
+}
+
+apply(from = "gradle/verification.gradle.kts")
+
 tasks.named("check") {
     dependsOn(
         "auditLicenses",
         "auditNoPythonInProductModules",
         "auditCorePurity",
         "auditRepoHygiene",
+        "auditSingleWriterLedger",
+        "auditGateIntegrity",
+        "auditNoSilentCatches",
+        "auditNoFloatMoney",
+        "auditSqlGovernanceAndGrants",
+        "auditModelResidencyAndTelemetry",
+        "auditInstructionHygieneAndStaleRefs",
+        "auditCiOidcOnly",
+        "auditContractsRegistry",
         ":core-layer0:check",
         ":adapter-kr-docs:check",
         ":vertical-slice:check",

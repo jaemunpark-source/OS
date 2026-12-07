@@ -1,0 +1,12 @@
+# Sealed Challenge Evaluations SHA-256 Pointer Manifest
+# Private Source Repository: jaemunpark-source/OS-sealed-evals (STRICTLY SEPARATE PRIVATE REPO)
+#
+# HARD FENCE:
+# - ZERO sealed holdouts, answer keys, planted-bug payloads, or adversarial attack inputs EVER enter jaemunpark-source/OS.
+# - All 0000...0000 hashes below are unpopulated placeholders until jaemunpark-source/OS-sealed-evals releases are pinned by @jaemunpark-source.
+# - Authorship policy for sealed challenge eval keys remains OPEN pending founder confirmation (human/code-only default vs. external review).
+
+0000000000000000000000000000000000000000000000000000000000000000  jaemunpark-source/OS-sealed-evals@unpinned:holdouts/bt02_ocr_scan_eval_v1.jsonl
+0000000000000000000000000000000000000000000000000000000000000000  jaemunpark-source/OS-sealed-evals@unpinned:holdouts/bt05_firm1_p2p_shadow_eval_v1.jsonl
+0000000000000000000000000000000000000000000000000000000000000000  jaemunpark-source/OS-sealed-evals@unpinned:holdouts/b5_planted_bugs_50_v1.jsonl
+0000000000000000000000000000000000000000000000000000000000000000  jaemunpark-source/OS-sealed-evals@unpinned:holdouts/t4_cpa_audit_traps_v1.jsonl
