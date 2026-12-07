@@ -1,0 +1,16 @@
+# Protected Governance, Build, Canon, Core & Golden Test Paths
+# Coding agents (local or Remote Agent) must NOT modify protected paths without @jaemunpark-source approval.
+
+/contracts/                         @jaemunpark-source
+/.github/                           @jaemunpark-source
+/AGENTS.md                          @jaemunpark-source
+/build.gradle.kts                   @jaemunpark-source
+/gradle/verification.gradle.kts     @jaemunpark-source
+/core-layer0/                       @jaemunpark-source
+/docs/ENG_CANON.md                  @jaemunpark-source
+/docs/specs/                        @jaemunpark-source
+**/*IntegrationTest.kt              @jaemunpark-source
+**/*AdversarialSuiteTest.kt         @jaemunpark-source
+**/CoreLayer0Test.kt                @jaemunpark-source
+**/AdapterKrDocsTest.kt             @jaemunpark-source
+**/*Golden*                         @jaemunpark-source

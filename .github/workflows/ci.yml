@@ -28,6 +28,58 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: PR Diff Guards (core-layer0 freeze, specs immutability & golden test lock)
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          set -euo pipefail
+          BASE_REF="${{ github.event.pull_request.base.sha }}"
+          if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            BASE_REF="origin/main"
+          fi
+
+          # 1. auditCoreLayer0Freeze: :core-layer0 stays frozen unless [allow-core-layer0]
+          CORE_DIFF="$(git diff --name-only "$BASE_REF"...HEAD -- core-layer0/)"
+          if [ -n "$CORE_DIFF" ]; then
+            if [[ "$PR_LABELS" != *"allow-core-layer0"* && "$PR_TITLE" != *"[allow-core-layer0]"* ]]; then
+              echo "ERROR: core-layer0/ modified without allow-core-layer0 label/marker:"
+              echo "$CORE_DIFF"
+              exit 1
+            fi
+          fi
+
+          # 2. auditSpecsImmutable: docs/specs/ must stay untouched unless [allow-spec-edit]
+          SPECS_DIFF="$(git diff --name-only "$BASE_REF"...HEAD -- docs/specs/)"
+          if [ -n "$SPECS_DIFF" ]; then
+            if [[ "$PR_LABELS" != *"allow-spec-edit"* && "$PR_TITLE" != *"[allow-spec-edit]"* ]]; then
+              echo "ERROR: docs/specs/ modified without allow-spec-edit label/marker:"
+              echo "$SPECS_DIFF"
+              exit 1
+            fi
+          fi
+
+          # 3. auditGateIntegrity (PR diff guard): block deleted tests or weakened golden suites
+          DELETED_TESTS="$(git diff --diff-filter=DR --name-only "$BASE_REF"...HEAD -- '*/src/test/**')"
+          if [ -n "$DELETED_TESTS" ]; then
+            if [[ "$PR_LABELS" != *"allow-test-refactor"* && "$PR_TITLE" != *"[allow-test-refactor]"* ]]; then
+              echo "ERROR: Test files deleted/renamed without allow-test-refactor:"
+              echo "$DELETED_TESTS"
+              exit 1
+            fi
+          fi
+          GOLDEN_DIFF="$(git diff --name-only "$BASE_REF"...HEAD -- '**/*IntegrationTest.kt' '**/*AdversarialSuiteTest.kt' '**/CoreLayer0Test.kt' '**/AdapterKrDocsTest.kt' '**/*Golden*')"
+          if [ -n "$GOLDEN_DIFF" ]; then
+            if [[ "$PR_LABELS" != *"allow-test-refactor"* && "$PR_TITLE" != *"[allow-test-refactor]"* ]]; then
+              echo "ERROR: Protected golden test files edited without allow-test-refactor + Clean-Room Proof Packet:"
+              echo "$GOLDEN_DIFF"
+              exit 1
+            fi
+          fi
 
       - name: Set up Temurin OpenJDK 21
         uses: actions/setup-java@v4
