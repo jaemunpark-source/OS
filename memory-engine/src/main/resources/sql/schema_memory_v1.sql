@@ -71,7 +71,21 @@ CREATE TABLE IF NOT EXISTS core_memory.b3b_playbook_card (
             AND contract_bound = 'NONE'
             AND taint_verified_clean = TRUE
             AND cardinality(compartment_ids) = 1
-            AND lower(btrim(compartment_ids[1])) <> 'firm_public'
+            AND upper(btrim(compartment_ids[1])) NOT IN (
+                'FIRM_PUBLIC', 'FINANCE', 'ACCOUNTING', 'ACCT', 'TAX', 'VAT', 'TREASURY',
+                'CASH', 'CLOSE', 'PAYROLL', 'COGS', 'FX', 'GL', 'AP', 'AR', 'WHT',
+                'AUDIT', 'STATUTORY', 'LEGAL', 'GOV', 'PRIVACY', 'PLANT'
+            )
+            AND btrim(compartment_ids[1]) !~* '^(HR|FIN|ACCT|TAX|AUDIT)_'
+            AND cardinality(workflow_types) >= 1
+            AND workflow_types <@ ARRAY[
+                'SALES_ORDER', 'SALES_QUOTE', 'CRM_TIMELINE', 'CRM_FOLLOWUP',
+                'FREIGHT_DISPATCH', 'FREIGHT_ROUTING', 'LOGISTICS_DISPATCH',
+                'DELIVERY_SCHEDULE_CHECK', 'SHIPPING_CARRIER_PREF',
+                'TICKET_TRIAGE', 'TICKET_ROUTING', 'TEAM_PREF_ROUTING',
+                'TEAM_PREF_MEMO', 'OPS_DISPATCH_PREF'
+            ]::TEXT[]
+            AND NOT (array_to_string(workflow_types, '|') ~* '(^|[|])(TX[-_]|FN[-_]|SL[-_]|GL|AP|AR|VAT|CASH|CLOSE|TAX|PAYROLL|COGS|FX|WHT|ACCOUNT|JOURNAL|LEDGER|ETAX|SUBCONTRACT|HR[-_]03|STATUTORY|AUDIT|PLANT)')
             AND created_by_seat_id IS NOT NULL
             AND btrim(created_by_seat_id) <> ''
             AND created_by_seat_id !~* '^(AI_|AGENT_)'

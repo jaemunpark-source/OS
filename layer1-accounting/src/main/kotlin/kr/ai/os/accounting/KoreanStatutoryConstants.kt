@@ -431,9 +431,18 @@ object Layer1PeriodLockGuard {
     private val STATE_ORDER: Map<String, Int> = mapOf(
         "OPEN" to 0,
         "CLOSING" to 1,
+        "CLOSED" to 2,
         "CLOSED_CORRECTION_WINDOW" to 2,
         "FILED_LOCKED" to 3,
     )
+
+    private val HARD_LOCKED_CLOSED_STATES: Set<String> = setOf(
+        "CLOSED",
+        "CLOSED_CORRECTION_WINDOW",
+        "FILED_LOCKED",
+    )
+
+    fun isClosedState(state: String): Boolean = state in HARD_LOCKED_CLOSED_STATES
 
     fun lookupPeriodState(conn: Connection, entityId: EntityId, bookId: String, period: PeriodId): String {
         conn.prepareStatement(
@@ -452,6 +461,11 @@ object Layer1PeriodLockGuard {
         }
     }
 
+    /**
+     * WR-01: zero-exception hard-locked closed months. Any closed period (`CLOSED`,
+     * `CLOSED_CORRECTION_WINDOW`, or `FILED_LOCKED`) unconditionally rejects direct postings—even by
+     * a CFO with HW 2FA. Adjustments must be posted as next-open-period reversing/adjusting entries.
+     */
     fun assertPeriodWritableInTx(
         conn: Connection,
         entityId: EntityId,
@@ -459,28 +473,17 @@ object Layer1PeriodLockGuard {
         period: PeriodId,
         actor: ActorRef,
         allowClosing: Boolean = false,
-        allowCorrectionWindowWith2fa: Boolean = false,
     ): String {
         val state = lookupPeriodState(conn, entityId, bookId, period)
         when (state) {
             "FILED_LOCKED" -> throw Layer0Error(
                 "ERR_PERIOD_FILED_LOCKED",
-                "Period '${period.value}' ($bookId) is permanently FILED_LOCKED; post adjustments in next OPEN period",
+                "WR-01 hard-locked closed period '${period.value}' ($bookId) is permanently FILED_LOCKED; post adjustments in next OPEN period (actor=${actor.seatId})",
             )
-            "CLOSED_CORRECTION_WINDOW" -> {
-                if (!allowCorrectionWindowWith2fa) {
-                    throw Layer0Error(
-                        "ERR_PERIOD_CLOSED_FOR_ROUTINE_POST",
-                        "Routine posting forbidden in CLOSED_CORRECTION_WINDOW period '${period.value}' ($bookId)",
-                    )
-                }
-                if (actor.actorKind != ActorKind.HUMAN || !actor.hw2faVerified) {
-                    throw Layer0Error(
-                        "ERR_HW_2FA_REQUIRED",
-                        "Posting to CLOSED_CORRECTION_WINDOW period '${period.value}' ($bookId) requires CFO 5D hw2fa",
-                    )
-                }
-            }
+            "CLOSED", "CLOSED_CORRECTION_WINDOW" -> throw Layer0Error(
+                "ERR_PERIOD_CLOSED_FOR_ROUTINE_POST",
+                "WR-01 hard-locked closed period '${period.value}' ($bookId, state=$state) forbids direct posting (even with CFO 2FA); post reversing/adjusting entry in next OPEN period",
+            )
             "CLOSING" -> {
                 if (!allowClosing) {
                     throw Layer0Error(
@@ -491,6 +494,63 @@ object Layer1PeriodLockGuard {
             }
         }
         return state
+    }
+
+    private fun parsePeriodChronology(period: PeriodId): Triple<Int, Int, Int> {
+        val parts = period.value.split("-ADJ")
+        val ym = parts[0]
+        val year = ym.substring(0, 4).toInt()
+        val month = ym.substring(5, 7).toInt()
+        val adj = if (parts.size > 1) parts[1].toInt() else 0
+        return Triple(year, month, adj)
+    }
+
+    private fun isStrictlyLaterPeriod(openPeriod: PeriodId, closedPeriod: PeriodId): Boolean {
+        val (oy, om, oAdj) = parsePeriodChronology(openPeriod)
+        val (cy, cm, cAdj) = parsePeriodChronology(closedPeriod)
+        return when {
+            oy != cy -> oy > cy
+            om != cm -> om > cm
+            else -> oAdj > cAdj
+        }
+    }
+
+    fun assertClosedPeriodReferenceInTx(
+        conn: Connection,
+        entityId: EntityId,
+        bookId: String,
+        openPeriod: PeriodId,
+        closedPeriod: PeriodId,
+        referencedEventId: UUID,
+    ) {
+        if (!isStrictlyLaterPeriod(openPeriod, closedPeriod)) {
+            throw Layer0Error(
+                "ERR_INVALID_ADJUSTMENT_REF",
+                "WR-01 requires closed-month adjusting/reversing entry period '${openPeriod.value}' to be strictly later than closed period '${closedPeriod.value}' ($bookId)",
+            )
+        }
+        val closedState = lookupPeriodState(conn, entityId, bookId, closedPeriod)
+        if (!isClosedState(closedState)) {
+            throw Layer0Error(
+                "ERR_INVALID_ADJUSTMENT_REF",
+                "Next-open-period closed-month adjustment requires referenced period '${closedPeriod.value}' ($bookId) to be closed, got state='$closedState'",
+            )
+        }
+        val exists = conn.prepareStatement(
+            "SELECT 1 FROM public.event WHERE entity_id = ? AND book_id = ? AND attributed_period = ? AND event_id = ? LIMIT 1",
+        ).use { ps ->
+            ps.setString(1, entityId.value)
+            ps.setString(2, bookId)
+            ps.setString(3, closedPeriod.value)
+            ps.setObject(4, referencedEventId)
+            ps.executeQuery().use { rs -> rs.next() }
+        }
+        if (!exists) {
+            throw Layer0Error(
+                "ERR_EVENT_NOT_FOUND",
+                "Referenced closed-period event $referencedEventId does not exist in '${closedPeriod.value}' ($bookId)",
+            )
+        }
     }
 
     fun assertPeriodTransitionAllowedInTx(
@@ -506,13 +566,19 @@ object Layer1PeriodLockGuard {
         if (actor.actorKind != ActorKind.HUMAN) {
             throw Layer0Error("ERR_AGENT_NO_JEONGYEOL", "Agents cannot transition accounting period states")
         }
-        if (targetState in setOf("CLOSED_CORRECTION_WINDOW", "FILED_LOCKED") && !actor.hw2faVerified) {
+        if (targetState in setOf("CLOSED", "CLOSED_CORRECTION_WINDOW", "FILED_LOCKED") && !actor.hw2faVerified) {
             throw Layer0Error("ERR_HW_2FA_REQUIRED", "Transitioning period '${period.value}' to $targetState requires CFO 5D hw2fa")
         }
 
         val currentState = lookupPeriodState(conn, entityId, bookId, period)
         if (currentState == "FILED_LOCKED") {
             throw Layer0Error("ERR_PERIOD_FILED_LOCKED", "Period '${period.value}' ($bookId) is permanently FILED_LOCKED")
+        }
+        if (currentState in HARD_LOCKED_CLOSED_STATES && targetState in setOf("OPEN", "CLOSING")) {
+            throw Layer0Error(
+                "ERR_INVALID_PERIOD_TRANSITION",
+                "WR-01 zero-exception closed-month lock forbids reopening closed period '${period.value}' ($bookId, state=$currentState) to '$targetState'",
+            )
         }
         val currentOrder = STATE_ORDER[currentState] ?: 0
         if (targetOrder <= currentOrder) {

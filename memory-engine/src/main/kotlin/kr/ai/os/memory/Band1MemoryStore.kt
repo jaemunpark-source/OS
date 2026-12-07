@@ -144,6 +144,11 @@ class Band1MemoryStore(private val writerPool: HikariDataSource) {
                 "regime_tag is permitted strictly on non-statutory TIER_B_RATIFIED_PRECEDENT cards",
             )
         }
+        val effectiveWorkflowTypes = if (cmd.ratificationChannel == RatificationChannel.APPROVAL_CARD_ONETAP) {
+            B07PrecedentValidator.validateNonAccountingOneTapScope(cmd.compartmentIds, cmd.workflowTypes)
+        } else {
+            cmd.workflowTypes
+        }
         if (enforceRetiredTermWriteGuard && cmd.lifecycleState == PlaybookLifecycleState.ACTIVE_RATIFIED) {
             val activeRetired = collectActiveRetiredTerms(
                 conn = conn,
@@ -210,7 +215,7 @@ class Band1MemoryStore(private val writerPool: HikariDataSource) {
             ps.setString(8, cmd.ratificationChannel.name)
             ps.setString(9, cmd.precedentDomain.name)
             ps.setArray(10, conn.createArrayOf("text", cmd.compartmentIds.toTypedArray()))
-            ps.setArray(11, conn.createArrayOf("text", cmd.workflowTypes.toTypedArray()))
+            ps.setArray(11, conn.createArrayOf("text", effectiveWorkflowTypes.toTypedArray()))
             ps.setArray(12, conn.createArrayOf("text", cmd.conflictDomainTags.toTypedArray()))
             ps.setString(13, scopeJson)
             ps.setString(14, cmd.contractBound.name)
@@ -242,7 +247,7 @@ class Band1MemoryStore(private val writerPool: HikariDataSource) {
             ratificationChannel = cmd.ratificationChannel,
             precedentDomain = cmd.precedentDomain,
             compartmentIds = cmd.compartmentIds,
-            workflowTypes = cmd.workflowTypes,
+            workflowTypes = effectiveWorkflowTypes,
             conflictDomainTags = cmd.conflictDomainTags,
             scopeFilter = cmd.scopeFilter,
             contractBound = cmd.contractBound,
@@ -370,7 +375,7 @@ class Band1MemoryStore(private val writerPool: HikariDataSource) {
             ratificationChannel = RatificationChannel.APPROVAL_CARD_ONETAP,
             precedentDomain = PrecedentDomain.TEAM_OPERATING_PREFERENCE,
             compartmentIds = req.compartmentIds.map { CanonicalJson.normalizeNfc(it).trim() },
-            workflowTypes = req.workflowTypes,
+            workflowTypes = synth.normalizedWorkflowTypes,
             conflictDomainTags = req.conflictDomainTags,
             scopeFilter = synth.normalizedScopeFilter,
             contractBound = ContractBound.NONE,

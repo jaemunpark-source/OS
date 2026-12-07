@@ -1,11 +1,15 @@
 package kr.ai.os.cpa
 
 import com.zaxxer.hikari.HikariDataSource
+import kr.ai.os.core.ActorKind
+import kr.ai.os.core.ActorRef
 import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.PgConfig
+import kr.ai.os.core.PiiVault
+import kr.ai.os.core.WriteGate
 import org.testng.annotations.AfterClass
 import org.testng.annotations.BeforeClass
 import org.testng.annotations.Test
@@ -994,7 +998,179 @@ class CpaVerifierIntegrationTest {
             "test05AdversarialHostileTamperSuiteCloses100PctOfBlockersB01ToB06",
         ],
     )
-    fun test06Tx05aCutoffUnappliedCreditsDynamicFixedAssetsAndAmbiguousSkuFailClosed() {
+    fun test06HardenedViewsAndAllocationReversalAndExportGuards() {
+        val advEntity = EntityId("ENT_ADV_HARDENING")
+        val derivedActId = UUID.randomUUID()
+        val derivedEvId = UUID.randomUUID()
+        val eobjDerivedId = UUID.randomUUID()
+        val hrErasedActId = UUID.randomUUID()
+        val dummySha = CanonicalJson.sha256Tagged("adv_hardening_probe")
+        val hrCertId = UUID.randomUUID()
+
+        writerPool.connection.use { wConn ->
+            wConn.autoCommit = false
+            wConn.prepareStatement("INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?, 'default') ON CONFLICT DO NOTHING").use { ps ->
+                ps.setString(1, advEntity.value); ps.executeUpdate()
+            }
+            wConn.prepareStatement("INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?, 'hr_probe') ON CONFLICT DO NOTHING").use { ps ->
+                ps.setString(1, advEntity.value); ps.executeUpdate()
+            }
+            fun insertProbeAct(actId: UUID, chainId: String, t3Seq: Long, sigAlg: String, actKind: String, metaJson: String) {
+                wConn.prepareStatement(
+                    """
+                    INSERT INTO t3.sealed_act (act_id, core_schema_version, entity_id, chain_id, bundle_id, bundle_sha256, timeline_epoch, t3_seq, recorded_seq, act_kind, outcome, ui_lane_label, authority_basis, act_metadata_json, actor_ref_json, model_origin, model_snapshot_id, network_state, sig_alg, act_payload_sha256, prev_entry_sha256, entry_sha256, recorded_at_utc)
+                    VALUES (?,5,?,?,?,?,1,?,?,?,?, 'DIRECT','DIRECT_COMMIT',?::jsonb,'{"actor_kind":"SYSTEM_NOTARY","actor_id":"system:notary"}'::jsonb,'NONE','NONE','ROOM1_ZERO_EGRESS',?,?,?,?,now())
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, actId); ps.setString(2, advEntity.value); ps.setString(3, chainId)
+                    ps.setObject(4, UUID.randomUUID()); ps.setString(5, dummySha)
+                    ps.setLong(6, t3Seq); ps.setLong(7, t3Seq)
+                    ps.setString(8, actKind); ps.setString(9, "COMMITTED")
+                    ps.setString(10, metaJson); ps.setString(11, sigAlg)
+                    ps.setString(12, dummySha); ps.setString(13, dummySha); ps.setString(14, dummySha)
+                    ps.executeUpdate()
+                }
+            }
+            // Non-HR event with derived_wall_set={HR_CLASS0_PII}, linked evidence object in non-HR compartment -> M1 must hide BOTH!
+            insertProbeAct(derivedActId, "default", 1L, "SHA256_CHAIN", "COMMIT:PROBE", "{}")
+            wConn.prepareStatement(
+                """
+                INSERT INTO event (event_id, core_schema_version, entity_id, chain_id, recorded_seq, recorded_at, occurred_on, attributed_period, book_id, pack_id, pack_semver, payload_schema_version, record_type, record_id, version_no, status, authority_mode, compartment_id, derived_wall_set, payload_json, text_envelopes_json, content_sha256, zk_leaf_sha256, actor_ref, taint_envelope, authority_act_id)
+                VALUES (?,5,?,'default',1,now(),'2025-06-01'::date,'2025-06','STATUTORY','kr_statutory.v1','1.0.0',1,'gl.hr_derived',?,1,'POSTED','NATIVE','FINANCE',ARRAY['HR_CLASS0_PII'],'{}'::jsonb,'{}'::jsonb,?,?,'{"actor_kind":"SYSTEM_NOTARY","actor_id":"system:notary"}'::jsonb,'{"origin":"INTERNAL_TRUSTED"}'::jsonb,?)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, derivedEvId); ps.setString(2, advEntity.value); ps.setObject(3, UUID.randomUUID())
+                ps.setString(4, dummySha); ps.setBytes(5, ByteArray(32)); ps.setObject(6, derivedActId)
+                ps.executeUpdate()
+            }
+            wConn.prepareStatement("INSERT INTO pii_vault.key_ownership (entity_id, key_token_id, key_kind) VALUES (?, 'bkey_adv_hr', 'BLOB_KEY')").use { ps ->
+                ps.setString(1, advEntity.value); ps.executeUpdate()
+            }
+            wConn.prepareStatement(
+                "INSERT INTO pii_vault.dek (key_token_id, entity_id, key_kind, target_id, slot_name, key_material_b64, kek_id, wrap_alg, wrapped_by_epoch_key_b64, vault_state) VALUES ('bkey_adv_hr', ?, 'BLOB_KEY', ?, NULL, 'RAW_BLOB_KEY_B64', 'kms:seoul', 'AES-256-GCM', 'WRAPPED_BLOB_KEY_B64', 'ACTIVE')",
+            ).use { ps ->
+                ps.setString(1, advEntity.value); ps.setObject(2, eobjDerivedId); ps.executeUpdate()
+            }
+            wConn.prepareStatement(
+                "INSERT INTO evidence_object (evidence_id, entity_id, recorded_seq, compartment_id, linked_event_id, source_channel, plaintext_sha256, ciphertext_sha256, storage_uri, origin_taint, encryption_key_token_id, authority_act_id) VALUES (?,?,1,'FINANCE',?,'DOC_UPLOAD',?,?,'s3://probe/derived.pdf','EXTERNAL_UNTRUSTED','bkey_adv_hr',?)",
+            ).use { ps ->
+                ps.setObject(1, eobjDerivedId); ps.setString(2, advEntity.value); ps.setObject(3, derivedEvId)
+                ps.setString(4, dummySha); ps.setString(5, dummySha); ps.setObject(6, derivedActId)
+                ps.executeUpdate()
+            }
+            wConn.prepareStatement(
+                "INSERT INTO pii_vault.legal_hold (hold_id, entity_id, target_kind, target_id, reason_code, active) VALUES (gen_random_uuid(), ?, 'EVIDENCE', ?, 'HOLD_DERIVED_HR_EOBJ', TRUE)",
+            ).use { ps ->
+                ps.setString(1, advEntity.value); ps.setString(2, eobjDerivedId.toString()); ps.executeUpdate()
+            }
+            // Erased HR PERSON_PII deletion certificate even on default chain -> m2 must hide it even though person_pii row is gone!
+            insertProbeAct(
+                hrErasedActId,
+                "default",
+                2L,
+                "SHA256_CHAIN",
+                "SYS:ERASE_PERSON_PII",
+                CanonicalJson.serialize(mapOf("cert_id" to hrCertId.toString(), "target_kind" to "PERSON_PII", "token_id" to "pii_hr_erased_99", "legal_basis" to "HR_RETENTION")),
+            )
+            wConn.prepareStatement(
+                "INSERT INTO pii_vault.deletion_certificate (cert_id, entity_id, target_kind, token_id, legal_basis, deleted_by_actor, authority_act_id) VALUES (?,?,'PERSON_PII','pii_hr_erased_99','HR_RETENTION','hr:admin',?)",
+            ).use { ps ->
+                ps.setObject(1, hrCertId); ps.setString(2, advEntity.value); ps.setObject(3, hrErasedActId)
+                ps.executeUpdate()
+            }
+            wConn.commit()
+        }
+
+        auditorPool.connection.use { aConn ->
+            assertEquals(
+                0,
+                queryInt(aConn, "SELECT COUNT(*) FROM audit_ro.v_statutory_evidence_manifest WHERE entity_id = '${advEntity.value}'"),
+                "Evidence linked to derived_wall_set HR event must not leak (M1)",
+            )
+            assertEquals(
+                0,
+                queryInt(aConn, "SELECT COUNT(*) FROM audit_ro.v_active_field_key_manifest WHERE entity_id = '${advEntity.value}'"),
+                "Wrapped BLOB_KEY tied to derived_wall_set HR event must not leak (D-01)",
+            )
+            assertEquals(
+                0,
+                queryInt(aConn, "SELECT COUNT(*) FROM audit_ro.v_legal_holds WHERE entity_id = '${advEntity.value}'"),
+                "EVIDENCE legal hold tied to derived_wall_set HR event must not leak (D-01)",
+            )
+            assertEquals(
+                0,
+                queryInt(aConn, "SELECT COUNT(*) FROM audit_ro.v_deletion_certificates WHERE entity_id = '${advEntity.value}'"),
+                "Erased HR PERSON_PII deletion certificate must stay excluded after person_pii delete (m2)",
+            )
+            val badSigErr = assertFailsWith<CpaVerifierError> {
+                Sw01BundleExporter.exportBundle(aConn, advEntity, 2025, workDir.resolve("bad_sigalg_export"))
+            }
+            assertEquals("ERR_UNHARDENED_T3_SIG_ALG", badSigErr.code)
+        }
+
+        // D-01: Real WriteGate.erasePersonPii() on default chain with default pii_<hex> token + non-HR legal_basis (EMPLOYEE already deleted)
+        // must fail closed across v_statutory_events, v_t3_sealed_acts, v_deletion_certificates, and v_legal_holds!
+        val d01Entity = EntityId("ENT_D01_REAL_ERASE")
+        val cfoD01 = ActorRef(ActorKind.HUMAN, "human:cfo_d01", "SEAT_CFO", "pers_cfo_d01", "pkey_cfo_d01", hw2faVerified = true)
+        val defaultPiiTok: String
+        writerPool.connection.use { wConn ->
+            wConn.autoCommit = false
+            wConn.prepareStatement("INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?, 'default') ON CONFLICT DO NOTHING").use { ps ->
+                ps.setString(1, d01Entity.value); ps.executeUpdate()
+            }
+            wConn.prepareStatement(
+                "INSERT INTO t1_org_seat (row_id, seat_id, entity_id, seat_code, seat_kind, compartment_ids, status, valid_from_seq) VALUES (gen_random_uuid(),'SEAT_CFO',?,'CFO','INDIVIDUAL_SEAT',ARRAY['FINANCE','PRIVACY'],'ACTIVE',0)",
+            ).use { ps -> ps.setString(1, d01Entity.value); ps.executeUpdate() }
+            wConn.prepareStatement(
+                "INSERT INTO t1_person_credential (row_id, entity_id, person_token_id, principal_key_id, hw_key_id, status, valid_from_seq) VALUES (gen_random_uuid(),?,'pers_cfo_d01','pkey_cfo_d01','hw_cfo_d01','ACTIVE',0)",
+            ).use { ps -> ps.setString(1, d01Entity.value); ps.executeUpdate() }
+            wConn.prepareStatement(
+                "INSERT INTO t1_seat_holding (row_id, holding_id, entity_id, seat_id, person_token_id, principal_key_id, holding_type, effective_from_utc, valid_from_seq) VALUES (gen_random_uuid(),'hold_cfo_d01',?,'SEAT_CFO','pers_cfo_d01','pkey_cfo_d01','PRIMARY','2025-01-01T00:00:00Z',0)",
+            ).use { ps -> ps.setString(1, d01Entity.value); ps.executeUpdate() }
+            defaultPiiTok = PiiVault.upsertPersonPii(
+                conn = wConn,
+                entityId = d01Entity,
+                subjectKind = "EMPLOYEE",
+                fullName = "김직원D01",
+                govIdNumber = "920101-1000011",
+            )
+            wConn.commit()
+        }
+        WriteGate(writerPool).erasePersonPii(
+            entityId = d01Entity,
+            piiTokenId = defaultPiiTok,
+            legalBasis = "STATUTORY_RETENTION_END",
+            actor = cfoD01,
+            attributedPeriod = PeriodId("2025-12"),
+            chainId = "default",
+        )
+        writerPool.connection.use { wConn ->
+            wConn.autoCommit = true
+            wConn.prepareStatement(
+                "INSERT INTO pii_vault.legal_hold (hold_id, entity_id, target_kind, target_id, reason_code, active) VALUES (gen_random_uuid(), ?, 'PERSON_PII', ?, 'GENERIC_DISPUTE', TRUE)",
+            ).use { ps ->
+                ps.setString(1, d01Entity.value); ps.setString(2, defaultPiiTok); ps.executeUpdate()
+            }
+        }
+        auditorPool.connection.use { aConn ->
+            assertEquals(0, queryInt(aConn, "SELECT COUNT(*) FROM audit_ro.v_t3_sealed_acts WHERE entity_id = '${d01Entity.value}'"), "SYS:PERSON_PII_ERASURE without non-HR subject_kind must not leak (D-01)")
+            assertEquals(0, queryInt(aConn, "SELECT COUNT(*) FROM audit_ro.v_statutory_events WHERE entity_id = '${d01Entity.value}'"), "sys.person_pii_erasure event without non-HR subject_kind must not leak (D-01)")
+            assertEquals(0, queryInt(aConn, "SELECT COUNT(*) FROM audit_ro.v_deletion_certificates WHERE entity_id = '${d01Entity.value}'"), "Erased default-token EMPLOYEE cert must not leak via deleted person_pii row (D-01)")
+            assertEquals(0, queryInt(aConn, "SELECT COUNT(*) FROM audit_ro.v_legal_holds WHERE entity_id = '${d01Entity.value}'"), "PERSON_PII legal hold on unattested erased pii_<hex> must not leak (D-01)")
+        }
+    }
+
+    @Test(
+        dependsOnMethods = [
+            "test01AuditMigrationPreservesExact41BaseTablesAndBlocksWriterRoleMisuse",
+            "test02AuditorReadOnlyIsolationBlocksPiiVaultWritesPartitionsTempAndSideChannels",
+            "test03Tx05aNineFilePbcPackagerZeroWonTieOutsAndCrossResetDeterminism",
+            "test04CleanSw01BundleZeroFalsePositivesKotlinApiAndStandaloneCli",
+            "test05AdversarialHostileTamperSuiteCloses100PctOfBlockersB01ToB06",
+            "test06HardenedViewsAndAllocationReversalAndExportGuards",
+        ],
+    )
+    fun test07Tx05aCutoffUnappliedCreditsDynamicFixedAssetsAndAmbiguousSkuFailClosed() {
         // Provision 2026-01 so we can test FY2025 cutoff against a FY2026 settlement
         DatabasePool.preProvisionPeriods(baseCfg, listOf(PeriodId("2026-01")))
         val m02Entity = EntityId("ENT_M02_EDGE")
@@ -1066,23 +1242,97 @@ class CpaVerifierIntegrationTest {
                 2L, "2025-12", "2025-12-10", "ar.sales_invoice",
                 listOf(Triple("1080", 100_000_000L, "CUST_EDGE"), Triple("4010", -100_000_000L, "CUST_EDGE")),
             )
-            insertSimpleTx(
+            val (_, creditLegs) = insertSimpleTx(
                 3L, "2025-12", "2025-12-20", "ar.unapplied_credit",
                 listOf(Triple("1030", 20_000_000L, "CUST_EDGE"), Triple("1080", -20_000_000L, "CUST_EDGE")),
             )
+            // 2b. B2 Proof: AP bill (31-60d) + debit (0-30d) + allocation + negative is_reversal allocation (net 0 alloc!)
+            val (apBillEv, apBillLegs) = insertSimpleTx(
+                4L, "2025-11", "2025-11-15", "ap.vendor_bill",
+                listOf(Triple("5010", 0L, null).let { Triple("8310", 50_000_000L, "VENDOR_REV_B2") }, Triple("2510", -50_000_000L, "VENDOR_REV_B2")),
+            )
+            val (apDebitEv, apDebitLegs) = insertSimpleTx(
+                5L, "2025-12", "2025-12-20", "ap.advance_payment",
+                listOf(Triple("2510", 30_000_000L, "VENDOR_REV_B2"), Triple("1030", -30_000_000L, "VENDOR_REV_B2")),
+            )
+            wConn.prepareStatement(
+                """
+                INSERT INTO leg_settlement_alloc (alloc_id, entity_id, recorded_seq, occurred_on, attributed_period, event_id, settling_leg_period, settling_leg_id, settled_leg_period, settled_leg_id, unit_code, unit_scale, functional_currency, allocated_txn_amount, allocated_functional_amount, is_cash_settlement, is_reversal, authority_act_id)
+                SELECT gen_random_uuid(), ?, 5, '2025-12-20'::date, '2025-12', ?, '2025-12', ?, '2025-11', ?, 'KRW', 0, 'KRW', 30000000, 30000000, FALSE, FALSE, authority_act_id
+                FROM event WHERE event_id = ?
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, m02Entity.value); ps.setObject(2, apDebitEv); ps.setObject(3, apDebitLegs[0]); ps.setObject(4, apBillLegs[1]); ps.setObject(5, apDebitEv)
+                ps.executeUpdate()
+            }
+            wConn.prepareStatement(
+                """
+                INSERT INTO leg_settlement_alloc (alloc_id, entity_id, recorded_seq, occurred_on, attributed_period, event_id, settling_leg_period, settling_leg_id, settled_leg_period, settled_leg_id, unit_code, unit_scale, functional_currency, allocated_txn_amount, allocated_functional_amount, is_cash_settlement, is_reversal, authority_act_id)
+                SELECT gen_random_uuid(), ?, 5, '2025-12-20'::date, '2025-12', ?, '2025-12', ?, '2025-11', ?, 'KRW', 0, 'KRW', -30000000, -30000000, FALSE, TRUE, authority_act_id
+                FROM event WHERE event_id = ?
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, m02Entity.value); ps.setObject(2, apDebitEv); ps.setObject(3, apDebitLegs[0]); ps.setObject(4, apBillLegs[1]); ps.setObject(5, apDebitEv)
+                ps.executeUpdate()
+            }
+            wConn.prepareStatement(
+                "INSERT INTO t1_counterparty (row_id, party_id, entity_id, external_reg_ids_json, canonical_name, attributes_json, valid_from_seq) VALUES (gen_random_uuid(), 'VENDOR_REV_B2', ?, '{\"biz_reg_no\":\"222-22-22222\"}'::jsonb, '역분개거래처', '{\"is_related_party\":false,\"relationship_kind\":\"THIRD_PARTY\"}'::jsonb, 0)",
+            ).use { ps -> ps.setString(1, m02Entity.value); ps.executeUpdate() }
+            wConn.prepareStatement(
+                "INSERT INTO t1_counterparty (row_id, party_id, entity_id, external_reg_ids_json, canonical_name, attributes_json, valid_from_seq) VALUES (gen_random_uuid(), 'RP_REV_S398', ?, '{\"biz_reg_no\":\"333-33-33333\"}'::jsonb, '특수관계자역분개', '{\"is_related_party\":true,\"relationship_kind\":\"AFFILIATE\"}'::jsonb, 0)",
+            ).use { ps -> ps.setString(1, m02Entity.value); ps.executeUpdate() }
+            // D-03 Proof: REVERSED lg.board_resolution_s398 + reversed link must NOT satisfy related-party board resolution linkage in Tx05aPbcPackager!
+            val revBoardActId = UUID.randomUUID()
+            val revBoardEvId = UUID.randomUUID()
+            val revBoardRecId = UUID.randomUUID()
+            val revSha = CanonicalJson.sha256Tagged("rev_board_s398")
+            wConn.prepareStatement(
+                """
+                INSERT INTO t3.sealed_act (act_id, core_schema_version, entity_id, chain_id, bundle_id, bundle_sha256, timeline_epoch, t3_seq, recorded_seq, act_kind, outcome, ui_lane_label, authority_basis, signer_saw_text, signer_saw_sha256, actor_ref_json, model_origin, model_snapshot_id, network_state, sig_alg, act_payload_sha256, prev_entry_sha256, entry_sha256, recorded_at_utc)
+                VALUES (?,5,?,'default',?,?,1,90,90,'SIGN:BOARD_RES','COMMITTED','5D','DIRECT_COMMIT','이사회결의 취소',?,'{"actor_kind":"HUMAN","actor_id":"human:cfo_edge","seat_id":"SEAT_CFO","person_token_id":"pers_cfo_e","principal_key_id":"pkey_cfo_e"}'::jsonb,'NONE','NONE','ROOM1_ZERO_EGRESS',?,?,?,?,now())
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, revBoardActId); ps.setString(2, m02Entity.value); ps.setObject(3, UUID.randomUUID()); ps.setString(4, revSha)
+                ps.setString(5, revSha); ps.setString(6, CpaVerifierModule.HARDENED_SIG_ALG); ps.setString(7, revSha); ps.setString(8, revSha); ps.setString(9, revSha)
+                ps.executeUpdate()
+            }
+            wConn.prepareStatement(
+                """
+                INSERT INTO event (event_id, core_schema_version, entity_id, chain_id, recorded_seq, recorded_at, occurred_on, attributed_period, book_id, pack_id, pack_semver, payload_schema_version, record_type, record_id, version_no, status, authority_mode, compartment_id, payload_json, text_envelopes_json, content_sha256, zk_leaf_sha256, actor_ref, taint_envelope, authority_act_id)
+                VALUES (?,5,?,'default',90,now(),'2025-12-01'::date,'2025-12','STATUTORY','kr_statutory.v1','1.0.0',1,'lg.board_resolution_s398',?,1,'REVERSED','NATIVE','FINANCE',?::jsonb,'{}'::jsonb,?,?,'{"actor_kind":"HUMAN","actor_id":"human:cfo_edge"}'::jsonb,'{"origin":"INTERNAL_TRUSTED"}'::jsonb,?)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, revBoardEvId); ps.setString(2, m02Entity.value); ps.setObject(3, revBoardRecId)
+                ps.setString(4, CanonicalJson.serialize(mapOf("party_id" to "RP_REV_S398")))
+                ps.setString(5, revSha); ps.setBytes(6, ByteArray(32)); ps.setObject(7, revBoardActId)
+                ps.executeUpdate()
+            }
+            val (rpTxEv, _) = insertSimpleTx(
+                91L, "2025-12", "2025-12-12", "ap.rp_fee",
+                listOf(Triple("8310", 1_000_000L, "RP_REV_S398"), Triple("2510", -1_000_000L, "RP_REV_S398")),
+            )
+            wConn.prepareStatement(
+                """
+                INSERT INTO public.record_link (link_id, entity_id, recorded_seq, occurred_on, attributed_period, event_id, from_record_type, from_record_id, to_record_type, to_record_id, link_kind, is_reversal, compartment_id, authority_act_id)
+                VALUES (gen_random_uuid(), ?, 91, '2025-12-12'::date, '2025-12', ?, 'ap.rp_fee', gen_random_uuid(), 'lg.board_resolution_s398', ?, 'BOARD_RESOLUTION_S398', FALSE, 'FINANCE', ?)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, m02Entity.value); ps.setObject(2, rpTxEv); ps.setObject(3, revBoardRecId); ps.setObject(4, revBoardActId)
+                ps.executeUpdate()
+            }
             insertSimpleTx(
-                4L, "2025-12", "2025-12-28", "fa.monthly_depreciation",
+                6L, "2025-12", "2025-12-28", "fa.monthly_depreciation",
                 listOf(Triple("8180", 5_000_000L, null), Triple("2061", -5_000_000L, null)),
             )
             // 3. FY2026-01 cash settlement against the FY2025-12 invoice (MUST NOT leak into FY2025 aging!)
             val (ev2026, legs2026) = insertSimpleTx(
-                5L, "2026-01", "2026-01-10", "ar.cash_receipt",
+                7L, "2026-01", "2026-01-10", "ar.cash_receipt",
                 listOf(Triple("1030", 100_000_000L, "CUST_EDGE"), Triple("1080", -100_000_000L, "CUST_EDGE")),
             )
             wConn.prepareStatement(
                 """
                 INSERT INTO leg_settlement_alloc (alloc_id, entity_id, recorded_seq, occurred_on, attributed_period, event_id, settling_leg_period, settling_leg_id, settled_leg_period, settled_leg_id, unit_code, unit_scale, functional_currency, allocated_txn_amount, allocated_functional_amount, is_cash_settlement, authority_act_id)
-                SELECT gen_random_uuid(), ?, 5, '2026-01-10'::date, '2026-01', ?, '2026-01', ?, '2025-12', ?, 'KRW', 0, 'KRW', 100000000, 100000000, TRUE, authority_act_id
+                SELECT gen_random_uuid(), ?, 7, '2026-01-10'::date, '2026-01', ?, '2026-01', ?, '2025-12', ?, 'KRW', 0, 'KRW', 100000000, 100000000, TRUE, authority_act_id
                 FROM event WHERE event_id = ?
                 """.trimIndent(),
             ).use { ps ->
@@ -1102,6 +1352,9 @@ class CpaVerifierIntegrationTest {
         assertTrue(faCsv.contains("2060,차량운반구,2061"), "Dynamic 2060/2061 fixed asset pair must appear in schedule 08")
         val agingCsv = Files.readString(m02OutDir.resolve("03_ar_ap_aging_채권채무연령분석.csv"), StandardCharsets.UTF_8)
         assertTrue(agingCsv.contains("CUST_EDGE,엣지고객,80000000,0,0,0,80000000"), "AR aging must reflect ₩80M net open balance unaffected by FY2026 settlement: $agingCsv")
+        assertTrue(agingCsv.contains("VENDOR_REV_B2,역분개거래처,-30000000,50000000,0,0,20000000"), "Reversed allocation must net to ₩0 across buckets (0-30d=-30M, 31-60d=50M): $agingCsv")
+        assertEquals(1, m02Report.relatedPartyTxCount)
+        assertEquals(0, m02Report.relatedPartyBoardLinkedCount, "REVERSED lg.board_resolution_s398 must never satisfy S398 linkage (D-03)")
 
         // Now add a second SKU sharing inventory account 1140 without explicit item_id on leg -> MUST fail closed!
         writerPool.connection.use { wConn ->

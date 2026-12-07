@@ -490,13 +490,188 @@ object UnsignedBankTransferExporter {
 }
 
 /**
+ * WR-01 Phase-1 Draft-Only Tax Invoice Stager (`TAX_INVOICE_DRAFT_XML`) and Zero-Live-Issuance Firewall.
+ * Ensures zero live Popbill/NTS tax-invoice issuance credentials or signed issuance payloads ever enter Room 1,
+ * while emitting deterministic unsigned draft XML & portal staging artifacts.
+ */
+object TaxInvoiceDraftStager {
+    private val LIVE_ISSUANCE_CREDENTIAL_KEYS = setOf(
+        "popbillsecretkey", "popbillissuekey", "popbilllivekey", "popbilllinkid", "popbilluserpwd",
+        "popbillcert", "popbillpassword", "popbillapikey", "linkhubsecretkey", "linkhubkey",
+        "linkhubuserid", "ntsissuancekey", "ntsapikey", "ntssecretkey", "hometaxissuecred",
+        "hometaxapikey", "taxinvoiceissuekey", "taxinvoicecert", "taxinvoiceapikey",
+        "etaxsigningkey", "etaxapikey",
+    )
+
+    private val LIVE_ISSUANCE_CHANNEL_MARKERS = listOf(
+        "POPBILL", "HOMETAX", "LINKHUB", "ESERO", "NTS_", "_NTS", "ETAX_LIVE", "ETAX_ISSUE", "DIRECT_ISSUE",
+    )
+
+    private val LIVE_ISSUANCE_HOST_MARKERS = listOf(
+        "popbill", "linkhub", "hometax.go.kr", "nts.go.kr", "esero.go.kr",
+    )
+
+    private val XML_SIGNATURE_REGEX = Regex("<(?:[A-Za-z0-9_-]+:)?Signature(?:\\b|\\s|>)", RegexOption.IGNORE_CASE)
+    private val XML_SIGVAL_REGEX = Regex("<(?:[A-Za-z0-9_-]+:)?SignatureValue\\b", RegexOption.IGNORE_CASE)
+
+    fun isLiveIssuanceChannel(channel: String): Boolean {
+        val up = CanonicalJson.normalizeNfc(channel).trim().uppercase()
+        if (up.isEmpty()) return false
+        return LIVE_ISSUANCE_CHANNEL_MARKERS.any { up.contains(it) }
+    }
+
+    fun isLiveIssuanceHost(endpointHost: String): Boolean {
+        val norm = CanonicalJson.normalizeNfc(endpointHost).lowercase().trim()
+        if (norm.isEmpty()) return false
+        return LIVE_ISSUANCE_HOST_MARKERS.any { norm.contains(it) }
+    }
+
+    private fun isForbiddenIssuanceCredentialKey(compact: String): Boolean {
+        if (compact in LIVE_ISSUANCE_CREDENTIAL_KEYS) return true
+        return compact.contains("popbill") ||
+            compact.contains("linkhub") ||
+            compact.startsWith("ntsissue") ||
+            compact.startsWith("ntsapikey") ||
+            compact.startsWith("ntssecret") ||
+            compact.startsWith("hometaxissue") ||
+            compact.startsWith("hometaxapi") ||
+            compact.startsWith("taxinvoiceissue") ||
+            compact.startsWith("taxinvoiceapi") ||
+            compact.startsWith("taxinvoicekey") ||
+            compact.startsWith("etaxsign") ||
+            compact.startsWith("etaxissue") ||
+            compact.startsWith("etaxapi")
+    }
+
+    fun assertNoLiveIssuanceCredentials(payload: Any?, path: String = "$") {
+        CertCustodyFirewall.assertNoCertOrOtpCustody(payload, path = path)
+        when (payload) {
+            null -> Unit
+            is Map<*, *> -> {
+                for ((k, v) in payload) {
+                    val keyRaw = CanonicalJson.normalizeNfc(k.toString())
+                    val compact = keyRaw.lowercase().replace("-", "").replace("_", "").replace(".", "").trim()
+                    if (isForbiddenIssuanceCredentialKey(compact)) {
+                        throw Layer0Error(
+                            "ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY",
+                            "WR-01 Phase 1 forbids live tax-invoice issuance credential '$keyRaw' in Room 1 at $path",
+                        )
+                    }
+                    assertNoLiveIssuanceCredentials(v, "$path.$keyRaw")
+                }
+            }
+            is Iterable<*> -> payload.forEachIndexed { idx, v -> assertNoLiveIssuanceCredentials(v, "$path[$idx]") }
+            is Array<*> -> payload.forEachIndexed { idx, v -> assertNoLiveIssuanceCredentials(v, "$path[$idx]") }
+            is String -> {
+                val norm = CanonicalJson.normalizeNfc(payload)
+                if (XML_SIGNATURE_REGEX.containsMatchIn(norm) ||
+                    XML_SIGVAL_REGEX.containsMatchIn(norm) ||
+                    norm.contains("LIVE_POPBILL_ISSUE_", ignoreCase = true) ||
+                    norm.contains("NTS_DIRECT_ISSUE_", ignoreCase = true) ||
+                    norm.contains("LINKHUB_TOKEN_", ignoreCase = true)
+                ) {
+                    throw Layer0Error(
+                        "ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY",
+                        "WR-01 Phase 1 forbids signed/live tax-invoice issuance payload in Room 1 at $path",
+                    )
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    fun generateUnsignedDraftXml(
+        invoiceId: UUID,
+        entityId: EntityId,
+        attributedPeriod: PeriodId,
+        counterpartyId: String,
+        taxKind: String,
+        writeDate: LocalDate,
+        issueDate: LocalDate,
+        supplyAmountKrw: Long,
+        vatAmountKrw: Long,
+        totalAmountKrw: Long,
+        zeroRateDocRef: String?,
+        portalStagingBatchKey: String,
+    ): TaxInvoiceDraftArtifact {
+        assertNoLiveIssuanceCredentials(
+            mapOf(
+                "entityId" to entityId.value,
+                "counterpartyId" to counterpartyId,
+                "taxKind" to taxKind,
+                "zeroRateDocRef" to zeroRateDocRef,
+                "portalStagingBatchKey" to portalStagingBatchKey,
+            ),
+            path = "$.tax_invoice_draft_inputs",
+        )
+        val normEntity = xmlEscape(CanonicalJson.normalizeNfc(entityId.value).trim())
+        val normParty = xmlEscape(CanonicalJson.normalizeNfc(counterpartyId).trim())
+        val normTaxKind = xmlEscape(CanonicalJson.normalizeNfc(taxKind).trim())
+        val normZeroRef = zeroRateDocRef?.let { xmlEscape(CanonicalJson.normalizeNfc(it).trim()) }.orEmpty()
+        val normBatchKey = xmlEscape(CanonicalJson.normalizeNfc(portalStagingBatchKey).trim())
+        val xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <TaxInvoiceDraft schema="TAX_INVOICE_DRAFT_XML" mode="PHASE1_UNSIGNED_DRAFT">
+              <DraftInvoiceId>$invoiceId</DraftInvoiceId>
+              <PortalStagingBatchKey>$normBatchKey</PortalStagingBatchKey>
+              <EntityId>$normEntity</EntityId>
+              <AttributedPeriod>${xmlEscape(attributedPeriod.value)}</AttributedPeriod>
+              <CounterpartyId>$normParty</CounterpartyId>
+              <TaxKind>$normTaxKind</TaxKind>
+              <WriteDate>$writeDate</WriteDate>
+              <ScheduledIssueDate>$issueDate</ScheduledIssueDate>
+              <SupplyAmountKrw>$supplyAmountKrw</SupplyAmountKrw>
+              <VatAmountKrw>$vatAmountKrw</VatAmountKrw>
+              <TotalAmountKrw>$totalAmountKrw</TotalAmountKrw>
+              <ZeroRateDocRef>$normZeroRef</ZeroRateDocRef>
+              <SignatureState>UNSIGNED_PORTAL_DRAFT_ONLY</SignatureState>
+            </TaxInvoiceDraft>
+        """.trimIndent()
+        assertNoLiveIssuanceCredentials(xml, path = "$.tax_invoice_draft_xml")
+        val digest = MessageDigest.getInstance("SHA-256").digest(xml.toByteArray(StandardCharsets.UTF_8))
+        val hex = digest.joinToString("") { "%02x".format(it) }
+        return TaxInvoiceDraftArtifact(
+            format = "TAX_INVOICE_DRAFT_XML",
+            portalStagingChannel = "TAX_INVOICE_DRAFT_XML",
+            xmlContent = xml,
+            sha256 = "sha256:$hex",
+            portalStagingBatchKey = portalStagingBatchKey,
+        )
+    }
+
+    private fun xmlEscape(raw: String): String {
+        for (ch in raw) {
+            if (ch.code < 0x20 && ch != '\t') {
+                throw Layer0Error("ERR_CONTROL_CHAR_FORBIDDEN", "Control character forbidden in TAX_INVOICE_DRAFT_XML")
+            }
+        }
+        return raw
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+            .replace("'", "&apos;")
+    }
+}
+
+/**
  * Spec 11 v1.1 Outbox Crash-Lease Worker Gateway & TLS 1.3 External Call Auditor.
  * Delegates ALL outbox locking strictly to Layer-0 `WriteGate.outboxClaim` / `outboxFinalize`.
  */
 class AspOutboxWorkerGateway(
     private val writerPool: HikariDataSource,
     private val writeGate: WriteGate,
+    val phase1DraftOnlyTaxInvoice: Boolean = true,
 ) {
+    init {
+        if (!phase1DraftOnlyTaxInvoice) {
+            throw Layer0Error(
+                "ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY",
+                "WR-01 Phase 1 locks AspOutboxWorkerGateway to draft-only tax invoices in Room 1",
+            )
+        }
+    }
+
     private val kstZone = ZoneId.of("Asia/Seoul")
 
     fun registerHometaxTenantReadiness(
@@ -506,6 +681,12 @@ class AspOutboxWorkerGateway(
         signingCertValid: Boolean,
         certExpireDate: LocalDate?,
     ) {
+        if (phase1DraftOnlyTaxInvoice && signingCertValid) {
+            throw Layer0Error(
+                "ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY",
+                "WR-01 Phase 1 forbids holding active tax-invoice signing certificates/issuance credentials in Room 1",
+            )
+        }
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
@@ -580,10 +761,21 @@ class AspOutboxWorkerGateway(
         todayKst: LocalDate = LocalDate.now(kstZone),
     ) {
         CertCustodyFirewall.assertNoCertOrOtpCustody(outboundRequestPayload)
+        if (phase1DraftOnlyTaxInvoice) {
+            TaxInvoiceDraftStager.assertNoLiveIssuanceCredentials(outboundRequestPayload)
+            if (TaxInvoiceDraftStager.isLiveIssuanceChannel(claimed.targetChannel) ||
+                TaxInvoiceDraftStager.isLiveIssuanceHost(endpointHost)
+            ) {
+                throw Layer0Error(
+                    "ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY",
+                    "WR-01 Phase 1 forbids live Popbill/NTS tax-invoice issuance in Room 1 (channel='${claimed.targetChannel}', host='$endpointHost'); dispatch unsigned TAX_INVOICE_DRAFT_XML to portal staging instead",
+                )
+            }
+        }
         if (tlsVersion != "TLSv1.3") {
             throw Layer0Error("ERR_TLS_VERSION_FORBIDDEN", "Only TLSv1.3 allowed on external ASP rails (got '$tlsVersion')")
         }
-        if (claimed.targetChannel == "POPBILL_ETAX_SL03") {
+        if (!phase1DraftOnlyTaxInvoice && TaxInvoiceDraftStager.isLiveIssuanceChannel(claimed.targetChannel)) {
             assertHometaxTenantReady(EntityId(claimed.entityId), todayKst)
         }
 
@@ -630,6 +822,7 @@ class AspOutboxWorkerGateway(
 
 enum class EtaxUnwindAction {
     NONE,
+    DRAFT_CANCELLED_LOCAL,
     CANCELLED_PRE_NTS,
     STAGED_AMENDMENT_INVOICE,
     BLOCKED_POST_CLIFF_TAX_ACCOUNTANT_PACKET,
@@ -722,6 +915,7 @@ class CascadeUnwindEngine(
             val zeroRateDocRef: String?,
             val ntsHandoffMode: String,
             val ntsState: String,
+            val draftMode: String,
         )
 
         val lineageEvents = mutableListOf<LineageEvent>()
@@ -828,7 +1022,7 @@ class CascadeUnwindEngine(
                 SELECT invoice_id, direction, tax_kind, counterparty_id, write_date,
                        COALESCE(issue_date, write_date) AS eff_issue_date,
                        supply_amount_krw, vat_amount_krw, nts_confirm_num, zero_rate_doc_ref,
-                       nts_handoff_mode, nts_state
+                       nts_handoff_mode, nts_state, draft_mode
                 FROM l1_acct.vat_invoice_registry
                 WHERE entity_id = ? AND event_id = ANY(?)
                 """.trimIndent(),
@@ -851,6 +1045,7 @@ class CascadeUnwindEngine(
                                 zeroRateDocRef = rs.getString("zero_rate_doc_ref"),
                                 ntsHandoffMode = rs.getString("nts_handoff_mode"),
                                 ntsState = rs.getString("nts_state"),
+                                draftMode = rs.getString("draft_mode"),
                             ),
                         )
                     }
@@ -868,49 +1063,53 @@ class CascadeUnwindEngine(
         val primaryInvoice = invoices.firstOrNull()
 
         if (primaryInvoice != null) {
-            val nextBizDay = KoreanHolidayCalendar.nextBusinessDayTaxNtba5(primaryInvoice.issueDate.plusDays(1))
-            val preNtsCutoffUtc = nextBizDay
-                .atTime(
-                    KoreanStatutoryConstants.ETAX_NEXT_DAY_CANCEL_CUTOFF_HOUR_KST,
-                    KoreanStatutoryConstants.ETAX_NEXT_DAY_CANCEL_CUTOFF_MINUTE_KST,
-                )
-                .atZone(kstZone)
-                .toInstant()
-
-            val canCancelPreNts = primaryInvoice.ntsHandoffMode == "NEXT_BUSINESS_DAY_1500" &&
-                primaryInvoice.ntsState == "ISSUED_PRE_NTS" &&
-                nowUtc.isBefore(preNtsCutoffUtc)
-
-            if (canCancelPreNts) {
-                etaxAction = EtaxUnwindAction.CANCELLED_PRE_NTS
+            if (primaryInvoice.draftMode == "PHASE1_DRAFT_ONLY") {
+                etaxAction = EtaxUnwindAction.DRAFT_CANCELLED_LOCAL
             } else {
-                val amendReq = VatAmendmentRequest(
-                    ground = amendmentGroundIfPostNts,
-                    originalSupplyDate = primaryInvoice.writeDate,
-                    amendmentOccurredOn = unwindOccurredDate,
-                    evaluationDate = unwindOccurredDate,
-                    originalSupplyKrw = primaryInvoice.supplyKrw,
-                    originalVatKrw = primaryInvoice.vatKrw,
-                    correctedSupplyKrw = 0L,
-                    correctedVatKrw = 0L,
-                    orgNtsConfirmNum = primaryInvoice.ntsConfirmNum ?: "NTS-${primaryInvoice.invoiceId.toString().take(12)}",
-                    originalPeriodState = rootPeriodState,
-                )
-                try {
-                    amendEval = VatAmendmentEngine.evaluate(amendReq)
-                    etaxAction = EtaxUnwindAction.STAGED_AMENDMENT_INVOICE
-                } catch (e: Layer0Error) {
-                    if (e.code == "ERR_ETAX_BACKDATE_FORBIDDEN") {
-                        if (!actor.hw2faVerified) {
-                            throw Layer0Error(
-                                "ERR_HW_2FA_REQUIRED",
-                                "Post-cliff VAT unwind requires CFO 5D hw2fa (backdate blocked: ${e.message})",
-                            )
+                val nextBizDay = KoreanHolidayCalendar.nextBusinessDayTaxNtba5(primaryInvoice.issueDate.plusDays(1))
+                val preNtsCutoffUtc = nextBizDay
+                    .atTime(
+                        KoreanStatutoryConstants.ETAX_NEXT_DAY_CANCEL_CUTOFF_HOUR_KST,
+                        KoreanStatutoryConstants.ETAX_NEXT_DAY_CANCEL_CUTOFF_MINUTE_KST,
+                    )
+                    .atZone(kstZone)
+                    .toInstant()
+
+                val canCancelPreNts = primaryInvoice.ntsHandoffMode == "NEXT_BUSINESS_DAY_1500" &&
+                    primaryInvoice.ntsState == "ISSUED_PRE_NTS" &&
+                    nowUtc.isBefore(preNtsCutoffUtc)
+
+                if (canCancelPreNts) {
+                    etaxAction = EtaxUnwindAction.CANCELLED_PRE_NTS
+                } else {
+                    val amendReq = VatAmendmentRequest(
+                        ground = amendmentGroundIfPostNts,
+                        originalSupplyDate = primaryInvoice.writeDate,
+                        amendmentOccurredOn = unwindOccurredDate,
+                        evaluationDate = unwindOccurredDate,
+                        originalSupplyKrw = primaryInvoice.supplyKrw,
+                        originalVatKrw = primaryInvoice.vatKrw,
+                        correctedSupplyKrw = 0L,
+                        correctedVatKrw = 0L,
+                        orgNtsConfirmNum = primaryInvoice.ntsConfirmNum ?: "NTS-${primaryInvoice.invoiceId.toString().take(12)}",
+                        originalPeriodState = rootPeriodState,
+                    )
+                    try {
+                        amendEval = VatAmendmentEngine.evaluate(amendReq)
+                        etaxAction = EtaxUnwindAction.STAGED_AMENDMENT_INVOICE
+                    } catch (e: Layer0Error) {
+                        if (e.code == "ERR_ETAX_BACKDATE_FORBIDDEN") {
+                            if (!actor.hw2faVerified) {
+                                throw Layer0Error(
+                                    "ERR_HW_2FA_REQUIRED",
+                                    "Post-cliff VAT unwind requires CFO 5D hw2fa (backdate blocked: ${e.message})",
+                                )
+                            }
+                            taxPacket = VatAmendmentEngine.buildTaxAccountantReviewPacket(amendReq)
+                            etaxAction = EtaxUnwindAction.BLOCKED_POST_CLIFF_TAX_ACCOUNTANT_PACKET
+                        } else {
+                            throw e
                         }
-                        taxPacket = VatAmendmentEngine.buildTaxAccountantReviewPacket(amendReq)
-                        etaxAction = EtaxUnwindAction.BLOCKED_POST_CLIFF_TAX_ACCOUNTANT_PACKET
-                    } else {
-                        throw e
                     }
                 }
             }
@@ -970,7 +1169,6 @@ class CascadeUnwindEngine(
                     period = unwindPeriod,
                     actor = actor,
                     allowClosing = true,
-                    allowCorrectionWindowWith2fa = (etaxAction == EtaxUnwindAction.BLOCKED_POST_CLIFF_TAX_ACCOUNTANT_PACKET),
                 )
             }
 
@@ -1102,27 +1300,58 @@ class CascadeUnwindEngine(
                 val realizedFx: Long,
             )
             val nonCashAllocs = mutableListOf<ActiveAlloc>()
+            val legIds = originalLegs.map { it.legId }.toTypedArray()
+            // Lock active non-cash settlement pairs before aggregating net unreversed residual so concurrent/sequential endpoint unwinds never double-reverse (D-02).
+            conn.prepareStatement(
+                """
+                SELECT alloc_id
+                FROM public.leg_settlement_alloc
+                WHERE entity_id = ?
+                  AND is_cash_settlement = FALSE
+                  AND (settling_leg_id, settled_leg_id) IN (
+                      SELECT DISTINCT x.settling_leg_id, x.settled_leg_id
+                      FROM public.leg_settlement_alloc x
+                      WHERE x.entity_id = ?
+                        AND x.is_cash_settlement = FALSE
+                        AND (x.event_id = ANY(?) OR x.settled_leg_id = ANY(?) OR x.settling_leg_id = ANY(?))
+                  )
+                FOR UPDATE
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, entityId.value)
+                ps.setArray(3, conn.createArrayOf("uuid", lineageEventIds))
+                ps.setArray(4, conn.createArrayOf("uuid", legIds))
+                ps.setArray(5, conn.createArrayOf("uuid", legIds))
+                ps.executeQuery().close()
+            }
             conn.prepareStatement(
                 """
                 SELECT a.settling_leg_period, a.settling_leg_id, a.settled_leg_period, a.settled_leg_id,
-                       a.unit_code, a.unit_scale, a.allocated_txn_amount, a.allocated_functional_amount,
-                       a.realized_fx_gain_loss_minor
+                       MIN(a.unit_code) AS unit_code, MIN(a.unit_scale)::SMALLINT AS unit_scale,
+                       COALESCE(SUM(CASE WHEN a.is_reversal AND a.allocated_txn_amount > 0 THEN -a.allocated_txn_amount ELSE a.allocated_txn_amount END), 0)::BIGINT AS rem_txn,
+                       COALESCE(SUM(CASE WHEN a.is_reversal AND a.allocated_functional_amount > 0 THEN -a.allocated_functional_amount ELSE a.allocated_functional_amount END), 0)::BIGINT AS rem_func,
+                       COALESCE(SUM(CASE WHEN a.is_reversal AND a.allocated_txn_amount > 0 THEN -a.realized_fx_gain_loss_minor ELSE a.realized_fx_gain_loss_minor END), 0)::BIGINT AS rem_fx
                 FROM public.leg_settlement_alloc a
                 WHERE a.entity_id = ?
                   AND a.is_cash_settlement = FALSE
-                  AND a.is_reversal = FALSE
-                  AND (
-                    a.event_id = ANY(?)
-                    OR a.settled_leg_id = ANY(?)
-                    OR a.settling_leg_id = ANY(?)
+                  AND (a.settling_leg_id, a.settled_leg_id) IN (
+                      SELECT DISTINCT x.settling_leg_id, x.settled_leg_id
+                      FROM public.leg_settlement_alloc x
+                      WHERE x.entity_id = ?
+                        AND x.is_cash_settlement = FALSE
+                        AND (x.event_id = ANY(?) OR x.settled_leg_id = ANY(?) OR x.settling_leg_id = ANY(?))
                   )
+                GROUP BY a.settling_leg_period, a.settling_leg_id, a.settled_leg_period, a.settled_leg_id
+                HAVING COALESCE(SUM(CASE WHEN a.is_reversal AND a.allocated_txn_amount > 0 THEN -a.allocated_txn_amount ELSE a.allocated_txn_amount END), 0) > 0
+                ORDER BY a.settling_leg_id ASC, a.settled_leg_id ASC
                 """.trimIndent(),
             ).use { ps ->
-                val legIds = originalLegs.map { it.legId }.toTypedArray()
                 ps.setString(1, entityId.value)
-                ps.setArray(2, conn.createArrayOf("uuid", lineageEventIds))
-                ps.setArray(3, conn.createArrayOf("uuid", legIds))
+                ps.setString(2, entityId.value)
+                ps.setArray(3, conn.createArrayOf("uuid", lineageEventIds))
                 ps.setArray(4, conn.createArrayOf("uuid", legIds))
+                ps.setArray(5, conn.createArrayOf("uuid", legIds))
                 ps.executeQuery().use { rs ->
                     while (rs.next()) {
                         nonCashAllocs.add(
@@ -1133,9 +1362,9 @@ class CascadeUnwindEngine(
                                 settledLegId = rs.getObject("settled_leg_id") as UUID,
                                 unitCode = rs.getString("unit_code"),
                                 unitScale = rs.getShort("unit_scale"),
-                                allocTxn = rs.getLong("allocated_txn_amount"),
-                                allocFunc = rs.getLong("allocated_functional_amount"),
-                                realizedFx = rs.getLong("realized_fx_gain_loss_minor"),
+                                allocTxn = rs.getLong("rem_txn"),
+                                allocFunc = rs.getLong("rem_func"),
+                                realizedFx = rs.getLong("rem_fx"),
                             ),
                         )
                     }
@@ -1165,9 +1394,9 @@ class CascadeUnwindEngine(
                     ps.setObject(10, al.settledLegId)
                     ps.setString(11, al.unitCode)
                     ps.setShort(12, al.unitScale)
-                    ps.setLong(13, al.allocTxn)
-                    ps.setLong(14, al.allocFunc)
-                    ps.setLong(15, al.realizedFx)
+                    ps.setLong(13, -al.allocTxn)
+                    ps.setLong(14, -al.allocFunc)
+                    ps.setLong(15, -al.realizedFx)
                     ps.setObject(16, revActId)
                     ps.executeUpdate()
                 }
@@ -1187,8 +1416,15 @@ class CascadeUnwindEngine(
             conn.prepareStatement(
                 """
                 SELECT link_id, from_record_type, from_record_id, to_record_type, to_record_id, link_kind, compartment_id
-                FROM public.record_link
-                WHERE entity_id = ? AND event_id = ANY(?) AND is_reversal = FALSE
+                FROM public.record_link r
+                WHERE r.entity_id = ? AND r.event_id = ANY(?) AND r.is_reversal = FALSE
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM public.record_link rev
+                      WHERE rev.entity_id = r.entity_id
+                        AND rev.is_reversal = TRUE
+                        AND rev.reversal_of_link_id = r.link_id
+                  )
                 """.trimIndent(),
             ).use { ps ->
                 ps.setString(1, entityId.value)
@@ -1240,6 +1476,14 @@ class CascadeUnwindEngine(
             // Atomic VAT invoice registry update keeping v_vat_quarter_summary tied ₩0 to GL VAT accounts.
             if (primaryInvoice != null) {
                 when (etaxAction) {
+                    EtaxUnwindAction.DRAFT_CANCELLED_LOCAL -> {
+                        conn.prepareStatement(
+                            "UPDATE l1_acct.vat_invoice_registry SET nts_state = 'DRAFT_CANCELLED' WHERE invoice_id = ?",
+                        ).use { ps ->
+                            ps.setObject(1, primaryInvoice.invoiceId)
+                            ps.executeUpdate()
+                        }
+                    }
                     EtaxUnwindAction.CANCELLED_PRE_NTS -> {
                         conn.prepareStatement(
                             "UPDATE l1_acct.vat_invoice_registry SET nts_state = 'CANCELLED_PRE_NTS' WHERE invoice_id = ?",
@@ -1265,8 +1509,8 @@ class CascadeUnwindEngine(
                                     (invoice_id, entity_id, attributed_period, vat_quarter, direction, tax_kind,
                                      counterparty_id, write_date, issue_date, supply_amount_krw, vat_amount_krw,
                                      org_nts_confirm_num, amendment_ground, nts_modify_code, zero_rate_doc_ref,
-                                     nts_handoff_mode, nts_state, event_id, authority_act_id)
-                                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'IMMEDIATE_SEND_TO_NTS','AMENDMENT_STAGED',?,?)
+                                     nts_handoff_mode, nts_state, draft_mode, event_id, authority_act_id)
+                                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'IMMEDIATE_SEND_TO_NTS','AMENDMENT_STAGED',?,?,?)
                                 """.trimIndent(),
                             ).use { ps ->
                                 ps.setObject(1, UUID.randomUUID())
@@ -1284,8 +1528,9 @@ class CascadeUnwindEngine(
                                 ps.setString(13, ev.ground.name)
                                 ps.setString(14, ev.ntsModifyCode)
                                 ps.setString(15, primaryInvoice.zeroRateDocRef)
-                                ps.setObject(16, reversalEventId)
-                                ps.setObject(17, revActId)
+                                ps.setString(16, primaryInvoice.draftMode)
+                                ps.setObject(17, reversalEventId)
+                                ps.setObject(18, revActId)
                                 ps.executeUpdate()
                             }
                         }
@@ -1298,8 +1543,8 @@ class CascadeUnwindEngine(
                                 (invoice_id, entity_id, attributed_period, vat_quarter, direction, tax_kind,
                                  counterparty_id, write_date, issue_date, supply_amount_krw, vat_amount_krw,
                                  org_nts_confirm_num, amendment_ground, nts_modify_code, zero_rate_doc_ref,
-                                 nts_handoff_mode, nts_state, event_id, authority_act_id)
-                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'IMMEDIATE_SEND_TO_NTS','AMENDMENT_STAGED',?,?)
+                                 nts_handoff_mode, nts_state, draft_mode, event_id, authority_act_id)
+                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'IMMEDIATE_SEND_TO_NTS','AMENDMENT_STAGED',?,?,?)
                             """.trimIndent(),
                         ).use { ps ->
                             ps.setObject(1, UUID.randomUUID())
@@ -1317,8 +1562,9 @@ class CascadeUnwindEngine(
                             ps.setString(13, amendmentGroundIfPostNts.name)
                             ps.setString(14, amendmentGroundIfPostNts.ntsModifyCode)
                             ps.setString(15, primaryInvoice.zeroRateDocRef)
-                            ps.setObject(16, reversalEventId)
-                            ps.setObject(17, revActId)
+                            ps.setString(16, primaryInvoice.draftMode)
+                            ps.setObject(17, reversalEventId)
+                            ps.setObject(18, revActId)
                             ps.executeUpdate()
                         }
                     }

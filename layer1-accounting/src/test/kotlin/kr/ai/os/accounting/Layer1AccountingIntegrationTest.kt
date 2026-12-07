@@ -436,10 +436,17 @@ class Layer1AccountingIntegrationTest {
         )
         assertNotNull(s398EvId)
 
-        // Period transition: CLOSED_CORRECTION_WINDOW requires CFO hw2fa; FILED_LOCKED blocks all posts.
+        // WR-01 Period lock: ZERO CFO reopening and ZERO direct posting into CLOSED_CORRECTION_WINDOW or FILED_LOCKED!
+        // Closed-month adjustments MUST post strictly as next-OPEN-period reversing/adjusting entries (`역분개`).
         coreService.transitionPeriodState(mainEntity, "STATUTORY", periodSep, "CLOSED_CORRECTION_WINDOW", cfo)
         assertEquals(
-            "ERR_HW_2FA_REQUIRED",
+            "ERR_INVALID_PERIOD_TRANSITION",
+            assertFailsWith<Layer0Error> {
+                coreService.transitionPeriodState(mainEntity, "STATUTORY", periodSep, "OPEN", cfo)
+            }.code,
+        )
+        assertEquals(
+            "ERR_PERIOD_CLOSED_FOR_ROUTINE_POST",
             assertFailsWith<Layer0Error> {
                 coreService.postJournalEntry(
                     JournalEntryRequest(
@@ -452,16 +459,74 @@ class Layer1AccountingIntegrationTest {
                 )
             }.code,
         )
-        coreService.postJournalEntry(
+        assertEquals(
+            "ERR_PERIOD_CLOSED_FOR_ROUTINE_POST",
+            assertFailsWith<Layer0Error> {
+                coreService.postJournalEntry(
+                    JournalEntryRequest(
+                        entityId = mainEntity,
+                        actor = cfo,
+                        occurredOn = LocalDate.of(2026, 9, 30),
+                        attributedPeriod = periodSep,
+                        legs = balancedLegs,
+                    ),
+                )
+            }.code,
+        )
+        // Next OPEN period (`periodOct`) reversing/adjusting entry referencing closed `s398EvId` succeeds with ₩0 tie-out!
+        val reversingLegs = balancedLegs.map { leg ->
+            leg.copy(
+                amount = MinorAmount(-leg.amount.amountMinor, leg.amount.unitCode, leg.amount.unitScale),
+                functionalAmount = -leg.functionalAmount,
+            )
+        }
+        val (adjEvId, _) = coreService.postJournalEntry(
             JournalEntryRequest(
                 entityId = mainEntity,
                 actor = cfo,
-                occurredOn = LocalDate.of(2026, 9, 30),
-                attributedPeriod = periodSep,
-                legs = balancedLegs,
+                occurredOn = LocalDate.of(2026, 10, 1),
+                attributedPeriod = periodOct,
+                legs = reversingLegs,
+                payload = mapOf("is_reversal" to true, "reason" to "WR01_NEXT_OPEN_PERIOD_REVERSAL"),
+                reversesClosedPeriod = periodSep,
+                reversesClosedEventId = s398EvId,
+                memo = "WR-01 next-open-period reversal referencing closed periodSep $s398EvId",
             ),
         )
+        assertNotNull(adjEvId)
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement(
+                "SELECT target_ref, status FROM public.event WHERE entity_id = ? AND attributed_period = ? AND event_id = ?",
+            ).use { ps ->
+                ps.setString(1, mainEntity.value)
+                ps.setString(2, periodOct.value)
+                ps.setObject(3, adjEvId)
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals(s398EvId, rs.getObject("target_ref") as UUID)
+                    assertEquals("REVERSED", rs.getString("status"))
+                }
+            }
+            conn.prepareStatement(
+                "SELECT COALESCE(SUM(functional_amount), 0) FROM public.ledger_leg WHERE entity_id = ? AND book_id = 'STATUTORY' AND attributed_period IN (?, ?)",
+            ).use { ps ->
+                ps.setString(1, mainEntity.value)
+                ps.setString(2, periodSep.value)
+                ps.setString(3, periodOct.value)
+                ps.executeQuery().use { rs ->
+                    rs.next()
+                    assertEquals(0L, rs.getLong(1))
+                }
+            }
+        }
         coreService.transitionPeriodState(mainEntity, "STATUTORY", periodSep, "FILED_LOCKED", cfo)
+        assertEquals(
+            "ERR_PERIOD_FILED_LOCKED",
+            assertFailsWith<Layer0Error> {
+                coreService.transitionPeriodState(mainEntity, "STATUTORY", periodSep, "OPEN", cfo)
+            }.code,
+        )
         assertEquals(
             "ERR_PERIOD_FILED_LOCKED",
             assertFailsWith<Layer0Error> {
@@ -472,6 +537,43 @@ class Layer1AccountingIntegrationTest {
                         occurredOn = LocalDate.of(2026, 9, 30),
                         attributedPeriod = periodSep,
                         legs = balancedLegs,
+                    ),
+                )
+            }.code,
+        )
+        // WR-01 M2: Backward period AND CLOSING target period MUST be rejected for closed-month adjustments!
+        assertEquals(
+            "ERR_INVALID_ADJUSTMENT_REF",
+            assertFailsWith<Layer0Error> {
+                coreService.postJournalEntry(
+                    JournalEntryRequest(
+                        entityId = mainEntity,
+                        actor = cfo,
+                        occurredOn = LocalDate.of(2026, 8, 15),
+                        attributedPeriod = PeriodId("2026-08"),
+                        legs = reversingLegs,
+                        payload = mapOf("is_reversal" to true, "reason" to "BACKWARD_PERIOD_ATTACK"),
+                        reversesClosedPeriod = periodSep,
+                        reversesClosedEventId = s398EvId,
+                    ),
+                )
+            }.code,
+        )
+        val scratchClosingPeriod = PeriodId("2026-12-ADJ1")
+        coreService.transitionPeriodState(mainEntity, "STATUTORY", scratchClosingPeriod, "CLOSING", cfo)
+        assertEquals(
+            "ERR_PERIOD_CLOSING_ROUTINE_BLOCKED",
+            assertFailsWith<Layer0Error> {
+                coreService.postJournalEntry(
+                    JournalEntryRequest(
+                        entityId = mainEntity,
+                        actor = cfo,
+                        occurredOn = LocalDate.of(2026, 12, 31),
+                        attributedPeriod = scratchClosingPeriod,
+                        legs = reversingLegs,
+                        payload = mapOf("is_reversal" to true, "reason" to "CLOSING_TARGET_ATTACK"),
+                        reversesClosedPeriod = periodSep,
+                        reversesClosedEventId = s398EvId,
                     ),
                 )
             }.code,
@@ -564,7 +666,7 @@ class Layer1AccountingIntegrationTest {
         )
         assertEquals(200_000L, wolhap.vatAmountKrw)
 
-        // SL-03 AR Sales Invoice (Days 1-8 NEXT_BUSINESS_DAY_1500 vs Days 9-10 IMMEDIATE_SEND_TO_NTS).
+        // SL-03 AR Sales Invoice: WR-01 Phase-1 routes ALL sales tax invoices through unsigned PORTAL_DRAFT_EXPORT (zero live NTS/Popbill dispatch).
         val ar1 = coreService.postArSalesInvoice(
             ArSalesInvoiceRequest(
                 entityId = mainEntity,
@@ -577,7 +679,8 @@ class Layer1AccountingIntegrationTest {
             ),
         )
         assertEquals(500_000L, ar1.vatAmountKrw)
-        assertEquals("NEXT_BUSINESS_DAY_1500", ar1.ntsHandoffMode)
+        assertEquals("PORTAL_DRAFT_EXPORT", ar1.ntsHandoffMode)
+        assertEquals("TAX_INVOICE_DRAFT_XML", ar1.outboxChannel)
 
         val arLate = coreService.postArSalesInvoice(
             ArSalesInvoiceRequest(
@@ -587,10 +690,11 @@ class Layer1AccountingIntegrationTest {
                 attributedPeriod = periodOct,
                 counterpartyId = "CUST_LATE_1",
                 supplyAmountKrw = 1_000_000L,
-                issueDate = LocalDate.of(2026, 11, 10), // 10th cliff -> immediate
+                issueDate = LocalDate.of(2026, 11, 10), // 10th cliff still portal-draft-only in Phase 1
             ),
         )
-        assertEquals("IMMEDIATE_SEND_TO_NTS", arLate.ntsHandoffMode)
+        assertEquals("PORTAL_DRAFT_EXPORT", arLate.ntsHandoffMode)
+        assertEquals(LocalDate.of(2026, 11, 10), KoreanHolidayCalendar.etaxDeadlineForSupplyDate(LocalDate.of(2026, 10, 28)))
 
         // FN-01 상계 (bilateral AP/AR netting) + FN-05 AR partial cash application + over-allocation guard.
         val (_, netAllocs) = coreService.postApArNetting(
@@ -1428,7 +1532,52 @@ class Layer1AccountingIntegrationTest {
             assertTrue(export.unsignedCsvContent.contains("004,123-***-456,1500000"))
         }
 
-        // 4. Spec 11 Outbox Crash-Lease + Hometax Readiness + TLS 1.3 + Stale Lease Fence.
+        // 4. WR-01 Phase-1 Draft-Only Tax Invoices (Zero Live Popbill Issuance Keys in Room 1) + Outbox Crash-Lease + TLS 1.3 + Stale Lease Fence.
+        assertEquals(
+            "ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY",
+            assertFailsWith<Layer0Error> {
+                KoreanAccountingCoreService(writerPool, writeGate, phase1DraftOnlyTaxInvoice = false)
+            }.code,
+        )
+        assertEquals(
+            "ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY",
+            assertFailsWith<Layer0Error> {
+                AspOutboxWorkerGateway(writerPool, writeGate, phase1DraftOnlyTaxInvoice = false)
+            }.code,
+        )
+        assertEquals(
+            "ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY",
+            assertFailsWith<Layer0Error> {
+                coreService.postArSalesInvoice(
+                    ArSalesInvoiceRequest(
+                        entityId = mainEntity,
+                        actor = finMgr,
+                        occurredOn = LocalDate.of(2026, 11, 20),
+                        attributedPeriod = periodNov,
+                        counterpartyId = "CUST_LIVE_BLOCK_01",
+                        supplyAmountKrw = 400_000L,
+                        requestLivePopbillIssuance = true,
+                    ),
+                )
+            }.code,
+        )
+        assertEquals(
+            "ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY",
+            assertFailsWith<Layer0Error> {
+                coreService.postArSalesInvoice(
+                    ArSalesInvoiceRequest(
+                        entityId = mainEntity,
+                        actor = finMgr,
+                        occurredOn = LocalDate.of(2026, 11, 20),
+                        attributedPeriod = periodNov,
+                        counterpartyId = "CUST_LIVE_BLOCK_02",
+                        supplyAmountKrw = 400_000L,
+                        phase1DraftOnlyTaxInvoice = false,
+                    ),
+                )
+            }.code,
+        )
+
         val sl03ForLease = coreService.postArSalesInvoice(
             ArSalesInvoiceRequest(
                 entityId = mainEntity,
@@ -1439,6 +1588,28 @@ class Layer1AccountingIntegrationTest {
                 supplyAmountKrw = 400_000L,
             ),
         )
+        assertEquals("TAX_INVOICE_DRAFT_XML", sl03ForLease.outboxChannel)
+        assertEquals("PORTAL_DRAFT_EXPORT", sl03ForLease.ntsHandoffMode)
+        val draftXml = sl03ForLease.draftArtifact
+        assertNotNull(draftXml)
+        assertEquals("TAX_INVOICE_DRAFT_XML", draftXml.format)
+        assertTrue(draftXml.sha256.startsWith("sha256:"))
+        assertTrue(draftXml.xmlContent.contains("PHASE1_UNSIGNED_DRAFT"))
+        assertTrue(draftXml.xmlContent.contains("UNSIGNED_PORTAL_DRAFT_ONLY"))
+        assertFalse(draftXml.xmlContent.contains("<ds:Signature"))
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement("SELECT draft_mode, nts_state, nts_handoff_mode FROM l1_acct.vat_invoice_registry WHERE invoice_id = ?").use { ps ->
+                ps.setObject(1, sl03ForLease.invoiceId)
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals("PHASE1_DRAFT_ONLY", rs.getString("draft_mode"))
+                    assertEquals("DRAFT_STAGED", rs.getString("nts_state"))
+                    assertEquals("PORTAL_DRAFT_EXPORT", rs.getString("nts_handoff_mode"))
+                }
+            }
+        }
+
         // Drain any earlier queued outbox rows so we deterministically claim sl03ForLease.
         var targetClaim = outboxGateway.claimNext(mainEntity, "worker-A-crash", leaseTtlSeconds = 1L)
         while (targetClaim != null && targetClaim.outboxId != sl03ForLease.outboxId) {
@@ -1447,11 +1618,18 @@ class Layer1AccountingIntegrationTest {
         }
         assertNotNull(targetClaim)
         assertEquals(sl03ForLease.outboxId, targetClaim.outboxId)
+        assertEquals("TAX_INVOICE_DRAFT_XML", targetClaim.targetChannel)
         assertEquals(1, targetClaim.dispatchAttempts)
 
-        // Unverified Hometax tenant blocked with ERR_HOMETAX_TENANT_UNVERIFIED.
+        // WR-01: Live signing cert registration + live Popbill/NTS dispatch + issuance API keys hard-blocked in Phase 1.
         assertEquals(
-            "ERR_HOMETAX_TENANT_UNVERIFIED",
+            "ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY",
+            assertFailsWith<Layer0Error> {
+                outboxGateway.registerHometaxTenantReadiness(mainEntity, "1234567890", deptUserVerified = true, signingCertValid = true, LocalDate.of(2027, 11, 1))
+            }.code,
+        )
+        assertEquals(
+            "ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY",
             assertFailsWith<Layer0Error> {
                 outboxGateway.dispatchAndFinalize(
                     claimed = targetClaim,
@@ -1467,17 +1645,81 @@ class Layer1AccountingIntegrationTest {
                 )
             }.code,
         )
-        outboxGateway.registerHometaxTenantReadiness(mainEntity, "1234567890", deptUserVerified = true, signingCertValid = true, LocalDate.of(2027, 11, 1))
+        assertEquals(
+            "ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY",
+            assertFailsWith<Layer0Error> {
+                outboxGateway.dispatchAndFinalize(
+                    claimed = targetClaim,
+                    outboundRequestPayload = mapOf("popbillSecretKey" to "live_secret_dummy", "draftSha" to draftXml.sha256),
+                    vendorId = "PORTAL_STAGING",
+                    endpointHost = "portal-staging.local",
+                    tlsVersion = "TLSv1.3",
+                    tlsCipher = "TLS_AES_256_GCM_SHA384",
+                    serverCertAlg = "RSA-2048",
+                    httpStatus = 200,
+                    latencyMs = 45,
+                    vendorReceipt = mapOf("code" to 1),
+                )
+            }.code,
+        )
+        assertEquals(
+            "ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY",
+            assertFailsWith<Layer0Error> {
+                outboxGateway.dispatchAndFinalize(
+                    claimed = targetClaim.copy(targetChannel = "POPBILL_ETAX_SL03"),
+                    outboundRequestPayload = mapOf("mgtKey" to targetClaim.exportBatchKey),
+                    vendorId = "PORTAL_STAGING",
+                    endpointHost = "portal-staging.local",
+                    tlsVersion = "TLSv1.3",
+                    tlsCipher = "TLS_AES_256_GCM_SHA384",
+                    serverCertAlg = "RSA-2048",
+                    httpStatus = 200,
+                    latencyMs = 45,
+                    vendorReceipt = mapOf("code" to 1),
+                )
+            }.code,
+        )
+        for ((host, ch, extraPayload) in listOf(
+            Triple("api.linkhub.co.kr", "TAX_INVOICE_DRAFT_XML", emptyMap<String, Any?>()),
+            Triple("api.nts.go.kr", "TAX_INVOICE_DRAFT_XML", emptyMap<String, Any?>()),
+            Triple("www.esero.go.kr", "TAX_INVOICE_DRAFT_XML", emptyMap<String, Any?>()),
+            Triple("portal-staging.local", "POPBILL_LIVE", emptyMap<String, Any?>()),
+            Triple("portal-staging.local", "TAX_INVOICE_DRAFT_XML", mapOf("popbillApiKey" to "live_key")),
+            Triple("portal-staging.local", "TAX_INVOICE_DRAFT_XML", mapOf("linkhubSecretKey" to "live_sec")),
+            Triple("portal-staging.local", "TAX_INVOICE_DRAFT_XML", mapOf("xml" to "<Invoice><Signature><SignedInfo/></Signature></Invoice>")),
+        )) {
+            assertEquals(
+                "ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY",
+                assertFailsWith<Layer0Error> {
+                    outboxGateway.dispatchAndFinalize(
+                        claimed = targetClaim.copy(targetChannel = ch),
+                        outboundRequestPayload = mapOf("mgtKey" to targetClaim.exportBatchKey) + extraPayload,
+                        vendorId = "PORTAL_STAGING",
+                        endpointHost = host,
+                        tlsVersion = "TLSv1.3",
+                        tlsCipher = "TLS_AES_256_GCM_SHA384",
+                        serverCertAlg = "RSA-2048",
+                        httpStatus = 200,
+                        latencyMs = 45,
+                        vendorReceipt = mapOf("code" to 1),
+                    )
+                }.code,
+            )
+        }
 
-        // TLSv1.2 rejected (FB-1.5 TLS 1.3 only).
+        // Read-only tenant metadata (without live signing cert) AND inbound Popbill webhook verification keep working!
+        outboxGateway.registerHometaxTenantReadiness(mainEntity, "1234567890", deptUserVerified = true, signingCertValid = false, certExpireDate = null)
+        AspWebhookVerifier.verifyPopbillWebhook("54.180.62.221", "1234567890", "1234567890", "wh_read_tok_1", "wh_read_tok_1")
+
+        // TLSv1.2 rejected (FB-1.5 TLS 1.3 only) on customer-portal draft staging rail.
         assertEquals(
             "ERR_TLS_VERSION_FORBIDDEN",
             assertFailsWith<Layer0Error> {
                 outboxGateway.dispatchAndFinalize(
                     claimed = targetClaim,
-                    outboundRequestPayload = mapOf("mgtKey" to targetClaim.exportBatchKey),
-                    vendorId = "POPBILL",
-                    endpointHost = "popbill.linkhub.co.kr",
+                    outboundRequestPayload = mapOf("draftSha256" to draftXml.sha256, "format" to draftXml.format),
+                    vendorId = "PORTAL_STAGING",
+                    endpointHost = "portal-staging.local",
                     tlsVersion = "TLSv1.2",
                     tlsCipher = "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
                     serverCertAlg = "RSA-2048",
@@ -1488,7 +1730,7 @@ class Layer1AccountingIntegrationTest {
             }.code,
         )
 
-        // Simulate worker-A crash: wait for 1s lease to expire, worker-B reclaims (attempt=2) and finalizes.
+        // Simulate worker-A crash: wait for 1s lease to expire, worker-B reclaims (attempt=2) and dispatches unsigned portal draft.
         Thread.sleep(1_250)
         val reclaimed = outboxGateway.claimNext(mainEntity, "worker-B-recovery", leaseTtlSeconds = 30L)
         assertNotNull(reclaimed)
@@ -1496,15 +1738,15 @@ class Layer1AccountingIntegrationTest {
         assertEquals(2, reclaimed.dispatchAttempts)
         outboxGateway.dispatchAndFinalize(
             claimed = reclaimed,
-            outboundRequestPayload = mapOf("mgtKey" to reclaimed.exportBatchKey),
-            vendorId = "POPBILL",
-            endpointHost = "popbill.linkhub.co.kr",
+            outboundRequestPayload = mapOf("draftSha256" to draftXml.sha256, "format" to draftXml.format, "mode" to "PHASE1_UNSIGNED_DRAFT"),
+            vendorId = "PORTAL_STAGING",
+            endpointHost = "portal-staging.local",
             tlsVersion = "TLSv1.3",
             tlsCipher = "TLS_AES_256_GCM_SHA384",
             serverCertAlg = "RSA-2048",
             httpStatus = 200,
             latencyMs = 42,
-            vendorReceipt = mapOf("ntsConfirmNum" to "20261120-41000001-99999999"),
+            vendorReceipt = mapOf("portalDraftStaged" to true),
         )
         // Worker-A wakes up with stale attempt=1 -> fails closed with ERR_OUTBOX_LEASE_FENCE_LOST!
         assertEquals(
@@ -1562,7 +1804,17 @@ class Layer1AccountingIntegrationTest {
         )
         assertTrue(downstreamProposal.stagedProposalId!! in unwindRes.heldProposalIds)
         assertTrue(sl03UnwindTarget.outboxId in unwindRes.heldOutboxIds)
-        assertEquals(EtaxUnwindAction.CANCELLED_PRE_NTS, unwindRes.etaxAction)
+        assertEquals(EtaxUnwindAction.DRAFT_CANCELLED_LOCAL, unwindRes.etaxAction)
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement("SELECT nts_state FROM l1_acct.vat_invoice_registry WHERE invoice_id = ?").use { ps ->
+                ps.setObject(1, sl03UnwindTarget.invoiceId)
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals("DRAFT_CANCELLED", rs.getString("nts_state"))
+                }
+            }
+        }
 
         // Verify outbox row is HOLD_UNWIND and blocked from dispatch/export (ERR_OUTBOX_HOLD_UNWIND_FROZEN).
         assertEquals(
@@ -2077,6 +2329,12 @@ class Layer1AccountingIntegrationTest {
             }.code,
         )
         assertEquals(
+            "ERR_INVALID_PERIOD_TRANSITION",
+            assertFailsWith<Layer0Error> {
+                coreService.transitionPeriodState(mainEntity, "STATUTORY", periodJul, "OPEN", cfo, qaTsBase)
+            }.code,
+        )
+        assertEquals(
             "ERR_PERIOD_CLOSED_FOR_ROUTINE_POST",
             assertFailsWith<Layer0Error> {
                 coreService.postApVoucher(
@@ -2089,6 +2347,32 @@ class Layer1AccountingIntegrationTest {
                         contractId = "CTR_CLOSED_WIN",
                         supplyAmountKrw = 100_000L,
                         threeWayMatch = ThreeWayMatchInput(10_000L, 10L, 10L, 10_000L, 10L),
+                        nowUtc = qaTsBase,
+                    ),
+                )
+            }.code,
+        )
+        assertEquals(
+            "ERR_PERIOD_CLOSED_FOR_ROUTINE_POST",
+            assertFailsWith<Layer0Error> {
+                coreService.postJournalEntry(
+                    JournalEntryRequest(
+                        entityId = mainEntity,
+                        actor = cfo,
+                        occurredOn = LocalDate.of(2026, 7, 20),
+                        attributedPeriod = periodJul,
+                        legs = listOf(
+                            LedgerLegInput(
+                                compartmentId = "FINANCE",
+                                accountOrBinId = KoreanAccounts.CASH_BANK,
+                                amount = MinorAmount(10_000L, "KRW", 0),
+                            ),
+                            LedgerLegInput(
+                                compartmentId = "FINANCE",
+                                accountOrBinId = KoreanAccounts.SALES_REVENUE,
+                                amount = MinorAmount(-10_000L, "KRW", 0),
+                            ),
+                        ),
                         nowUtc = qaTsBase,
                     ),
                 )
@@ -2447,7 +2731,32 @@ class Layer1AccountingIntegrationTest {
             conn.rollback()
         }
 
-        // B-04 & M-05: Post-14:30 KST r2d unwind -> STAGED_AMENDMENT_INVOICE keeping ₩0 VAT tie-out + double-unwind blocked + blank webhook & expired cert blocked!
+        // WR-01 Phase-1 Draft Unwind + Spec 11 §2.3 Post-14:30 KST r2d unwind on historical PHASE2_LIVE_ISSUANCE + B2 negative is_reversal allocation!
+        val arPhase1DraftUnwind = coreService.postArSalesInvoice(
+            ArSalesInvoiceRequest(
+                entityId = mainEntity,
+                actor = finMgr,
+                occurredOn = LocalDate.of(2026, 8, 12),
+                attributedPeriod = periodAug,
+                counterpartyId = "CUST_AUG_DRAFT_UNWIND",
+                supplyAmountKrw = 400_000L,
+                issueDate = LocalDate.of(2026, 8, 12),
+                nowUtc = split30Base.plusSeconds(12L * 86_400L),
+            ),
+        )
+        val draftCancelRes = unwindEngine.executePreVatCascadeUnwind(
+            entityId = mainEntity,
+            rootEventId = arPhase1DraftUnwind.eventId,
+            rootEventPeriod = periodAug,
+            actor = finMgr,
+            unwindPeriod = periodAug,
+            unwindReasonCode = "PHASE1_DRAFT_CANCELLED_LOCALLY",
+            nowUtc = split30Base.plusSeconds(12L * 86_400L + 60L),
+        )
+        assertEquals(EtaxUnwindAction.DRAFT_CANCELLED_LOCAL, draftCancelRes.etaxAction)
+        assertEquals(0L, coreService.packageQuarterlyVatReturn(mainEntity, 2026, 3).ledgerTieOutDriftKrw)
+
+        // Imported historical PHASE2_LIVE_ISSUANCE rows (zero live Popbill keys in Room 1) exercise Spec 11 §2.3 STAGED_AMENDMENT_INVOICE & cliff packet.
         val arPostCutoff = coreService.postArSalesInvoice(
             ArSalesInvoiceRequest(
                 entityId = mainEntity,
@@ -2457,9 +2766,18 @@ class Layer1AccountingIntegrationTest {
                 counterpartyId = "CUST_AUG_UNWIND",
                 supplyAmountKrw = 1_000_000L,
                 issueDate = LocalDate.of(2026, 8, 12),
-                nowUtc = split30Base.plusSeconds(12L * 86_400L),
+                nowUtc = split30Base.plusSeconds(12L * 86_400L + 120L),
             ),
         )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement(
+                "UPDATE l1_acct.vat_invoice_registry SET draft_mode = 'PHASE2_LIVE_ISSUANCE', nts_handoff_mode = 'NEXT_BUSINESS_DAY_1500', nts_state = 'ISSUED_PRE_NTS' WHERE invoice_id = ?",
+            ).use { ps ->
+                ps.setObject(1, arPostCutoff.invoiceId)
+                ps.executeUpdate()
+            }
+        }
         // Next business day 2026-08-13 15:00 KST is AFTER 14:30 KST cutoff -> STAGED_AMENDMENT_INVOICE!
         val post1430Kst = ZonedDateTime.of(2026, 8, 13, 15, 0, 0, 0, ZoneId.of("Asia/Seoul")).toInstant()
         // AI agent cannot execute binding r2d cascade unwind (ERR_AGENT_NO_JEONGYEOL).
@@ -2517,9 +2835,18 @@ class Layer1AccountingIntegrationTest {
                 counterpartyId = "CUST_AUG_CLIFF",
                 supplyAmountKrw = 500_000L,
                 issueDate = LocalDate.of(2026, 8, 15),
-                nowUtc = split30Base.plusSeconds(12L * 86_400L),
+                nowUtc = split30Base.plusSeconds(12L * 86_400L + 180L),
             ),
         )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement(
+                "UPDATE l1_acct.vat_invoice_registry SET draft_mode = 'PHASE2_LIVE_ISSUANCE', nts_handoff_mode = 'IMMEDIATE_SEND_TO_NTS', nts_state = 'TRANSMITTED_NTS' WHERE invoice_id = ?",
+            ).use { ps ->
+                ps.setObject(1, arPostCliff.invoiceId)
+                ps.executeUpdate()
+            }
+        }
         val pastSep10Cliff = ZonedDateTime.of(2026, 9, 15, 10, 0, 0, 0, ZoneId.of("Asia/Seoul")).toInstant()
         assertEquals(
             "ERR_HW_2FA_REQUIRED",
@@ -2546,6 +2873,96 @@ class Layer1AccountingIntegrationTest {
         )
         assertEquals(EtaxUnwindAction.BLOCKED_POST_CLIFF_TAX_ACCOUNTANT_PACKET, cliffUnwind.etaxAction)
         assertNotNull(cliffUnwind.taxAccountantPacket)
+
+        // B2 canonical contract proof: non-cash netting unwind inserts is_reversal=TRUE with negative allocated amounts!
+        val netAr = coreService.postArSalesInvoice(
+            ArSalesInvoiceRequest(
+                entityId = mainEntity,
+                actor = finMgr,
+                occurredOn = LocalDate.of(2026, 12, 20),
+                attributedPeriod = periodDec,
+                counterpartyId = "DUAL_PARTY_UNWIND",
+                supplyAmountKrw = 200_000L,
+                issueDate = LocalDate.of(2026, 12, 20),
+                nowUtc = split30Base.plusSeconds(12L * 86_400L + 240L),
+            ),
+        )
+        val netAp = coreService.postApVoucher(
+            ApVoucherRequest(
+                entityId = mainEntity,
+                actor = finMgr,
+                occurredOn = LocalDate.of(2026, 12, 20),
+                attributedPeriod = periodDec,
+                counterpartyId = "DUAL_PARTY_UNWIND",
+                contractId = "CTR_DUAL_UNWIND",
+                supplyAmountKrw = 200_000L,
+                threeWayMatch = ThreeWayMatchInput(200_000L, 1L, 1L, 200_000L, 1L),
+                nowUtc = split30Base.plusSeconds(12L * 86_400L + 250L),
+            ),
+        )
+        val (nettingEvId, _) = coreService.postApArNetting(
+            entityId = mainEntity,
+            actor = cfo,
+            occurredOn = LocalDate.of(2026, 12, 21),
+            attributedPeriod = periodDec,
+            counterpartyId = "DUAL_PARTY_UNWIND",
+            nettingAgreementRef = "AGREE_UNWIND_B2",
+            netAmountKrw = 220_000L,
+            apLegPeriod = periodDec,
+            apLegId = netAp.apLegId,
+            arLegPeriod = periodDec,
+            arLegId = netAr.arLegId,
+            nowUtc = split30Base.plusSeconds(12L * 86_400L + 260L),
+        )
+        val nettingUnwind = unwindEngine.executePreVatCascadeUnwind(
+            entityId = mainEntity,
+            rootEventId = nettingEvId,
+            rootEventPeriod = periodDec,
+            actor = cfo,
+            unwindPeriod = periodDec,
+            unwindReasonCode = "NETTING_REVERSAL_SIGN_PROOF",
+            nowUtc = split30Base.plusSeconds(12L * 86_400L + 270L),
+        )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement(
+                "SELECT is_reversal, allocated_txn_amount, allocated_functional_amount FROM public.leg_settlement_alloc WHERE entity_id = ? AND event_id = ?",
+            ).use { ps ->
+                ps.setString(1, mainEntity.value)
+                ps.setObject(2, nettingUnwind.reversalEventId)
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next())
+                    assertTrue(rs.getBoolean("is_reversal"))
+                    assertEquals(-220_000L, rs.getLong("allocated_txn_amount"))
+                    assertEquals(-220_000L, rs.getLong("allocated_functional_amount"))
+                }
+            }
+        }
+        // D-02 Regression Proof: Sequential unwind of netting endpoint netAr AFTER nettingEvId MUST NOT duplicate negative allocation reversal!
+        unwindEngine.executePreVatCascadeUnwind(
+            entityId = mainEntity,
+            rootEventId = netAr.eventId,
+            rootEventPeriod = periodDec,
+            actor = cfo,
+            unwindPeriod = periodDec,
+            unwindReasonCode = "SEQUENTIAL_ENDPOINT_AFTER_NETTING_UNWIND",
+            nowUtc = split30Base.plusSeconds(12L * 86_400L + 280L),
+        )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement(
+                "SELECT COUNT(*)::INT AS cnt, COALESCE(SUM(allocated_txn_amount), 0)::BIGINT AS net_amt FROM public.leg_settlement_alloc WHERE entity_id = ? AND (settled_leg_id = ? OR settling_leg_id = ?)",
+            ).use { ps ->
+                ps.setString(1, mainEntity.value)
+                ps.setObject(2, netAr.arLegId)
+                ps.setObject(3, netAr.arLegId)
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals(2, rs.getInt("cnt"), "Must have exact 1 positive + 1 negative allocation row (zero duplicate reversal)")
+                    assertEquals(0L, rs.getLong("net_amt"), "Sequential netting + endpoint unwind must net to exact 0L")
+                }
+            }
+        }
 
         // State (iii) recovery rejects AP_TRADE credit offset and non-positive amount.
         assertEquals(

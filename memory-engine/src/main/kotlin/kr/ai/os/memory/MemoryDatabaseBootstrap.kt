@@ -48,5 +48,26 @@ object MemoryDatabaseBootstrap {
         st.execute("REVOKE ALL ON SCHEMA core_memory, brain FROM ${cfg.writerRole}")
         st.execute("GRANT USAGE ON SCHEMA core_memory, brain TO ${cfg.writerRole}")
         st.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA core_memory, brain TO ${cfg.writerRole}")
+        st.execute(
+            """
+            DO ${'$'}${'$'}
+            DECLARE
+                v_fn RECORD;
+            BEGIN
+                FOR v_fn IN
+                    SELECT p.oid::regprocedure AS sig
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass
+                    JOIN pg_extension e ON e.oid = d.refobjid
+                    WHERE n.nspname = 'public'
+                      AND e.extname = 'pg_trgm'
+                LOOP
+                    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO ${cfg.writerRole}', v_fn.sig);
+                END LOOP;
+            END
+            ${'$'}${'$'};
+            """.trimIndent(),
+        )
     }
 }

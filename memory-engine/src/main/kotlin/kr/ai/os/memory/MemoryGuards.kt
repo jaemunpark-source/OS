@@ -211,11 +211,12 @@ data class SynthesizedPrecedent(
     val proseRuleKo: String,
     val structuredPredicate: Map<String, Any?>,
     val normalizedScopeFilter: Map<String, String>,
+    val normalizedWorkflowTypes: List<String>,
     val validToKst: LocalDate,
 )
 
 /**
- * Deterministic B-07 3-fence one-tap precedent validator and template synthesizer (Spec 4B v2.1 §3.2).
+ * Deterministic B-07 3-fence one-tap precedent validator and template synthesizer (Spec 4B v2.1 §3.2, WR-01).
  */
 object B07PrecedentValidator {
     private val ALLOWED_SURFACES = setOf(
@@ -226,6 +227,45 @@ object B07PrecedentValidator {
     private val ALLOWED_SCOPE_KEYS = setOf("party_id", "item_id", "sku_group", "compartment_id")
     private val FORBIDDEN_SCOPE_VALUES = setOf("", "*", "%", "all", "entity_wide", "firm_public")
 
+    private val FORBIDDEN_ACCOUNTING_COMPARTMENTS = setOf(
+        "FIRM_PUBLIC", "FINANCE", "ACCOUNTING", "ACCT", "TAX", "VAT", "TREASURY",
+        "CASH", "CLOSE", "PAYROLL", "COGS", "FX", "GL", "AP", "AR", "WHT",
+        "AUDIT", "STATUTORY", "LEGAL", "GOV", "PRIVACY", "PLANT",
+    )
+
+    private val FORBIDDEN_COMPARTMENT_PREFIXES = listOf("HR_", "FIN_", "ACCT_", "TAX_", "AUDIT_")
+
+    private val FORBIDDEN_WORKFLOW_PREFIXES = listOf(
+        "TX-", "TX_", "FN-", "FN_", "SL-", "SL_", "GL", "AP", "AR", "VAT", "CASH",
+        "CLOSE", "TAX", "PAYROLL", "COGS", "FX", "WHT", "ACCOUNT", "JOURNAL",
+        "LEDGER", "ETAX", "SUBCONTRACT", "HR-03", "HR_03", "STATUTORY", "AUDIT",
+        "PLANT",
+    )
+
+    val ALLOWED_NON_STATUTORY_WORKFLOWS: Set<String> = setOf(
+        "SALES_ORDER",
+        "SALES_QUOTE",
+        "CRM_TIMELINE",
+        "CRM_FOLLOWUP",
+        "FREIGHT_DISPATCH",
+        "FREIGHT_ROUTING",
+        "LOGISTICS_DISPATCH",
+        "DELIVERY_SCHEDULE_CHECK",
+        "SHIPPING_CARRIER_PREF",
+        "TICKET_TRIAGE",
+        "TICKET_ROUTING",
+        "TEAM_PREF_ROUTING",
+        "TEAM_PREF_MEMO",
+        "OPS_DISPATCH_PREF",
+    )
+
+    fun isAllowedNonStatutoryWorkflow(workflowType: String): Boolean {
+        val norm = CanonicalJson.normalizeNfc(workflowType).trim().uppercase()
+        if (norm.isEmpty()) return false
+        if (FORBIDDEN_WORKFLOW_PREFIXES.any { norm == it || norm.startsWith(it) }) return false
+        return norm in ALLOWED_NON_STATUTORY_WORKFLOWS
+    }
+
     private val ALLOWED_DIFF_TEMPLATES: Map<String, String> = mapOf(
         "cost_center_id" to "지정 범위 전표의 기본 귀속 코스트센터를 [%s]로 제안",
         "freight_carrier_id" to "지정 범위 출고의 기본 운송사를 [%s]로 제안",
@@ -235,6 +275,53 @@ object B07PrecedentValidator {
 
     private val SURROGATE_CODE_RE = Regex("^[A-Za-z0-9_:-]{2,64}$")
     private val AI_PREFIX_RE = Regex("^(AI_|AGENT_)", RegexOption.IGNORE_CASE)
+
+    fun validateNonAccountingOneTapScope(
+        compartmentIds: List<String>,
+        workflowTypes: List<String>,
+    ): List<String> {
+        val cleanDepts = compartmentIds.map { CanonicalJson.normalizeNfc(it).trim() }.filter { it.isNotEmpty() }
+        if (cleanDepts.size != 1) {
+            throw Layer0Error(
+                "ERR_PRECEDENT_FASTPATH_FORBIDDEN",
+                "B-07 one-tap precedent requires exactly 1 non-accounting compartment, got $cleanDepts",
+            )
+        }
+        val deptUpper = cleanDepts[0].uppercase()
+        if (deptUpper in FORBIDDEN_ACCOUNTING_COMPARTMENTS ||
+            FORBIDDEN_COMPARTMENT_PREFIXES.any { deptUpper.startsWith(it) }
+        ) {
+            throw Layer0Error(
+                "ERR_PRECEDENT_FASTPATH_FORBIDDEN",
+                "WR-01 forbids APPROVAL_CARD_ONETAP precedent saving on accounting/statutory/public compartment '${cleanDepts[0]}'",
+            )
+        }
+        val cleanWfs = workflowTypes
+            .map { CanonicalJson.normalizeNfc(it).trim().uppercase() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (cleanWfs.isEmpty()) {
+            throw Layer0Error(
+                "ERR_PRECEDENT_FASTPATH_FORBIDDEN",
+                "WR-01 requires explicit allow-listed F-03 non-statutory workflowTypes on APPROVAL_CARD_ONETAP",
+            )
+        }
+        for (wf in cleanWfs) {
+            if (FORBIDDEN_WORKFLOW_PREFIXES.any { wf == it || wf.startsWith(it) }) {
+                throw Layer0Error(
+                    "ERR_PRECEDENT_FASTPATH_FORBIDDEN",
+                    "WR-01 forbids APPROVAL_CARD_ONETAP precedent saving on accounting/statutory workflow '$wf'",
+                )
+            }
+            if (wf !in ALLOWED_NON_STATUTORY_WORKFLOWS) {
+                throw Layer0Error(
+                    "ERR_PRECEDENT_FASTPATH_FORBIDDEN",
+                    "WR-01 fail-closed: workflow '$wf' is outside allow-listed F-03 Tier-1 team preferences $ALLOWED_NON_STATUTORY_WORKFLOWS",
+                )
+            }
+        }
+        return cleanWfs
+    }
 
     fun validateAndSynthesize(
         req: OneTapPrecedentRequest,
@@ -278,6 +365,7 @@ object B07PrecedentValidator {
                 "B-07 one-tap precedent requires exactly 1 non-public compartment inside manager scope $managerCompartments, got $cleanDepts",
             )
         }
+        val normalizedWorkflows = validateNonAccountingOneTapScope(cleanDepts, req.workflowTypes)
         if (req.checkerActor.actorKind != ActorKind.HUMAN) {
             throw Layer0Error("ERR_AGENT_NO_JEONGYEOL", "Agents may never ratify B-07 precedents")
         }
@@ -361,6 +449,7 @@ object B07PrecedentValidator {
             proseRuleKo = proseKo,
             structuredPredicate = predicate,
             normalizedScopeFilter = cleanScope,
+            normalizedWorkflowTypes = normalizedWorkflows,
             validToKst = validTo,
         )
     }

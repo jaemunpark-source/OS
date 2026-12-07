@@ -76,7 +76,36 @@ FROM public.event e
 WHERE lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
   AND e.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND NOT (e.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
-  AND NOT (COALESCE(e.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED']);
+  AND NOT (COALESCE(e.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED'])
+  AND (
+      e.record_type <> 'sys.person_pii_erasure'
+      OR EXISTS (
+          SELECT 1
+          FROM t3.sealed_act a_ok
+          WHERE a_ok.entity_id = e.entity_id
+            AND a_ok.act_id = e.authority_act_id
+            AND lower(a_ok.chain_id) NOT LIKE 'hr_%'
+            AND lower(a_ok.chain_id) NOT LIKE 'class0_hr%'
+            AND lower(COALESCE(e.payload_json ->> 'token_id', e.payload_json ->> 'pii_token_id', '')) NOT LIKE 'pii_hr%'
+            AND lower(COALESCE(e.payload_json ->> 'token_id', e.payload_json ->> 'pii_token_id', '')) NOT LIKE 'hr_%'
+            AND upper(COALESCE(e.payload_json ->> 'legal_basis', '')) NOT LIKE 'HR_%'
+            AND (
+                (
+                    a_ok.act_metadata_json ? 'subject_kind'
+                    AND upper(a_ok.act_metadata_json ->> 'subject_kind') NOT LIKE 'HR_%'
+                    AND upper(a_ok.act_metadata_json ->> 'subject_kind') <> 'EMPLOYEE'
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM pii_vault.person_pii p_ok
+                    WHERE p_ok.entity_id = e.entity_id
+                      AND p_ok.pii_token_id = COALESCE(e.payload_json ->> 'token_id', e.payload_json ->> 'pii_token_id', '')
+                      AND upper(p_ok.subject_kind) NOT LIKE 'HR_%'
+                      AND upper(p_ok.subject_kind) <> 'EMPLOYEE'
+                )
+            )
+      )
+  );
 
 CREATE OR REPLACE VIEW audit_ro.v_statutory_ledger_legs
 WITH (security_barrier = true) AS
@@ -160,7 +189,36 @@ JOIN public.event e
 WHERE lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
   AND e.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND NOT (e.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
-  AND NOT (COALESCE(e.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED']);
+  AND NOT (COALESCE(e.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED'])
+  AND (
+      e.record_type <> 'sys.person_pii_erasure'
+      OR EXISTS (
+          SELECT 1
+          FROM t3.sealed_act a_ok
+          WHERE a_ok.entity_id = e.entity_id
+            AND a_ok.act_id = e.authority_act_id
+            AND lower(a_ok.chain_id) NOT LIKE 'hr_%'
+            AND lower(a_ok.chain_id) NOT LIKE 'class0_hr%'
+            AND lower(COALESCE(e.payload_json ->> 'token_id', e.payload_json ->> 'pii_token_id', '')) NOT LIKE 'pii_hr%'
+            AND lower(COALESCE(e.payload_json ->> 'token_id', e.payload_json ->> 'pii_token_id', '')) NOT LIKE 'hr_%'
+            AND upper(COALESCE(e.payload_json ->> 'legal_basis', '')) NOT LIKE 'HR_%'
+            AND (
+                (
+                    a_ok.act_metadata_json ? 'subject_kind'
+                    AND upper(a_ok.act_metadata_json ->> 'subject_kind') NOT LIKE 'HR_%'
+                    AND upper(a_ok.act_metadata_json ->> 'subject_kind') <> 'EMPLOYEE'
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM pii_vault.person_pii p_ok
+                    WHERE p_ok.entity_id = e.entity_id
+                      AND p_ok.pii_token_id = COALESCE(e.payload_json ->> 'token_id', e.payload_json ->> 'pii_token_id', '')
+                      AND upper(p_ok.subject_kind) NOT LIKE 'HR_%'
+                      AND upper(p_ok.subject_kind) <> 'EMPLOYEE'
+                )
+            )
+      )
+  );
 
 CREATE OR REPLACE VIEW audit_ro.v_statutory_settlement_alloc
 WITH (security_barrier = true) AS
@@ -192,7 +250,36 @@ JOIN public.event e
 WHERE lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
   AND e.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND NOT (e.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
-  AND NOT (COALESCE(e.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED']);
+  AND NOT (COALESCE(e.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED'])
+  AND (
+      e.record_type <> 'sys.person_pii_erasure'
+      OR EXISTS (
+          SELECT 1
+          FROM t3.sealed_act a_ok
+          WHERE a_ok.entity_id = e.entity_id
+            AND a_ok.act_id = e.authority_act_id
+            AND lower(a_ok.chain_id) NOT LIKE 'hr_%'
+            AND lower(a_ok.chain_id) NOT LIKE 'class0_hr%'
+            AND lower(COALESCE(e.payload_json ->> 'token_id', e.payload_json ->> 'pii_token_id', '')) NOT LIKE 'pii_hr%'
+            AND lower(COALESCE(e.payload_json ->> 'token_id', e.payload_json ->> 'pii_token_id', '')) NOT LIKE 'hr_%'
+            AND upper(COALESCE(e.payload_json ->> 'legal_basis', '')) NOT LIKE 'HR_%'
+            AND (
+                (
+                    a_ok.act_metadata_json ? 'subject_kind'
+                    AND upper(a_ok.act_metadata_json ->> 'subject_kind') NOT LIKE 'HR_%'
+                    AND upper(a_ok.act_metadata_json ->> 'subject_kind') <> 'EMPLOYEE'
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM pii_vault.person_pii p_ok
+                    WHERE p_ok.entity_id = e.entity_id
+                      AND p_ok.pii_token_id = COALESCE(e.payload_json ->> 'token_id', e.payload_json ->> 'pii_token_id', '')
+                      AND upper(p_ok.subject_kind) NOT LIKE 'HR_%'
+                      AND upper(p_ok.subject_kind) <> 'EMPLOYEE'
+                )
+            )
+      )
+  );
 
 CREATE OR REPLACE VIEW audit_ro.v_statutory_record_links
 WITH (security_barrier = true) AS
@@ -256,7 +343,23 @@ JOIN t3.sealed_act a
  AND a.entity_id = eo.entity_id
 WHERE lower(a.chain_id) NOT LIKE 'hr_%' AND lower(a.chain_id) NOT LIKE 'class0_hr%'
   AND eo.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
-  AND NOT (eo.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED']);
+  AND NOT (eo.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
+  AND (
+      eo.linked_event_id IS NULL
+      OR NOT EXISTS (
+          SELECT 1
+          FROM public.event e_hr
+          WHERE e_hr.entity_id = eo.entity_id
+            AND e_hr.event_id = eo.linked_event_id
+            AND (
+                lower(e_hr.chain_id) LIKE 'hr_%'
+                OR lower(e_hr.chain_id) LIKE 'class0_hr%'
+                OR e_hr.compartment_id IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
+                OR e_hr.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED']
+                OR COALESCE(e_hr.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED']
+            )
+      )
+  );
 
 CREATE OR REPLACE VIEW audit_ro.v_t3_entity_chain_head
 WITH (security_barrier = true) AS
@@ -313,7 +416,35 @@ SELECT
     a.recorded_at_utc,
     a.shipped_external
 FROM t3.sealed_act a
-WHERE lower(a.chain_id) NOT LIKE 'hr_%' AND lower(a.chain_id) NOT LIKE 'class0_hr%';
+WHERE lower(a.chain_id) NOT LIKE 'hr_%' AND lower(a.chain_id) NOT LIKE 'class0_hr%'
+  AND (
+      a.act_kind NOT IN ('SYS:PERSON_PII_ERASURE', 'SIGN:PERSON_PII_ERASURE', 'SYS:ERASE_PERSON_PII')
+      OR (
+          lower(COALESCE(a.act_metadata_json ->> 'token_id', '')) NOT LIKE 'pii_hr%'
+          AND lower(COALESCE(a.act_metadata_json ->> 'token_id', '')) NOT LIKE 'hr_%'
+          AND upper(COALESCE(a.act_metadata_json ->> 'legal_basis', '')) NOT LIKE 'HR_%'
+          AND lower(COALESCE(a.act_metadata_json ->> 'deleted_by_actor', '')) NOT LIKE 'hr:%'
+          AND (
+              (
+                  a.act_metadata_json ? 'subject_kind'
+                  AND upper(a.act_metadata_json ->> 'subject_kind') NOT LIKE 'HR_%'
+                  AND upper(a.act_metadata_json ->> 'subject_kind') <> 'EMPLOYEE'
+              )
+              OR EXISTS (
+                  SELECT 1
+                  FROM pii_vault.deletion_certificate c_ok
+                  JOIN pii_vault.person_pii p_ok
+                    ON p_ok.entity_id = c_ok.entity_id
+                   AND p_ok.pii_token_id = c_ok.token_id
+                  WHERE c_ok.entity_id = a.entity_id
+                    AND c_ok.authority_act_id = a.act_id
+                    AND c_ok.target_kind = 'PERSON_PII'
+                    AND upper(p_ok.subject_kind) NOT LIKE 'HR_%'
+                    AND upper(p_ok.subject_kind) <> 'EMPLOYEE'
+              )
+          )
+      )
+  );
 
 -- T1 / B3a statutory masters & period views (zero personal PII tokens exposed).
 CREATE OR REPLACE VIEW audit_ro.v_t1_legal_entity
@@ -451,6 +582,22 @@ WHERE d.vault_state = 'ACTIVE'
                 AND lower(a.chain_id) NOT LIKE 'hr_%' AND lower(a.chain_id) NOT LIKE 'class0_hr%'
                 AND eo.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
                 AND NOT (eo.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
+                AND (
+                    eo.linked_event_id IS NULL
+                    OR NOT EXISTS (
+                        SELECT 1
+                        FROM public.event e_hr
+                        WHERE e_hr.entity_id = eo.entity_id
+                          AND e_hr.event_id = eo.linked_event_id
+                          AND (
+                              lower(e_hr.chain_id) LIKE 'hr_%'
+                              OR lower(e_hr.chain_id) LIKE 'class0_hr%'
+                              OR e_hr.compartment_id IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
+                              OR e_hr.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED']
+                              OR COALESCE(e_hr.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED']
+                          )
+                    )
+                )
           )
           AND NOT EXISTS (
               SELECT 1
@@ -466,6 +613,22 @@ WHERE d.vault_state = 'ACTIVE'
                     OR lower(a_hr.chain_id) LIKE 'class0_hr%'
                     OR eo_hr.compartment_id IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
                     OR eo_hr.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED']
+                    OR (
+                        eo_hr.linked_event_id IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1
+                            FROM public.event e_hr2
+                            WHERE e_hr2.entity_id = eo_hr.entity_id
+                              AND e_hr2.event_id = eo_hr.linked_event_id
+                              AND (
+                                  lower(e_hr2.chain_id) LIKE 'hr_%'
+                                  OR lower(e_hr2.chain_id) LIKE 'class0_hr%'
+                                  OR e_hr2.compartment_id IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
+                                  OR e_hr2.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED']
+                                  OR COALESCE(e_hr2.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED']
+                              )
+                        )
+                    )
                 )
           )
       )
@@ -490,6 +653,30 @@ INNER JOIN t3.sealed_act a
  AND a.entity_id = c.entity_id
 WHERE lower(a.chain_id) NOT LIKE 'hr_%'
   AND lower(a.chain_id) NOT LIKE 'class0_hr%'
+  AND (
+      c.target_kind <> 'PERSON_PII'
+      OR (
+          lower(c.token_id) NOT LIKE 'pii_hr%'
+          AND lower(c.token_id) NOT LIKE 'hr_%'
+          AND upper(c.legal_basis) NOT LIKE 'HR_%'
+          AND lower(c.deleted_by_actor) NOT LIKE 'hr:%'
+          AND (
+              (
+                  a.act_metadata_json ? 'subject_kind'
+                  AND upper(a.act_metadata_json ->> 'subject_kind') NOT LIKE 'HR_%'
+                  AND upper(a.act_metadata_json ->> 'subject_kind') <> 'EMPLOYEE'
+              )
+              OR EXISTS (
+                  SELECT 1
+                  FROM pii_vault.person_pii p_ok
+                  WHERE p_ok.entity_id = c.entity_id
+                    AND p_ok.pii_token_id = c.token_id
+                    AND upper(p_ok.subject_kind) NOT LIKE 'HR_%'
+                    AND upper(p_ok.subject_kind) <> 'EMPLOYEE'
+              )
+          )
+      )
+  )
   AND NOT EXISTS (
       SELECT 1
       FROM pii_vault.person_pii p
@@ -540,6 +727,22 @@ AND NOT EXISTS (
           OR lower(a.chain_id) LIKE 'class0_hr%'
           OR eo.compartment_id IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
           OR eo.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED']
+          OR (
+              eo.linked_event_id IS NOT NULL
+              AND EXISTS (
+                  SELECT 1
+                  FROM public.event e_hr
+                  WHERE e_hr.entity_id = eo.entity_id
+                    AND e_hr.event_id = eo.linked_event_id
+                    AND (
+                        lower(e_hr.chain_id) LIKE 'hr_%'
+                        OR lower(e_hr.chain_id) LIKE 'class0_hr%'
+                        OR e_hr.compartment_id IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
+                        OR e_hr.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED']
+                        OR COALESCE(e_hr.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED']
+                    )
+              )
+          )
       )
 )
 AND NOT EXISTS (
@@ -564,6 +767,13 @@ AND NOT EXISTS (
           a_dc.chain_id IS NULL
           OR lower(a_dc.chain_id) LIKE 'hr_%'
           OR lower(a_dc.chain_id) LIKE 'class0_hr%'
+          OR lower(dc.token_id) LIKE 'pii_hr%'
+          OR lower(dc.token_id) LIKE 'hr_%'
+          OR upper(dc.legal_basis) LIKE 'HR_%'
+          OR lower(dc.deleted_by_actor) LIKE 'hr:%'
+          OR NOT (a_dc.act_metadata_json ? 'subject_kind')
+          OR upper(a_dc.act_metadata_json ->> 'subject_kind') LIKE 'HR_%'
+          OR upper(a_dc.act_metadata_json ->> 'subject_kind') = 'EMPLOYEE'
       )
 )
 AND (
@@ -587,6 +797,13 @@ AND (
           AND dc_ok.token_id = h.target_id
           AND lower(a_ok.chain_id) NOT LIKE 'hr_%'
           AND lower(a_ok.chain_id) NOT LIKE 'class0_hr%'
+          AND lower(dc_ok.token_id) NOT LIKE 'pii_hr%'
+          AND lower(dc_ok.token_id) NOT LIKE 'hr_%'
+          AND upper(dc_ok.legal_basis) NOT LIKE 'HR_%'
+          AND lower(dc_ok.deleted_by_actor) NOT LIKE 'hr:%'
+          AND a_ok.act_metadata_json ? 'subject_kind'
+          AND upper(a_ok.act_metadata_json ->> 'subject_kind') NOT LIKE 'HR_%'
+          AND upper(a_ok.act_metadata_json ->> 'subject_kind') <> 'EMPLOYEE'
     )
 );
 
@@ -638,6 +855,18 @@ BEGIN
         IF to_regprocedure('public.fn_t1_temporal_guard()') IS NOT NULL THEN
             GRANT EXECUTE ON FUNCTION public.fn_t1_temporal_guard() TO l0_core_writer;
         END IF;
+        -- Preserve pg_trgm extension function execution for l0_core_writer when :memory-engine coexists in unified DB
+        FOR v_fn IN
+            SELECT p.oid::regprocedure AS sig
+            FROM pg_proc p
+            JOIN pg_namespace n ON n.oid = p.pronamespace
+            JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass
+            JOIN pg_extension e ON e.oid = d.refobjid
+            WHERE n.nspname = 'public'
+              AND e.extname = 'pg_trgm'
+        LOOP
+            EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO l0_core_writer', v_fn.sig);
+        END LOOP;
     END IF;
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_pack_reader') THEN
         GRANT USAGE ON SCHEMA public TO l0_pack_reader;

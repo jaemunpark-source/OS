@@ -366,6 +366,20 @@ class FxAccountingService(
         )
 
         var persistedInvoiceId: UUID? = null
+        val draftArtifact = TaxInvoiceDraftStager.generateUnsignedDraftXml(
+            invoiceId = generatedInvoiceId,
+            entityId = req.entityId,
+            attributedPeriod = req.attributedPeriod,
+            counterpartyId = req.counterpartyId,
+            taxKind = "ZERO_RATED_EXPORT",
+            writeDate = req.occurredOn,
+            issueDate = req.occurredOn,
+            supplyAmountKrw = krwEquiv,
+            vatAmountKrw = 0L,
+            totalAmountKrw = krwEquiv,
+            zeroRateDocRef = docRef,
+            portalStagingBatchKey = "ETAX_DRAFT_FX_EXPORT:${req.entityId.value}:${req.bundleId}",
+        )
         val res = writeGate.submit(bundle) { conn, eventId ->
             Layer1PeriodLockGuard.assertPeriodWritableInTx(conn, req.entityId, "STATUTORY", req.attributedPeriod, req.actor)
             val actId = lookupAuthorityActId(conn, req.entityId, req.attributedPeriod, eventId)
@@ -374,8 +388,8 @@ class FxAccountingService(
                 INSERT INTO l1_acct.vat_invoice_registry
                     (invoice_id, entity_id, attributed_period, vat_quarter, direction, tax_kind,
                      counterparty_id, write_date, supply_amount_krw, vat_amount_krw,
-                     zero_rate_doc_ref, nts_handoff_mode, nts_state, event_id, authority_act_id)
-                VALUES (?,?,?,?,'SALES_OUTPUT','ZERO_RATED_EXPORT',?,?,?,0,?,'NEXT_BUSINESS_DAY_1500','ISSUED_PRE_NTS',?,?)
+                     zero_rate_doc_ref, nts_handoff_mode, nts_state, draft_mode, draft_xml_sha256, event_id, authority_act_id)
+                VALUES (?,?,?,?,'SALES_OUTPUT','ZERO_RATED_EXPORT',?,?,?,0,?,'PORTAL_DRAFT_EXPORT','DRAFT_STAGED','PHASE1_DRAFT_ONLY',?,?,?)
                 """.trimIndent(),
             ).use { ps ->
                 ps.setObject(1, generatedInvoiceId)
@@ -386,8 +400,9 @@ class FxAccountingService(
                 ps.setObject(6, req.occurredOn)
                 ps.setLong(7, krwEquiv)
                 ps.setString(8, docRef)
-                ps.setObject(9, eventId)
-                ps.setObject(10, actId)
+                ps.setString(9, draftArtifact.sha256)
+                ps.setObject(10, eventId)
+                ps.setObject(11, actId)
                 ps.executeUpdate()
             }
             persistedInvoiceId = generatedInvoiceId

@@ -797,6 +797,29 @@ class MemoryEngineAdversarialSuiteTest {
             "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(contractBound = ContractBound.MSA_ACTIVE),
             "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(compartmentIds = listOf("FINANCE")),
             "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(compartmentIds = listOf("FIRM_PUBLIC")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(compartmentIds = listOf("FIN_TAX")),
+            // WR-01: B-07 one-tap precedent saving hard-blocked on ALL accounting/statutory & unlisted workflows.
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = emptyList()),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("TX-01")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("TX-02")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("FN-01")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("SL-03")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("ACCOUNTING")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("GL")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("AP")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("AR")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("VAT")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("CASH")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("CLOSE")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("TAX")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("PAYROLL")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("COGS")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("FX")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("SALES_ORDER", "TX-05")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("PLANT_DISPATCH_PREF")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("PLANT_QC_ROUTING")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(compartmentIds = listOf("PLANT"), workflowTypes = listOf("OPS_DISPATCH_PREF")),
+            "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(workflowTypes = listOf("UNLISTED_CUSTOM_WORKFLOW")),
             "ERR_PRECEDENT_FASTPATH_FORBIDDEN" to baseValidOneTap().copy(
                 checkerActor = dualHatMgr,
                 compartmentIds = listOf("SALES", "FINANCE"),
@@ -839,56 +862,83 @@ class MemoryEngineAdversarialSuiteTest {
                 """
                 INSERT INTO core_memory.b3b_playbook_card
                   (row_id, card_id, entity_id, rule_code, title_ko, tier, lifecycle_state, ratification_channel,
-                   precedent_domain, compartment_ids, scope_filter_json, contract_bound, valid_from_kst, valid_to_kst,
+                   precedent_domain, compartment_ids, workflow_types, scope_filter_json, contract_bound, valid_from_kst, valid_to_kst,
                    prose_rule_ko, write_gate_lane, created_by_seat_id, source_approval_act_id, valid_from_seq)
                 VALUES (gen_random_uuid(),'B07_SQL_1','ENT_MEM_MAIN','R1','T','TIER_B_RATIFIED_PRECEDENT','ACTIVE_RATIFIED',
-                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['SALES'],'{"party_id":"P1"}'::jsonb,
+                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['SALES'],ARRAY['SALES_ORDER'],'{"party_id":"P1"}'::jsonb,
                         'NONE','2026-12-06','2027-02-01','규칙','STAGE_5C_DEPT','SEAT_SALES_LEAD','$signedApprovalActId',901)
                 """.trimIndent(),
                 """
                 INSERT INTO core_memory.b3b_playbook_card
                   (row_id, card_id, entity_id, rule_code, title_ko, tier, lifecycle_state, ratification_channel,
-                   precedent_domain, compartment_ids, scope_filter_json, contract_bound, valid_from_kst, valid_to_kst,
+                   precedent_domain, compartment_ids, workflow_types, scope_filter_json, contract_bound, valid_from_kst, valid_to_kst,
                    taint_verified_clean, prose_rule_ko, write_gate_lane, created_by_seat_id, source_approval_act_id, valid_from_seq)
                 VALUES (gen_random_uuid(),'B07_SQL_2','ENT_MEM_MAIN','R2','T','TIER_B_RATIFIED_PRECEDENT','ACTIVE_RATIFIED',
-                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['SALES'],'{"party_id":"P1"}'::jsonb,
+                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['SALES'],ARRAY['SALES_ORDER'],'{"party_id":"P1"}'::jsonb,
                         'NONE','2026-12-06','2027-08-01',TRUE,'규칙','STAGE_5C_DEPT','SEAT_SALES_LEAD','$signedApprovalActId',902)
                 """.trimIndent(),
                 """
                 INSERT INTO core_memory.b3b_playbook_card
                   (row_id, card_id, entity_id, rule_code, title_ko, tier, lifecycle_state, ratification_channel,
-                   precedent_domain, compartment_ids, scope_filter_json, contract_bound, valid_from_kst, valid_to_kst,
+                   precedent_domain, compartment_ids, workflow_types, scope_filter_json, contract_bound, valid_from_kst, valid_to_kst,
                    taint_verified_clean, prose_rule_ko, write_gate_lane, created_by_seat_id, source_approval_act_id, valid_from_seq)
                 VALUES (gen_random_uuid(),'B07_SQL_3','ENT_MEM_MAIN','R3','T','TIER_B_RATIFIED_PRECEDENT','ACTIVE_RATIFIED',
-                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['SALES'],'{"party_id":"%"}'::jsonb,
+                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['SALES'],ARRAY['SALES_ORDER'],'{"party_id":"%"}'::jsonb,
                         'NONE','2026-12-06','2027-02-01',TRUE,'규칙','STAGE_5C_DEPT','SEAT_SALES_LEAD','$signedApprovalActId',903)
                 """.trimIndent(),
                 """
                 INSERT INTO core_memory.b3b_playbook_card
                   (row_id, card_id, entity_id, rule_code, title_ko, tier, lifecycle_state, ratification_channel,
-                   precedent_domain, compartment_ids, scope_filter_json, contract_bound, valid_from_kst, valid_to_kst,
+                   precedent_domain, compartment_ids, workflow_types, scope_filter_json, contract_bound, valid_from_kst, valid_to_kst,
                    taint_verified_clean, prose_rule_ko, write_gate_lane, created_by_seat_id, source_approval_act_id, valid_from_seq)
                 VALUES (gen_random_uuid(),'B07_SQL_4','ENT_MEM_MAIN','R4','T','TIER_B_RATIFIED_PRECEDENT','ACTIVE_RATIFIED',
-                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['SALES'],'{"party_id":"P1"}'::jsonb,
+                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['SALES'],ARRAY['SALES_ORDER'],'{"party_id":"P1"}'::jsonb,
                         'NONE','2026-12-06','2027-02-01',TRUE,'규칙','COMMIT_5A','SEAT_SALES_LEAD','$signedApprovalActId',904)
                 """.trimIndent(),
                 """
                 INSERT INTO core_memory.b3b_playbook_card
                   (row_id, card_id, entity_id, rule_code, title_ko, tier, lifecycle_state, ratification_channel,
-                   precedent_domain, compartment_ids, scope_filter_json, contract_bound, valid_from_kst, valid_to_kst,
+                   precedent_domain, compartment_ids, workflow_types, scope_filter_json, contract_bound, valid_from_kst, valid_to_kst,
                    taint_verified_clean, prose_rule_ko, write_gate_lane, created_by_seat_id, source_approval_act_id, valid_from_seq)
                 VALUES (gen_random_uuid(),'B07_SQL_5','ENT_MEM_MAIN','R5','T','TIER_B_RATIFIED_PRECEDENT','ACTIVE_RATIFIED',
-                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['FIRM_PUBLIC'],'{"party_id":"P1"}'::jsonb,
+                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['FIRM_PUBLIC'],ARRAY['SALES_ORDER'],'{"party_id":"P1"}'::jsonb,
                         'NONE','2026-12-06','2027-02-01',TRUE,'규칙','STAGE_5C_DEPT','SEAT_SALES_LEAD','$signedApprovalActId',905)
                 """.trimIndent(),
                 """
                 INSERT INTO core_memory.b3b_playbook_card
                   (row_id, card_id, entity_id, rule_code, title_ko, tier, lifecycle_state, ratification_channel,
-                   precedent_domain, compartment_ids, scope_filter_json, contract_bound, valid_from_kst, valid_to_kst,
+                   precedent_domain, compartment_ids, workflow_types, scope_filter_json, contract_bound, valid_from_kst, valid_to_kst,
                    taint_verified_clean, prose_rule_ko, write_gate_lane, created_by_seat_id, source_approval_act_id, valid_from_seq)
                 VALUES (gen_random_uuid(),'B07_SQL_6','ENT_MEM_MAIN','R6','T','TIER_B_RATIFIED_PRECEDENT','ACTIVE_RATIFIED',
-                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['SALES','FINANCE'],'{"party_id":"P1"}'::jsonb,
+                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['SALES','FINANCE'],ARRAY['SALES_ORDER'],'{"party_id":"P1"}'::jsonb,
                         'NONE','2026-12-06','2027-02-01',TRUE,'규칙','STAGE_5C_DEPT','SEAT_DUAL_MGR','$signedApprovalActId',906)
+                """.trimIndent(),
+                """
+                INSERT INTO core_memory.b3b_playbook_card
+                  (row_id, card_id, entity_id, rule_code, title_ko, tier, lifecycle_state, ratification_channel,
+                   precedent_domain, compartment_ids, workflow_types, scope_filter_json, contract_bound, valid_from_kst, valid_to_kst,
+                   taint_verified_clean, prose_rule_ko, write_gate_lane, created_by_seat_id, source_approval_act_id, valid_from_seq)
+                VALUES (gen_random_uuid(),'B07_SQL_7','ENT_MEM_MAIN','R7','T','TIER_B_RATIFIED_PRECEDENT','ACTIVE_RATIFIED',
+                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['SALES'],ARRAY[]::TEXT[],'{"party_id":"P1"}'::jsonb,
+                        'NONE','2026-12-06','2027-02-01',TRUE,'규칙','STAGE_5C_DEPT','SEAT_SALES_LEAD','$signedApprovalActId',907)
+                """.trimIndent(),
+                """
+                INSERT INTO core_memory.b3b_playbook_card
+                  (row_id, card_id, entity_id, rule_code, title_ko, tier, lifecycle_state, ratification_channel,
+                   precedent_domain, compartment_ids, workflow_types, scope_filter_json, contract_bound, valid_from_kst, valid_to_kst,
+                   taint_verified_clean, prose_rule_ko, write_gate_lane, created_by_seat_id, source_approval_act_id, valid_from_seq)
+                VALUES (gen_random_uuid(),'B07_SQL_8','ENT_MEM_MAIN','R8','T','TIER_B_RATIFIED_PRECEDENT','ACTIVE_RATIFIED',
+                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['SALES'],ARRAY['TX-02'],'{"party_id":"P1"}'::jsonb,
+                        'NONE','2026-12-06','2027-02-01',TRUE,'규칙','STAGE_5C_DEPT','SEAT_SALES_LEAD','$signedApprovalActId',908)
+                """.trimIndent(),
+                """
+                INSERT INTO core_memory.b3b_playbook_card
+                  (row_id, card_id, entity_id, rule_code, title_ko, tier, lifecycle_state, ratification_channel,
+                   precedent_domain, compartment_ids, workflow_types, scope_filter_json, contract_bound, valid_from_kst, valid_to_kst,
+                   taint_verified_clean, prose_rule_ko, write_gate_lane, created_by_seat_id, source_approval_act_id, valid_from_seq)
+                VALUES (gen_random_uuid(),'B07_SQL_9','ENT_MEM_MAIN','R9','T','TIER_B_RATIFIED_PRECEDENT','ACTIVE_RATIFIED',
+                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['FINANCE'],ARRAY['SALES_ORDER'],'{"party_id":"P1"}'::jsonb,
+                        'NONE','2026-12-06','2027-02-01',TRUE,'규칙','STAGE_5C_DEPT','SEAT_DUAL_MGR','$signedApprovalActId',909)
                 """.trimIndent(),
             )
             for (sql in badSqls) {
@@ -902,6 +952,21 @@ class MemoryEngineAdversarialSuiteTest {
 
         val okRes = engine.recordEvent(RecordMemoryEventRequest.OneTapPrecedent(baseValidOneTap()))
         assertEquals("CARD_B07_VALID_01", okRes.primaryId)
+
+        // Positive WR-01 F-03 non-statutory Tier-1 team preference across freight routing (case-normalized).
+        val okFreightRes = engine.recordEvent(
+            RecordMemoryEventRequest.OneTapPrecedent(
+                baseValidOneTap().copy(
+                    cardId = "CARD_B07_VALID_FREIGHT_02",
+                    ruleCode = "TEAM-PREF-02",
+                    titleKo = "출고 기본 운송사 팀 선호",
+                    workflowTypes = listOf("freight_dispatch"),
+                    structuredDiffField = "freight_carrier_id",
+                    structuredDiffValue = "CARRIER_CJ_01",
+                ),
+            ),
+        )
+        assertEquals("CARD_B07_VALID_FREIGHT_02", okFreightRes.primaryId)
 
         // Verify SW01 cross-entity export+import quarantines B-07 one-tap precedent as STAGED_UNVERIFIED (zero scope escalation!).
         val b07Export = engine.band1.exportSw01Jsonl(mainEntity, baseNow)
@@ -927,6 +992,23 @@ class MemoryEngineAdversarialSuiteTest {
         )
         assertTrue(matchedCtx.tierBShortlistCards.any { it.cardId == "CARD_B07_VALID_01" })
         assertTrue(matchedCtx.tierBShortlistCards.none { it.cardId == "CARD_BOILING_FROG_01" })
+
+        // WR-01: Even with matching SALES compartment & party_id, B-07 one-tap cards MUST NOT surface into accounting/statutory or mismatched workflows!
+        for (statutoryWf in listOf("TX-01", "TX-03a", "ACCOUNTING", "FREIGHT_DISPATCH")) {
+            val blockedCtx = engine.assembleContext(
+                AssembleContextRequest(
+                    session = session,
+                    queryText = "한빛정밀 코스트센터 지정",
+                    workflowType = statutoryWf,
+                    scopeContext = mapOf("party_id" to "PARTY_HANBIT"),
+                    nowUtc = baseNow.plusSeconds(40),
+                ),
+            )
+            assertTrue(
+                blockedCtx.tierBShortlistCards.none { it.cardId == "CARD_B07_VALID_01" },
+                "B-07 SALES_ORDER card must never surface into workflow '$statutoryWf'",
+            )
+        }
 
         val otherPartyCtx = engine.assembleContext(
             AssembleContextRequest(
