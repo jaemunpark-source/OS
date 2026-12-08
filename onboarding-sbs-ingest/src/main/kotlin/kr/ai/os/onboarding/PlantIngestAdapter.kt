@@ -174,7 +174,8 @@ object PlantExH04WriteControlFirewall {
 
     private fun rawAndPercentDecoded(input: String): List<String> {
         val decoded = decodePercentEscapesUpTo3Rounds(input)
-        return if (decoded == input) listOf(input) else listOf(input, decoded)
+        val foldedDecoded = decodePercentEscapesUpTo3Rounds(foldAndNormalize(input))
+        return linkedSetOf(input, decoded, foldedDecoded).toList()
     }
 
     internal fun foldAndNormalize(input: String): String {

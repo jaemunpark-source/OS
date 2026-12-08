@@ -1,0 +1,11 @@
+{
+  "test_id": "T06",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":vertical-slice",
+      "classname": "kr.ai.os.slice.CoreReleaseProfileTests",
+      "method": "test02_t06_activeSeatSponsorAndMakerCheckerDualIdLivePg18"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "test_id": "T33",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":layer1-accounting",
+      "classname": "kr.ai.os.accounting.Layer1ReleaseProfileTests",
+      "method": "test01T33Unsigned6BankBulkCsvAndZeroCertOtpCustodyFirewallLivePg18"
+    }
+  ]
+}
