@@ -16,7 +16,7 @@ Clean-room Kotlin/JVM + PostgreSQL 18 monorepo implementing the Spec 4A v5.2 41-
 | `:model-gateway-harness` | `r8a`/`r8b` Seoul gateway (`HarnessProfile`, quarterly pinning w/ `1d` recall, `ERR_CN_MODEL_BANNED`, zero provider state, `5`-bucket telemetry, Room-2 MCP air-lock, `CardRenderSanitizer`, Two-Box traces & `WR-05` freeze hooks). |
 | `:onboarding-sbs-ingest` | `SW00` zero-PII Free Scan (`E4`, `CS-021` flat files, `WR-01` private CFO/`회계팀장`), `r15`/`IN10` daily Side-by-Side ERP transfer & `G7` reconciler (`15`-byte `[FB/FR]` tags), and `IN07B` read-only plant ingest (`CS-006`, `EX-H04`). |
 | `contracts/` | Versioned, human-auditable declarative governance contracts (`module_registry.json` covering all `13` live+planned modules, `store3_telemetry_allowlist.json`, `release_profiles_60.json`, `unwind_manifest.json`, `sealed_evals_manifest.sha256`). |
-| `docs/ENG_CANON.md` & `docs/BUILD_STATUS.md` | Scrubbed `Canon Sync #5` (`2026-12-07`, `BT-01`–`BT-09`, `WR-01`–`WR-05`, `CS-*`, `FB-*`) engineering canon and `13`-module build status roadmap. |
+| `docs/ENG_CANON.md` & `docs/BUILD_STATUS.md` | Scrubbed engineering canon (`docs/ENG_CANON.md`) and static status pointer (`docs/BUILD_STATUS.md`; live test readiness is emitted to `build/reports/release_profile_status.json` by `./gradlew check`). |
 | `docs/specs/` | Canonical technical specifications (`12` files, `100%` untouched). |
 | `.agents/skills/pstack-eng/` | Lean coding craft, live runtime proof, and diff-hygiene skill + `02`/`03` playbooks. |
 | `gradle/verification.gradle.kts` & `.github/` | Zero-dependency Gradle/CI mechanical checks, PR diff freezes (`CODEOWNERS`, `:core-layer0`, `docs/specs/`), and `postgres:18` + Temurin 21 CI workflow. |

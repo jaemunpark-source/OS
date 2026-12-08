@@ -1,0 +1,16 @@
+{
+  "test_id": "T09",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":adapter-kr-docs",
+      "classname": "kr.ai.os.ingest.AdapterKrDocsTest",
+      "method": "test03 hwpx surgical round trip bypasses header table preserves geometry bindata and mimetype"
+    },
+    {
+      "target_module": ":adapter-kr-docs",
+      "classname": "kr.ai.os.ingest.HostileKrDocsParserTest",
+      "method": "test03 decompression bomb entry count cap and hwp raw deflate bomb fail closed without heap exhaustion"
+    }
+  ]
+}

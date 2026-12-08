@@ -1,0 +1,11 @@
+{
+  "test_id": "T54",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":model-gateway-harness",
+      "classname": "kr.ai.os.gateway.ModelGatewayHarnessIntegrationTest",
+      "method": "test07 r8b enforces CS-013 MCP boundary STAGED_UNVERIFIED airlock FB12 microVM policy and CS-001 output sanitizer"
+    }
+  ]
+}

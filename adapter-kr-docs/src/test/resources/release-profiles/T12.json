@@ -1,0 +1,21 @@
+{
+  "test_id": "T12",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":adapter-kr-docs",
+      "classname": "kr.ai.os.ingest.Bt02IngestRefusalOffTests",
+      "method": "test01 bt02 disabled verified refuses all image and pdf formats with zero model calls and zero db writes"
+    },
+    {
+      "target_module": ":adapter-kr-docs",
+      "classname": "kr.ai.os.ingest.Bt02IngestRefusalOffTests",
+      "method": "test02 bt02 blocks extension spoofed pdf and image bytes disguised as flat csv or xlsx"
+    },
+    {
+      "target_module": ":adapter-kr-docs",
+      "classname": "kr.ai.os.ingest.Bt02IngestRefusalOffTests",
+      "method": "test03 bt02 live pg18 proof verifies zero db rows written across core tables on refused intake"
+    }
+  ]
+}

@@ -235,3 +235,12 @@ jobs:
           OS_PG_ADMIN_USER: postgres
           OS_PG_ADMIN_PASSWORD: postgres
         run: ./gradlew check --no-daemon --stacktrace --build-cache
+
+      - name: Upload 60-test release profile status report
+        if: always() && steps.diff_guards.outputs.fast_scope != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-profile-status
+          path: build/reports/release_profile_status.json
+          if-no-files-found: ignore
+          retention-days: 30

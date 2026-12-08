@@ -1,0 +1,16 @@
+{
+  "test_id": "T18",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":onboarding-sbs-ingest",
+      "classname": "kr.ai.os.onboarding.OnboardingSbsIngestIntegrationTest",
+      "method": "test04Sw00MultiErpProfilesJoinabilityBouncerTiersAndZeroFloatEnforcement"
+    },
+    {
+      "target_module": ":onboarding-sbs-ingest",
+      "classname": "kr.ai.os.onboarding.OnboardingSbsIngestIntegrationTest",
+      "method": "test05Sw00All12Day1FinanceWorkflowsWithZeroWonTbConservationAndPersistedPg18Proof"
+    }
+  ]
+}

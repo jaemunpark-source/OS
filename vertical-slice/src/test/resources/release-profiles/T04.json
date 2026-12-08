@@ -1,0 +1,16 @@
+{
+  "test_id": "T04",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":core-layer0",
+      "classname": "kr.ai.os.core.CoreLayer0Test",
+      "method": "test06SeatHandoverAbolitionPartitionAndSanitizerGuards"
+    },
+    {
+      "target_module": ":vertical-slice",
+      "classname": "kr.ai.os.slice.VerticalSliceIntegrationTest",
+      "method": "test03TwentyThreadConcurrencyStormAndMonthlyTbIndexOnlyScan"
+    }
+  ]
+}

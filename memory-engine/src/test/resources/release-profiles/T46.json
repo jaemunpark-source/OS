@@ -1,0 +1,11 @@
+{
+  "test_id": "T46",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":memory-engine",
+      "classname": "kr.ai.os.memory.MemoryEngineAdversarialSuiteTest",
+      "method": "testSuiteA_DropBrainRebuildLosslessCs016ErasureAndSw01Portability"
+    }
+  ]
+}

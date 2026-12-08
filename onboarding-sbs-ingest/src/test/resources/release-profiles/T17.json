@@ -1,0 +1,11 @@
+{
+  "test_id": "T17",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":onboarding-sbs-ingest",
+      "classname": "kr.ai.os.onboarding.OnboardingSbsIngestIntegrationTest",
+      "method": "test02Sw00FlatFileOnlyWallAndWr01PrivacyRestrictionsFailClosed"
+    }
+  ]
+}
