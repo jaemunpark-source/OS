@@ -22,6 +22,7 @@ from bakeoff_runner import (  # noqa: E402
     evaluate_gates,
     load_and_validate_manifest,
     rank_outcomes,
+    resolve_pool1_dataset_path,
     run_bakeoff,
     score_captured_results,
     verify_remote_winner_sha,
@@ -482,6 +483,7 @@ class ArenaAndFactoryV2Tests(unittest.TestCase):
         for glob in ARENA_PATH_GLOBS:
             self.assertIn(glob, ci_text)
             self.assertIn(glob.rsplit("/", 1)[-1], co_text)
+        self.assertIn("unittest discover -s scripts/factory", ci_text)
 
     def test_allowed_paths_validation_overlap_and_pr_marker(self) -> None:
         for bad in (
@@ -863,6 +865,10 @@ class ArenaAndFactoryV2Tests(unittest.TestCase):
             (repo / "memory-engine" / "src" / "main" / "kotlin" / "Impl.kt").write_text("class B1\n", encoding="utf-8")
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "b1"], cwd=repo, check=True)
+            subprocess.run(["git", "checkout", "-q", "-b", "bakeoff/stale/c", "main"], cwd=repo, check=True)
+            (repo / "memory-engine" / "src" / "main" / "kotlin" / "Impl.kt").write_text("class C1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "c1"], cwd=repo, check=True)
             subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, check=True)
 
             stale_out = Path(tmp) / "stale_out"
@@ -884,6 +890,7 @@ class ArenaAndFactoryV2Tests(unittest.TestCase):
                         "competitors": [
                             {"id": "ca", "label": "A", "branch": "bakeoff/stale/a", "architecture_summary": "A"},
                             {"id": "cb", "label": "B", "branch": "bakeoff/stale/b", "architecture_summary": "B"},
+                            {"id": "cc", "label": "C", "branch": "bakeoff/stale/c", "architecture_summary": "C"},
                         ],
                     }
                 ),
@@ -991,6 +998,243 @@ class ArenaAndFactoryV2Tests(unittest.TestCase):
                     os.environ.pop("OS_AGY_BIN", None)
                 else:
                     os.environ["OS_AGY_BIN"] = prev_agy
+
+    def test_sync94_two_stage_screening_pool1_guard_and_min3_competitors(self) -> None:
+        repo_root = FACTORY_DIR.parents[1]
+        base_manifest = json.loads((repo_root / "bakeoffs" / "memory-v1.example.json").read_text(encoding="utf-8"))
+        ex = load_and_validate_manifest(repo_root / "bakeoffs" / "memory-v1.example.json")
+        self.assertEqual(ex.screen_budget_usd, 10.0)
+        self.assertEqual(ex.metered_api_budget_usd, 35.0)
+        self.assertTrue(ex.require_pool1_dataset)
+        self.assertEqual(ex.pool1_dataset_env, "OS_POOL1_MEMORY_DIR")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Rejects <3 competitors, missing screen_command on metered runs, screen_budget outside $5-$15,
+            #    metered require_pool1_dataset=false, $0-full/$5-screen loophole, unsafe pool1_dataset_env, non-bool strict_beat
+            bad_cases = [
+                {**base_manifest, "competitors": base_manifest["competitors"][:2]},
+                {k: v for k, v in base_manifest.items() if k != "screen_command"},
+                {**base_manifest, "screen_budget_usd": 4.0},
+                {**base_manifest, "screen_budget_usd": 16.0},
+                {**base_manifest, "screen_budget_usd": 12.0, "metered_api_budget_usd": 10.0},
+                {**base_manifest, "screen_budget_usd": 5.0, "metered_api_budget_usd": 0.0},
+                {**base_manifest, "require_pool1_dataset": False, "pool1_dataset_env": ""},
+                {**base_manifest, "pool1_dataset_env": ""},
+                {**base_manifest, "pool1_dataset_env": "PYTHONPATH"},
+                {**base_manifest, "pool1_dataset_env": "GH_TOKEN"},
+                {**base_manifest, "pool1_dataset_env": "HOME"},
+                {**base_manifest, "pool1_dataset_env": "OS_BAKEOFF_STAGE"},
+                {**base_manifest, "require_strict_beat_naive": None},
+                {**base_manifest, "require_strict_beat_naive": 0},
+            ]
+            for idx, bad in enumerate(bad_cases):
+                p = Path(tmp) / f"bad94_{idx}.json"
+                p.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"Should reject Sync #9.4 bad manifest #{idx}"):
+                    load_and_validate_manifest(p)
+
+            # build_bakeoff_env also rejects unsafe pool1_env_name directly (B-02)
+            with self.assertRaises(ValueError):
+                build_bakeoff_env(
+                    {"PATH": "/usr/bin"},
+                    allow_metered_api=False,
+                    budget_usd=0.0,
+                    pg_port=55520,
+                    results_json_path=Path(tmp) / "r.json",
+                    pool1_path=Path(tmp),
+                    pool1_env_name="PYTHONPATH",
+                )
+
+            # 2. Pool 1 path resolution fails closed when missing on metered run, inside src/main/ (case-insensitive & symlink), or non-directory (B-04)
+            with self.assertRaisesRegex(RuntimeError, "requires Pool 1 dataset path"):
+                resolve_pool1_dataset_path(ex, {}, repo_root, allow_metered_api=True)
+
+            bad_src_main = Path(tmp) / "fake_repo" / "memory-engine" / "src" / "main" / "pool1"
+            bad_src_main.mkdir(parents=True)
+            with self.assertRaisesRegex(RuntimeError, "outside src/main"):
+                resolve_pool1_dataset_path(
+                    ex,
+                    {"OS_POOL1_MEMORY_DIR": str(bad_src_main)},
+                    Path(tmp) / "fake_repo",
+                    allow_metered_api=True,
+                )
+
+            bad_upper = Path(tmp) / "fake_repo" / "memory-engine" / "SRC" / "MAIN" / "pool1"
+            with self.assertRaisesRegex(RuntimeError, "outside src/main"):
+                resolve_pool1_dataset_path(
+                    ex,
+                    {"OS_POOL1_MEMORY_DIR": str(bad_upper)},
+                    Path(tmp) / "fake_repo",
+                    allow_metered_api=True,
+                )
+
+            good_pool1 = Path(tmp) / "sealed_pool1_ext"
+            good_pool1.mkdir()
+            symlink_in_main = bad_src_main / "ext_link"
+            symlink_in_main.symlink_to(good_pool1)
+            with self.assertRaisesRegex(RuntimeError, "outside src/main"):
+                resolve_pool1_dataset_path(
+                    ex,
+                    {"OS_POOL1_MEMORY_DIR": str(symlink_in_main)},
+                    Path(tmp) / "fake_repo",
+                    allow_metered_api=True,
+                )
+
+            reg_file = Path(tmp) / "not_a_dir.json"
+            reg_file.write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "existing directory"):
+                resolve_pool1_dataset_path(
+                    ex,
+                    {"OS_POOL1_MEMORY_DIR": str(reg_file)},
+                    repo_root,
+                    allow_metered_api=True,
+                )
+
+            resolved_p1 = resolve_pool1_dataset_path(
+                ex,
+                {"OS_POOL1_MEMORY_DIR": str(good_pool1)},
+                repo_root,
+                allow_metered_api=True,
+            )
+            self.assertEqual(resolved_p1, good_pool1.resolve())
+
+            # 3. Live two-stage tournament: screen-failing competitor NEVER invokes expensive full benchmark; winner advances
+            root = Path(tmp) / "repo94"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "ci-test-local"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "CI"], cwd=root, check=True)
+
+            mem_dir = root / "memory-engine" / "src" / "main" / "kotlin"
+            mem_dir.mkdir(parents=True)
+            (mem_dir / "Iface.kt").write_text("interface I\n", encoding="utf-8")
+            (mem_dir / "Impl.kt").write_text("SCREEN=50\nFULL=50\n", encoding="utf-8")
+
+            full_calls_log = Path(tmp) / "full_calls.log"
+            probe = root / "stage_probe.py"
+            probe.write_text(
+                "import json, os, pathlib\n"
+                "stage = os.environ['OS_BAKEOFF_STAGE']\n"
+                "budget = os.environ['OS_BAKEOFF_MAX_BUDGET_USD']\n"
+                "assert os.environ.get('OS_POOL1_MEMORY_DIR'), 'missing pool1 env'\n"
+                "txt = pathlib.Path('memory-engine/src/main/kotlin/Impl.kt').read_text()\n"
+                "vals = dict(line.split('=') for line in txt.strip().splitlines() if '=' in line)\n"
+                "if stage == 'full':\n"
+                f"    with open({str(full_calls_log)!r}, 'a', encoding='utf-8') as f:\n"
+                "        f.write(vals.get('ID', '?') + ':' + budget + '\\n')\n"
+                "    score = float(vals['FULL'])\n"
+                "else:\n"
+                "    assert budget == '10.00', f'bad screen budget {budget}'\n"
+                "    score = float(vals['SCREEN'])\n"
+                "out = {'strict_beat_naive': score >= 90.0, 'score': score}\n"
+                "pathlib.Path(os.environ['OS_BAKEOFF_RESULTS_JSON']).write_text(json.dumps(out))\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=root, check=True)
+            subprocess.run(["git", "branch", "-M", "main"], cwd=root, check=True)
+
+            for cid, br, scr, fl in (
+                ("c1-screen-fail", "bakeoff/s94/c1", 60, 99),
+                ("c2-full-fail", "bakeoff/s94/c2", 95, 80),
+                ("c3-winner", "bakeoff/s94/c3", 96, 98),
+            ):
+                subprocess.run(["git", "checkout", "-q", "-b", br, "main"], cwd=root, check=True)
+                (mem_dir / "Impl.kt").write_text(f"ID={cid}\nSCREEN={scr}\nFULL={fl}\n", encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=root, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", cid], cwd=root, check=True)
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+
+            mf94 = Path(tmp) / "m94.json"
+            mf94.write_text(
+                json.dumps(
+                    {
+                        "arena_id": "s94-two-stage",
+                        "problem_name": "Sync 9.4 Two-Stage Screen",
+                        "base_ref": "main",
+                        "frozen_interface_paths": ["memory-engine/src/main/kotlin/Iface.kt"],
+                        "allowed_paths": ["memory-engine/src/main/kotlin/Impl.kt"],
+                        "contract_command": [sys.executable, "-c", "print('ok')"],
+                        "screen_command": [sys.executable, "stage_probe.py"],
+                        "benchmark_command": [sys.executable, "stage_probe.py"],
+                        "screen_budget_usd": 10.0,
+                        "metered_api_budget_usd": 35.0,
+                        "require_pool1_dataset": True,
+                        "pool1_dataset_env": "OS_POOL1_MEMORY_DIR",
+                        "hard_gates": [{"metric": "score", "op": ">=", "value": 90.0}],
+                        "ranking_keys": [{"metric": "score", "direction": "desc"}],
+                        "competitors": [
+                            {"id": "c1-screen-fail", "label": "C1", "branch": "bakeoff/s94/c1", "architecture_summary": "A"},
+                            {"id": "c2-full-fail", "label": "C2", "branch": "bakeoff/s94/c2", "architecture_summary": "B"},
+                            {"id": "c3-winner", "label": "C3", "branch": "bakeoff/s94/c3", "architecture_summary": "C"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            m94 = load_and_validate_manifest(mf94)
+
+            # Promote refused on screen-only runs, and --stage full bypass refused on metered manifests with screen_command (B-01)
+            with self.assertRaisesRegex(ValueError, "Refusing --promote-winner on screen-only"):
+                run_bakeoff(
+                    m94,
+                    root,
+                    out_dir=Path(tmp) / "out_sc",
+                    worktrees_root=Path(tmp) / "wt_sc",
+                    allow_metered_api=True,
+                    promote_winner=True,
+                    stage="screen",
+                    pool1_dir=good_pool1,
+                )
+            with self.assertRaisesRegex(ValueError, "Refusing --stage full bypass"):
+                run_bakeoff(
+                    m94,
+                    root,
+                    out_dir=Path(tmp) / "out_full_bypass",
+                    worktrees_root=Path(tmp) / "wt_full_bypass",
+                    allow_metered_api=True,
+                    promote_winner=False,
+                    stage="full",
+                    pool1_dir=good_pool1,
+                )
+
+            # Screen-only run writes winner_id=None + screen_pass_ids into scoreboard.json (M-02)
+            out_screen_only = Path(tmp) / "out_screen_only"
+            w_scr, _ = run_bakeoff(
+                m94,
+                root,
+                out_dir=out_screen_only,
+                worktrees_root=Path(tmp) / "wt_screen_only",
+                allow_metered_api=True,
+                promote_winner=False,
+                stage="screen",
+                pool1_dir=good_pool1,
+            )
+            self.assertIsNone(w_scr)
+            sb_scr = json.loads((out_screen_only / "scoreboard.json").read_text(encoding="utf-8"))
+            self.assertEqual(sb_scr["stage"], "screen")
+            self.assertIsNone(sb_scr["winner_id"])
+            self.assertEqual(sorted(sb_scr["screen_pass_ids"]), ["c2-full-fail", "c3-winner"])
+
+            w94, r94 = run_bakeoff(
+                m94,
+                root,
+                out_dir=Path(tmp) / "out94",
+                worktrees_root=Path(tmp) / "wt94",
+                allow_metered_api=True,
+                promote_winner=False,
+                stage="two-stage",
+                pool1_dir=good_pool1,
+            )
+            assert w94 is not None
+            self.assertEqual(w94.competitor_id, "c3-winner")
+            by_id94 = {o.competitor_id: o for o in r94}
+            self.assertEqual(by_id94["c1-screen-fail"].status, "FAIL")
+            self.assertTrue(any(f.startswith("SCREEN_FAILED:") for f in by_id94["c1-screen-fail"].failed_gates))
+            self.assertEqual(by_id94["c2-full-fail"].status, "FAIL")
+            self.assertEqual(by_id94["c3-winner"].status, "PASS")
+            full_invoked = full_calls_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(full_invoked, ["c2-full-fail:35.00", "c3-winner:35.00"])
 
 
 if __name__ == "__main__":
