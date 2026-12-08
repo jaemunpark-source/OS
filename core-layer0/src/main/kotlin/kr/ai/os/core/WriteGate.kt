@@ -1,6 +1,8 @@
 package kr.ai.os.core
 
 import com.zaxxer.hikari.HikariDataSource
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Proxy
 import java.sql.Array as SqlArray
 import java.sql.Connection
 import java.sql.PreparedStatement
@@ -167,6 +169,12 @@ class WriteGate(private val writerPool: HikariDataSource) {
                         throw Layer0Error(
                             "ERR_FUNCTIONAL_AMOUNT_ZERO",
                             "Non-zero currency leg (amountMinor=${leg.amount.amountMinor}, unit=${leg.amount.unitCode}) cannot have functionalAmount=0",
+                        )
+                    }
+                    if (leg.amount.amountMinor != 0L && (leg.amount.amountMinor > 0L) != (leg.functionalAmount > 0L)) {
+                        throw Layer0Error(
+                            "ERR_FUNCTIONAL_AMOUNT_SIGN_MISMATCH",
+                            "CURRENCY leg txn amount (${leg.amount.amountMinor}) and functionalAmount (${leg.functionalAmount}) must share sign",
                         )
                     }
                     val funcKey = "${leg.bookId}|CURRENCY|${leg.functionalCurrency}"
@@ -1943,6 +1951,84 @@ class WriteGate(private val writerPool: HikariDataSource) {
             }
         }
 
+        private val sandboxedArrays = java.util.IdentityHashMap<SqlArray, SqlArray>()
+
+        private fun wrapSandboxedArray(delegate: SqlArray): SqlArray {
+            val allowed = setOf("getArray", "getBaseTypeName", "getBaseType", "free", "toString", "hashCode", "equals")
+            val proxy = Proxy.newProxyInstance(
+                SqlArray::class.java.classLoader,
+                arrayOf(SqlArray::class.java),
+            ) { _, method, args ->
+                if (method.name !in allowed) {
+                    throw Layer0Error(
+                        "ERR_MODULE_SANDBOX_TAMPER_DETECTED",
+                        "SqlArray method '${method.name}' is forbidden inside ModuleTxExecutor sandbox",
+                    )
+                }
+                try {
+                    method.invoke(delegate, *(args ?: emptyArray()))
+                } catch (e: InvocationTargetException) {
+                    throw e.targetException ?: e
+                }
+            } as SqlArray
+            sandboxedArrays[proxy] = delegate
+            return proxy
+        }
+
+        private fun unwrapIfSandboxedArray(arg: Any?): Any? =
+            if (arg is SqlArray) sandboxedArrays[arg] ?: arg else arg
+
+        private fun wrapSandboxedPreparedStatement(delegate: PreparedStatement): PreparedStatement {
+            val allowedExact = setOf("clearParameters", "toString", "hashCode", "equals")
+            return Proxy.newProxyInstance(
+                PreparedStatement::class.java.classLoader,
+                arrayOf(PreparedStatement::class.java),
+            ) { _, method, args ->
+                val name = method.name
+                val permitted = (name in allowedExact) || (name.startsWith("set") && name != "setPoolable" && name != "setEscapeProcessing")
+                if (!permitted) {
+                    throw Layer0Error(
+                        "ERR_MODULE_SANDBOX_TAMPER_DETECTED",
+                        "PreparedStatement method '$name' is forbidden inside ModuleTxExecutor binder",
+                    )
+                }
+                val forwardedArgs = args?.map { unwrapIfSandboxedArray(it) }?.toTypedArray() ?: emptyArray()
+                try {
+                    method.invoke(delegate, *forwardedArgs)
+                } catch (e: InvocationTargetException) {
+                    throw e.targetException ?: e
+                }
+            } as PreparedStatement
+        }
+
+        private fun wrapSandboxedResultSet(delegate: ResultSet): ResultSet {
+            val allowedExact = setOf(
+                "next", "wasNull", "findColumn", "isClosed", "getRow",
+                "isBeforeFirst", "isAfterLast", "isFirst", "isLast",
+                "toString", "hashCode", "equals",
+            )
+            val forbiddenGetters = setOf("getStatement", "getCursorName")
+            return Proxy.newProxyInstance(
+                ResultSet::class.java.classLoader,
+                arrayOf(ResultSet::class.java),
+            ) { _, method, args ->
+                val name = method.name
+                val permitted = (name in allowedExact) || (name.startsWith("get") && name !in forbiddenGetters)
+                if (!permitted) {
+                    throw Layer0Error(
+                        "ERR_MODULE_SANDBOX_TAMPER_DETECTED",
+                        "ResultSet method '$name' is forbidden inside ModuleTxExecutor mapper",
+                    )
+                }
+                val res = try {
+                    method.invoke(delegate, *(args ?: emptyArray()))
+                } catch (e: InvocationTargetException) {
+                    throw e.targetException ?: e
+                }
+                if (res is SqlArray) wrapSandboxedArray(res) else res
+            } as ResultSet
+        }
+
         override fun <T> queryReadOnly(
             sql: String,
             binder: (PreparedStatement) -> Unit,
@@ -1951,8 +2037,8 @@ class WriteGate(private val writerPool: HikariDataSource) {
             assertReadOnlySql(sql)
             return executeUnderSandboxRole(READ_ONLY_SANDBOX_ROLE, "ERR_READ_ONLY_QUERY_VIOLATION") {
                 conn.prepareStatement(sql).use { ps ->
-                    binder(ps)
-                    ps.executeQuery().use(mapper)
+                    binder(wrapSandboxedPreparedStatement(ps))
+                    ps.executeQuery().use { rs -> mapper(wrapSandboxedResultSet(rs)) }
                 }
             }
         }
@@ -1966,8 +2052,8 @@ class WriteGate(private val writerPool: HikariDataSource) {
             val normSchema = assertModuleOwnedForUpdateSql(allowedSchema, sql)
             return executeUnderSandboxRole("l0_mod_writer_$normSchema", "ERR_MODULE_SCHEMA_BOUNDARY_VIOLATION") {
                 conn.prepareStatement(sql).use { ps ->
-                    binder(ps)
-                    ps.executeQuery().use(mapper)
+                    binder(wrapSandboxedPreparedStatement(ps))
+                    ps.executeQuery().use { rs -> mapper(wrapSandboxedResultSet(rs)) }
                 }
             }
         }
@@ -1980,7 +2066,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
             val normSchema = assertModuleOwnedWriteSql(allowedSchema, sql)
             return executeUnderSandboxRole("l0_mod_writer_$normSchema", "ERR_MODULE_SCHEMA_BOUNDARY_VIOLATION") {
                 conn.prepareStatement(sql).use { ps ->
-                    binder(ps)
+                    binder(wrapSandboxedPreparedStatement(ps))
                     ps.executeUpdate()
                 }
             }
@@ -1995,14 +2081,14 @@ class WriteGate(private val writerPool: HikariDataSource) {
             val normSchema = assertModuleOwnedWriteSql(allowedSchema, sql)
             return executeUnderSandboxRole("l0_mod_writer_$normSchema", "ERR_MODULE_SCHEMA_BOUNDARY_VIOLATION") {
                 conn.prepareStatement(sql).use { ps ->
-                    binder(ps)
-                    ps.executeQuery().use(mapper)
+                    binder(wrapSandboxedPreparedStatement(ps))
+                    ps.executeQuery().use { rs -> mapper(wrapSandboxedResultSet(rs)) }
                 }
             }
         }
 
         override fun createArrayOf(typeName: String, elements: Array<out Any?>): SqlArray =
-            conn.createArrayOf(typeName, elements)
+            wrapSandboxedArray(conn.createArrayOf(typeName, elements))
 
         override fun advisoryXactLock(namespace: String, key: String) {
             val lockKey = CanonicalJson.advisoryKeyInt64(namespace, "${entityId.value}:$key")

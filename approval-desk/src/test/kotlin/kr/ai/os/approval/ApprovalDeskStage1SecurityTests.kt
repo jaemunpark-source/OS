@@ -2897,4 +2897,104 @@ class ApprovalDeskStage1SecurityTests {
             }
         }
     }
+
+    @Test
+    fun test22_blindRegrade_jdbcProxySandbox_lane5bRequires2fa_andCurrencySignParity() {
+        val ent = EntityId("ENT_S1_REGRADE22")
+        seedTenant(ent, "rg22", withMatrixAndMandates = true)
+        val agent = ActorRef(ActorKind.AGENT, "agent:ops_rg22", "SEAT_OPS_LEAD", "pers_ops_rg22", "pkey_ops_rg22")
+        val t0 = Instant.parse("2026-11-16T10:00:00Z")
+
+        // DEF-01: SafeModuleTxExecutor MUST block ps.connection, ps.unwrap, ps.execute, rs.statement, rs.unwrap, and SqlArray.resultSet
+        writeGate.withEntityChainTx(ent, requestedNowUtc = t0.plusSeconds(1)) { tx ->
+            val exec = tx.moduleExecutor()
+            assertEquals(
+                "ERR_MODULE_SANDBOX_TAMPER_DETECTED",
+                assertFailsWith<Layer0Error> {
+                    exec.queryReadOnly("SELECT 1", binder = { ps -> ps.connection }, mapper = { 1 })
+                }.code,
+            )
+            assertEquals(
+                "ERR_MODULE_SANDBOX_TAMPER_DETECTED",
+                assertFailsWith<Layer0Error> {
+                    exec.queryReadOnly("SELECT 1", binder = { ps -> ps.unwrap(java.sql.PreparedStatement::class.java) }, mapper = { 1 })
+                }.code,
+            )
+            assertEquals(
+                "ERR_MODULE_SANDBOX_TAMPER_DETECTED",
+                assertFailsWith<Layer0Error> {
+                    exec.queryReadOnly("SELECT 1", binder = { ps -> ps.execute("RESET ROLE") }, mapper = { 1 })
+                }.code,
+            )
+            assertEquals(
+                "ERR_MODULE_SANDBOX_TAMPER_DETECTED",
+                assertFailsWith<Layer0Error> {
+                    exec.queryReadOnly("SELECT 1", mapper = { rs -> rs.statement })
+                }.code,
+            )
+            assertEquals(
+                "ERR_MODULE_SANDBOX_TAMPER_DETECTED",
+                assertFailsWith<Layer0Error> {
+                    exec.queryReadOnly("SELECT 1", mapper = { rs -> rs.unwrap(java.sql.ResultSet::class.java) })
+                }.code,
+            )
+            assertEquals(
+                "ERR_MODULE_SANDBOX_TAMPER_DETECTED",
+                assertFailsWith<Layer0Error> {
+                    exec.createArrayOf("text", arrayOf("a")).resultSet
+                }.code,
+            )
+            assertEquals(
+                "ERR_MODULE_SANDBOX_TAMPER_DETECTED",
+                assertFailsWith<Layer0Error> {
+                    exec.executeModuleOwnedWrite(
+                        "approval_desk",
+                        "UPDATE approval_desk.execution_plan SET status = 'ACTIVE' WHERE plan_id = ?",
+                    ) { ps -> ps.connection }
+                }.code,
+            )
+        }
+
+        // DEF-02: Lane 5B MUST reject ActionSpec with requires2fa = true with ERR_HW_2FA_REQUIRED
+        val twoFaAction = ActionSpecMeta(
+            packId = "commercial.v1",
+            moduleId = "OPS-01",
+            actionSpec = "ops.reclass_requires_2fa",
+            recordType = "ops.reclass_requires_2fa",
+            workflowCategory = WorkflowCategory.NON_STATUTORY_TEAM_OPS,
+            isBinding = false,
+            isReversibleInternal = true,
+            isBindingExternalContract = false,
+            requires2fa = true,
+        )
+        assertEquals(
+            "ERR_HW_2FA_REQUIRED",
+            assertFailsWith<Layer0Error> {
+                deskEngine.commitLane5bReversibleAction(
+                    entityId = ent,
+                    actor = agent,
+                    actionSpec = twoFaAction,
+                    attributedPeriod = periodNov,
+                    amount = MinorAmount(100_000L),
+                    counterpartyId = "VENDOR_A",
+                    contractId = "CTR_1",
+                    legs = listOf(
+                        LedgerLegInput(accountOrBinId = "5010_COGS", amount = MinorAmount(100_000L), functionalAmount = 100_000L, partyId = "VENDOR_A"),
+                        LedgerLegInput(accountOrBinId = "2510_AP", amount = MinorAmount(-100_000L), functionalAmount = -100_000L, partyId = "VENDOR_A"),
+                    ),
+                    nowUtc = t0.plusSeconds(10),
+                )
+            }.code,
+        )
+
+        // DEF-03 sign parity: opposite signs between foreign txn_amount and KRW functionalAmount MUST fail closed
+        val oppositeSignFx = listOf(
+            LedgerLegInput(accountOrBinId = "5010_COGS", amount = MinorAmount(10_000L, "USD", 2), functionalAmount = -140_000L, partyId = "VENDOR_FX"),
+            LedgerLegInput(accountOrBinId = "2510_AP", amount = MinorAmount(-10_000L, "USD", 2), functionalAmount = 140_000L, partyId = "VENDOR_FX"),
+        )
+        assertEquals(
+            "ERR_FUNCTIONAL_AMOUNT_SIGN_MISMATCH",
+            assertFailsWith<Layer0Error> { WriteGate.assertBalancedLegs(oppositeSignFx) }.code,
+        )
+    }
 }

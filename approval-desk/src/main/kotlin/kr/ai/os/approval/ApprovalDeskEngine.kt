@@ -660,6 +660,9 @@ class ApprovalDeskEngine(
         StaffAiAndSplittingGuard.assertNoDirectWorkspaceCommitOrSign(originSurface, "COMMIT")
         CanonicalJson.assertNoFloats(payload)
         AntiSurveillanceAndF12Guard.assertNoSurveillanceOrPhase1HeldTelemetry(payload, "lane5b.payload")
+        if (actionSpec.requires2fa) {
+            throw Layer0Error("ERR_HW_2FA_REQUIRED", "Action '${actionSpec.actionSpec}' requires hardware 2FA and cannot auto-commit via Lane 5B")
+        }
         if (!actionSpec.isReversibleInternal || actionSpec.isBinding || actionSpec.isBindingExternalContract) {
             throw Layer0Error("ERR_LANE5B_NOT_REVERSIBLE_INTERNAL", "Action '${actionSpec.actionSpec}' is ineligible for Lane 5B reversible internal commit")
         }
