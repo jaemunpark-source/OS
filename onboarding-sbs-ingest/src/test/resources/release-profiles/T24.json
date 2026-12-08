@@ -1,0 +1,11 @@
+{
+  "test_id": "T24",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":onboarding-sbs-ingest",
+      "classname": "kr.ai.os.onboarding.OnboardingReleaseProfileTests",
+      "method": "test02T24In07bExternalUntrustedTaintEnforcementAndDowngradeBlockLivePg18"
+    }
+  ]
+}

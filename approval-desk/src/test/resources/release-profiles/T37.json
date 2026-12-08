@@ -1,0 +1,16 @@
+{
+  "test_id": "T37",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":approval-desk",
+      "classname": "kr.ai.os.approval.ApprovalDeskReleaseProfileTests",
+      "method": "test01T37Bt01Lane5aSimulationOnlyAndUntaintedAllowlistLivePg18"
+    },
+    {
+      "target_module": ":web-workbench",
+      "classname": "kr.ai.os.workbench.WebWorkbenchIntegrationTest",
+      "method": "test02DisabledVerifiedHttpEndpointsRefuseFailClosedWithZeroDbRowsAndZeroModelCalls"
+    }
+  ]
+}

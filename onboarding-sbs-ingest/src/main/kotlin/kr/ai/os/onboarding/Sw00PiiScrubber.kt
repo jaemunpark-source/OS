@@ -965,6 +965,8 @@ object Sw00LocalPiiScrubber {
                 ch == '\uFF20' -> sb.append('\u0040')
                 ch == '\uFF0E' -> sb.append('.')
                 ch == '\uFF05' -> sb.append('%')
+                ch == '\uFF08' -> sb.append('(')
+                ch == '\uFF09' -> sb.append(')')
                 else -> sb.append(ch)
             }
         }

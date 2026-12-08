@@ -1,0 +1,11 @@
+{
+  "test_id": "T03",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":vertical-slice",
+      "classname": "kr.ai.os.slice.CoreReleaseProfileTests",
+      "method": "test01_t03_nfcRfc8785CanonicalJsonAndT3HashChainLivePg18"
+    }
+  ]
+}
