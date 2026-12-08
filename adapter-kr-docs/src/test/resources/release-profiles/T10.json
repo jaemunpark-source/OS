@@ -1,0 +1,11 @@
+{
+  "test_id": "T10",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":adapter-kr-docs",
+      "classname": "kr.ai.os.ingest.AdapterKrDocsTest",
+      "method": "test04 cp949 dirty csv parser prevents mojibake and enforces 20-byte character-boundary truncation"
+    }
+  ]
+}

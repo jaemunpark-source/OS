@@ -1,0 +1,11 @@
+{
+  "test_id": "T26",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":onboarding-sbs-ingest",
+      "classname": "kr.ai.os.onboarding.OnboardingSbsIngestIntegrationTest",
+      "method": "test13BlindQaPlantRegressionsCoverCompactExH04UnitScaleWraparoundOpcUaCogsAndSftpJson"
+    }
+  ]
+}

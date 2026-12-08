@@ -1,0 +1,11 @@
+{
+  "test_id": "T13",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":adapter-kr-docs",
+      "classname": "kr.ai.os.ingest.Bt02IngestRefusalOffTests",
+      "method": "test04 bt02 post-eval contract mandates valid receipt external channel and immutable tainted staged unverified payload"
+    }
+  ]
+}

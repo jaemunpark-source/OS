@@ -1,0 +1,11 @@
+{
+  "test_id": "T20",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":onboarding-sbs-ingest",
+      "classname": "kr.ai.os.onboarding.OnboardingSbsIngestIntegrationTest",
+      "method": "test08SbsPartialFailureDeltaRetryAndHostileDoubleUploadContraReversalWithTbParity"
+    }
+  ]
+}

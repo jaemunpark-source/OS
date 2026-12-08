@@ -1,0 +1,11 @@
+{
+  "test_id": "T02",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":core-layer0",
+      "classname": "kr.ai.os.core.CoreLayer0Test",
+      "method": "test03MoneyUnitsNormalizationAndCoreGuards"
+    }
+  ]
+}

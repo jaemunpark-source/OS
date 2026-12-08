@@ -519,5 +519,6 @@ tasks.named("check") {
         ":approval-desk:check",
         ":model-gateway-harness:check",
         ":onboarding-sbs-ingest:check",
+        "emitReleaseProfileReport",
     )
 }

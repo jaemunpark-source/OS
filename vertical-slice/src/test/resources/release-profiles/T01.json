@@ -1,0 +1,5 @@
+{
+  "test_id": "T01",
+  "kind": "gradle_task",
+  "gradle_task": "auditCorePurity"
+}

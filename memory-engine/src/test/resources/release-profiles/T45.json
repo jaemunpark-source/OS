@@ -1,0 +1,16 @@
+{
+  "test_id": "T45",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":memory-engine",
+      "classname": "kr.ai.os.memory.MemoryEngineAdversarialSuiteTest",
+      "method": "testSuiteB_TemporalGuardAndB07HostileEditMatrix"
+    },
+    {
+      "target_module": ":memory-engine",
+      "classname": "kr.ai.os.memory.MemoryEngineAdversarialSuiteTest",
+      "method": "testSuiteD_CrossDeptConflictStubsRetiresTermsAndRegimeTagRetirement"
+    }
+  ]
+}

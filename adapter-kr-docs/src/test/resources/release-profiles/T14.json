@@ -1,0 +1,11 @@
+{
+  "test_id": "T14",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":adapter-kr-docs",
+      "classname": "kr.ai.os.ingest.HostileKrDocsParserTest",
+      "method": "test06 korean triangle negative amount parser and csv formula injection neutralization enforce zero floats and zero bypasses"
+    }
+  ]
+}

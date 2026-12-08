@@ -1,0 +1,11 @@
+{
+  "test_id": "T41",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":approval-desk",
+      "classname": "kr.ai.os.approval.ApprovalDeskIntegrationTest",
+      "method": "test07_wr01AccountingB07HardBlockAndNonStatutoryTier1Preferences"
+    }
+  ]
+}

@@ -1,7 +1,11 @@
+import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import java.io.File
+import java.time.Instant
+import javax.xml.parsers.DocumentBuilderFactory
 import org.gradle.api.GradleException
 import org.gradle.api.tasks.testing.Test
+import org.w3c.dom.Element
 
 subprojects {
     tasks.withType<Test>().configureEach {
@@ -1025,8 +1029,14 @@ tasks.register("auditContractsRegistry") {
         val fiveBuckets = store3["five_token_buckets_fb18"] as List<String>
         if (fiveBuckets.size != 5) hits.add("BT08_FIVE_BUCKETS_MISMATCH")
 
-        // 3. release_profiles_60.json
+        // 3. release_profiles_60.json (immutable contract-only spec + per-test Green-Zone bindings)
         val rp = parseJsonObject(File(contractsDir, "release_profiles_60.json"))
+        if (rp["contract_only"] != true) {
+            hits.add("RELEASE_PROFILES_MUST_BE_CONTRACT_ONLY")
+        }
+        if (rp.containsKey("initial_status_invariant")) {
+            hits.add("RELEASE_PROFILES_LEGACY_STATUS_INVARIANT_FORBIDDEN")
+        }
         @Suppress("UNCHECKED_CAST")
         val profiles = rp["profiles"] as List<Map<String, Any?>>
         val declaredProfiles = (rp["total_profiles"] as? Number)?.toInt()
@@ -1035,7 +1045,8 @@ tasks.register("auditContractsRegistry") {
         }
         val seenProfileIds = mutableSetOf<String>()
         val seenIds = mutableSetOf<String>()
-        val allowedStatuses = setOf("NOT_RUN", "PASS", "FAIL", "DISABLED_VERIFIED")
+        val testOwnerModules = mutableMapOf<String, Set<String>>()
+        val allowedExpectedGates = setOf("REQUIRED_PASS", "DISABLED_VERIFIED")
         for (p in profiles) {
             val pid = p["profile_id"] as? String ?: ""
             if (pid.isBlank() || !seenProfileIds.add(pid)) {
@@ -1052,10 +1063,16 @@ tasks.register("auditContractsRegistry") {
             val tests = p["tests"] as List<Map<String, Any?>>
             if (tests.isEmpty()) hits.add("EMPTY_RELEASE_PROFILE:$pid")
             for (t in tests) {
-                val tid = t["id"] as String
-                val st = t["status"] as String
+                val tid = t["id"] as? String ?: ""
                 if (tid.isBlank() || !seenIds.add(tid)) hits.add("DUPLICATE_RELEASE_TEST_ID:$tid")
-                if (st !in allowedStatuses) hits.add("INVALID_RELEASE_TEST_STATUS:$tid:$st")
+                if (t.containsKey("status")) {
+                    hits.add("MUTABLE_STATUS_FORBIDDEN_IN_CONTRACT:$tid")
+                }
+                val expectedGate = t["expected_gate"] as? String ?: ""
+                if (expectedGate !in allowedExpectedGates) {
+                    hits.add("INVALID_RELEASE_EXPECTED_GATE:$tid:$expectedGate")
+                }
+                testOwnerModules[tid] = ownerMods.toSet()
             }
         }
         val declaredTests = (rp["total_tests_in_register"] as? Number)?.toInt()
@@ -1065,6 +1082,93 @@ tasks.register("auditContractsRegistry") {
         val rpRaw = File(contractsDir, "release_profiles_60.json").readText()
         if (!rpRaw.contains("BT-02_image_pdf_ocr_intake") || !rpRaw.contains("DISABLED_VERIFIED") || !rpRaw.contains("fixed_assets")) {
             hits.add("RELEASE_PROFILES_MISSING_BT02_OR_BT05_DISABLED_VERIFIED")
+        }
+
+        // 3b. Validate per-test release-profile binding files (<module>/src/test/resources/release-profiles/T*.json)
+        val moduleKotlinMethodsCache = mutableMapOf<String, Map<String, Set<String>>>()
+        fun indexModuleTestMethods(modDir: String): Map<String, Set<String>> {
+            return moduleKotlinMethodsCache.getOrPut(modDir) {
+                val out = mutableMapOf<String, MutableSet<String>>()
+                val testRoot = File(repoRoot, "$modDir/src/test/kotlin")
+                if (testRoot.isDirectory) {
+                    val pkgRx = Regex("""^\s*package\s+([\w.]+)""", RegexOption.MULTILINE)
+                    val clsRx = Regex("""\bclass\s+(\w+)""")
+                    val funRx = Regex("""\bfun\s+(?:`([^`]+)`|(\w+))\s*\(""")
+                    testRoot.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { kf ->
+                        val txt = kf.readText()
+                        val pkg = pkgRx.find(txt)?.groupValues?.get(1) ?: ""
+                        val cls = clsRx.find(txt)?.groupValues?.get(1) ?: kf.nameWithoutExtension
+                        val fqcn = if (pkg.isNotEmpty()) "$pkg.$cls" else cls
+                        val set = out.getOrPut(fqcn) { mutableSetOf() }
+                        for (m in funRx.findAll(txt)) {
+                            val name = m.groupValues[1].ifEmpty { m.groupValues[2] }
+                            if (name.isNotEmpty()) set.add(name)
+                        }
+                    }
+                }
+                out
+            }
+        }
+
+        val bindingFileRx = Regex("""^T\d{2}\.json$""")
+        val boundIds = mutableSetOf<String>()
+        var bindingsChecked = 0
+        for (mod in parseSettingsModules(repoRoot)) {
+            val bDir = File(repoRoot, "$mod/src/test/resources/release-profiles")
+            if (!bDir.isDirectory) continue
+            val modGradle = ":$mod"
+            bDir.listFiles()?.sortedBy { it.name }?.forEach { bf ->
+                if (!bf.isFile || bf.extension != "json") return@forEach
+                bindingsChecked++
+                val rel = bf.relativeTo(repoRoot).path
+                if (!bindingFileRx.matches(bf.name)) {
+                    hits.add("INVALID_BINDING_FILENAME:$rel")
+                    return@forEach
+                }
+                val bObj = parseJsonObject(bf)
+                val tid = bObj["test_id"] as? String ?: ""
+                if (tid != bf.nameWithoutExtension || tid !in testOwnerModules) {
+                    hits.add("INVALID_BINDING_TEST_ID:$rel:$tid")
+                    return@forEach
+                }
+                if (!boundIds.add(tid)) {
+                    hits.add("DUPLICATE_PROFILE_BINDING:$tid:$rel")
+                }
+                val allowedOwners = testOwnerModules[tid] ?: emptySet()
+                if (modGradle !in allowedOwners) {
+                    hits.add("BINDING_MODULE_NOT_PROFILE_OWNER:$tid:$modGradle")
+                }
+                when (val kind = bObj["kind"] as? String ?: "") {
+                    "gradle_task" -> {
+                        val gTask = bObj["gradle_task"] as? String ?: ""
+                        if (gTask.isBlank() || tasks.findByName(gTask) == null) {
+                            hits.add("BINDING_UNKNOWN_GRADLE_TASK:$tid:$gTask")
+                        }
+                    }
+                    "junit" -> {
+                        @Suppress("UNCHECKED_CAST")
+                        val checks = bObj["checks"] as? List<Map<String, Any?>> ?: emptyList()
+                        if (checks.isEmpty()) {
+                            hits.add("BINDING_EMPTY_CHECKS:$rel")
+                        }
+                        for (chk in checks) {
+                            val targetMod = chk["target_module"] as? String ?: ""
+                            val cls = chk["classname"] as? String ?: ""
+                            val method = chk["method"] as? String ?: ""
+                            if (targetMod !in allowedOwners || !targetMod.startsWith(":")) {
+                                hits.add("BINDING_TARGET_NOT_OWNER:$tid:$targetMod")
+                                continue
+                            }
+                            val targetDir = targetMod.removePrefix(":")
+                            val methods = indexModuleTestMethods(targetDir)[cls]
+                            if (methods == null || method !in methods) {
+                                hits.add("BINDING_METHOD_NOT_FOUND:$tid:$targetMod:$cls::$method")
+                            }
+                        }
+                    }
+                    else -> hits.add("BINDING_INVALID_KIND:$rel:$kind")
+                }
+            }
         }
 
         // 4. unwind_manifest.json cross-check against all SQL REFERENCES & tx-ID tables
@@ -1144,7 +1248,208 @@ tasks.register("auditContractsRegistry") {
             hits.add("SEALED_MATERIAL_LEAKED_IN_OS:$leakedSealedFiles")
         }
 
-        println("CONTRACTS_SQL_CHECKED=$sqlChecked UNWIND_TABLES=${unwindByTable.size} RELEASE_TESTS=${seenIds.size} VIOLATIONS=${hits.size}")
+        println("CONTRACTS_SQL_CHECKED=$sqlChecked UNWIND_TABLES=${unwindByTable.size} RELEASE_TESTS=${seenIds.size} RELEASE_BINDINGS=$bindingsChecked VIOLATIONS=${hits.size}")
         if (hits.isNotEmpty()) throw GradleException("Contract/registry verification failures: $hits")
+    }
+}
+
+tasks.register("emitReleaseProfileReport") {
+    group = "verification"
+    description = "Compiles live 60-test capability readiness from per-test bindings and JUnit XML results into build/reports/release_profile_status.json"
+    mustRunAfter(
+        "auditLicenses",
+        "auditNoPythonInProductModules",
+        "auditCorePurity",
+        "auditRepoHygiene",
+        "auditSingleWriterLedger",
+        "auditGateIntegrity",
+        "auditNoSilentCatches",
+        "auditNoFloatMoney",
+        "auditSqlGovernanceAndGrants",
+        "auditModelResidencyAndTelemetry",
+        "auditInstructionHygieneAndStaleRefs",
+        "auditCiOidcOnly",
+        "auditContractsRegistry",
+    )
+    subprojects.forEach { sp ->
+        mustRunAfter(sp.tasks.matching { it.name == "test" || it.name == "check" })
+    }
+    outputs.upToDateWhen { false }
+    doLast {
+        val rp = parseJsonObject(File(repoRoot, "contracts/release_profiles_60.json"))
+        val settingsMods = parseSettingsModules(repoRoot)
+
+        // 1. Load per-test bindings
+        val bindingsById = mutableMapOf<String, Map<String, Any?>>()
+        for (mod in settingsMods) {
+            val bDir = File(repoRoot, "$mod/src/test/resources/release-profiles")
+            if (!bDir.isDirectory) continue
+            bDir.listFiles()?.filter { it.isFile && it.extension == "json" }?.forEach { bf ->
+                val obj = parseJsonObject(bf)
+                val tid = obj["test_id"] as? String
+                if (!tid.isNullOrBlank()) {
+                    bindingsById[tid] = obj
+                }
+            }
+        }
+
+        // 2. Parse JUnit XML results across all modules (XXE-hardened)
+        val dbf = DocumentBuilderFactory.newInstance().apply {
+            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+            setFeature("http://xml.org/sax/features/external-general-entities", false)
+            setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+            isXIncludeAware = false
+            isExpandEntityReferences = false
+        }
+        val xmlResults = mutableMapOf<Triple<String, String, String>, String>()
+        for (mod in settingsMods) {
+            val resDir = File(repoRoot, "$mod/build/test-results/test")
+            if (!resDir.isDirectory) continue
+            val modGradle = ":$mod"
+            resDir.listFiles { f -> f.isFile && f.name.startsWith("TEST-") && f.extension == "xml" }?.forEach { xf ->
+                val doc = dbf.newDocumentBuilder().parse(xf)
+                val cases = doc.getElementsByTagName("testcase")
+                for (i in 0 until cases.length) {
+                    val el = cases.item(i) as? Element ?: continue
+                    val cls = el.getAttribute("classname").trim()
+                    val rawName = el.getAttribute("name").trim()
+                    val cleanName = rawName.removeSuffix("()")
+                    val hasFailure = el.getElementsByTagName("failure").length > 0 ||
+                        el.getElementsByTagName("error").length > 0 ||
+                        el.getElementsByTagName("skipped").length > 0
+                    val status = if (hasFailure) "FAIL" else "PASS"
+                    val keyRaw = Triple(modGradle, cls, rawName)
+                    val keyClean = Triple(modGradle, cls, cleanName)
+                    if (xmlResults[keyRaw] != "FAIL") xmlResults[keyRaw] = status
+                    if (xmlResults[keyClean] != "FAIL") xmlResults[keyClean] = status
+                }
+            }
+        }
+
+        // 3. Evaluate all 60 profile tests fail-closed
+        val counts = linkedMapOf(
+            "PASS" to 0,
+            "DISABLED_VERIFIED_PASS" to 0,
+            "FAIL" to 0,
+            "NOT_RUN_IN_BUILD" to 0,
+            "UNWIRED" to 0,
+        )
+        var totalTests = 0
+        val outProfiles = mutableListOf<Map<String, Any?>>()
+        val failedIds = mutableListOf<String>()
+
+        @Suppress("UNCHECKED_CAST")
+        val profiles = rp["profiles"] as List<Map<String, Any?>>
+        for (p in profiles) {
+            val outTests = mutableListOf<Map<String, Any?>>()
+            @Suppress("UNCHECKED_CAST")
+            val tests = p["tests"] as List<Map<String, Any?>>
+            for (t in tests) {
+                totalTests++
+                val tid = t["id"] as String
+                val tname = t["name"] as String
+                val expectedGate = (t["expected_gate"] as? String) ?: "REQUIRED_PASS"
+                val binding = bindingsById[tid]
+
+                val (liveStatus, bindingSummary) = if (binding == null) {
+                    "UNWIRED" to null
+                } else {
+                    when (binding["kind"] as? String) {
+                        "gradle_task" -> {
+                            val gTaskName = binding["gradle_task"] as String
+                            val gTask = tasks.findByName(gTaskName)
+                            val st = when {
+                                gTask == null -> "FAIL"
+                                !gTask.state.executed -> "NOT_RUN_IN_BUILD"
+                                gTask.state.failure != null -> "FAIL"
+                                expectedGate == "DISABLED_VERIFIED" -> "DISABLED_VERIFIED_PASS"
+                                else -> "PASS"
+                            }
+                            st to "gradle:$gTaskName"
+                        }
+                        "junit" -> {
+                            @Suppress("UNCHECKED_CAST")
+                            val checks = binding["checks"] as List<Map<String, Any?>>
+                            val outcomes = checks.map { c ->
+                                val key = Triple(
+                                    c["target_module"] as String,
+                                    c["classname"] as String,
+                                    c["method"] as String,
+                                )
+                                xmlResults[key]
+                            }
+                            val st = when {
+                                outcomes.any { it == "FAIL" } -> "FAIL"
+                                outcomes.any { it == null } -> "NOT_RUN_IN_BUILD"
+                                expectedGate == "DISABLED_VERIFIED" -> "DISABLED_VERIFIED_PASS"
+                                else -> "PASS"
+                            }
+                            val summary = if (checks.size == 1) {
+                                val c0 = checks.first()
+                                "${(c0["classname"] as String).substringAfterLast('.')}::${c0["method"]}"
+                            } else {
+                                "${checks.size} checks (${(checks.first()["classname"] as String).substringAfterLast('.')}+)"
+                            }
+                            st to summary
+                        }
+                        else -> "FAIL" to "invalid-binding"
+                    }
+                }
+
+                counts[liveStatus] = (counts[liveStatus] ?: 0) + 1
+                if (liveStatus == "FAIL") failedIds.add(tid)
+                outTests.add(
+                    linkedMapOf(
+                        "id" to tid,
+                        "name" to tname,
+                        "expected_gate" to expectedGate,
+                        "status" to liveStatus,
+                        "binding" to bindingSummary,
+                    ),
+                )
+            }
+            outProfiles.add(
+                linkedMapOf(
+                    "profile_id" to p["profile_id"],
+                    "title" to p["title"],
+                    "owner_modules" to p["owner_modules"],
+                    "release_stage_gate" to p["release_stage_gate"],
+                    "tests" to outTests,
+                ),
+            )
+        }
+
+        val gitSha = try {
+            val proc = ProcessBuilder("git", "rev-parse", "--short=10", "HEAD")
+                .directory(repoRoot)
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().readText().trim()
+            if (proc.waitFor() == 0 && out.isNotEmpty()) out else "unknown"
+        } catch (ex: Exception) {
+            logger.warn("Unable to read git HEAD for release_profile_status.json: ${ex.message}")
+            "unknown"
+        }
+
+        val report = linkedMapOf(
+            "schema_version" to "ReleaseProfileStatusReportV1",
+            "generated_at_utc" to Instant.now().toString(),
+            "git_sha" to gitSha,
+            "total_tests" to totalTests,
+            "counts" to counts,
+            "profiles" to outProfiles,
+        )
+
+        val outFile = File(repoRoot, "build/reports/release_profile_status.json")
+        outFile.parentFile.mkdirs()
+        outFile.writeText(JsonOutput.prettyPrint(JsonOutput.toJson(report)) + "\n")
+        println(
+            "RELEASE_PROFILE_REPORT_WRITTEN=${outFile.relativeTo(repoRoot).path} " +
+                "PASS=${counts["PASS"]} DISABLED_VERIFIED_PASS=${counts["DISABLED_VERIFIED_PASS"]} " +
+                "FAIL=${counts["FAIL"]} NOT_RUN_IN_BUILD=${counts["NOT_RUN_IN_BUILD"]} UNWIRED=${counts["UNWIRED"]}",
+        )
+        if (failedIds.isNotEmpty()) {
+            throw GradleException("Bound 60-profile tests failed: $failedIds")
+        }
     }
 }

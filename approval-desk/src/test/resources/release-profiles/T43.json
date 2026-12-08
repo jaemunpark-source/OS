@@ -1,0 +1,11 @@
+{
+  "test_id": "T43",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":approval-desk",
+      "classname": "kr.ai.os.approval.ApprovalDeskIntegrationTest",
+      "method": "test11_t1WebAuthnP256OidcSamlBridgeAndExecRecoveryQuorum"
+    }
+  ]
+}

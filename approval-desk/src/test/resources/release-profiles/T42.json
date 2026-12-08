@@ -1,0 +1,11 @@
+{
+  "test_id": "T42",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":approval-desk",
+      "classname": "kr.ai.os.approval.ApprovalDeskIntegrationTest",
+      "method": "test10_comm398RecusalAndFb13StaffAiSessionPinningAndSplitting"
+    }
+  ]
+}

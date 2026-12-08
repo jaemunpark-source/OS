@@ -1,0 +1,11 @@
+{
+  "test_id": "T07",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":vertical-slice",
+      "classname": "kr.ai.os.slice.Wave1Pr12CoreRedTests",
+      "method": "test02b_defect2_single2026EntityWriteGateToCloseTo9FilePbcToOfflineVerifier"
+    }
+  ]
+}

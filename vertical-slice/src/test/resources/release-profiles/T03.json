@@ -1,0 +1,16 @@
+{
+  "test_id": "T03",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":core-layer0",
+      "classname": "kr.ai.os.core.CoreLayer0Test",
+      "method": "test03MoneyUnitsNormalizationAndCoreGuards"
+    },
+    {
+      "target_module": ":vertical-slice",
+      "classname": "kr.ai.os.slice.VerticalSliceIntegrationTest",
+      "method": "test05FullEntityAuditIntegrityAndHostileRoleWall"
+    }
+  ]
+}
