@@ -2712,4 +2712,189 @@ class ApprovalDeskStage1SecurityTests {
         assertTrue(fbOutcome.triggered, "Backdated nowUtc MUST NOT dodge 30d material-reversal auto-fallback window")
         assertEquals("MATERIAL_REVERSAL_1M_OR_BREACH", fbOutcome.triggerReason)
     }
+
+    @Test
+    fun test21_delta3_major1_functionalMismatchAndZero_major2_reservedSentinels_minor1_recoveryClampedTimestamps() {
+        val ent = EntityId("ENT_S1_D3_M12M1")
+        seedTenant(ent, "d3", withMatrixAndMandates = true)
+        val staff = ActorRef(ActorKind.HUMAN, "human:staff_d3", "SEAT_STAFF", "pers_staff_d3", "pkey_staff_d3")
+        val cfo = ActorRef(ActorKind.HUMAN, "human:cfo_d3", "SEAT_CFO", "pers_cfo_d3", "pkey_cfo_d3", hw2faVerified = true)
+        val t0 = Instant.parse("2026-11-16T11:00:00Z")
+
+        deskEngine.configureEntityShadowPolicy(ent, shadowYear5aSimulate = false, caller = cfo, nowUtc = t0)
+        deskEngine.configureEntitySplittingCapPolicy(ent, 10_000_000L, 30_000_000L, caller = cfo, nowUtc = t0.plusSeconds(1))
+
+        val (planId, _) = deskEngine.stagePlanFirstCard(
+            PlanFirstRequest(
+                entityId = ent, proposer = staff, moduleId = "OPS-01",
+                planTier = PlanTier.TIER_A_MANDATE_CHILD, planTitleKo = "Delta3 원장/센티넬 방어 테스트",
+                parentMandateId = "MND_S1_MRO", aggregateCap = MinorAmount(10_000_000L),
+                allowedSteps = listOf(PlanAllowedStep("commercial.v1", "mro_contract_calloff", "MRO-D3-1", listOf("CP_MRO_S1"), 5_000_000L, 500)),
+                interruptTriggers = listOf("PRICE_DRIFT_GT_5PCT"),
+                validFromUtc = t0, validToUtc = t0.plusSeconds(86_400L),
+                attributedPeriod = periodNov, nowUtc = t0.plusSeconds(2),
+            ),
+        )
+        deskEngine.approvePlanFirstCard(ent, planId, cfo, periodNov, nowUtc = t0.plusSeconds(3))
+
+        fun countEventsLegsAndSplitting(): Triple<Long, Long, Long> = writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            try {
+                ApprovalDeskRls.setEntityContextInTx(conn, ent)
+                val ev = conn.prepareStatement("SELECT COUNT(*) FROM public.event WHERE entity_id = ?").use { ps ->
+                    ps.setString(1, ent.value); ps.executeQuery().use { rs -> rs.next(); rs.getLong(1) }
+                }
+                val lg = conn.prepareStatement("SELECT COUNT(*) FROM public.ledger_leg WHERE entity_id = ?").use { ps ->
+                    ps.setString(1, ent.value); ps.executeQuery().use { rs -> rs.next(); rs.getLong(1) }
+                }
+                val sp = conn.prepareStatement("SELECT COUNT(*) FROM approval_desk.splitting_spend_ledger WHERE entity_id = ?").use { ps ->
+                    ps.setString(1, ent.value); ps.executeQuery().use { rs -> rs.next(); rs.getLong(1) }
+                }
+                Triple(ev, lg, sp)
+            } finally {
+                conn.rollback()
+                conn.autoCommit = true
+            }
+        }
+
+        val baseline = countEventsLegsAndSplitting()
+
+        // MAJOR-1a: Same-currency KRW leg with txn=±500_000_000L and forged functionalAmount=±1L MUST fail closed!
+        assertEquals(
+            "ERR_FUNCTIONAL_AMOUNT_MISMATCH",
+            assertFailsWith<Layer0Error> {
+                deskEngine.executePlanChildStep(
+                    entityId = ent, planId = planId, actor = cfo, requestedLane = ApprovalLane.COMMIT_5A,
+                    partyId = "CP_MRO_S1", amountMinor = 1_000L, unitPriceDriftBps = 0,
+                    nowUtc = t0.plusSeconds(4), attributedPeriod = periodNov,
+                    legs = listOf(
+                        LedgerLegInput(accountOrBinId = "5010_COGS", amount = MinorAmount(500_000_000L, "KRW", 0), functionalCurrency = "KRW", functionalAmount = 1L, partyId = "CP_MRO_S1"),
+                        LedgerLegInput(accountOrBinId = "2510_AP", amount = MinorAmount(-500_000_000L, "KRW", 0), functionalCurrency = "KRW", functionalAmount = -1L, partyId = "CP_MRO_S1"),
+                    ),
+                )
+            }.code,
+        )
+        assertEquals(baseline, countEventsLegsAndSplitting(), "KRW txn/functional mismatch MUST commit 0 events, legs, or splitting rows")
+
+        // MAJOR-1b: Non-zero foreign-currency leg with functionalAmount=0L MUST fail closed!
+        assertEquals(
+            "ERR_FUNCTIONAL_AMOUNT_ZERO",
+            assertFailsWith<Layer0Error> {
+                deskEngine.executePlanChildStep(
+                    entityId = ent, planId = planId, actor = cfo, requestedLane = ApprovalLane.COMMIT_5A,
+                    partyId = "CP_MRO_S1", amountMinor = 1_000L, unitPriceDriftBps = 0,
+                    nowUtc = t0.plusSeconds(5), attributedPeriod = periodNov,
+                    legs = listOf(
+                        LedgerLegInput(accountOrBinId = "5010_COGS", amount = MinorAmount(1_000_000L, "USD", 2), functionalCurrency = "KRW", functionalAmount = 0L, partyId = "CP_MRO_S1"),
+                        LedgerLegInput(accountOrBinId = "2510_AP", amount = MinorAmount(-1_000_000L, "USD", 2), functionalCurrency = "KRW", functionalAmount = 0L, partyId = "CP_MRO_S1"),
+                    ),
+                )
+            }.code,
+        )
+        assertEquals(baseline, countEventsLegsAndSplitting(), "Non-zero txn with functionalAmount=0 MUST commit 0 events, legs, or splitting rows")
+
+        // MAJOR-1c: Preserve legitimate FX realized gain/loss leg shape (amountMinor=0L, functionalAmount!=0L)!
+        WriteGate.assertBalancedLegs(
+            listOf(
+                LedgerLegInput(accountOrBinId = "1010_CASH", amount = MinorAmount(100_00L, "USD", 2), functionalCurrency = "KRW", functionalAmount = 140_000L),
+                LedgerLegInput(accountOrBinId = "1080_AR", amount = MinorAmount(-100_00L, "USD", 2), functionalCurrency = "KRW", functionalAmount = -135_000L),
+                LedgerLegInput(accountOrBinId = "4910_FX_GAIN", amount = MinorAmount(0L, "USD", 2), functionalCurrency = "KRW", functionalAmount = -5_000L),
+            ),
+        )
+
+        // MAJOR-2a: executePlanChildStep with leg 2 partyId="__ANY__" MUST fail closed with 0 events, legs, and splitting rows!
+        assertEquals(
+            "ERR_RESERVED_POLICY_SENTINEL_FORBIDDEN",
+            assertFailsWith<Layer0Error> {
+                deskEngine.executePlanChildStep(
+                    entityId = ent, planId = planId, actor = cfo, requestedLane = ApprovalLane.COMMIT_5A,
+                    partyId = "CP_MRO_S1", amountMinor = 500_000L, unitPriceDriftBps = 0,
+                    nowUtc = t0.plusSeconds(6), attributedPeriod = periodNov,
+                    legs = listOf(
+                        LedgerLegInput(accountOrBinId = "5010_COGS", amount = MinorAmount(500_000L), functionalAmount = 500_000L, partyId = "CP_MRO_S1"),
+                        LedgerLegInput(accountOrBinId = "2510_AP", amount = MinorAmount(-500_000L), functionalAmount = -500_000L, partyId = "__ANY__"),
+                    ),
+                )
+            }.code,
+        )
+        assertEquals(baseline, countEventsLegsAndSplitting(), "Leg partyId='__ANY__' MUST commit 0 events, legs, or splitting rows")
+
+        // MAJOR-2b: executePlanChildStep with leg 2 partyId="__NO_CONTRACT__" MUST also fail closed with 0 writes!
+        assertEquals(
+            "ERR_RESERVED_POLICY_SENTINEL_FORBIDDEN",
+            assertFailsWith<Layer0Error> {
+                deskEngine.executePlanChildStep(
+                    entityId = ent, planId = planId, actor = cfo, requestedLane = ApprovalLane.COMMIT_5A,
+                    partyId = "CP_MRO_S1", amountMinor = 500_000L, unitPriceDriftBps = 0,
+                    nowUtc = t0.plusSeconds(7), attributedPeriod = periodNov,
+                    legs = listOf(
+                        LedgerLegInput(accountOrBinId = "5010_COGS", amount = MinorAmount(500_000L), functionalAmount = 500_000L, partyId = "CP_MRO_S1"),
+                        LedgerLegInput(accountOrBinId = "2510_AP", amount = MinorAmount(-500_000L), functionalAmount = -500_000L, partyId = "__NO_CONTRACT__"),
+                    ),
+                )
+            }.code,
+        )
+        assertEquals(baseline, countEventsLegsAndSplitting(), "Leg partyId='__NO_CONTRACT__' MUST commit 0 events, legs, or splitting rows")
+
+        // MAJOR-2c: Concrete counterpartyId="__NO_CONTRACT__" or "__ANY__" on signSingleItemCard MUST fail closed!
+        val sentinelProp = writeGate.submit(
+            SubmitBundle(
+                entityId = ent, actor = staff, packId = "vendor.finance.v1", moduleId = "FN-01",
+                recordType = "fin.ap_voucher", occurredOn = LocalDate.of(2026, 11, 16),
+                attributedPeriod = periodNov, compartmentId = "FINANCE", stageAsProposal = true,
+                uiLaneLabel = "5C", exposureMinor = 500_000L,
+                payload = mapOf("counterparty_id" to "__NO_CONTRACT__"),
+                nowUtc = t0.plusSeconds(8),
+            ),
+        )
+        val beforeSignSentinel = countEventsLegsAndSplitting()
+        assertEquals(
+            "ERR_RESERVED_POLICY_SENTINEL_FORBIDDEN",
+            assertFailsWith<Layer0Error> {
+                deskEngine.signSingleItemCard(
+                    SingleItemSignRequest(
+                        entityId = ent, proposalId = sentinelProp.stagedProposalId!!, actor = cfo,
+                        expectedContentSha256 = sentinelProp.contentSha256!!, attributedPeriod = periodNov,
+                        workflowCategory = WorkflowCategory.ACCOUNTING_WORKFLOW,
+                        nowUtc = t0.plusSeconds(9),
+                    ),
+                )
+            }.code,
+        )
+        assertEquals(beforeSignSentinel, countEventsLegsAndSplitting(), "Concrete counterparty '__NO_CONTRACT__' MUST commit 0 events, legs, or splitting rows")
+
+        // MINOR-1: initiateRecoveryRequest MUST persist clampedSeatNow (NOT backdated nowUtc) into created_at_utc & updated_at_utc!
+        val dbNowBefore = writerPool.connection.use { conn ->
+            conn.prepareStatement("SELECT clock_timestamp()").use { ps ->
+                ps.executeQuery().use { rs -> rs.next(); rs.getTimestamp(1).toInstant() }
+            }
+        }
+        val backdatedNow = Instant.parse("2025-01-01T00:00:00Z")
+        val recReq = authService.initiateRecoveryRequest(
+            entityId = ent, quorumId = "REC_S1_2OF3", targetSeatId = "SEAT_OPS_LEAD",
+            recoveryAction = "APPLICATION_FREEZE_LIFT", reasonCode = "DELTA3_CLAMPED_TS_CHECK",
+            initiator = cfo, nowUtc = backdatedNow,
+        )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            try {
+                ApprovalDeskRls.setEntityContextInTx(conn, ent)
+                conn.prepareStatement(
+                    "SELECT created_at_utc, updated_at_utc FROM approval_desk.recovery_quorum_request WHERE request_id = ?",
+                ).use { ps ->
+                    ps.setObject(1, recReq.requestId)
+                    ps.executeQuery().use { rs ->
+                        assertTrue(rs.next())
+                        val createdAt = rs.getTimestamp(1).toInstant()
+                        val updatedAt = rs.getTimestamp(2).toInstant()
+                        assertFalse(createdAt.isBefore(dbNowBefore), "created_at_utc ($createdAt) MUST be >= clamped DB clock ($dbNowBefore), NOT backdated ($backdatedNow)")
+                        assertEquals(createdAt, updatedAt, "created_at_utc and updated_at_utc MUST both equal clampedSeatNow")
+                    }
+                }
+            } finally {
+                conn.rollback()
+                conn.autoCommit = true
+            }
+        }
+    }
 }

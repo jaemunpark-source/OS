@@ -2574,7 +2574,7 @@ class ApprovalDeskEngine(
                     )
                 }
             }
-            if (stepCounterparties.any { it != WILDCARD_POLICY_KEY && it !in matchingStep.allowedPartyIds }) {
+            if (stepCounterparties.any { it !in matchingStep.allowedPartyIds }) {
                 exec.executeModuleOwnedWrite(
                     "approval_desk",
                     "UPDATE approval_desk.execution_plan SET status = 'HALTED_INTERRUPT', updated_at_utc = ? WHERE plan_id = ?",
@@ -5634,11 +5634,18 @@ class ApprovalDeskEngine(
     private fun sumPositiveCurrencyExposure(legs: List<LedgerLegInput>): Long {
         var sum = 0L
         for (leg in legs) {
-            if (leg.resourceClass == "CURRENCY" && leg.functionalAmount > 0L) {
-                sum = try {
-                    Math.addExact(sum, leg.functionalAmount)
-                } catch (_: ArithmeticException) {
-                    throw Layer0Error("ERR_EXCEEDS_AUTHORITY_CAP", "Ledger leg exposure sum overflow")
+            if (leg.resourceClass == "CURRENCY") {
+                val legExposure = if (leg.amount.unitCode == leg.functionalCurrency && leg.amount.unitScale == 0.toShort()) {
+                    maxOf(leg.functionalAmount, leg.amount.amountMinor)
+                } else {
+                    leg.functionalAmount
+                }
+                if (legExposure > 0L) {
+                    sum = try {
+                        Math.addExact(sum, legExposure)
+                    } catch (_: ArithmeticException) {
+                        throw Layer0Error("ERR_EXCEEDS_AUTHORITY_CAP", "Ledger leg exposure sum overflow")
+                    }
                 }
             }
         }
@@ -5694,6 +5701,21 @@ class ApprovalDeskEngine(
         } else {
             emptySet()
         }
+        val reservedSentinels = setOf(WILDCARD_POLICY_KEY, StaffAiAndSplittingGuard.NO_CONTRACT_BUCKET)
+        for (cp in authoritativeCounterparties) {
+            if (cp in reservedSentinels) {
+                throw Layer0Error(
+                    "ERR_RESERVED_POLICY_SENTINEL_FORBIDDEN",
+                    "Reserved policy sentinel '$cp' is forbidden as a concrete counterparty or ledger leg partyId",
+                )
+            }
+        }
+        if (normCallerCp != null && normCallerCp in reservedSentinels) {
+            throw Layer0Error(
+                "ERR_RESERVED_POLICY_SENTINEL_FORBIDDEN",
+                "Reserved policy sentinel '$normCallerCp' is forbidden as a concrete counterparty",
+            )
+        }
 
         val rootPayloadContract = cleanOrNull(rootNode?.get("payload")?.get("contract_id")?.asText())
             ?: cleanOrNull(rootNode?.get("contract_id")?.asText())
@@ -5712,9 +5734,16 @@ class ApprovalDeskEngine(
                 "Caller contractId '$normCallerContract' contradicts staged contract_id '$stagedContract'",
             )
         }
+        val resolvedContract = stagedContract ?: normCallerContract
+        if (resolvedContract != null && resolvedContract in reservedSentinels) {
+            throw Layer0Error(
+                "ERR_RESERVED_POLICY_SENTINEL_FORBIDDEN",
+                "Reserved policy sentinel '$resolvedContract' is forbidden as a concrete contractId",
+            )
+        }
         return ResolvedSplittingTarget(
             counterparties = authoritativeCounterparties,
-            contractId = stagedContract ?: normCallerContract,
+            contractId = resolvedContract,
         )
     }
 

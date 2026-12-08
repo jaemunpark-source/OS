@@ -154,6 +154,21 @@ class WriteGate(private val writerPool: HikariDataSource) {
                 val txnKey = "${leg.bookId}|${leg.resourceClass}|${leg.itemId}|${leg.lotId}|${leg.amount.unitCode}|${leg.amount.unitScale}"
                 txnSums[txnKey] = (txnSums[txnKey] ?: 0L) + leg.amount.amountMinor
                 if (leg.resourceClass == "CURRENCY") {
+                    if (leg.amount.unitCode == leg.functionalCurrency &&
+                        leg.amount.unitScale == 0.toShort() &&
+                        leg.amount.amountMinor != leg.functionalAmount
+                    ) {
+                        throw Layer0Error(
+                            "ERR_FUNCTIONAL_AMOUNT_MISMATCH",
+                            "Same-currency leg (${leg.amount.unitCode}, scale=0) must have amountMinor (${leg.amount.amountMinor}) == functionalAmount (${leg.functionalAmount})",
+                        )
+                    }
+                    if (leg.amount.amountMinor != 0L && leg.functionalAmount == 0L) {
+                        throw Layer0Error(
+                            "ERR_FUNCTIONAL_AMOUNT_ZERO",
+                            "Non-zero currency leg (amountMinor=${leg.amount.amountMinor}, unit=${leg.amount.unitCode}) cannot have functionalAmount=0",
+                        )
+                    }
                     val funcKey = "${leg.bookId}|CURRENCY|${leg.functionalCurrency}"
                     funcSums[funcKey] = (funcSums[funcKey] ?: 0L) + leg.functionalAmount
                 }

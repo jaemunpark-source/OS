@@ -1125,8 +1125,8 @@ class T1AuthAndRecoveryService(
                     ps.setString(9, initiator.seatId!!)
                     if (normNewPerson != null) ps.setString(10, normNewPerson) else ps.setNull(10, java.sql.Types.VARCHAR)
                     if (normNewPrincipal != null) ps.setString(11, normNewPrincipal) else ps.setNull(11, java.sql.Types.VARCHAR)
-                    ps.setTimestamp(12, Timestamp.from(nowUtc))
-                    ps.setTimestamp(13, Timestamp.from(nowUtc))
+                    ps.setTimestamp(12, Timestamp.from(clampedSeatNow))
+                    ps.setTimestamp(13, Timestamp.from(clampedSeatNow))
                     ps.executeUpdate()
                 }
                 conn.commit()
