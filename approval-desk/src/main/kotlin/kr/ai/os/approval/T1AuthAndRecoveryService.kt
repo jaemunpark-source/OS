@@ -1061,7 +1061,20 @@ class T1AuthAndRecoveryService(
             conn.autoCommit = false
             try {
                 ApprovalDeskRls.setEntityContextInTx(conn, entityId)
-                WriteGate.verifyActiveHumanSeat(conn, entityId, initiator, nowUtc)
+                val dbNow = conn.prepareStatement("SELECT clock_timestamp()").use { ps ->
+                    ps.executeQuery().use { rs -> rs.next(); rs.getTimestamp(1).toInstant() }
+                }
+                val chainLastAt = conn.prepareStatement(
+                    "SELECT MAX(last_recorded_at) FROM t3.entity_chain_head WHERE entity_id = ?",
+                ).use { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.executeQuery().use { rs -> if (rs.next()) rs.getTimestamp(1)?.toInstant() else null }
+                }
+                var clampedSeatNow = if (nowUtc.isAfter(dbNow)) nowUtc else dbNow
+                if (chainLastAt != null && chainLastAt.isAfter(clampedSeatNow)) {
+                    clampedSeatNow = chainLastAt
+                }
+                WriteGate.verifyActiveHumanSeat(conn, entityId, initiator, clampedSeatNow)
                 val quorum = loadActiveRecoveryQuorum(conn, entityId, quorumId)
                 if (initiator.seatId !in quorum.recoverySeatIds) {
                     throw Layer0Error(

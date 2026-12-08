@@ -706,7 +706,7 @@ class ApprovalDeskEngine(
             if (!isLane5bUnlockedC4(exec, entityId, actionSpec.moduleId)) {
                 throw Layer0Error("ERR_C4_LANE5B_UNLOCK_FORBIDDEN", "Lane 5B is C4-locked for module '${actionSpec.moduleId}'")
             }
-            // B-05: Enforce mandatory rolling 24h-30d splitting caps on Lane 5B commits BEFORE committing!
+            // B-05 + Commercial Act Art. 398: Enforce related-party board gate & rolling splitting caps BEFORE committing Lane 5B!
             val splitTarget = resolveAuthoritativeCounterpartiesAndContract(
                 rootNode = null,
                 legs = legs,
@@ -714,6 +714,15 @@ class ApprovalDeskEngine(
                 callerContractId = contractId,
                 extraPayload = payload,
             )
+            for (cp in splitTarget.counterparties) {
+                val rpInterest = CommercialAct398Guard.lookupRelatedPartyInterest(exec, entityId, cp)
+                if (rpInterest.isRelatedParty) {
+                    throw Layer0Error(
+                        "ERR_COMM398_RELATED_PARTY_REQUIRES_5D_BOARD",
+                        "Commercial Act Art. 398 related-party '$cp' cannot auto-commit via Lane 5B; requires 5D board resolution",
+                    )
+                }
+            }
             val effectiveExposure = maxOf(amount.amountMinor, sumPositiveCurrencyExposure(legs))
             if (effectiveExposure > 0L) {
                 for (cp in splitTarget.counterparties) {
@@ -744,7 +753,7 @@ class ApprovalDeskEngine(
                     }
                 }
             }
-            if (!isWithinQuotaPolicy(exec, entityId, "LANE_5B_VELOCITY", actionSpec.moduleId, amount.unitCode, amount.amountMinor, effNow, effNow)) {
+            if (!isWithinQuotaPolicy(exec, entityId, "LANE_5B_VELOCITY", actionSpec.moduleId, amount.unitCode, effectiveExposure, effNow, effNow)) {
                 return@withEntityChainTx LaneRouteDecision(
                     lane = ApprovalLane.STAGE_5C_DEPT,
                     cardPattern = CardPattern.STANDARD,
@@ -774,7 +783,7 @@ class ApprovalDeskEngine(
                 scopeKey = actionSpec.moduleId,
                 unitCode = amount.unitCode,
                 unitScale = amount.unitScale,
-                deltaMinor = amount.amountMinor,
+                deltaMinor = effectiveExposure,
                 recordedSeq = committed.recordedSeq,
                 authorityActId = committed.actId,
             )
@@ -803,7 +812,7 @@ class ApprovalDeskEngine(
                 attributedPeriod = attributedPeriod,
                 interventionTag = "STANDARD",
                 rationaleCode = "LANE_5B_AUTO_COMMIT",
-                wonDeltaMinor = amount.amountMinor,
+                wonDeltaMinor = effectiveExposure,
                 currencyCode = amount.unitCode,
                 verifiedAcks = emptyList(),
                 authorityActId = committed.actId,
@@ -2565,7 +2574,23 @@ class ApprovalDeskEngine(
                     )
                 }
             }
-            if (abs(unitPriceDriftBps.toLong()) > matchingStep.maxUnitPriceDriftBps.toLong() || amountMinor > matchingStep.perStepCapMinor) {
+            if (stepCounterparties.any { it != WILDCARD_POLICY_KEY && it !in matchingStep.allowedPartyIds }) {
+                exec.executeModuleOwnedWrite(
+                    "approval_desk",
+                    "UPDATE approval_desk.execution_plan SET status = 'HALTED_INTERRUPT', updated_at_utc = ? WHERE plan_id = ?",
+                ) { ps ->
+                    ps.setTimestamp(1, Timestamp.from(effNow))
+                    ps.setObject(2, planId)
+                }
+                return@withEntityChainTx LaneRouteDecision(
+                    lane = ApprovalLane.STAGE_5C_DEPT,
+                    cardPattern = CardPattern.STANDARD,
+                    urgencyTier = UrgencyTier.CASH_BLOCKING,
+                    reasonCode = "PLAN_INTERRUPT_UNLISTED_COUNTERPARTY",
+                )
+            }
+            val effectiveAmountMinor = maxOf(amountMinor, sumPositiveCurrencyExposure(legs))
+            if (abs(unitPriceDriftBps.toLong()) > matchingStep.maxUnitPriceDriftBps.toLong() || effectiveAmountMinor > matchingStep.perStepCapMinor) {
                 exec.executeModuleOwnedWrite(
                     "approval_desk",
                     "UPDATE approval_desk.execution_plan SET status = 'HALTED_INTERRUPT', updated_at_utc = ? WHERE plan_id = ?",
@@ -2587,7 +2612,7 @@ class ApprovalDeskEngine(
             Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(exec, entityId, bookId, effPeriod)
             tx.assertPeriodProvisioned(effPeriod)
 
-            val newConsumed = Math.addExact(plan["consumed"] as Long, amountMinor)
+            val newConsumed = Math.addExact(plan["consumed"] as Long, effectiveAmountMinor)
             val cap = plan["cap"] as Long
             if (newConsumed > cap) {
                 throw Layer0Error("ERR_PLAN_LIFETIME_CAP_EXCEEDED", "LIFETIME tranche $newConsumed exceeds plan cap $cap")
@@ -2618,7 +2643,7 @@ class ApprovalDeskEngine(
                         entityId = entityId,
                         counterpartyId = cp,
                         contractId = rule.contractScope,
-                        functionalKrwMinor = amountMinor,
+                        functionalKrwMinor = effectiveAmountMinor,
                         rolling24hCapMinor = rule.rolling24hCapMinor,
                         rolling30dCapMinor = rule.rolling30dCapMinor,
                         actor = actor,
@@ -2635,7 +2660,7 @@ class ApprovalDeskEngine(
                     moduleId = planModuleId ?: "OPS-01",
                     recordType = matchingStep.recordType,
                     counterpartyId = partyId,
-                    amountMinor = amountMinor,
+                    amountMinor = effectiveAmountMinor,
                     currencyCode = ccy,
                     matchedMandateId = plan["parent_mandate_id"] as? String ?: "PLAN:$planId",
                     taintOrigin = OriginTaint.INTERNAL_TRUSTED.name,
@@ -2659,7 +2684,7 @@ class ApprovalDeskEngine(
                 put("plan_id", planId.toString())
                 put("party_id", partyId)
                 put("master_contract_id", matchingStep.masterContractId)
-                put("amount_minor", amountMinor)
+                put("amount_minor", effectiveAmountMinor)
                 put("unit_price_drift_bps", unitPriceDriftBps)
                 put("new_consumed_minor", newConsumed)
             }
@@ -2689,7 +2714,7 @@ class ApprovalDeskEngine(
                 windowBucket = "LIFETIME",
                 unitCode = ccy,
                 unitScale = scale,
-                deltaMinor = amountMinor,
+                deltaMinor = effectiveAmountMinor,
                 recordedSeq = committed.recordedSeq,
                 authorityActId = committed.actId,
             )
@@ -2701,7 +2726,7 @@ class ApprovalDeskEngine(
                     counterpartyId = cp,
                     contractId = effectiveStepContractId,
                     recordType = matchingStep.recordType,
-                    functionalKrwMinor = amountMinor,
+                    functionalKrwMinor = effectiveAmountMinor,
                     recordedAtUtc = effNow,
                     eventId = committed.eventId,
                     stagedProposalId = null,
@@ -2718,7 +2743,7 @@ class ApprovalDeskEngine(
                 attributedPeriod = effPeriod,
                 interventionTag = "STANDARD",
                 rationaleCode = if (effectiveLane == ApprovalLane.COMMIT_5A) "PLAN_CHILD_5A_COMMIT" else "PLAN_CHILD_5C_STAGE",
-                wonDeltaMinor = amountMinor,
+                wonDeltaMinor = effectiveAmountMinor,
                 currencyCode = ccy,
                 verifiedAcks = emptyList(),
                 authorityActId = committed.actId,
@@ -4549,72 +4574,67 @@ class ApprovalDeskEngine(
         if (exactCap != null) {
             rules.add(tightenCapRule(normContract, exactCap!!.first, exactCap!!.second, req24hCap, req30dCap))
         }
-        if (cpAnyCap != null) {
-            rules.add(tightenCapRule(WILDCARD_POLICY_KEY, cpAnyCap!!.first, cpAnyCap!!.second, req24hCap, req30dCap))
-        }
-        if (rules.isEmpty()) {
-            val fallback = entityAnyCap ?: run {
-                val resolvedSeatId = when (actor.actorKind) {
-                    ActorKind.HUMAN -> actor.seatId
-                    ActorKind.AGENT -> actor.agentId?.let { aid ->
-                        conn.prepareStatement(
-                            "SELECT sponsor_seat_id FROM public.t1_agent_identity WHERE entity_id = ? AND agent_id = ? AND valid_to_seq IS NULL ORDER BY valid_from_seq DESC LIMIT 1",
-                        ).use { ps ->
-                            ps.setString(1, entityId.value)
-                            ps.setString(2, aid)
-                            ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
-                        }
-                    }
-                    else -> null
-                }
-                val matrix24h = if (resolvedSeatId != null) {
+        val wildcardCap = cpAnyCap ?: entityAnyCap ?: run {
+            val resolvedSeatId = when (actor.actorKind) {
+                ActorKind.HUMAN -> actor.seatId
+                ActorKind.AGENT -> actor.agentId?.let { aid ->
                     conn.prepareStatement(
-                        """
-                        SELECT max_24h_amount_minor
-                        FROM public.b3a_authority_matrix
-                        WHERE entity_id = ? AND seat_id = ? AND pack_id = ? AND record_type = ?
-                          AND currency_code = ? AND valid_to_seq IS NULL
-                        ORDER BY valid_from_seq DESC LIMIT 1
-                        """.trimIndent(),
+                        "SELECT sponsor_seat_id FROM public.t1_agent_identity WHERE entity_id = ? AND agent_id = ? AND valid_to_seq IS NULL ORDER BY valid_from_seq DESC LIMIT 1",
                     ).use { ps ->
                         ps.setString(1, entityId.value)
-                        ps.setString(2, resolvedSeatId)
-                        ps.setString(3, packId)
-                        ps.setString(4, recordType)
-                        ps.setString(5, currencyCode)
-                        ps.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else null }
-                    } ?: conn.prepareStatement(
-                        """
-                        SELECT MAX(max_24h_amount_minor)
-                        FROM public.b3a_authority_matrix
-                        WHERE entity_id = ? AND seat_id = ? AND currency_code = ? AND valid_to_seq IS NULL
-                        """.trimIndent(),
-                    ).use { ps ->
-                        ps.setString(1, entityId.value)
-                        ps.setString(2, resolvedSeatId)
-                        ps.setString(3, currencyCode)
-                        ps.executeQuery().use { rs ->
-                            if (rs.next()) {
-                                val v = rs.getLong(1)
-                                if (rs.wasNull() || v <= 0L) null else v
-                            } else {
-                                null
-                            }
+                        ps.setString(2, aid)
+                        ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+                    }
+                }
+                else -> null
+            }
+            val matrix24h = if (resolvedSeatId != null) {
+                conn.prepareStatement(
+                    """
+                    SELECT max_24h_amount_minor
+                    FROM public.b3a_authority_matrix
+                    WHERE entity_id = ? AND seat_id = ? AND pack_id = ? AND record_type = ?
+                      AND currency_code = ? AND valid_to_seq IS NULL
+                    ORDER BY valid_from_seq DESC LIMIT 1
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.setString(2, resolvedSeatId)
+                    ps.setString(3, packId)
+                    ps.setString(4, recordType)
+                    ps.setString(5, currencyCode)
+                    ps.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else null }
+                } ?: conn.prepareStatement(
+                    """
+                    SELECT MAX(max_24h_amount_minor)
+                    FROM public.b3a_authority_matrix
+                    WHERE entity_id = ? AND seat_id = ? AND currency_code = ? AND valid_to_seq IS NULL
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.setString(2, resolvedSeatId)
+                    ps.setString(3, currencyCode)
+                    ps.executeQuery().use { rs ->
+                        if (rs.next()) {
+                            val v = rs.getLong(1)
+                            if (rs.wasNull() || v <= 0L) null else v
+                        } else {
+                            null
                         }
                     }
-                } else {
-                    null
                 }
-                if (matrix24h == null) {
-                    throw Layer0Error(
-                        "ERR_SPLITTING_CAP_POLICY_MISSING",
-                        "No splitting cap policy or authority matrix 24h cap configured for entity '${entityId.value}' / counterparty '$normCp'",
-                    )
-                }
-                matrix24h to multiplyCap30dSafe(matrix24h)
+            } else {
+                null
             }
-            rules.add(tightenCapRule(WILDCARD_POLICY_KEY, fallback.first, fallback.second, req24hCap, req30dCap))
+            if (matrix24h == null) {
+                throw Layer0Error(
+                    "ERR_SPLITTING_CAP_POLICY_MISSING",
+                    "No splitting cap policy or authority matrix 24h cap configured for entity '${entityId.value}' / counterparty '$normCp'",
+                )
+            }
+            matrix24h to multiplyCap30dSafe(matrix24h)
         }
+        rules.add(tightenCapRule(WILDCARD_POLICY_KEY, wildcardCap.first, wildcardCap.second, req24hCap, req30dCap))
         return rules
     }
 
@@ -4668,72 +4688,67 @@ class ApprovalDeskEngine(
         if (exactCap != null) {
             rules.add(tightenCapRule(normContract, exactCap!!.first, exactCap!!.second, req24hCap, req30dCap))
         }
-        if (cpAnyCap != null) {
-            rules.add(tightenCapRule(WILDCARD_POLICY_KEY, cpAnyCap!!.first, cpAnyCap!!.second, req24hCap, req30dCap))
-        }
-        if (rules.isEmpty()) {
-            val fallback = entityAnyCap ?: run {
-                val resolvedSeatId = when (actor.actorKind) {
-                    ActorKind.HUMAN -> actor.seatId
-                    ActorKind.AGENT -> actor.agentId?.let { aid ->
-                        exec.queryReadOnly(
-                            "SELECT sponsor_seat_id FROM public.t1_agent_identity WHERE entity_id = ? AND agent_id = ? AND valid_to_seq IS NULL ORDER BY valid_from_seq DESC LIMIT 1",
-                            binder = { ps ->
-                                ps.setString(1, entityId.value)
-                                ps.setString(2, aid)
-                            },
-                        ) { rs -> if (rs.next()) rs.getString(1) else null }
-                    }
-                    else -> null
-                }
-                val matrix24h = if (resolvedSeatId != null) {
+        val wildcardCap = cpAnyCap ?: entityAnyCap ?: run {
+            val resolvedSeatId = when (actor.actorKind) {
+                ActorKind.HUMAN -> actor.seatId
+                ActorKind.AGENT -> actor.agentId?.let { aid ->
                     exec.queryReadOnly(
-                        """
-                        SELECT max_24h_amount_minor
-                        FROM public.b3a_authority_matrix
-                        WHERE entity_id = ? AND seat_id = ? AND pack_id = ? AND record_type = ?
-                          AND currency_code = ? AND valid_to_seq IS NULL
-                        ORDER BY valid_from_seq DESC LIMIT 1
-                        """.trimIndent(),
+                        "SELECT sponsor_seat_id FROM public.t1_agent_identity WHERE entity_id = ? AND agent_id = ? AND valid_to_seq IS NULL ORDER BY valid_from_seq DESC LIMIT 1",
                         binder = { ps ->
                             ps.setString(1, entityId.value)
-                            ps.setString(2, resolvedSeatId)
-                            ps.setString(3, packId)
-                            ps.setString(4, recordType)
-                            ps.setString(5, currencyCode)
+                            ps.setString(2, aid)
                         },
-                    ) { rs -> if (rs.next()) rs.getLong(1) else null } ?: exec.queryReadOnly(
-                        """
-                        SELECT MAX(max_24h_amount_minor)
-                        FROM public.b3a_authority_matrix
-                        WHERE entity_id = ? AND seat_id = ? AND currency_code = ? AND valid_to_seq IS NULL
-                        """.trimIndent(),
-                        binder = { ps ->
-                            ps.setString(1, entityId.value)
-                            ps.setString(2, resolvedSeatId)
-                            ps.setString(3, currencyCode)
-                        },
-                    ) { rs ->
-                        if (rs.next()) {
-                            val v = rs.getLong(1)
-                            if (rs.wasNull() || v <= 0L) null else v
-                        } else {
-                            null
-                        }
-                    }
-                } else {
-                    null
+                    ) { rs -> if (rs.next()) rs.getString(1) else null }
                 }
-                if (matrix24h == null) {
-                    throw Layer0Error(
-                        "ERR_SPLITTING_CAP_POLICY_MISSING",
-                        "No splitting cap policy or authority matrix 24h cap configured for entity '${entityId.value}' / counterparty '$normCp'",
-                    )
-                }
-                matrix24h to multiplyCap30dSafe(matrix24h)
+                else -> null
             }
-            rules.add(tightenCapRule(WILDCARD_POLICY_KEY, fallback.first, fallback.second, req24hCap, req30dCap))
+            val matrix24h = if (resolvedSeatId != null) {
+                exec.queryReadOnly(
+                    """
+                    SELECT max_24h_amount_minor
+                    FROM public.b3a_authority_matrix
+                    WHERE entity_id = ? AND seat_id = ? AND pack_id = ? AND record_type = ?
+                      AND currency_code = ? AND valid_to_seq IS NULL
+                    ORDER BY valid_from_seq DESC LIMIT 1
+                    """.trimIndent(),
+                    binder = { ps ->
+                        ps.setString(1, entityId.value)
+                        ps.setString(2, resolvedSeatId)
+                        ps.setString(3, packId)
+                        ps.setString(4, recordType)
+                        ps.setString(5, currencyCode)
+                    },
+                ) { rs -> if (rs.next()) rs.getLong(1) else null } ?: exec.queryReadOnly(
+                    """
+                    SELECT MAX(max_24h_amount_minor)
+                    FROM public.b3a_authority_matrix
+                    WHERE entity_id = ? AND seat_id = ? AND currency_code = ? AND valid_to_seq IS NULL
+                    """.trimIndent(),
+                    binder = { ps ->
+                        ps.setString(1, entityId.value)
+                        ps.setString(2, resolvedSeatId)
+                        ps.setString(3, currencyCode)
+                    },
+                ) { rs ->
+                    if (rs.next()) {
+                        val v = rs.getLong(1)
+                        if (rs.wasNull() || v <= 0L) null else v
+                    } else {
+                        null
+                    }
+                }
+            } else {
+                null
+            }
+            if (matrix24h == null) {
+                throw Layer0Error(
+                    "ERR_SPLITTING_CAP_POLICY_MISSING",
+                    "No splitting cap policy or authority matrix 24h cap configured for entity '${entityId.value}' / counterparty '$normCp'",
+                )
+            }
+            matrix24h to multiplyCap30dSafe(matrix24h)
         }
+        rules.add(tightenCapRule(WILDCARD_POLICY_KEY, wildcardCap.first, wildcardCap.second, req24hCap, req30dCap))
         return rules
     }
 

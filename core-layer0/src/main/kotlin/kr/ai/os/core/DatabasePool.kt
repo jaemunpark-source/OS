@@ -321,6 +321,91 @@ object DatabasePool {
                         END IF;
                     END;
                 END LOOP;
+
+                -- 6. DB-layer pg_catalog dynamic-SQL / GUC / large-object / side-effect lockdown:
+                --    Eliminate set_config, *_to_xml*, dynamic ts_stat/ts_rewrite, lo_*/loread/lowrite,
+                --    pg_notify, pg_sleep*, advisory locks, and sequence writes from PUBLIC & sandbox roles.
+                REVOKE EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) FROM PUBLIC, l0_module_readonly;
+                IF v_has_auditor THEN
+                    EXECUTE 'REVOKE EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) FROM $auditorRole';
+                END IF;
+                FOR v_schema IN
+                    SELECT nspname FROM pg_namespace
+                    WHERE nspname IN ('core_memory', 'brain', 'l1_acct', 'approval_desk', 'gateway', 'onboarding')
+                LOOP
+                    EXECUTE format('REVOKE EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) FROM %I', 'l0_mod_writer_' || v_schema);
+                END LOOP;
+                GRANT EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) TO $writerRole, $readerRole;
+
+                FOR v_fn IN
+                    SELECT 'pg_catalog.' || p.oid::regprocedure::text AS sig
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'pg_catalog'
+                      AND (
+                          p.proname LIKE '%_to_xml%'
+                          OR p.proname LIKE 'lo\_%' ESCAPE '\'
+                          OR p.proname IN (
+                              'loread', 'lowrite', 'pg_notify',
+                              'pg_sleep', 'pg_sleep_for', 'pg_sleep_until',
+                              'pg_cancel_backend', 'pg_terminate_backend',
+                              'pg_export_snapshot', 'pg_logical_emit_message',
+                              'pg_import_system_collations'
+                          )
+                          OR (p.proname IN ('ts_stat', 'ts_rewrite') AND p.provolatile = 'v')
+                      )
+                LOOP
+                    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC, l0_module_readonly, $readerRole', v_fn.sig);
+                    IF v_has_auditor THEN
+                        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM $auditorRole', v_fn.sig);
+                    END IF;
+                    FOR v_schema IN
+                        SELECT nspname FROM pg_namespace
+                        WHERE nspname IN ('core_memory', 'brain', 'l1_acct', 'approval_desk', 'gateway', 'onboarding')
+                    LOOP
+                        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM %I', v_fn.sig, 'l0_mod_writer_' || v_schema);
+                    END LOOP;
+                END LOOP;
+
+                FOR v_fn IN
+                    SELECT 'pg_catalog.' || p.oid::regprocedure::text AS sig
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'pg_catalog'
+                      AND (p.proname LIKE 'pg_advisory\_%' ESCAPE '\' OR p.proname LIKE 'pg_try_advisory\_%' ESCAPE '\')
+                LOOP
+                    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC, l0_module_readonly, $readerRole', v_fn.sig);
+                    IF v_has_auditor THEN
+                        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM $auditorRole', v_fn.sig);
+                    END IF;
+                    FOR v_schema IN
+                        SELECT nspname FROM pg_namespace
+                        WHERE nspname IN ('core_memory', 'brain', 'l1_acct', 'approval_desk', 'gateway', 'onboarding')
+                    LOOP
+                        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM %I', v_fn.sig, 'l0_mod_writer_' || v_schema);
+                    END LOOP;
+                    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO $writerRole', v_fn.sig);
+                END LOOP;
+
+                FOR v_fn IN
+                    SELECT 'pg_catalog.' || p.oid::regprocedure::text AS sig
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'pg_catalog'
+                      AND p.proname IN ('setval', 'nextval')
+                LOOP
+                    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC, l0_module_readonly, $readerRole', v_fn.sig);
+                    IF v_has_auditor THEN
+                        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM $auditorRole', v_fn.sig);
+                    END IF;
+                    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO $writerRole', v_fn.sig);
+                    FOR v_schema IN
+                        SELECT nspname FROM pg_namespace
+                        WHERE nspname IN ('core_memory', 'brain', 'l1_acct', 'approval_desk', 'gateway', 'onboarding')
+                    LOOP
+                        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %I', v_fn.sig, 'l0_mod_writer_' || v_schema);
+                    END LOOP;
+                END LOOP;
             END
             ${'$'}${'$'};
             """.trimIndent(),

@@ -1412,19 +1412,77 @@ class WriteGate(private val writerPool: HikariDataSource) {
                 "set_config",
                 "pg_catalog",
                 "pg_advisory_lock",
+                "pg_advisory_lock_shared",
                 "pg_advisory_xact_lock",
+                "pg_advisory_xact_lock_shared",
                 "pg_try_advisory_lock",
+                "pg_try_advisory_lock_shared",
                 "pg_try_advisory_xact_lock",
+                "pg_try_advisory_xact_lock_shared",
+                "pg_advisory_unlock",
+                "pg_advisory_unlock_shared",
+                "pg_advisory_unlock_all",
                 "pg_terminate_backend",
                 "pg_cancel_backend",
                 "pg_reload_conf",
+                "pg_rotate_logfile",
                 "pg_read_file",
                 "pg_read_binary_file",
                 "pg_ls_dir",
+                "pg_stat_file",
+                "pg_notify",
+                "pg_sleep",
+                "pg_sleep_for",
+                "pg_sleep_until",
+                "pg_export_snapshot",
+                "pg_logical_emit_message",
+                "pg_import_system_collations",
+                "query_to_xml",
+                "query_to_xmlschema",
+                "query_to_xml_and_xmlschema",
+                "table_to_xml",
+                "table_to_xmlschema",
+                "table_to_xml_and_xmlschema",
+                "schema_to_xml",
+                "schema_to_xmlschema",
+                "schema_to_xml_and_xmlschema",
+                "database_to_xml",
+                "database_to_xmlschema",
+                "database_to_xml_and_xmlschema",
+                "cursor_to_xml",
+                "cursor_to_xmlschema",
+                "ts_stat",
+                "ts_rewrite",
+                "lo_create",
+                "lo_creat",
+                "lo_open",
+                "lo_write",
+                "lo_put",
+                "lo_unlink",
+                "lo_from_bytea",
+                "lo_truncate",
+                "lo_truncate64",
                 "lo_import",
                 "lo_export",
+                "lo_get",
+                "loread",
+                "lowrite",
+                "lo_lseek",
+                "lo_lseek64",
+                "lo_tell",
+                "lo_tell64",
+                "lo_close",
                 "dblink",
                 "dblink_exec",
+                "dblink_connect",
+                "dblink_send_query",
+                "fn_ensure_period_partitions",
+            )
+            private val READ_ONLY_FORBIDDEN_IDENTIFIERS = setOf(
+                "setval",
+                "nextval",
+                "currval",
+                "lastval",
             )
             private val SET_CONTROL_TARGETS = setOf(
                 "role", "local", "session", "transaction", "constraints",
@@ -1435,10 +1493,23 @@ class WriteGate(private val writerPool: HikariDataSource) {
                 "insert", "update", "delete", "merge", "into", "set", "do",
             )
 
+            private fun isGlobalForbiddenIdentifier(lower: String): Boolean =
+                lower in GLOBAL_FORBIDDEN_IDENTIFIERS ||
+                    lower.endsWith("_to_xml") ||
+                    lower.endsWith("_to_xmlschema") ||
+                    lower.endsWith("_to_xml_and_xmlschema") ||
+                    lower.startsWith("lo_") ||
+                    lower.startsWith("dblink") ||
+                    lower.startsWith("pg_advisory_") ||
+                    lower.startsWith("pg_try_advisory_")
+
             private fun isIdentStart(c: Char): Boolean = c in 'a'..'z' || c in 'A'..'Z' || c == '_'
             private fun isIdentPart(c: Char): Boolean = isIdentStart(c) || c in '0'..'9' || c == '$'
 
             private fun tokenizePgSql(sql: String): List<SqlTok> {
+                if (sql.indexOf('\u0000') >= 0) {
+                    throw Layer0Error("ERR_READ_ONLY_QUERY_VIOLATION", "NUL byte is forbidden inside ModuleTxExecutor SQL")
+                }
                 val tokens = mutableListOf<SqlTok>()
                 val n = sql.length
                 var i = 0
@@ -1448,7 +1519,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
                         c.isWhitespace() -> i++
                         i + 1 < n && c == '-' && sql[i + 1] == '-' -> {
                             i += 2
-                            while (i < n && sql[i] != '\n') i++
+                            while (i < n && sql[i] != '\n' && sql[i] != '\r') i++
                         }
                         i + 1 < n && c == '/' && sql[i + 1] == '*' -> {
                             var depth = 1
@@ -1625,7 +1696,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
                 for (i in tokens.indices) {
                     val tok = tokens[i]
                     if (tok.kind == TokKind.WORD || tok.kind == TokKind.QUOTED_IDENT) {
-                        if (tok.lower in GLOBAL_FORBIDDEN_IDENTIFIERS) {
+                        if (isGlobalForbiddenIdentifier(tok.lower)) {
                             throw Layer0Error(errorCode, "Forbidden SQL identifier '${tok.lower}' inside ModuleTxExecutor")
                         }
                     }
@@ -1662,6 +1733,12 @@ class WriteGate(private val writerPool: HikariDataSource) {
                 assertNoGlobalForbiddenTokens(tokens, "ERR_READ_ONLY_QUERY_VIOLATION")
                 for (i in tokens.indices) {
                     val tok = tokens[i]
+                    if ((tok.kind == TokKind.WORD || tok.kind == TokKind.QUOTED_IDENT) && tok.lower in READ_ONLY_FORBIDDEN_IDENTIFIERS) {
+                        throw Layer0Error(
+                            "ERR_READ_ONLY_QUERY_VIOLATION",
+                            "Forbidden SQL identifier '${tok.lower}' inside queryReadOnly",
+                        )
+                    }
                     if (tok.kind == TokKind.WORD && tok.lower in READ_ONLY_FORBIDDEN_WORDS) {
                         throw Layer0Error(
                             "ERR_READ_ONLY_QUERY_VIOLATION",
@@ -1690,6 +1767,12 @@ class WriteGate(private val writerPool: HikariDataSource) {
                 assertNoGlobalForbiddenTokens(tokens, "ERR_READ_ONLY_QUERY_VIOLATION")
                 for (i in tokens.indices) {
                     val tok = tokens[i]
+                    if ((tok.kind == TokKind.WORD || tok.kind == TokKind.QUOTED_IDENT) && tok.lower in READ_ONLY_FORBIDDEN_IDENTIFIERS) {
+                        throw Layer0Error(
+                            "ERR_READ_ONLY_QUERY_VIOLATION",
+                            "Forbidden SQL identifier '${tok.lower}' inside queryModuleOwnedForUpdate",
+                        )
+                    }
                     if (tok.kind != TokKind.WORD) continue
                     if (tok.lower == "update") {
                         val prev1 = tokens.getOrNull(i - 1)?.takeIf { it.kind == TokKind.WORD }?.lower

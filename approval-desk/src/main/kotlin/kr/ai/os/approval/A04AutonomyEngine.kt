@@ -407,7 +407,7 @@ class A04AutonomyEngine(
             return@withEntityChainTx A04FallbackOutcome(triggered = false)
         }
 
-        val asOfDate = nowUtc.atZone(KST).toLocalDate()
+        val asOfDate = effNow.atZone(KST).toLocalDate()
         val windowStart = asOfDate.minusDays(29)
         val rolling = exec.queryReadOnly(
             sql = """
@@ -438,7 +438,7 @@ class A04AutonomyEngine(
         val revWon30d = rolling[3]
 
         val blindCheckOk = try {
-            verifyPassingBlindCheck(exec, entityId, moduleId, actionSpec, nowUtc, latestFallbackDateKst = null)
+            verifyPassingBlindCheck(exec, entityId, moduleId, actionSpec, effNow, latestFallbackDateKst = null)
             true
         } catch (_: Layer0Error) {
             false
