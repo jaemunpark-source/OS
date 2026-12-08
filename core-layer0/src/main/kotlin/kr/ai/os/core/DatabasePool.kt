@@ -14,11 +14,21 @@ data class PgConfig(
     val writerPassword: String = System.getenv("OS_PG_WRITER_PASSWORD") ?: "l0_core_writer_local_pw",
     val readerRole: String = "l0_pack_reader",
     val readerPassword: String = System.getenv("OS_PG_READER_PASSWORD") ?: "l0_pack_reader_local_pw",
+    val nonDestructiveSchemaMode: Boolean = System.getenv("OS_NON_DESTRUCTIVE_SCHEMA_MODE")?.equals("true", ignoreCase = true) == true,
 ) {
     fun jdbcUrl(): String = "jdbc:postgresql://$host:$port/$database"
 }
 
 object DatabasePool {
+    fun assertSchemaResetAllowed(cfg: PgConfig, resetRequested: Boolean) {
+        if (resetRequested && cfg.nonDestructiveSchemaMode) {
+            throw Layer0Error(
+                "ERR_DESTRUCTIVE_SCHEMA_RESET_FORBIDDEN",
+                "Destructive schema reset is disabled while PgConfig.nonDestructiveSchemaMode=true",
+            )
+        }
+    }
+
     fun createPool(
         cfg: PgConfig,
         username: String,
@@ -51,6 +61,7 @@ object DatabasePool {
      * - `l0_pack_reader`: strictly read-only on declared derived tables/views; zero pii_vault.*, zero t3.*.
      */
     fun bootstrapSchemaAndRoles(cfg: PgConfig, resetSchemas: Boolean = false) {
+        assertSchemaResetAllowed(cfg, resetSchemas)
         val ddl = requireNotNull(
             DatabasePool::class.java.getResourceAsStream("/sql/schema_v52.sql"),
         ) { "Missing /sql/schema_v52.sql resource" }.bufferedReader().readText()
@@ -154,7 +165,7 @@ object DatabasePool {
                     END IF;
                 END IF;
 
-                -- Grant pg_trgm extension functions strictly to $writerRole; never PUBLIC / $readerRole / $auditorRole.
+                -- Grant pg_trgm, pg_bigm, and vector extension functions strictly to $writerRole; never PUBLIC / $readerRole / $auditorRole.
                 FOR v_fn IN
                     SELECT p.oid::regprocedure AS sig
                     FROM pg_proc p
@@ -162,7 +173,7 @@ object DatabasePool {
                     JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass
                     JOIN pg_extension e ON e.oid = d.refobjid
                     WHERE n.nspname = 'public'
-                      AND e.extname = 'pg_trgm'
+                      AND e.extname IN ('pg_trgm', 'pg_bigm', 'vector')
                 LOOP
                     EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', v_fn.sig);
                     EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM $readerRole', v_fn.sig);

@@ -857,7 +857,7 @@ BEGIN
         IF to_regprocedure('public.fn_t1_temporal_guard()') IS NOT NULL THEN
             GRANT EXECUTE ON FUNCTION public.fn_t1_temporal_guard() TO l0_core_writer;
         END IF;
-        -- Preserve pg_trgm extension function execution for l0_core_writer when :memory-engine coexists in unified DB
+        -- Preserve pg_trgm, pg_bigm, and vector extension function execution for l0_core_writer when :memory-engine coexists in unified DB
         FOR v_fn IN
             SELECT p.oid::regprocedure AS sig
             FROM pg_proc p
@@ -865,7 +865,7 @@ BEGIN
             JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass
             JOIN pg_extension e ON e.oid = d.refobjid
             WHERE n.nspname = 'public'
-              AND e.extname = 'pg_trgm'
+              AND e.extname IN ('pg_trgm', 'pg_bigm', 'vector')
         LOOP
             EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO l0_core_writer', v_fn.sig);
         END LOOP;

@@ -30,6 +30,7 @@ object ApprovalDeskSchemaBootstrap {
      * Enforces least-privilege role separation: `l0_pack_reader` gets SELECT strictly on the 5 M4 CFO views.
      */
     fun bootstrap(cfg: PgConfig, resetApprovalSchema: Boolean = false) {
+        DatabasePool.assertSchemaResetAllowed(cfg, resetApprovalSchema)
         val ddl = loadDdl()
         DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { adminConn ->
             adminConn.autoCommit = false

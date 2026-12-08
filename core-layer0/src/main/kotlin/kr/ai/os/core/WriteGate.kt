@@ -1,7 +1,10 @@
 package kr.ai.os.core
 
 import com.zaxxer.hikari.HikariDataSource
+import java.sql.Array as SqlArray
 import java.sql.Connection
+import java.sql.PreparedStatement
+import java.sql.ResultSet
 import java.sql.SQLException
 import java.sql.Timestamp
 import java.time.Instant
@@ -42,6 +45,20 @@ data class SignBatchResult(
     val batchActId: UUID,
     val batchManifestSha256: String,
     val outcomes: List<BatchItemOutcome>,
+)
+
+data class StagedProposalSnapshot(
+    val proposalId: UUID,
+    val primaryPackId: String,
+    val moduleId: String?,
+    val recordType: String,
+    val recordId: UUID?,
+    val urgencyTier: String,
+    val exposureMinor: Long,
+    val currencyCode: String,
+    val uiLaneLabel: String,
+    val bundlePayloadJson: String,
+    val taintOrigin: OriginTaint,
 )
 
 data class OutboxClaimedItem(
@@ -259,10 +276,22 @@ class WriteGate(private val writerPool: HikariDataSource) {
     }
 
     inner class WriteGateTx internal constructor(
-        val conn: Connection,
+        private val conn: Connection,
         private val head: ChainHead,
         val effNow: Instant,
     ) {
+        private val executor: ModuleTxExecutor by lazy {
+            SafeModuleTxExecutor(conn, EntityId(head.entityId), effNow)
+        }
+
+        fun moduleExecutor(): ModuleTxExecutor = executor
+
+        fun <T> queryReadOnly(
+            sql: String,
+            binder: (PreparedStatement) -> Unit = {},
+            mapper: (ResultSet) -> T,
+        ): T = executor.queryReadOnly(sql, binder, mapper)
+
         fun currentRecordedSeq(): Long = head.lastRecordedSeq
 
         fun peekNextRecordedSeq(): Long = head.lastRecordedSeq + 1L
@@ -620,6 +649,873 @@ class WriteGate(private val writerPool: HikariDataSource) {
             conn.commit()
             throw EarlyCommitThrow(error)
         }
+
+        fun markProposalApprovedCommitted(proposalId: UUID): Int =
+            conn.prepareStatement(
+                "UPDATE public.staged_proposal SET status = 'APPROVED_COMMITTED', updated_at_utc = ? WHERE entity_id = ? AND proposal_id = ?",
+            ).use { ps ->
+                ps.setTimestamp(1, Timestamp.from(effNow))
+                ps.setString(2, head.entityId)
+                ps.setObject(3, proposalId)
+                ps.executeUpdate()
+            }
+
+        fun holdOpenProposalsForUnwind(linkedEventIds: List<UUID>): List<UUID> {
+            if (linkedEventIds.isEmpty()) return emptyList()
+            val held = mutableListOf<UUID>()
+            conn.prepareStatement(
+                """
+                UPDATE public.staged_proposal
+                SET status = 'HELD_BY_UNWIND', updated_at_utc = ?
+                WHERE entity_id = ? AND linked_event_id = ANY(?) AND status IN ('PENDING_APPROVAL', 'HELD')
+                RETURNING proposal_id
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setTimestamp(1, Timestamp.from(effNow))
+                ps.setString(2, head.entityId)
+                ps.setArray(3, conn.createArrayOf("uuid", linkedEventIds.toTypedArray()))
+                ps.executeQuery().use { rs ->
+                    while (rs.next()) held.add(rs.getObject(1) as UUID)
+                }
+            }
+            return held
+        }
+
+        fun invalidateProposalCas(proposalId: UUID): Int {
+            PiiVault.scrubStagedFieldKeysInTx(conn, EntityId(head.entityId), proposalId)
+            return conn.prepareStatement(
+                "UPDATE public.staged_proposal SET status = 'SUPERSEDED_INVALIDATED', updated_at_utc = ? WHERE entity_id = ? AND proposal_id = ?",
+            ).use { ps ->
+                ps.setTimestamp(1, Timestamp.from(effNow))
+                ps.setString(2, head.entityId)
+                ps.setObject(3, proposalId)
+                ps.executeUpdate()
+            }
+        }
+
+        fun rebindStagedFieldKeys(proposalId: UUID, eventId: UUID) {
+            PiiVault.rebindStagedFieldKeysInTx(conn, EntityId(head.entityId), proposalId, eventId)
+        }
+
+        fun scrubStagedFieldKeys(proposalId: UUID) {
+            PiiVault.scrubStagedFieldKeysInTx(conn, EntityId(head.entityId), proposalId)
+        }
+
+        fun registerLifetimeQuotaPolicy(
+            counterNamespace: String,
+            scopeKey: String,
+            limitMinor: Long,
+            unitCode: String,
+            unitScale: Short,
+            breachAction: String = "BLOCK",
+            parentScopeKey: String? = null,
+            validToUtc: Instant? = null,
+            validFromSeq: Long = head.lastRecordedSeq,
+            windowKind: String = "LIFETIME",
+        ): UUID {
+            val rowId = UUID.randomUUID()
+            conn.prepareStatement(
+                """
+                INSERT INTO public.quota_policy (
+                    row_id, entity_id, counter_namespace, scope_key, window_kind,
+                    limit_minor, unit_code, unit_scale, breach_action, parent_scope_key,
+                    valid_to_utc, valid_from_seq
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, rowId)
+                ps.setString(2, head.entityId)
+                ps.setString(3, counterNamespace)
+                ps.setString(4, scopeKey)
+                ps.setString(5, windowKind)
+                ps.setLong(6, limitMinor)
+                ps.setString(7, unitCode)
+                ps.setShort(8, unitScale)
+                ps.setString(9, breachAction)
+                if (parentScopeKey != null) ps.setString(10, parentScopeKey) else ps.setNull(10, java.sql.Types.VARCHAR)
+                if (validToUtc != null) ps.setTimestamp(11, Timestamp.from(validToUtc)) else ps.setNull(11, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
+                ps.setLong(12, validFromSeq)
+                ps.executeUpdate()
+            }
+            return rowId
+        }
+
+        fun consumeLifetimeQuotaTranche(
+            counterNamespace: String,
+            scopeKey: String,
+            windowBucket: String = "LIFETIME",
+            unitCode: String,
+            unitScale: Short,
+            deltaMinor: Long,
+            recordedSeq: Long,
+            authorityActId: UUID,
+        ): UUID {
+            if (deltaMinor <= 0L) {
+                throw Layer0Error("ERR_INVALID_AMOUNT", "Quota consumption deltaMinor must be > 0, got $deltaMinor")
+            }
+            val entryId = UUID.randomUUID()
+            conn.prepareStatement(
+                """
+                INSERT INTO public.quota_ledger_entry (
+                    q_entry_id, entity_id, counter_namespace, scope_key, unit_code, unit_scale,
+                    delta_minor, entry_kind, recorded_at, recorded_seq, authority_act_id
+                ) VALUES (?,?,?,?,?,?,?,'CONSUME',?,?,?)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, entryId)
+                ps.setString(2, head.entityId)
+                ps.setString(3, counterNamespace)
+                ps.setString(4, scopeKey)
+                ps.setString(5, unitCode)
+                ps.setShort(6, unitScale)
+                ps.setLong(7, deltaMinor)
+                ps.setTimestamp(8, Timestamp.from(effNow))
+                ps.setLong(9, recordedSeq)
+                ps.setObject(10, authorityActId)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                """
+                INSERT INTO public.quota_counter (
+                    entity_id, counter_namespace, scope_key, window_bucket, unit_code, unit_scale,
+                    committed_minor, reserved_minor, tx_count, updated_at_seq
+                ) VALUES (?,?,?,?,?,?,?,0,1,?)
+                ON CONFLICT (entity_id, counter_namespace, scope_key, window_bucket, unit_code, unit_scale) DO UPDATE SET
+                    committed_minor = quota_counter.committed_minor + EXCLUDED.committed_minor,
+                    tx_count = quota_counter.tx_count + 1,
+                    updated_at_seq = EXCLUDED.updated_at_seq
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, head.entityId)
+                ps.setString(2, counterNamespace)
+                ps.setString(3, scopeKey)
+                ps.setString(4, windowBucket)
+                ps.setString(5, unitCode)
+                ps.setShort(6, unitScale)
+                ps.setLong(7, deltaMinor)
+                ps.setLong(8, recordedSeq)
+                ps.executeUpdate()
+            }
+            return entryId
+        }
+
+        fun recordLane5bVelocityUsage(
+            scopeKey: String,
+            unitCode: String,
+            unitScale: Short,
+            deltaMinor: Long,
+            recordedSeq: Long,
+            authorityActId: UUID,
+            windowBucket: String = effNow.atZone(kstZone).toLocalDate().toString(),
+        ): UUID = consumeLifetimeQuotaTranche(
+            counterNamespace = "LANE_5B_VELOCITY",
+            scopeKey = scopeKey,
+            windowBucket = windowBucket,
+            unitCode = unitCode,
+            unitScale = unitScale,
+            deltaMinor = deltaMinor,
+            recordedSeq = recordedSeq,
+            authorityActId = authorityActId,
+        )
+
+        fun outboxHoldUnwindInTx(outboxIds: List<UUID>): Int {
+            if (outboxIds.isEmpty()) return 0
+            return conn.prepareStatement(
+                """
+                UPDATE public.outbound_dispatch_outbox
+                SET status = 'HOLD_UNWIND', updated_at_utc = ?
+                WHERE entity_id = ? AND outbox_id = ANY(?) AND status IN ('QUEUED', 'DISPATCHING')
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setTimestamp(1, Timestamp.from(effNow))
+                ps.setString(2, head.entityId)
+                ps.setArray(3, conn.createArrayOf("uuid", outboxIds.toTypedArray()))
+                ps.executeUpdate()
+            }
+        }
+
+        fun appendEntitlementModuleVersion(
+            previousRowId: UUID,
+            moduleId: String,
+            packId: String,
+            subledgerDomain: String,
+            ownerSeatId: String,
+            activationState: String,
+            oracleClass: String,
+            evalRung: String,
+            autonomyPolicyClass: String,
+            graduatedActionSpecs: List<String>,
+            graduationEvidenceJson: String?,
+            evalPassed: Boolean,
+            ledgerModeCompatibility: String,
+            effectiveSeq: Long,
+        ): UUID {
+            conn.prepareStatement(
+                "UPDATE public.entitlement_module SET valid_to_seq = ? WHERE entity_id = ? AND row_id = ? AND valid_to_seq IS NULL",
+            ).use { ps ->
+                ps.setLong(1, effectiveSeq)
+                ps.setString(2, head.entityId)
+                ps.setObject(3, previousRowId)
+                ps.executeUpdate()
+            }
+            val newRowId = UUID.randomUUID()
+            conn.prepareStatement(
+                """
+                INSERT INTO public.entitlement_module (
+                    row_id, entity_id, module_id, pack_id, subledger_domain, owner_seat_id,
+                    activation_state, oracle_class, eval_rung, autonomy_policy_class,
+                    graduated_action_specs, graduation_evidence_json, eval_passed,
+                    ledger_mode_compatibility, valid_from_seq
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?,?,?)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, newRowId)
+                ps.setString(2, head.entityId)
+                ps.setString(3, moduleId)
+                ps.setString(4, packId)
+                ps.setString(5, subledgerDomain)
+                ps.setString(6, ownerSeatId)
+                ps.setString(7, activationState)
+                ps.setString(8, oracleClass)
+                ps.setString(9, evalRung)
+                ps.setString(10, autonomyPolicyClass)
+                ps.setArray(11, conn.createArrayOf("text", graduatedActionSpecs.toTypedArray()))
+                if (graduationEvidenceJson != null) ps.setString(12, graduationEvidenceJson) else ps.setNull(12, java.sql.Types.VARCHAR)
+                ps.setBoolean(13, evalPassed)
+                ps.setString(14, ledgerModeCompatibility)
+                ps.setLong(15, effectiveSeq)
+                ps.executeUpdate()
+            }
+            return newRowId
+        }
+
+        fun closeActiveBlanketMandates(moduleId: String, closeSeq: Long): Int =
+            conn.prepareStatement(
+                "UPDATE public.b3a_blanket_mandate SET valid_to_seq = ? WHERE entity_id = ? AND module_id = ? AND valid_to_seq IS NULL",
+            ).use { ps ->
+                ps.setLong(1, closeSeq)
+                ps.setString(2, head.entityId)
+                ps.setString(3, moduleId)
+                ps.executeUpdate()
+            }
+
+        fun transitionPeriodRow(
+            bookId: String,
+            period: PeriodId,
+            startOn: LocalDate,
+            endOn: LocalDate,
+            targetState: String,
+            actor: ActorRef,
+            packId: String,
+            compartmentId: String,
+        ): UUID {
+            data class ActivePeriodRow(
+                val rowId: UUID,
+                val startOn: LocalDate,
+                val endOn: LocalDate,
+                val state: String,
+                val closedAtSeq: Long?,
+                val validFromSeq: Long,
+            )
+
+            val prevRow = conn.prepareStatement(
+                """
+                SELECT row_id, start_on, end_on, state, closed_at_seq, valid_from_seq
+                FROM public.period
+                WHERE entity_id = ? AND book_id = ? AND period_id = ? AND valid_to_seq IS NULL
+                FOR UPDATE
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, head.entityId)
+                ps.setString(2, bookId)
+                ps.setString(3, period.value)
+                ps.executeQuery().use { rs ->
+                    if (!rs.next()) {
+                        null
+                    } else {
+                        ActivePeriodRow(
+                            rowId = rs.getObject("row_id") as UUID,
+                            startOn = rs.getObject("start_on", LocalDate::class.java),
+                            endOn = rs.getObject("end_on", LocalDate::class.java),
+                            state = rs.getString("state"),
+                            closedAtSeq = (rs.getObject("closed_at_seq") as? Number)?.toLong(),
+                            validFromSeq = rs.getLong("valid_from_seq"),
+                        )
+                    }
+                }
+            }
+
+            if (prevRow != null) {
+                val closeSeq = peekNextRecordedSeq()
+                conn.prepareStatement(
+                    "UPDATE public.period SET valid_to_seq = ? WHERE entity_id = ? AND row_id = ? AND valid_to_seq IS NULL",
+                ).use { ps ->
+                    ps.setLong(1, closeSeq)
+                    ps.setString(2, head.entityId)
+                    ps.setObject(3, prevRow.rowId)
+                    ps.executeUpdate()
+                }
+                val closePayload = CanonicalJson.serialize(
+                    mapOf(
+                        "row_id" to prevRow.rowId.toString(),
+                        "book_id" to bookId,
+                        "period_id" to period.value,
+                        "start_on" to prevRow.startOn.toString(),
+                        "end_on" to prevRow.endOn.toString(),
+                        "state" to prevRow.state,
+                        "closed_at_seq" to prevRow.closedAtSeq,
+                        "valid_from_seq" to prevRow.validFromSeq,
+                        "valid_to_seq" to closeSeq,
+                    ),
+                )
+                commitEventWithAct(
+                    actKind = "COMMIT:sys.period_transition",
+                    outcome = "COMMITTED",
+                    uiLaneLabel = "5D",
+                    authorityBasis = "STATUTORY_GOVERNANCE",
+                    actor = actor,
+                    occurredOn = endOn,
+                    attributedPeriod = period,
+                    bookId = bookId,
+                    packId = packId,
+                    recordType = "sys.period_transition",
+                    recordId = prevRow.rowId,
+                    status = "COMMITTED",
+                    compartmentId = compartmentId,
+                    payloadJson = closePayload,
+                )
+            }
+
+            val newRowId = UUID.randomUUID()
+            val newSeq = peekNextRecordedSeq()
+            val closedAtSeq = if (targetState in setOf("CLOSED_CORRECTION_WINDOW", "FILED_LOCKED")) newSeq else null
+            conn.prepareStatement(
+                """
+                INSERT INTO public.period
+                    (row_id, entity_id, book_id, period_id, start_on, end_on, state, closed_at_seq, valid_from_seq)
+                VALUES (?,?,?,?,?,?,?,?,?)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, newRowId)
+                ps.setString(2, head.entityId)
+                ps.setString(3, bookId)
+                ps.setString(4, period.value)
+                ps.setObject(5, startOn)
+                ps.setObject(6, endOn)
+                ps.setString(7, targetState)
+                if (closedAtSeq != null) ps.setLong(8, closedAtSeq) else ps.setNull(8, java.sql.Types.BIGINT)
+                ps.setLong(9, newSeq)
+                ps.executeUpdate()
+            }
+            val newPayload = CanonicalJson.serialize(
+                mapOf(
+                    "row_id" to newRowId.toString(),
+                    "book_id" to bookId,
+                    "period_id" to period.value,
+                    "start_on" to startOn.toString(),
+                    "end_on" to endOn.toString(),
+                    "state" to targetState,
+                    "closed_at_seq" to closedAtSeq,
+                    "valid_from_seq" to newSeq,
+                    "valid_to_seq" to null,
+                ),
+            )
+            return commitEventWithAct(
+                actKind = "COMMIT:sys.period_transition",
+                outcome = "COMMITTED",
+                uiLaneLabel = "5D",
+                authorityBasis = "STATUTORY_GOVERNANCE",
+                actor = actor,
+                occurredOn = endOn,
+                attributedPeriod = period,
+                bookId = bookId,
+                packId = packId,
+                recordType = "sys.period_transition",
+                recordId = newRowId,
+                status = "COMMITTED",
+                compartmentId = compartmentId,
+                payloadJson = newPayload,
+            ).actId
+        }
+
+        fun insertRecordLink(
+            recordedSeq: Long,
+            occurredOn: LocalDate,
+            attributedPeriod: PeriodId,
+            eventId: UUID,
+            fromRecordType: String,
+            fromRecordId: UUID,
+            toRecordType: String,
+            toRecordId: UUID,
+            linkKind: String,
+            compartmentId: String,
+            authorityActId: UUID,
+            allocatedQtyMinor: Long? = null,
+            unitCode: String? = null,
+            unitScale: Short? = null,
+            isReversal: Boolean = false,
+            reversalOfLinkId: UUID? = null,
+        ): UUID {
+            val linkId = UUID.randomUUID()
+            conn.prepareStatement(
+                """
+                INSERT INTO public.record_link (
+                    link_id, entity_id, recorded_seq, occurred_on, attributed_period, event_id,
+                    from_record_type, from_record_id, to_record_type, to_record_id, link_kind,
+                    allocated_qty_minor, unit_code, unit_scale, is_reversal, reversal_of_link_id,
+                    compartment_id, authority_act_id
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, linkId)
+                ps.setString(2, head.entityId)
+                ps.setLong(3, recordedSeq)
+                ps.setObject(4, occurredOn)
+                ps.setString(5, attributedPeriod.value)
+                ps.setObject(6, eventId)
+                ps.setString(7, fromRecordType)
+                ps.setObject(8, fromRecordId)
+                ps.setString(9, toRecordType)
+                ps.setObject(10, toRecordId)
+                ps.setString(11, linkKind)
+                if (allocatedQtyMinor != null) ps.setLong(12, allocatedQtyMinor) else ps.setNull(12, java.sql.Types.BIGINT)
+                if (unitCode != null) ps.setString(13, unitCode) else ps.setNull(13, java.sql.Types.VARCHAR)
+                if (unitScale != null) ps.setShort(14, unitScale) else ps.setNull(14, java.sql.Types.SMALLINT)
+                ps.setBoolean(15, isReversal)
+                if (reversalOfLinkId != null) ps.setObject(16, reversalOfLinkId) else ps.setNull(16, java.sql.Types.OTHER)
+                ps.setString(17, compartmentId)
+                ps.setObject(18, authorityActId)
+                ps.executeUpdate()
+            }
+            return linkId
+        }
+
+        fun insertSettlementAlloc(
+            recordedSeq: Long,
+            occurredOn: LocalDate,
+            attributedPeriod: PeriodId,
+            eventId: UUID,
+            alloc: SettlementAllocInput,
+            authorityActId: UUID,
+        ): UUID {
+            val allocId = UUID.randomUUID()
+            conn.prepareStatement(
+                """
+                INSERT INTO public.leg_settlement_alloc (
+                    alloc_id, entity_id, recorded_seq, occurred_on, attributed_period, event_id,
+                    settling_leg_period, settling_leg_id, settled_leg_period, settled_leg_id,
+                    unit_code, unit_scale, functional_currency,
+                    allocated_txn_amount, allocated_functional_amount, realized_fx_gain_loss_minor,
+                    is_cash_settlement, is_reversal, authority_act_id
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, allocId)
+                ps.setString(2, head.entityId)
+                ps.setLong(3, recordedSeq)
+                ps.setObject(4, occurredOn)
+                ps.setString(5, attributedPeriod.value)
+                ps.setObject(6, eventId)
+                ps.setString(7, alloc.settlingLegPeriod)
+                ps.setObject(8, alloc.settlingLegId)
+                ps.setString(9, alloc.settledLegPeriod)
+                ps.setObject(10, alloc.settledLegId)
+                ps.setString(11, alloc.unitCode)
+                ps.setShort(12, alloc.unitScale)
+                ps.setString(13, alloc.functionalCurrency)
+                ps.setLong(14, alloc.allocatedTxnAmount)
+                ps.setLong(15, alloc.allocatedFunctionalAmount)
+                ps.setLong(16, alloc.realizedFxGainLossMinor)
+                ps.setBoolean(17, alloc.isCashSettlement)
+                ps.setBoolean(18, alloc.isReversal)
+                ps.setObject(19, authorityActId)
+                ps.executeUpdate()
+            }
+            return allocId
+        }
+
+        fun upsertMirrorSyncWatermarkUtc(
+            subledgerDomain: String,
+            requestedSyncedThroughUtc: Instant,
+            maxStalenessSeconds: Int = 7200,
+        ): Instant {
+            val clampedSyncedThrough = if (requestedSyncedThroughUtc.isAfter(effNow)) effNow else requestedSyncedThroughUtc
+            conn.prepareStatement(
+                """
+                INSERT INTO public.mirror_sync_watermark (entity_id, subledger_domain, synced_through_ts, max_staleness_seconds)
+                VALUES (?,?,?,?)
+                ON CONFLICT (entity_id, subledger_domain) DO UPDATE SET
+                    synced_through_ts = EXCLUDED.synced_through_ts,
+                    max_staleness_seconds = EXCLUDED.max_staleness_seconds
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, head.entityId)
+                ps.setString(2, subledgerDomain)
+                ps.setTimestamp(3, Timestamp.from(clampedSyncedThrough))
+                ps.setInt(4, maxStalenessSeconds)
+                ps.executeUpdate()
+            }
+            return clampedSyncedThrough
+        }
+
+        fun revokeSeatCredentialsInTx(
+            targetSeatId: String,
+            effectiveSeq: Long = head.lastRecordedSeq,
+        ): List<Pair<String, String>> {
+            val activeHolders = linkedSetOf<Pair<String, String>>()
+            conn.prepareStatement(
+                """
+                SELECT person_token_id, principal_key_id
+                FROM public.t1_seat_holding
+                WHERE entity_id = ? AND seat_id = ? AND valid_to_seq IS NULL
+                FOR UPDATE
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, head.entityId)
+                ps.setString(2, targetSeatId)
+                ps.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        activeHolders.add(rs.getString(1) to rs.getString(2))
+                    }
+                }
+            }
+            val revoked = mutableListOf<Pair<String, String>>()
+            for ((personTok, principalKey) in activeHolders) {
+                val activeCreds = mutableListOf<Triple<UUID, String, String>>()
+                conn.prepareStatement(
+                    """
+                    SELECT row_id, hw_key_id, key_alg
+                    FROM public.t1_person_credential
+                    WHERE entity_id = ? AND person_token_id = ? AND principal_key_id = ?
+                      AND valid_to_seq IS NULL AND status = 'ACTIVE'
+                    FOR UPDATE
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, head.entityId)
+                    ps.setString(2, personTok)
+                    ps.setString(3, principalKey)
+                    ps.executeQuery().use { rs ->
+                        while (rs.next()) {
+                            activeCreds.add(Triple(rs.getObject(1) as UUID, rs.getString(2), rs.getString(3)))
+                        }
+                    }
+                }
+                for ((credRowId, hwKeyId, keyAlg) in activeCreds) {
+                    conn.prepareStatement(
+                        "UPDATE public.t1_person_credential SET valid_to_seq = ? WHERE entity_id = ? AND row_id = ? AND valid_to_seq IS NULL",
+                    ).use { ps ->
+                        ps.setLong(1, effectiveSeq)
+                        ps.setString(2, head.entityId)
+                        ps.setObject(3, credRowId)
+                        ps.executeUpdate()
+                    }
+                    conn.prepareStatement(
+                        """
+                        INSERT INTO public.t1_person_credential
+                            (row_id, entity_id, person_token_id, principal_key_id, hw_key_id, key_alg, status, valid_from_seq)
+                        VALUES (?,?,?,?,?,?,'REVOKED',?)
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setObject(1, UUID.randomUUID())
+                        ps.setString(2, head.entityId)
+                        ps.setString(3, personTok)
+                        ps.setString(4, principalKey)
+                        ps.setString(5, hwKeyId)
+                        ps.setString(6, keyAlg)
+                        ps.setLong(7, effectiveSeq)
+                        ps.executeUpdate()
+                    }
+                }
+                revoked.add(personTok to principalKey)
+            }
+            head.policyEpoch += 1L
+            return revoked
+        }
+
+        fun handoverSeatInTx(
+            seatId: String,
+            newPersonTokenId: String,
+            newPrincipalKeyId: String,
+            effectiveFromUtc: Instant,
+            actor: ActorRef,
+            attributedPeriod: PeriodId,
+        ): UUID {
+            val dbNow = dbClockNow(conn)
+            if (effectiveFromUtc.isBefore(dbNow.minusSeconds(60))) {
+                throw Layer0Error(
+                    "ERR_RETROACTIVE_AUTHORITY_FORBIDDEN",
+                    "Cannot backdate seat holding >60s behind DB clock ($effectiveFromUtc < $dbNow)",
+                )
+            }
+            if (querySeatStatus(conn, head.entityId, seatId) != "ACTIVE") {
+                throw Layer0Error("ERR_SEAT_ABOLISHED_OR_INACTIVE", "Cannot hand over inactive/abolished seat $seatId")
+            }
+            assertPeriodProvisioned(conn, attributedPeriod)
+
+            val payloadJson = CanonicalJson.serialize(
+                mapOf("seat_id" to seatId, "new_person_token_id" to newPersonTokenId),
+            )
+            val recId = UUID.randomUUID()
+            val receipt = commitEventWithAct(
+                actKind = "SYS:ORG_SEAT_HANDOVER",
+                outcome = "COMMITTED",
+                uiLaneLabel = "5D",
+                authorityBasis = "SYS_HANDOVER",
+                actor = actor,
+                occurredOn = effNow.atZone(kstZone).toLocalDate(),
+                attributedPeriod = attributedPeriod,
+                bookId = "STATUTORY",
+                packId = "sys.core",
+                recordType = "sys.org_seat_handover",
+                recordId = recId,
+                versionNo = 1,
+                status = "COMMITTED",
+                compartmentId = "GOV",
+                payloadJson = payloadJson,
+            )
+            val seq = receipt.recordedSeq
+
+            conn.prepareStatement(
+                "UPDATE public.t1_seat_holding SET valid_to_seq = ? WHERE entity_id = ? AND seat_id = ? AND valid_to_seq IS NULL",
+            ).use { ps ->
+                ps.setLong(1, seq)
+                ps.setString(2, head.entityId)
+                ps.setString(3, seatId)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "UPDATE public.t1_delegation SET valid_to_seq = ? WHERE entity_id = ? AND (from_seat_id = ? OR to_seat_id = ?) AND valid_to_seq IS NULL",
+            ).use { ps ->
+                ps.setLong(1, seq)
+                ps.setString(2, head.entityId)
+                ps.setString(3, seatId)
+                ps.setString(4, seatId)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                """
+                INSERT INTO public.t1_seat_holding
+                    (row_id, holding_id, entity_id, seat_id, person_token_id, principal_key_id, holding_type, effective_from_utc, valid_from_seq)
+                VALUES (?,?,?,?,?,?,'PRIMARY',?,?)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, "hold_${UUID.randomUUID().toString().take(8)}")
+                ps.setString(3, head.entityId)
+                ps.setString(4, seatId)
+                ps.setString(5, newPersonTokenId)
+                ps.setString(6, newPrincipalKeyId)
+                ps.setTimestamp(7, Timestamp.from(CoreSealHash.truncateToMicros(effectiveFromUtc)))
+                ps.setLong(8, seq)
+                ps.executeUpdate()
+            }
+            head.policyEpoch += 1L
+            return receipt.actId
+        }
+    }
+
+    private class SafeModuleTxExecutor(
+        private val conn: Connection,
+        override val entityId: EntityId,
+        override val effNow: Instant,
+    ) : ModuleTxExecutor {
+        companion object {
+            private val SCHEMA_NAME_RX = Regex("^[a-z][a-z0-9_]*$")
+            private val FORBIDDEN_MODULE_SCHEMAS = setOf(
+                "public",
+                "t3",
+                "pii_vault",
+                "pg_catalog",
+                "information_schema",
+                "pg_toast",
+                "audit_ro",
+            )
+            private val READ_ONLY_FORBIDDEN_RX = Regex(
+                """\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE|COPY|CALL|DO|EXECUTE|SET|RESET|SET_CONFIG|LOCK|LISTEN|NOTIFY|PREPARE|DEALLOCATE|VACUUM|ANALYZE)\b""",
+                RegexOption.IGNORE_CASE,
+            )
+            private val FOR_LOCK_CLAUSE_RX = Regex(
+                """\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b""",
+                RegexOption.IGNORE_CASE,
+            )
+            private val ON_CONFLICT_DO_RX = Regex(
+                """\bON\s+CONFLICT\b.*?\bDO\s+(?:UPDATE\s+SET|NOTHING)\b""",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+            )
+            private val WRITE_DDL_FORBIDDEN_RX = Regex(
+                """\b(?:CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE|COPY|CALL|DO|EXECUTE|SET_CONFIG|RESET|PREPARE|DEALLOCATE)\b""",
+                RegexOption.IGNORE_CASE,
+            )
+            private val DOLLAR_QUOTE_RX = Regex("""\$(?:[a-zA-Z_][a-zA-Z0-9_]*)?\$""")
+            private val WRITE_TARGET_RX = Regex(
+                """\b(?:INSERT\s+INTO|UPDATE(?:\s+ONLY)?|DELETE\s+FROM(?:\s+ONLY)?|MERGE\s+INTO)\s+("?[a-zA-Z0-9_]+"?(?:\s*\.\s*"?[a-zA-Z0-9_]+"?)?)""",
+                RegexOption.IGNORE_CASE,
+            )
+
+            private fun maskSqlCommentsAndStrings(sql: String): String {
+                val out = StringBuilder(sql.length)
+                var i = 0
+                val n = sql.length
+                while (i < n) {
+                    val c = sql[i]
+                    when {
+                        i + 1 < n && c == '-' && sql[i + 1] == '-' -> {
+                            while (i < n && sql[i] != '\n') {
+                                out.append(' ')
+                                i++
+                            }
+                        }
+                        i + 1 < n && c == '/' && sql[i + 1] == '*' -> {
+                            out.append("  ")
+                            i += 2
+                            while (i < n && !(i + 1 < n && sql[i] == '*' && sql[i + 1] == '/')) {
+                                out.append(if (sql[i] == '\n') '\n' else ' ')
+                                i++
+                            }
+                            if (i < n) {
+                                out.append("  ")
+                                i += 2
+                            }
+                        }
+                        c == '\'' -> {
+                            out.append(' ')
+                            i++
+                            while (i < n) {
+                                if (sql[i] == '\'' && i + 1 < n && sql[i + 1] == '\'') {
+                                    out.append("  ")
+                                    i += 2
+                                } else if (sql[i] == '\'') {
+                                    out.append(' ')
+                                    i++
+                                    break
+                                } else {
+                                    out.append(' ')
+                                    i++
+                                }
+                            }
+                        }
+                        else -> {
+                            out.append(c)
+                            i++
+                        }
+                    }
+                }
+                return out.toString()
+            }
+
+            private fun assertSingleStatement(maskedSql: String) {
+                if (DOLLAR_QUOTE_RX.containsMatchIn(maskedSql)) {
+                    throw Layer0Error("ERR_DOLLAR_QUOTED_SQL_FORBIDDEN", "Dollar-quoted SQL strings are forbidden inside ModuleTxExecutor")
+                }
+                val trimmed = maskedSql.trim().removeSuffix(";").trim()
+                if (trimmed.contains(';')) {
+                    throw Layer0Error("ERR_MULTI_STATEMENT_SQL_FORBIDDEN", "Multiple SQL statements are forbidden inside ModuleTxExecutor")
+                }
+            }
+
+            private fun assertReadOnlySql(sql: String) {
+                val masked = maskSqlCommentsAndStrings(sql)
+                assertSingleStatement(masked)
+                val trimmed = masked.trim()
+                if (!trimmed.startsWith("SELECT", ignoreCase = true) && !trimmed.startsWith("WITH", ignoreCase = true)) {
+                    throw Layer0Error("ERR_READ_ONLY_QUERY_VIOLATION", "queryReadOnly accepts SELECT/WITH queries only")
+                }
+                val withoutForUpdate = FOR_LOCK_CLAUSE_RX.replace(trimmed, " ")
+                val forbidden = READ_ONLY_FORBIDDEN_RX.find(withoutForUpdate)
+                if (forbidden != null) {
+                    throw Layer0Error(
+                        "ERR_READ_ONLY_QUERY_VIOLATION",
+                        "Forbidden SQL keyword '${forbidden.value}' inside queryReadOnly",
+                    )
+                }
+            }
+
+            private fun assertModuleOwnedWriteSql(allowedSchema: String, sql: String) {
+                val normSchema = allowedSchema.trim().lowercase()
+                if (!SCHEMA_NAME_RX.matches(normSchema) || normSchema in FORBIDDEN_MODULE_SCHEMAS) {
+                    throw Layer0Error(
+                        "ERR_CORE_SCHEMA_WRITE_FORBIDDEN",
+                        "Schema '$allowedSchema' is reserved for :core-layer0 typed WriteGate APIs",
+                    )
+                }
+                val masked = maskSqlCommentsAndStrings(sql)
+                assertSingleStatement(masked)
+                val strippedConflict = ON_CONFLICT_DO_RX.replace(masked, " ")
+                val ddlHit = WRITE_DDL_FORBIDDEN_RX.find(strippedConflict)
+                if (ddlHit != null) {
+                    throw Layer0Error("ERR_MODULE_DDL_FORBIDDEN", "Forbidden DDL/DCL keyword '${ddlHit.value}' in executeModuleOwnedWrite")
+                }
+                val targets = WRITE_TARGET_RX.findAll(strippedConflict).map { m ->
+                    m.groupValues[1].replace("\"", "").replace(Regex("\\s+"), "").lowercase()
+                }.toList()
+                if (targets.isEmpty()) {
+                    throw Layer0Error("ERR_MODULE_WRITE_TARGET_MISSING", "executeModuleOwnedWrite requires an explicit DML target in schema '$normSchema'")
+                }
+                for (target in targets) {
+                    if (!target.startsWith("$normSchema.")) {
+                        throw Layer0Error(
+                            "ERR_MODULE_SCHEMA_BOUNDARY_VIOLATION",
+                            "Write target '$target' is outside allowed module schema '$normSchema'",
+                        )
+                    }
+                }
+            }
+        }
+
+        override fun <T> queryReadOnly(
+            sql: String,
+            binder: (PreparedStatement) -> Unit,
+            mapper: (ResultSet) -> T,
+        ): T {
+            assertReadOnlySql(sql)
+            return conn.prepareStatement(sql).use { ps ->
+                binder(ps)
+                ps.executeQuery().use(mapper)
+            }
+        }
+
+        override fun executeModuleOwnedWrite(
+            allowedSchema: String,
+            sql: String,
+            binder: (PreparedStatement) -> Unit,
+        ): Int {
+            assertModuleOwnedWriteSql(allowedSchema, sql)
+            return conn.prepareStatement(sql).use { ps ->
+                binder(ps)
+                ps.executeUpdate()
+            }
+        }
+
+        override fun <T> queryModuleOwnedWriteReturning(
+            allowedSchema: String,
+            sql: String,
+            binder: (PreparedStatement) -> Unit,
+            mapper: (ResultSet) -> T,
+        ): T {
+            assertModuleOwnedWriteSql(allowedSchema, sql)
+            return conn.prepareStatement(sql).use { ps ->
+                binder(ps)
+                ps.executeQuery().use(mapper)
+            }
+        }
+
+        override fun createArrayOf(typeName: String, elements: Array<out Any?>): SqlArray =
+            conn.createArrayOf(typeName, elements)
+
+        override fun advisoryXactLock(namespace: String, key: String) {
+            val lockKey = CanonicalJson.advisoryKeyInt64(namespace, "${entityId.value}:$key")
+            conn.prepareStatement("SELECT pg_advisory_xact_lock(?)").use { ps ->
+                ps.setLong(1, lockKey)
+                ps.execute()
+            }
+        }
+    }
+
+    private fun setEntityRlsContext(conn: Connection, entityId: String) {
+        conn.prepareStatement("SELECT set_config('app.current_entity_id', ?, true)").use { ps ->
+            ps.setString(1, entityId)
+            ps.execute()
+        }
     }
 
     fun <T> withEntityChainTx(
@@ -635,6 +1531,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
                 if (head.forkHalted) {
                     throw Layer0Error("ERR_CHAIN_FORK_HALTED", "Entity chain ${entityId.value}:$chainId is fork-halted")
                 }
+                setEntityRlsContext(conn, entityId.value)
                 val effNow = clampMonotonicNow(requestedNowUtc, dbClockNow(conn), head.lastRecordedAt)
                 val tx = WriteGateTx(conn, head, effNow)
                 val result = block(tx)
@@ -1191,7 +2088,17 @@ class WriteGate(private val writerPool: HikariDataSource) {
         return nextRecSeq to nextT3Seq
     }
 
-    fun submit(bundle: SubmitBundle, preCommitHook: ((Connection, UUID) -> Unit)? = null): SubmitResult {
+    fun submit(bundle: SubmitBundle, preCommitHook: ((Connection, UUID) -> Unit)? = null): SubmitResult =
+        submitInternal(bundle, rawPreCommitHook = preCommitHook, txPreCommitHook = null)
+
+    fun submitWithTx(bundle: SubmitBundle, preCommitHook: ((WriteGateTx, UUID) -> Unit)? = null): SubmitResult =
+        submitInternal(bundle, rawPreCommitHook = null, txPreCommitHook = preCommitHook)
+
+    private fun submitInternal(
+        bundle: SubmitBundle,
+        rawPreCommitHook: ((Connection, UUID) -> Unit)?,
+        txPreCommitHook: ((WriteGateTx, UUID) -> Unit)?,
+    ): SubmitResult {
         if (bundle.paymentInitiationRequested) {
             throw Layer0Error("ERR_PAYMENT_INITIATION_FORBIDDEN", "Direct payment initiation is permanently forbidden")
         }
@@ -1303,6 +2210,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
                 if (head.forkHalted) {
                     throw Layer0Error("ERR_CHAIN_FORK_HALTED", "Entity chain ${bundle.entityId.value}:${bundle.chainId} is fork-halted")
                 }
+                setEntityRlsContext(conn, bundle.entityId.value)
 
                 // Folded t3.sealed_act idempotency check.
                 conn.prepareStatement(
@@ -1715,8 +2623,12 @@ class WriteGate(private val writerPool: HikariDataSource) {
                     }
                 }
 
+                rawPreCommitHook?.invoke(conn, eventId)
+                if (txPreCommitHook != null) {
+                    val tx = WriteGateTx(conn, head, effNow)
+                    txPreCommitHook.invoke(tx, eventId)
+                }
                 persistChainHead(conn, head)
-                preCommitHook?.invoke(conn, eventId)
                 conn.commit()
                 return SubmitResult(
                     outcome = "COMMITTED",
@@ -2102,6 +3014,8 @@ class WriteGate(private val writerPool: HikariDataSource) {
         precedentOptIn: Map<String, Any?>? = null,
         chainId: String = "default",
         nowUtc: Instant? = null,
+        preCommitValidator: ((WriteGateTx, List<StagedProposalSnapshot>, Instant) -> Unit)? = null,
+        postCommitHook: ((WriteGateTx, SignBatchResult, List<StagedProposalSnapshot>, Instant) -> Unit)? = null,
     ): SignBatchResult {
         if (originSurface != OriginSurface.APPROVAL_DESK_R5) {
             throw Layer0Error("ERR_WORKSPACE_SIGN_FORBIDDEN", "sign_batch requires APPROVAL_DESK_R5, got $originSurface")
@@ -2129,6 +3043,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
                 if (head.forkHalted) {
                     throw Layer0Error("ERR_CHAIN_FORK_HALTED", "Entity chain fork-halted")
                 }
+                setEntityRlsContext(conn, entityId.value)
                 val effNow = clampMonotonicNow(nowUtc, dbClockNow(conn), head.lastRecordedAt)
                 verifyActiveActor(conn, entityId.value, actor, effNow)
 
@@ -2138,8 +3053,10 @@ class WriteGate(private val writerPool: HikariDataSource) {
                     val proposalId: UUID,
                     val chainId: String,
                     val primaryPackId: String,
+                    val moduleId: String?,
                     val recordType: String,
                     val recordId: UUID?,
+                    val urgencyTier: String,
                     val expectedVersion: Int?,
                     val expectedHeadEventId: UUID?,
                     val proposerPersonTokenId: String?,
@@ -2164,7 +3081,7 @@ class WriteGate(private val writerPool: HikariDataSource) {
 
                 val byId = linkedMapOf<UUID, PropRow>()
                 val lockSql = """
-                    SELECT proposal_id, chain_id, primary_pack_id, record_type, record_id,
+                    SELECT proposal_id, chain_id, primary_pack_id, module_id, record_type, record_id, urgency_tier,
                            expected_version, expected_head_event_id,
                            proposer_person_token_id, proposer_principal_key_id,
                            bundle_payload_json::text, proposal_content_sha256, taint_envelope_json::text,
@@ -2190,8 +3107,10 @@ class WriteGate(private val writerPool: HikariDataSource) {
                                 proposalId = pid,
                                 chainId = rs.getString("chain_id"),
                                 primaryPackId = rs.getString("primary_pack_id"),
+                                moduleId = rs.getString("module_id"),
                                 recordType = rs.getString("record_type"),
                                 recordId = rs.getObject("record_id") as? UUID,
+                                urgencyTier = rs.getString("urgency_tier"),
                                 expectedVersion = (rs.getObject("expected_version") as? Number)?.toInt(),
                                 expectedHeadEventId = rs.getObject("expected_head_event_id") as? UUID,
                                 proposerPersonTokenId = rs.getString("proposer_person_token_id"),
@@ -2219,6 +3138,25 @@ class WriteGate(private val writerPool: HikariDataSource) {
                 if (byId.size != uniqueIds.size) {
                     throw Layer0Error("ERR_BATCH_FORBIDDEN_ITEM", "One or more staged proposals missing")
                 }
+
+                val lockedSnapshots = itemDecisions.map { dec ->
+                    val sp = byId.getValue(dec.proposalId)
+                    StagedProposalSnapshot(
+                        proposalId = sp.proposalId,
+                        primaryPackId = sp.primaryPackId,
+                        moduleId = sp.moduleId,
+                        recordType = sp.recordType,
+                        recordId = sp.recordId,
+                        urgencyTier = sp.urgencyTier,
+                        exposureMinor = sp.exposureMinor,
+                        currencyCode = sp.currencyCode,
+                        uiLaneLabel = sp.uiLaneLabel,
+                        bundlePayloadJson = sp.bundlePayloadJson,
+                        taintOrigin = parseTaintEnvelope(sp.taintEnvelopeJson).origin,
+                    )
+                }
+                val batchTx = WriteGateTx(conn, head, effNow)
+                preCommitValidator?.invoke(batchTx, lockedSnapshots, effNow)
 
                 val first = byId[itemDecisions.first().proposalId]!!
                 if (first.batchGroupKey.isNullOrBlank()) {
@@ -2599,9 +3537,11 @@ class WriteGate(private val writerPool: HikariDataSource) {
                     outcomes.add(BatchItemOutcome(sp.proposalId, "COMMITTED", "APPROVED_COMMITTED", itemActId, itemEventId, null))
                 }
 
+                val batchResult = SignBatchResult(batchActId, batchManifestSha, outcomes)
+                postCommitHook?.invoke(batchTx, batchResult, lockedSnapshots, effNow)
                 persistChainHead(conn, head)
                 conn.commit()
-                return SignBatchResult(batchActId, batchManifestSha, outcomes)
+                return batchResult
             } catch (e: Throwable) {
                 runCatching { conn.rollback() }
                 throw e

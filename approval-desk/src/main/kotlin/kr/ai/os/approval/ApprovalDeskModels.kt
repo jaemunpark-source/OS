@@ -139,6 +139,10 @@ data class LaneRouteDecision(
     val matchedMandateId: String? = null,
     val downgradedFrom5bByC4: Boolean = false,
     val reasonCode: String,
+    val simulatedOnly: Boolean = false,
+    val simulationLogId: UUID? = null,
+    val committedEventId: UUID? = null,
+    val committedActId: UUID? = null,
 )
 
 enum class PlanTier {
@@ -498,3 +502,56 @@ data class M4A04ModuleRungRow(
     val latestFallbackAtUtc: Instant?,
     val totalFallbackCount: Int,
 )
+
+enum class CoaAccountClass {
+    REVENUE,
+    COGS,
+    OPEX_SGA,
+    NON_OPERATING_INCOME,
+    NON_OPERATING_EXPENSE,
+    CASH,
+    BALANCE_SHEET,
+}
+
+data class EntityShadowPolicy(
+    val entityId: String,
+    val shadowYear5aSimulate: Boolean = false,
+    val bt03DiffReviewEnabled: Boolean = false,
+    val applicationFrozen: Boolean = false,
+    val freezeReasonCode: String? = null,
+    val disabledBranches: Set<String> = Bt05DisabledBranchGuard.DEFAULT_DISABLED_BRANCHES,
+)
+
+data class Bt03DiffReviewRequest(
+    val entityId: EntityId,
+    val attributedPeriod: PeriodId,
+    val reviewKind: String,
+    val erpReferenceId: String,
+    val diffWonMinor: Long,
+    val exceptionCode: String? = null,
+    val reviewer: ActorRef,
+    val nowUtc: Instant = Instant.now(),
+)
+
+data class Bt03DiffReviewReceipt(
+    val reviewId: UUID,
+    val entityId: String,
+    val attributedPeriod: String,
+    val reviewKind: String,
+    val authorityActId: UUID,
+    val reviewedAtUtc: Instant,
+)
+
+data class Lane5aSimulationReceipt(
+    val simId: UUID,
+    val matchedMandateId: String,
+    val liveLedgerRowsWritten: Int = 0,
+    val reasonCode: String = "SHADOW_YEAR_5A_SIMULATION_ONLY",
+)
+
+data class SplittingCapPolicy(
+    val rolling24hCapMinor: Long,
+    val rolling30dCapMinor: Long,
+    val source: String,
+)
+
