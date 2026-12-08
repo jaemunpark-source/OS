@@ -67,7 +67,7 @@ MAX_SCREEN_BUDGET_USD = 15.0
 ALLOWED_OPERATORS = ("==", "<=", ">=", "<", ">")
 ARENA_ID_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 BRANCH_SAFE_RX = re.compile(r"^[A-Za-z0-9._/-]+$")
-POOL1_ENV_NAME_RX = re.compile(r"^[A-Z][A-Z0-9_]*$")
+POOL1_ENV_NAME_RX = re.compile(r"^OS_POOL1_[A-Z0-9_]+$")
 
 
 @dataclass(frozen=True)
@@ -244,7 +244,10 @@ def load_and_validate_manifest(manifest_path: Path) -> BakeoffManifest:
     contract_cmd = _parse_cmd(raw.get("contract_command"), "contract_command")
     benchmark_cmd = _parse_cmd(raw.get("benchmark_command"), "benchmark_command")
 
-    require_strict_beat = bool(raw.get("require_strict_beat_naive", True))
+    raw_strict_beat = raw.get("require_strict_beat_naive", True)
+    if not isinstance(raw_strict_beat, bool):
+        raise ValueError(f"require_strict_beat_naive must be boolean, got {raw_strict_beat!r}.")
+    require_strict_beat = raw_strict_beat
 
     raw_gates = raw.get("hard_gates")
     if not isinstance(raw_gates, list) or not raw_gates:
@@ -290,6 +293,10 @@ def load_and_validate_manifest(manifest_path: Path) -> BakeoffManifest:
     screen_budget = float(raw_screen_budget)
     if screen_budget < 0.0 or screen_budget > MAX_SCREEN_BUDGET_USD:
         raise ValueError(f"screen_budget_usd must be in 0..{MAX_SCREEN_BUDGET_USD:g}, got {screen_budget}.")
+    if screen_budget > budget:
+        raise ValueError(
+            f"screen_budget_usd ({screen_budget}) must not exceed metered_api_budget_usd ({budget})."
+        )
     if budget > 0.0:
         if screen_cmd is None:
             raise ValueError(
@@ -301,12 +308,8 @@ def load_and_validate_manifest(manifest_path: Path) -> BakeoffManifest:
                 f"Manifest with metered_api_budget_usd > 0 requires screen_budget_usd in "
                 f"{MIN_SCREEN_BUDGET_USD:g}..{MAX_SCREEN_BUDGET_USD:g}, got {screen_budget}."
             )
-        if screen_budget > budget:
-            raise ValueError(
-                f"screen_budget_usd ({screen_budget}) must not exceed metered_api_budget_usd ({budget})."
-            )
-    elif screen_budget > 0.0 and screen_cmd is None:
-        raise ValueError("screen_budget_usd > 0 requires 'screen_command'.")
+    elif screen_budget > 0.0:
+        raise ValueError("screen_budget_usd > 0 requires positive metered_api_budget_usd.")
 
     raw_screen_gates = raw.get("screen_hard_gates")
     if raw_screen_gates is None:
@@ -331,15 +334,29 @@ def load_and_validate_manifest(manifest_path: Path) -> BakeoffManifest:
     raw_req_pool1 = raw.get("require_pool1_dataset", budget > 0.0)
     if not isinstance(raw_req_pool1, bool):
         raise ValueError(f"require_pool1_dataset must be boolean, got {raw_req_pool1!r}.")
+    if budget > 0.0 and not raw_req_pool1:
+        raise ValueError(
+            "Manifest with metered_api_budget_usd > 0 must set require_pool1_dataset=true "
+            "(Canon Sync #9.4: live metered Arena runs require external test-only Pool 1 dataset)."
+        )
     pool1_env = str(raw.get("pool1_dataset_env") or "").strip()
     if raw_req_pool1:
-        if not pool1_env or not POOL1_ENV_NAME_RX.fullmatch(pool1_env):
+        if (
+            not pool1_env
+            or not POOL1_ENV_NAME_RX.fullmatch(pool1_env)
+            or pool1_env in CONTROLLER_SECRET_ENV_VARS
+            or pool1_env.startswith("OS_BAKEOFF_")
+        ):
             raise ValueError(
-                "Manifest with require_pool1_dataset=true requires valid uppercase 'pool1_dataset_env' "
-                "(e.g. 'OS_POOL1_MEMORY_DIR')."
+                "Manifest with require_pool1_dataset=true requires 'pool1_dataset_env' matching "
+                "'^OS_POOL1_[A-Z0-9_]+$' (e.g. 'OS_POOL1_MEMORY_DIR')."
             )
-    elif pool1_env and not POOL1_ENV_NAME_RX.fullmatch(pool1_env):
-        raise ValueError(f"Invalid pool1_dataset_env: {pool1_env!r}")
+    elif pool1_env and (
+        not POOL1_ENV_NAME_RX.fullmatch(pool1_env)
+        or pool1_env in CONTROLLER_SECRET_ENV_VARS
+        or pool1_env.startswith("OS_BAKEOFF_")
+    ):
+        raise ValueError(f"Invalid pool1_dataset_env: {pool1_env!r} (must match '^OS_POOL1_[A-Z0-9_]+$')")
 
     raw_timeout = raw.get("timeout_seconds", 1800)
     if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int):
@@ -404,6 +421,14 @@ def load_and_validate_manifest(manifest_path: Path) -> BakeoffManifest:
     )
 
 
+def _contains_src_main_segment(path_obj: Path) -> bool:
+    parts = [p.lower() for p in path_obj.as_posix().split("/") if p]
+    for i in range(len(parts) - 1):
+        if parts[i] == "src" and parts[i + 1] == "main":
+            return True
+    return False
+
+
 def resolve_pool1_dataset_path(
     manifest: BakeoffManifest,
     base_env: dict[str, str],
@@ -412,7 +437,7 @@ def resolve_pool1_dataset_path(
     allow_metered_api: bool,
     pool1_dir_override: Path | None = None,
 ) -> Path | None:
-    """Resolve and validate test-only Pool 1 dataset path; fail closed on missing or src/main paths."""
+    """Resolve and validate test-only Pool 1 dataset directory; fail closed on missing or src/main paths."""
     raw_path: str | None = None
     if pool1_dir_override is not None:
         raw_path = str(pool1_dir_override)
@@ -422,31 +447,38 @@ def resolve_pool1_dataset_path(
         raw_path = base_env["OS_BAKEOFF_POOL1_DIR"].strip()
 
     if not raw_path:
-        if allow_metered_api and manifest.require_pool1_dataset:
+        if allow_metered_api and (manifest.require_pool1_dataset or manifest.metered_api_budget_usd > 0.0):
             raise RuntimeError(
                 f"Live metered Arena run requires Pool 1 dataset path via --pool1-dir or "
                 f"{manifest.pool1_dataset_env or 'OS_BAKEOFF_POOL1_DIR'} (Canon Sync #9.4)."
             )
         return None
 
-    resolved = Path(raw_path).expanduser().resolve()
-    if not resolved.exists():
-        raise RuntimeError(f"Pool 1 dataset path does not exist: {resolved}")
+    expanded = Path(raw_path).expanduser()
+    lexical = Path(os.path.normpath(os.path.abspath(str(expanded))))
+    if _contains_src_main_segment(lexical):
+        raise RuntimeError(
+            f"Pool 1 dataset path must stay strictly outside src/main/ (test/offline harness only): {lexical}"
+        )
 
-    posix_parts = resolved.as_posix().split("/")
-    for i in range(len(posix_parts) - 1):
-        if posix_parts[i] == "src" and posix_parts[i + 1] == "main":
-            raise RuntimeError(
-                f"Pool 1 dataset path must stay strictly outside src/main/ (test/offline harness only): {resolved}"
-            )
-    try:
-        rel = resolved.relative_to(repo_root.resolve()).as_posix()
-        if "/src/main/" in f"/{rel}/" or rel.endswith("/src/main"):
-            raise RuntimeError(
-                f"Pool 1 dataset path must stay strictly outside src/main/ (test/offline harness only): {resolved}"
-            )
-    except ValueError:
-        pass
+    resolved = expanded.resolve()
+    if not resolved.exists() or not resolved.is_dir():
+        raise RuntimeError(f"Pool 1 dataset path must be an existing directory: {resolved}")
+
+    if _contains_src_main_segment(resolved):
+        raise RuntimeError(
+            f"Pool 1 dataset path must stay strictly outside src/main/ (test/offline harness only): {resolved}"
+        )
+    repo_resolved = repo_root.resolve()
+    for candidate in (lexical, resolved):
+        try:
+            rel = candidate.relative_to(repo_resolved)
+            if _contains_src_main_segment(rel):
+                raise RuntimeError(
+                    f"Pool 1 dataset path must stay strictly outside src/main/ (test/offline harness only): {candidate}"
+                )
+        except ValueError:
+            pass
     return resolved
 
 
@@ -476,6 +508,12 @@ def build_bakeoff_env(
     if pool1_path is not None:
         env["OS_BAKEOFF_POOL1_DIR"] = str(pool1_path)
         if pool1_env_name:
+            if (
+                not POOL1_ENV_NAME_RX.fullmatch(pool1_env_name)
+                or pool1_env_name in CONTROLLER_SECRET_ENV_VARS
+                or pool1_env_name.startswith("OS_BAKEOFF_")
+            ):
+                raise ValueError(f"Refusing unsafe pool1_env_name: {pool1_env_name!r}")
             env[pool1_env_name] = str(pool1_path)
     return env
 
@@ -700,15 +738,24 @@ def render_scoreboard_markdown(
     allow_metered_api: bool,
     stage: str = "full",
 ) -> str:
-    verdict_line = (
-        f"**`#1 WINNER: {winner.competitor_id}`** (`{winner.branch}` @ `{winner.head_sha[:10]}`)"
-        if winner
-        else "**`NO_WINNER_ALL_FAILED`** (no competitor cleared all hard gates and strictly beat the naive baseline)"
-    )
+    if stage == "screen":
+        pass_ids = [o.competitor_id for o in ranked if o.status == "PASS"]
+        verdict_line = (
+            f"**`SCREEN_ONLY_PASS ({len(pass_ids)} advancing: {', '.join(pass_ids)})`** (not a full Arena winner — run two-stage/full gate)"
+            if pass_ids
+            else "**`SCREEN_ONLY_ALL_FAILED`** (zero competitors cleared screening slice)"
+        )
+    else:
+        verdict_line = (
+            f"**`#1 WINNER: {winner.competitor_id}`** (`{winner.branch}` @ `{winner.head_sha[:10]}`)"
+            if winner
+            else "**`NO_WINNER_ALL_FAILED`** (no competitor cleared all hard gates and strictly beat the naive baseline)"
+        )
     key_cols = [rk.metric for rk in manifest.ranking_keys]
     hdr_metrics = " | ".join(f"`{k}`" for k in key_cols)
     sep_metrics = " | ".join("---:" for _ in key_cols)
-    if allow_metered_api and manifest.metered_api_budget_usd > 0:
+    active_budget = manifest.screen_budget_usd if stage == "screen" else manifest.metered_api_budget_usd
+    if allow_metered_api and active_budget > 0:
         if stage == "two-stage" and manifest.screen_command is not None:
             budget_label = f"ENABLED (two-stage: ${manifest.screen_budget_usd:.2f} screen -> ${manifest.metered_api_budget_usd:.2f} full)"
         elif stage == "screen":
@@ -812,6 +859,11 @@ def run_bakeoff(
         raise ValueError(f"Invalid stage {stage!r}; expected 'two-stage', 'screen', or 'full'.")
     if stage == "screen" and manifest.screen_command is None:
         raise ValueError("Cannot run --stage screen when manifest omits 'screen_command'.")
+    if stage == "full" and manifest.screen_command is not None and (allow_metered_api or manifest.metered_api_budget_usd > 0.0):
+        raise ValueError(
+            "Refusing --stage full bypass on metered Arena manifest with screen_command; "
+            "use --stage two-stage so the $5-$15 screening slice runs before the full gate (Canon Sync #9.4)."
+        )
     if promote_winner and stage == "screen":
         raise ValueError("Refusing --promote-winner on screen-only run; promotion requires full Arena gate.")
 
@@ -1014,9 +1066,11 @@ def run_bakeoff(
             remove_worktree_safely(repo_root, worktrees_root, wt_dir, pg_port)
 
     winner, ranked = rank_outcomes(outcomes, manifest.ranking_keys)
+    full_winner = None if effective_stage == "screen" else winner
+    screen_pass_ids = [o.competitor_id for o in ranked if o.status == "PASS"] if effective_stage == "screen" else []
     scoreboard_md = render_scoreboard_markdown(
         manifest,
-        winner,
+        full_winner,
         ranked,
         allow_metered_api=allow_metered_api,
         stage=effective_stage,
@@ -1027,9 +1081,10 @@ def run_bakeoff(
         "base_ref": manifest.base_ref,
         "stage": effective_stage,
         "timestamp_utc": utc_now_iso(),
-        "winner_id": winner.competitor_id if winner else None,
-        "winner_branch": winner.branch if winner else None,
-        "winner_sha": winner.head_sha if winner else None,
+        "winner_id": full_winner.competitor_id if full_winner else None,
+        "winner_branch": full_winner.branch if full_winner else None,
+        "winner_sha": full_winner.head_sha if full_winner else None,
+        "screen_pass_ids": screen_pass_ids,
         "outcomes": [
             {
                 "competitor_id": o.competitor_id,
@@ -1052,8 +1107,8 @@ def run_bakeoff(
     )
     (out_dir / "scoreboard.md").write_text(scoreboard_md, encoding="utf-8")
 
-    if promote_winner and winner:
-        verify_remote_winner_sha(repo_root, winner.branch, winner.head_sha)
+    if promote_winner and full_winner:
+        verify_remote_winner_sha(repo_root, full_winner.branch, full_winner.head_sha)
         target_repo = repo_slug
         if not target_repo:
             rp = subprocess.run(
@@ -1078,9 +1133,9 @@ def run_bakeoff(
                 "--base",
                 "main",
                 "--head",
-                winner.branch,
+                full_winner.branch,
                 "--title",
-                f"arena({manifest.arena_id}): promote winner {winner.competitor_id} ({winner.label})",
+                f"arena({manifest.arena_id}): promote winner {full_winner.competitor_id} ({full_winner.label})",
                 "--body",
                 body,
             ],
@@ -1090,9 +1145,9 @@ def run_bakeoff(
             timeout=30,
         )
         if pr_proc.returncode != 0:
-            raise RuntimeError(f"Failed to promote winner PR for {winner.branch}: {pr_proc.stderr.strip()}")
+            raise RuntimeError(f"Failed to promote winner PR for {full_winner.branch}: {pr_proc.stderr.strip()}")
 
-    return winner, ranked
+    return full_winner, ranked
 
 
 def score_captured_results(

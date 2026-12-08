@@ -1009,14 +1009,23 @@ class ArenaAndFactoryV2Tests(unittest.TestCase):
         self.assertEqual(ex.pool1_dataset_env, "OS_POOL1_MEMORY_DIR")
 
         with tempfile.TemporaryDirectory() as tmp:
-            # 1. Rejects <3 competitors, missing screen_command on metered runs, screen_budget outside $5-$15, missing pool1_dataset_env
+            # 1. Rejects <3 competitors, missing screen_command on metered runs, screen_budget outside $5-$15,
+            #    metered require_pool1_dataset=false, $0-full/$5-screen loophole, unsafe pool1_dataset_env, non-bool strict_beat
             bad_cases = [
                 {**base_manifest, "competitors": base_manifest["competitors"][:2]},
                 {k: v for k, v in base_manifest.items() if k != "screen_command"},
                 {**base_manifest, "screen_budget_usd": 4.0},
                 {**base_manifest, "screen_budget_usd": 16.0},
                 {**base_manifest, "screen_budget_usd": 12.0, "metered_api_budget_usd": 10.0},
+                {**base_manifest, "screen_budget_usd": 5.0, "metered_api_budget_usd": 0.0},
+                {**base_manifest, "require_pool1_dataset": False, "pool1_dataset_env": ""},
                 {**base_manifest, "pool1_dataset_env": ""},
+                {**base_manifest, "pool1_dataset_env": "PYTHONPATH"},
+                {**base_manifest, "pool1_dataset_env": "GH_TOKEN"},
+                {**base_manifest, "pool1_dataset_env": "HOME"},
+                {**base_manifest, "pool1_dataset_env": "OS_BAKEOFF_STAGE"},
+                {**base_manifest, "require_strict_beat_naive": None},
+                {**base_manifest, "require_strict_beat_naive": 0},
             ]
             for idx, bad in enumerate(bad_cases):
                 p = Path(tmp) / f"bad94_{idx}.json"
@@ -1024,7 +1033,19 @@ class ArenaAndFactoryV2Tests(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=f"Should reject Sync #9.4 bad manifest #{idx}"):
                     load_and_validate_manifest(p)
 
-            # 2. Pool 1 path resolution fails closed when missing on metered run OR inside src/main/
+            # build_bakeoff_env also rejects unsafe pool1_env_name directly (B-02)
+            with self.assertRaises(ValueError):
+                build_bakeoff_env(
+                    {"PATH": "/usr/bin"},
+                    allow_metered_api=False,
+                    budget_usd=0.0,
+                    pg_port=55520,
+                    results_json_path=Path(tmp) / "r.json",
+                    pool1_path=Path(tmp),
+                    pool1_env_name="PYTHONPATH",
+                )
+
+            # 2. Pool 1 path resolution fails closed when missing on metered run, inside src/main/ (case-insensitive & symlink), or non-directory (B-04)
             with self.assertRaisesRegex(RuntimeError, "requires Pool 1 dataset path"):
                 resolve_pool1_dataset_path(ex, {}, repo_root, allow_metered_api=True)
 
@@ -1038,8 +1059,37 @@ class ArenaAndFactoryV2Tests(unittest.TestCase):
                     allow_metered_api=True,
                 )
 
+            bad_upper = Path(tmp) / "fake_repo" / "memory-engine" / "SRC" / "MAIN" / "pool1"
+            with self.assertRaisesRegex(RuntimeError, "outside src/main"):
+                resolve_pool1_dataset_path(
+                    ex,
+                    {"OS_POOL1_MEMORY_DIR": str(bad_upper)},
+                    Path(tmp) / "fake_repo",
+                    allow_metered_api=True,
+                )
+
             good_pool1 = Path(tmp) / "sealed_pool1_ext"
             good_pool1.mkdir()
+            symlink_in_main = bad_src_main / "ext_link"
+            symlink_in_main.symlink_to(good_pool1)
+            with self.assertRaisesRegex(RuntimeError, "outside src/main"):
+                resolve_pool1_dataset_path(
+                    ex,
+                    {"OS_POOL1_MEMORY_DIR": str(symlink_in_main)},
+                    Path(tmp) / "fake_repo",
+                    allow_metered_api=True,
+                )
+
+            reg_file = Path(tmp) / "not_a_dir.json"
+            reg_file.write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "existing directory"):
+                resolve_pool1_dataset_path(
+                    ex,
+                    {"OS_POOL1_MEMORY_DIR": str(reg_file)},
+                    repo_root,
+                    allow_metered_api=True,
+                )
+
             resolved_p1 = resolve_pool1_dataset_path(
                 ex,
                 {"OS_POOL1_MEMORY_DIR": str(good_pool1)},
@@ -1124,7 +1174,7 @@ class ArenaAndFactoryV2Tests(unittest.TestCase):
             )
             m94 = load_and_validate_manifest(mf94)
 
-            # Promote refused on screen-only runs
+            # Promote refused on screen-only runs, and --stage full bypass refused on metered manifests with screen_command (B-01)
             with self.assertRaisesRegex(ValueError, "Refusing --promote-winner on screen-only"):
                 run_bakeoff(
                     m94,
@@ -1136,6 +1186,35 @@ class ArenaAndFactoryV2Tests(unittest.TestCase):
                     stage="screen",
                     pool1_dir=good_pool1,
                 )
+            with self.assertRaisesRegex(ValueError, "Refusing --stage full bypass"):
+                run_bakeoff(
+                    m94,
+                    root,
+                    out_dir=Path(tmp) / "out_full_bypass",
+                    worktrees_root=Path(tmp) / "wt_full_bypass",
+                    allow_metered_api=True,
+                    promote_winner=False,
+                    stage="full",
+                    pool1_dir=good_pool1,
+                )
+
+            # Screen-only run writes winner_id=None + screen_pass_ids into scoreboard.json (M-02)
+            out_screen_only = Path(tmp) / "out_screen_only"
+            w_scr, _ = run_bakeoff(
+                m94,
+                root,
+                out_dir=out_screen_only,
+                worktrees_root=Path(tmp) / "wt_screen_only",
+                allow_metered_api=True,
+                promote_winner=False,
+                stage="screen",
+                pool1_dir=good_pool1,
+            )
+            self.assertIsNone(w_scr)
+            sb_scr = json.loads((out_screen_only / "scoreboard.json").read_text(encoding="utf-8"))
+            self.assertEqual(sb_scr["stage"], "screen")
+            self.assertIsNone(sb_scr["winner_id"])
+            self.assertEqual(sorted(sb_scr["screen_pass_ids"]), ["c2-full-fail", "c3-winner"])
 
             w94, r94 = run_bakeoff(
                 m94,
