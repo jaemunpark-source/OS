@@ -128,12 +128,54 @@ object PlantExH04WriteControlFirewall {
         "actuator", "control", "controlcmd", "plc", "recipe", "targetrpm", "speedoverride",
     )
 
-    private val COMPACT_SEP_REGEX = Regex("""[_\-\s\u00A0‐‑‒–—./:·]+""")
-    private val BARE_SEP_NORM_REGEX = Regex("""[‐‑‒–—./:·]+""")
-    private val FORMAT_OR_COMBINING_REGEX = Regex("""[\p{Cf}\p{Mn}]+""")
+    private val COMPACT_SEP_REGEX = Regex("""[\p{P}\p{S}\p{Z}\s]+""")
+    private val BARE_SEP_NORM_REGEX = Regex("""[‐‑‒–—./:·;|,=+!?_\\-]+""")
+    private val FORMAT_OR_COMBINING_REGEX = Regex("""[\p{Cf}\p{Mn}\u180E\u3164\uFFA0\u115F\u1160]+""")
     private val CAMEL_BOUNDARY_1 = Regex("""(?<=[a-z])(?=[A-Z])""")
     private val CAMEL_BOUNDARY_2 = Regex("""(?<=[A-Z])(?=[A-Z][a-z])""")
     private val BARE_WRITE_VERB_WORD_REGEX = Regex("""(?<![A-Z0-9])(WRITE|COMMAND|CONTROL|EXECUTE|MUTATE)(?![A-Z0-9])""")
+
+    private fun hexVal(ch: Char): Int = when (ch) {
+        in '0'..'9' -> ch - '0'
+        in 'a'..'f' -> ch - 'a' + 10
+        in 'A'..'F' -> ch - 'A' + 10
+        else -> -1
+    }
+
+    internal fun decodePercentEscapesUpTo3Rounds(input: String): String {
+        var cur = input
+        repeat(3) {
+            if (!cur.contains('%')) return cur
+            val out = StringBuilder(cur.length)
+            var i = 0
+            var changed = false
+            while (i < cur.length) {
+                if (cur[i] == '%' && i + 2 < cur.length && hexVal(cur[i + 1]) >= 0 && hexVal(cur[i + 2]) >= 0) {
+                    val bytes = java.io.ByteArrayOutputStream()
+                    while (i + 2 < cur.length && cur[i] == '%' && hexVal(cur[i + 1]) >= 0 && hexVal(cur[i + 2]) >= 0) {
+                        val b = (hexVal(cur[i + 1]) shl 4) or hexVal(cur[i + 2])
+                        bytes.write(b)
+                        i += 3
+                        changed = true
+                    }
+                    out.append(String(bytes.toByteArray(), StandardCharsets.UTF_8))
+                } else {
+                    out.append(cur[i])
+                    i++
+                }
+            }
+            if (!changed) return cur
+            val next = out.toString()
+            if (next == cur) return cur
+            cur = next
+        }
+        return cur
+    }
+
+    private fun rawAndPercentDecoded(input: String): List<String> {
+        val decoded = decodePercentEscapesUpTo3Rounds(input)
+        return if (decoded == input) listOf(input) else listOf(input, decoded)
+    }
 
     internal fun foldAndNormalize(input: String): String {
         val nfkc = Normalizer.normalize(input, Normalizer.Form.NFKC)
@@ -145,25 +187,40 @@ object PlantExH04WriteControlFirewall {
         foldAndNormalize(input).lowercase().replace(COMPACT_SEP_REGEX, "")
 
     internal fun findBareWriteVerb(input: String): String? {
-        val folded = foldAndNormalize(input).replace(BARE_SEP_NORM_REGEX, " ")
-        val split = folded
-            .replace(CAMEL_BOUNDARY_1, " ")
-            .replace(CAMEL_BOUNDARY_2, " ")
-            .uppercase()
-        return BARE_WRITE_VERB_WORD_REGEX.find(split)?.groupValues?.get(1)
+        for (variant in rawAndPercentDecoded(input)) {
+            val folded = foldAndNormalize(variant).replace(BARE_SEP_NORM_REGEX, " ")
+            val split = folded
+                .replace(CAMEL_BOUNDARY_1, " ")
+                .replace(CAMEL_BOUNDARY_2, " ")
+                .uppercase()
+            BARE_WRITE_VERB_WORD_REGEX.find(split)?.groupValues?.get(1)?.let { return it }
+        }
+        return null
+    }
+
+    private fun findForbiddenCompactMarker(input: String): String? {
+        for (variant in rawAndPercentDecoded(input)) {
+            val compact = normalizeCompact(variant)
+            for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
+                if (compact.contains(marker)) return marker
+            }
+        }
+        return null
     }
 
     fun enforceReadOnlyEnvelope(request: PlantIngestRequest): String {
         val verbUpper = foldAndNormalize(request.transportVerb).trim().uppercase()
-        val verbCompact = normalizeCompact(request.transportVerb)
-        if (verbUpper in FORBIDDEN_WRITE_VERBS ||
-            FORBIDDEN_WRITE_COMPACT_MARKERS.any { verbCompact.contains(it) } ||
-            findBareWriteVerb(request.transportVerb) != null
-        ) {
-            throw OnboardingError(
-                "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                "EX-H04 hard-blocked non-read-only plant transport verb '$verbUpper' on format ${request.inputFormat}",
-            )
+        for (verbVariant in rawAndPercentDecoded(request.transportVerb)) {
+            val vu = foldAndNormalize(verbVariant).trim().uppercase()
+            if (vu in FORBIDDEN_WRITE_VERBS ||
+                findForbiddenCompactMarker(verbVariant) != null ||
+                findBareWriteVerb(verbVariant) != null
+            ) {
+                throw OnboardingError(
+                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                    "EX-H04 hard-blocked non-read-only plant transport verb '$vu' on format ${request.inputFormat}",
+                )
+            }
         }
         val allowedVerbs = ALLOWED_READ_ONLY_VERBS_BY_FORMAT.getValue(request.inputFormat)
         if (verbUpper !in allowedVerbs) {
@@ -173,19 +230,18 @@ object PlantExH04WriteControlFirewall {
             )
         }
 
-        val uriNorm = foldAndNormalize(request.sourceUri).trim()
-        if (uriNorm.contains("..") || uriNorm.contains("\\")) {
-            throw OnboardingError("ERR_PLANT_UNSAFE_SOURCE_URI", "Unsafe path traversal in plant sourceUri: '$uriNorm'")
-        }
-        findBareWriteVerb(uriNorm)?.let { verb ->
-            throw OnboardingError(
-                "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                "EX-H04 hard-blocked bare write-control verb '$verb' in sourceUri",
-            )
-        }
-        val uriCompact = normalizeCompact(uriNorm)
-        for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
-            if (uriCompact.contains(marker)) {
+        for (uriVariant in rawAndPercentDecoded(request.sourceUri)) {
+            val uriNorm = foldAndNormalize(uriVariant).trim()
+            if (uriNorm.contains("..") || uriNorm.contains("\\")) {
+                throw OnboardingError("ERR_PLANT_UNSAFE_SOURCE_URI", "Unsafe path traversal in plant sourceUri: '$uriNorm'")
+            }
+            findBareWriteVerb(uriNorm)?.let { verb ->
+                throw OnboardingError(
+                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                    "EX-H04 hard-blocked bare write-control verb '$verb' in sourceUri",
+                )
+            }
+            findForbiddenCompactMarker(uriNorm)?.let { marker ->
                 throw OnboardingError(
                     "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
                     "EX-H04 hard-blocked machine write-control / PLC / MES writeback marker '$marker' in sourceUri",
@@ -193,30 +249,42 @@ object PlantExH04WriteControlFirewall {
             }
         }
         for ((k, v) in request.requestMetadata) {
-            val kCompact = normalizeCompact(k)
-            val vCompact = normalizeCompact(v)
-            val kUpper = foldAndNormalize(k).trim().uppercase()
-            val vUpper = foldAndNormalize(v).trim().uppercase()
-            if (kUpper in FORBIDDEN_WRITE_VERBS || vUpper in FORBIDDEN_WRITE_VERBS) {
-                throw OnboardingError(
-                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                    "EX-H04 hard-blocked write-control verb '$k=$vUpper' in request metadata",
-                )
+            for (kv in rawAndPercentDecoded(k)) {
+                val kUpper = foldAndNormalize(kv).trim().uppercase()
+                if (kUpper in FORBIDDEN_WRITE_VERBS) {
+                    throw OnboardingError(
+                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                        "EX-H04 hard-blocked write-control verb '$kUpper' in request metadata key",
+                    )
+                }
+                findBareWriteVerb(kv)?.let { verb ->
+                    throw OnboardingError(
+                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                        "EX-H04 hard-blocked bare write-control verb '$verb' in request metadata key '$k'",
+                    )
+                }
+                findForbiddenCompactMarker(kv)?.let { marker ->
+                    throw OnboardingError(
+                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                        "EX-H04 hard-blocked machine write-control / PLC / MES writeback marker '$marker' in request metadata",
+                    )
+                }
             }
-            findBareWriteVerb(k)?.let { verb ->
-                throw OnboardingError(
-                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                    "EX-H04 hard-blocked bare write-control verb '$verb' in request metadata key '$k'",
-                )
-            }
-            findBareWriteVerb(v)?.let { verb ->
-                throw OnboardingError(
-                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                    "EX-H04 hard-blocked bare write-control verb '$verb' in request metadata value '$k'",
-                )
-            }
-            for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
-                if (kCompact.contains(marker) || vCompact.contains(marker)) {
+            for (vv in rawAndPercentDecoded(v)) {
+                val vUpper = foldAndNormalize(vv).trim().uppercase()
+                if (vUpper in FORBIDDEN_WRITE_VERBS) {
+                    throw OnboardingError(
+                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                        "EX-H04 hard-blocked write-control verb '$k=$vUpper' in request metadata",
+                    )
+                }
+                findBareWriteVerb(vv)?.let { verb ->
+                    throw OnboardingError(
+                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                        "EX-H04 hard-blocked bare write-control verb '$verb' in request metadata value '$k'",
+                    )
+                }
+                findForbiddenCompactMarker(vv)?.let { marker ->
                     throw OnboardingError(
                         "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
                         "EX-H04 hard-blocked machine write-control / PLC / MES writeback marker '$marker' in request metadata",
@@ -246,25 +314,24 @@ object PlantExH04WriteControlFirewall {
                             "EX-H04 hard-blocked bare write-control verb '$verb' in JSON key '$k' at $path",
                         )
                     }
-                    for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
-                        if (kCompact.contains(marker)) {
-                            throw OnboardingError(
-                                "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                                "EX-H04 hard-blocked write-control key '$k' at $path",
-                            )
-                        }
+                    findForbiddenCompactMarker(k)?.let { marker ->
+                        throw OnboardingError(
+                            "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                            "EX-H04 hard-blocked write-control key '$k' (marker '$marker') at $path",
+                        )
                     }
-                    if (kCompact in CONTROL_FIELD_KEYS_COMPACT && v.isTextual) {
-                        val vl = foldAndNormalize(v.asText()).trim().uppercase()
-                        val vlCompact = normalizeCompact(v.asText())
-                        if (vl in FORBIDDEN_WRITE_VERBS ||
-                            FORBIDDEN_WRITE_COMPACT_MARKERS.any { vlCompact.contains(it) } ||
-                            findBareWriteVerb(v.asText()) != null
-                        ) {
-                            throw OnboardingError(
-                                "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                                "EX-H04 hard-blocked write-control operation '$k=$vl' at $path",
-                            )
+                    if (rawAndPercentDecoded(k).any { normalizeCompact(it) in CONTROL_FIELD_KEYS_COMPACT } && v.isTextual) {
+                        for (valVariant in rawAndPercentDecoded(v.asText())) {
+                            val vl = foldAndNormalize(valVariant).trim().uppercase()
+                            if (vl in FORBIDDEN_WRITE_VERBS ||
+                                findForbiddenCompactMarker(valVariant) != null ||
+                                findBareWriteVerb(valVariant) != null
+                            ) {
+                                throw OnboardingError(
+                                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                                    "EX-H04 hard-blocked write-control operation '$k=$vl' at $path",
+                                )
+                            }
                         }
                     }
                     assertNoWriteControlInJson(v, "$path.$k")
@@ -283,42 +350,38 @@ object PlantExH04WriteControlFirewall {
                         "EX-H04 hard-blocked bare write-control verb '$verb' in JSON scalar at $path",
                     )
                 }
-                val tCompact = normalizeCompact(textVal)
-                for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
-                    if (tCompact.contains(marker)) {
-                        throw OnboardingError(
-                            "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                            "EX-H04 hard-blocked write-control payload token '$marker' at $path",
-                        )
-                    }
+                findForbiddenCompactMarker(textVal)?.let { marker ->
+                    throw OnboardingError(
+                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                        "EX-H04 hard-blocked write-control payload token '$marker' at $path",
+                    )
                 }
             }
         }
     }
 
     fun assertNoWriteControlInFlatText(text: String) {
-        val textCompact = normalizeCompact(text)
-        for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
-            if (textCompact.contains(marker)) {
-                throw OnboardingError(
-                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                    "EX-H04 hard-blocked write-control command token '$marker' inside flat plant file",
-                )
-            }
+        findForbiddenCompactMarker(text)?.let { marker ->
+            throw OnboardingError(
+                "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                "EX-H04 hard-blocked write-control command token '$marker' inside flat plant file",
+            )
         }
     }
 
     fun assertNoWriteControlCsvHeaders(headers: List<String>) {
         for (h in headers) {
-            val hc = normalizeCompact(h)
-            if (hc in FORBIDDEN_CSV_WRITE_HEADERS_COMPACT ||
-                FORBIDDEN_WRITE_COMPACT_MARKERS.any { hc.contains(it) } ||
-                findBareWriteVerb(h) != null
-            ) {
-                throw OnboardingError(
-                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                    "EX-H04 hard-blocked write-control CSV header column '$h'",
-                )
+            for (hv in rawAndPercentDecoded(h)) {
+                val hc = normalizeCompact(hv)
+                if (hc in FORBIDDEN_CSV_WRITE_HEADERS_COMPACT ||
+                    findForbiddenCompactMarker(hv) != null ||
+                    findBareWriteVerb(hv) != null
+                ) {
+                    throw OnboardingError(
+                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                        "EX-H04 hard-blocked write-control CSV header column '$h'",
+                    )
+                }
             }
         }
     }
@@ -327,20 +390,17 @@ object PlantExH04WriteControlFirewall {
         for (c in cols) {
             val trimmed = foldAndNormalize(c).trim()
             if (trimmed.isEmpty()) continue
-            findBareWriteVerb(trimmed)?.let { verb ->
+            findBareWriteVerb(c)?.let { verb ->
                 throw OnboardingError(
                     "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
                     "EX-H04 hard-blocked bare write-control verb '$verb' in CSV cell at line #$lineNo",
                 )
             }
-            val compact = normalizeCompact(trimmed)
-            for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
-                if (compact.contains(marker)) {
-                    throw OnboardingError(
-                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                        "EX-H04 hard-blocked write-control marker '$marker' in CSV cell at line #$lineNo",
-                    )
-                }
+            findForbiddenCompactMarker(c)?.let { marker ->
+                throw OnboardingError(
+                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                    "EX-H04 hard-blocked write-control marker '$marker' in CSV cell at line #$lineNo",
+                )
             }
         }
     }

@@ -512,7 +512,7 @@ class WebWorkbenchServer(
             authedSession = auth.session
             handler(ex, auth)
         } catch (err: WebWorkbenchError) {
-            if (wantsJson(ex) || ex.requestURI.path.startsWith("/api/") || err.httpStatus == 401 || authedSession == null) {
+            if (wantsJson(ex) || ex.requestURI.path.startsWith("/api/") || err.httpStatus == 401 || err.code.startsWith("ERR_WORKBENCH_CSRF_") || authedSession == null) {
                 return sendJson(
                     ex,
                     err.httpStatus,

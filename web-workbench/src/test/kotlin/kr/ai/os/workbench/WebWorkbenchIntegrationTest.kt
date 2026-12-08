@@ -1536,4 +1536,104 @@ class WebWorkbenchIntegrationTest {
         )
         assertEquals(201, validCookieCode, "MAJOR-1: Valid same-origin Cookie POST must return 201")
     }
+
+    @Test
+    fun test09Round3Major1SignedColumnsImmutableAndMinor1CsrfJsonOnly() {
+        val sampleCsv = """
+            회계일자,전표번호,계정코드,계정과목명,거래처코드,차변금액,대변금액,적요,증빙구분
+            2026-11-22,P2P-R3-1,50100,상품매입,V-HANBIT-01,400000,0,3차 감사 매입,TAX_INVOICE
+            2026-11-22,P2P-R3-1,13500,부가세대급금,V-HANBIT-01,40000,0,3차 감사 부가세,TAX_INVOICE
+            2026-11-22,P2P-R3-1,25100,외상매입금,V-HANBIT-01,0,440000,3차 감사 외상,TAX_INVOICE
+        """.trimIndent()
+
+        // =========================================================================
+        // MAJOR-1 (R3): Signed shadow_workflow_case columns MUST be immutable via SQL UPDATE under l0_mod_writer_web_workbench,
+        // while Stage 5 SW01_VERIFIED update still succeeds!
+        // =========================================================================
+        val c1 = service.stage1UploadSourceDoc(firm1Entity, "r3_mj1.csv", sampleCsv.toByteArray(StandardCharsets.UTF_8))
+        service.stage2GenerateDraft(c1.caseId)
+        service.stage3ComputeIncumbentDiff(c1.caseId, sampleCsv.toByteArray(StandardCharsets.UTF_8))
+        service.stage4SubmitReviewerDecision(c1.caseId, acctMgrActor, ReviewerDecisionKind.ACCEPT_OS_DRAFT, "Signed cleanly")
+        val (verified, report1) = service.stage5VerifySw01Receipt(c1.caseId)
+        assertEquals(WorkbenchStage.SW01_VERIFIED, verified.stage)
+        assertEquals("PASS", report1.verdict)
+
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, firm1Entity.value)
+            conn.createStatement().use { it.execute("SET LOCAL ROLE l0_mod_writer_web_workbench") }
+            val tamperUpdates = listOf(
+                "UPDATE web_workbench.shadow_workflow_case SET reviewer_decision = 'FLAG_EXCEPTION', reviewer_seat_id = 'SEAT_TAMPERED' WHERE case_id = ? AND entity_id = ?",
+                "UPDATE web_workbench.shadow_workflow_case SET reviewer_note = 'rewritten' WHERE case_id = ? AND entity_id = ?",
+                "UPDATE web_workbench.shadow_workflow_case SET total_debit_krw = 999999, total_credit_krw = 999999 WHERE case_id = ? AND entity_id = ?",
+                "UPDATE web_workbench.shadow_workflow_case SET draft_json = '[]'::jsonb WHERE case_id = ? AND entity_id = ?",
+                "UPDATE web_workbench.shadow_workflow_case SET diff_exception_count = 99 WHERE case_id = ? AND entity_id = ?",
+            )
+            for (sql in tamperUpdates) {
+                val sp = conn.setSavepoint()
+                val ex = assertFailsWith<SQLException>("R3 MAJOR-1 trigger must reject signed column tamper: $sql") {
+                    conn.prepareStatement(sql).use { ps ->
+                        ps.setObject(1, c1.caseId)
+                        ps.setString(2, firm1Entity.value)
+                        ps.executeUpdate()
+                    }
+                }
+                assertTrue(
+                    ex.message.orEmpty().contains("ERR_WORKBENCH_SIGNED_CASE_IMMUTABLE"),
+                    "Expected ERR_WORKBENCH_SIGNED_CASE_IMMUTABLE, got: ${ex.message}",
+                )
+                conn.rollback(sp)
+            }
+            conn.rollback()
+        }
+
+        // Re-running Stage 5 SW01 verification on SW01_VERIFIED case MUST still succeed cleanly!
+        val (reVerified, report2) = service.stage5VerifySw01Receipt(c1.caseId)
+        assertEquals(WorkbenchStage.SW01_VERIFIED, reVerified.stage)
+        assertEquals("PASS", report2.verdict)
+
+        // =========================================================================
+        // MINOR-1 (R3): Cookie-authenticated 403 CSRF refusal WITHOUT Accept: application/json
+        // MUST return JSON (never dashboard HTML or csrfToken)!
+        // =========================================================================
+        val formBody = listOf(
+            "entity_id=${URLEncoder.encode(firm1Entity.value, StandardCharsets.UTF_8)}",
+            "file_name=csrf_html_probe.csv",
+            "csv_payload=${URLEncoder.encode(sampleCsv, StandardCharsets.UTF_8)}",
+        ).joinToString("&").toByteArray(StandardCharsets.UTF_8)
+
+        val port = server.boundPort()
+        val rawResponse = java.net.Socket("127.0.0.1", port).use { sock ->
+            sock.soTimeout = 5_000
+            val req = buildString {
+                append("POST /cases/upload HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:$port\r\n")
+                append("Accept: text/html,application/xhtml+xml\r\n")
+                append("Content-Type: application/x-www-form-urlencoded; charset=utf-8\r\n")
+                append("Content-Length: ${formBody.size}\r\n")
+                append("Cookie: ${WebWorkbenchServer.SESSION_COOKIE_NAME}=${acctMgrSession.sessionId}\r\n")
+                append("Origin: https://evil.attacker.example\r\n")
+                append("Sec-Fetch-Site: cross-site\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            sock.getOutputStream().write(req.toByteArray(StandardCharsets.UTF_8))
+            sock.getOutputStream().write(formBody)
+            sock.getOutputStream().flush()
+            sock.getInputStream().readBytes().toString(StandardCharsets.UTF_8)
+        }
+        val headersBlock = rawResponse.substringBefore("\r\n\r\n")
+        val bodyBlock = rawResponse.substringAfter("\r\n\r\n", "")
+        val statusCode = headersBlock.lineSequence().first().split(" ")[1].toInt()
+        assertEquals(403, statusCode, "R3 MINOR-1: Cross-origin cookie POST must return 403")
+        assertTrue(
+            headersBlock.lowercase().contains("content-type: application/json"),
+            "R3 MINOR-1: 403 CSRF refusal must return application/json, got headers: $headersBlock",
+        )
+        assertFalse(bodyBlock.lowercase().contains("<html"), "R3 MINOR-1: 403 CSRF refusal must never render HTML")
+        assertFalse(bodyBlock.contains(acctMgrSession.csrfToken), "R3 MINOR-1: 403 CSRF refusal must never echo csrfToken")
+        assertTrue(
+            CanonicalJson.mapper.readTree(bodyBlock).path("error_code").asText().startsWith("ERR_WORKBENCH_CSRF_"),
+            "R3 MINOR-1: Expected ERR_WORKBENCH_CSRF_* JSON body, got: $bodyBlock",
+        )
+    }
 }

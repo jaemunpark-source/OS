@@ -1757,4 +1757,168 @@ class Stage1BlockerAuditRegressionTest {
             conn.commit()
         }
     }
+
+    @Test
+    fun test11Round3BlindAuditBlocker1PlantPercentFillerPunctAndBlocker2Sw00UnicodePii() {
+        val localSalt = "r3-local-salt-2026"
+        val at = "\u0040"
+        val hf = "\u3164" // Hangul Filler
+
+        // =========================================================================
+        // BLOCKER-1 (R3): All 10 Plant EX-H04 percent-encoding / Hangul-filler / punctuation vectors
+        // + positive verification that normal bare '%' ("99.5%") ingests cleanly!
+        // =========================================================================
+        val plantService = PlantIngestService(writerPool, writeGate = writeGate)
+        val r3PlantEntity = EntityId("ENT_R3_BL01_PLANT")
+        val validJsonBytes = """
+            {"records":[{"plant_code":"P1","work_order_no":"WO-R3","lot_code":"LOT-R3","item_code":"ITEM-R3","posting_date":"2026-11-15","unit_cost_krw":1000,"qty_produced":1,"total_cost_krw":1000,"scrap_qty":0}]}
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+        val blocked9WriteControl = listOf(
+            // 1. Percent-encoded sourceUri writeSingleRegister
+            PlantIngestRequest(r3PlantEntity, "R3-B1-01", PlantInputFormat.REST_JSON, "GET", "https://mes.internal/api/v1/%77riteSingleRegister", validJsonBytes),
+            // 2. Percent-encoded sourceUri bare write
+            PlantIngestRequest(r3PlantEntity, "R3-B1-02", PlantInputFormat.REST_JSON, "GET", "https://mes.internal/api/%77rite", validJsonBytes),
+            // 3. Percent-encoded sourceUri setpoint
+            PlantIngestRequest(r3PlantEntity, "R3-B1-03", PlantInputFormat.REST_JSON, "GET", "https://mes.internal/api/%73etpoint", validJsonBytes),
+            // 4. Percent-encoded requestMetadata value
+            PlantIngestRequest(r3PlantEntity, "R3-B1-04", PlantInputFormat.REST_JSON, "GET", "https://mes.internal/ro/lots", validJsonBytes, requestMetadata = mapOf("target" to "/api/%77riteSingleRegister")),
+            // 5. Hangul filler \u3164 in requestMetadata verb
+            PlantIngestRequest(r3PlantEntity, "R3-B1-05", PlantInputFormat.REST_JSON, "GET", "https://mes.internal/ro/lots", validJsonBytes, requestMetadata = mapOf("op" to "P${hf}OST")),
+            // 6. Hangul filler \u3164 in JSON writeSingleRegister
+            PlantIngestRequest(r3PlantEntity, "R3-B1-06", PlantInputFormat.OPC_UA_JSON, "OPCUA_READ_ONLY", "opc.tcp://mes.internal/ro", """{"op":"w${hf}riteSingleRegister","records":[]}""".toByteArray(StandardCharsets.UTF_8)),
+            // 7. Hangul filler \u3164 in Korean 설비제어
+            PlantIngestRequest(r3PlantEntity, "R3-B1-07", PlantInputFormat.REST_JSON, "GET", "https://mes.internal/ro/lots", """{"note":"설비${hf}제어","records":[]}""".toByteArray(StandardCharsets.UTF_8)),
+            // 8. Semicolon separator set;point
+            PlantIngestRequest(r3PlantEntity, "R3-B1-08", PlantInputFormat.REST_JSON, "GET", "https://mes.internal/ro/lots", """{"note":"set;point","records":[]}""".toByteArray(StandardCharsets.UTF_8)),
+            // 9. Pipe separator call|method
+            PlantIngestRequest(r3PlantEntity, "R3-B1-09", PlantInputFormat.OPC_UA_JSON, "OPCUA_READ_ONLY", "opc.tcp://mes.internal/ro", """{"note":"call|method","records":[]}""".toByteArray(StandardCharsets.UTF_8)),
+        )
+        for (req in blocked9WriteControl) {
+            val err = assertFailsWith<OnboardingError>("R3 BLOCKER-1 must block ${req.batchId}") {
+                plantService.ingestReadOnlyBatch(req)
+            }
+            assertEquals("ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN", err.code, "Wrong error code for ${req.batchId}")
+        }
+
+        // 10. Percent-encoded path traversal %2e%2e in sourceUri -> ERR_PLANT_UNSAFE_SOURCE_URI!
+        val traversalErr = assertFailsWith<OnboardingError>("R3 BLOCKER-1 must block %2e%2e path traversal") {
+            plantService.ingestReadOnlyBatch(
+                PlantIngestRequest(r3PlantEntity, "R3-B1-10", PlantInputFormat.REST_JSON, "GET", "https://mes.internal/api/%2e%2e/secret", validJsonBytes),
+            )
+        }
+        assertEquals("ERR_PLANT_UNSAFE_SOURCE_URI", traversalErr.code)
+
+        // Verify ZERO rows staged for all 10 blocked vectors!
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, r3PlantEntity.value)
+            conn.prepareStatement("SELECT COUNT(*) FROM onboarding.plant_ingest_batch WHERE entity_id = ?").use { ps ->
+                ps.setString(1, r3PlantEntity.value)
+                ps.executeQuery().use { rs ->
+                    rs.next()
+                    assertEquals(0, rs.getInt(1), "R3 BLOCKER-1: Zero rows may stage for blocked EX-H04/traversal vectors")
+                }
+            }
+            conn.commit()
+        }
+
+        // Positive control: normal bare '%' yield string ("99.5%") in read-only plant CSV MUST ingest cleanly!
+        val normalPercentCsv = """
+            work_order_no,plant_code,line_code,occurred_on,item_id,lot_id,movement_kind,qty_minor,material_cost_krw,memo
+            WO-PCT-1,P1,L1,2026-11-15,SKU-PCT,LOT-PCT-1,MATERIAL_ISSUE,10,50000,"수율 99.5% 정상 입고"
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val okPercentRes = plantService.ingestReadOnlyBatch(
+            PlantIngestRequest(r3PlantEntity, "R3-B1-OK-PCT", PlantInputFormat.CSV, "READ_ONLY_FILE", "plant/yield_99.5%.csv", normalPercentCsv),
+        )
+        assertEquals(PlantIngestStatus.STAGED, okPercentRes.status)
+        assertEquals(1, okPercentRes.rows.size)
+
+        // =========================================================================
+        // BLOCKER-2 (R3): All 12 SW00 Unicode minus/horizontal-bar/paren-phone/thin-space/CGJ/VS15 PII bypasses!
+        // =========================================================================
+        val r3PiiEntity = EntityId("ENT_R3_BL02_SW00")
+        val all12UnicodePayloads = listOf(
+            "주민 880101\u22121234567",
+            "전화 010\u22121234\u22125678",
+            "사업자 123\u221245\u221267890",
+            "주민 880101\u20151234567",
+            "전화 (010) 1234-5678",
+            "전화 010\u20091234\u20095678",
+            "주민 880101\u20091234567",
+            "주민 8801\u034F01-1234567",
+            "전화 010\u034F-1234-5678",
+            "메일 kim\u034F${at}company.co.kr",
+            "담당자 김\u034F민수",
+            "주민 8801\uFE0E01-1234567",
+        )
+        val r3PiiCsv = buildString {
+            appendLine("회계일자,전표번호,계정코드,거래처코드,차변금액,대변금액,적요")
+            all12UnicodePayloads.forEachIndexed { idx, payload ->
+                val vNo = "R3-PII-${idx + 1}"
+                appendLine("2026-11-15,$vNo,50100,V100,100000,0,\"$payload\"")
+                appendLine("2026-11-15,$vNo,25100,V100,0,100000,상대계정")
+            }
+        }.toByteArray(StandardCharsets.UTF_8)
+
+        val r3Scrubbed = Sw00LocalPiiScrubber.scrubOffline(
+            descriptor = Sw00IntakeDescriptor("r3_12_unicode_bypasses.csv", r3PiiCsv),
+            localSalt = localSalt,
+            entityId = r3PiiEntity,
+        )
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(r3Scrubbed)
+        val r3Out = String(r3Scrubbed.scrubbedBytes, StandardCharsets.UTF_8)
+        for (raw in all12UnicodePayloads) {
+            assertFalse(r3Out.contains(raw), "R3 BLOCKER-2: Raw payload '$raw' leaked into scrubbedBytes")
+        }
+        for (frag in listOf("880101", "1234567", "5678", "67890", "company.co.kr", "김민수", "\u034F", "\uFE0E")) {
+            assertFalse(r3Out.contains(frag), "R3 BLOCKER-2: PII fragment '$frag' leaked into scrubbedBytes")
+        }
+
+        // Independently verify assertAirLockZeroPii rejects EVERY SINGLE ONE of the 12 raw payloads if injected into scrubbed output!
+        val cleanCsv = """
+            회계일자,전표번호,계정코드,거래처코드,차변금액,대변금액,적요
+            2026-11-15,R3-CLEAN-1,50100,V100,100000,0,정상 전표
+            2026-11-15,R3-CLEAN-1,25100,V100,0,100000,정상 상대
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val cleanArt = Sw00LocalPiiScrubber.scrubOffline(
+            descriptor = Sw00IntakeDescriptor("r3_clean.csv", cleanCsv),
+            localSalt = localSalt,
+            entityId = r3PiiEntity,
+        )
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(cleanArt)
+        for (raw in all12UnicodePayloads) {
+            val injectedBytes = (String(cleanArt.scrubbedBytes, StandardCharsets.UTF_8) +
+                "\n2026-11-15,R3-INJ,50100,V100,10000,0,\"$raw\"").toByteArray(StandardCharsets.UTF_8)
+            val injSha = CanonicalJson.sha256Tagged(injectedBytes)
+            val forgedSha = Sw00LocalPiiScrubber.computeCertificateSha256(
+                certId = cleanArt.certificate.certId,
+                entityId = r3PiiEntity,
+                scanId = cleanArt.certificate.scanId,
+                inputFormat = Sw00InputFormat.CSV,
+                erpProfile = cleanArt.certificate.erpProfile,
+                inputSha256 = cleanArt.certificate.inputSha256,
+                scrubbedOutputSha256 = injSha,
+                redactionCountsByKind = emptyMap(),
+                totalRedactions = 0,
+                residualLeakCount = 0,
+                pipaBasis = cleanArt.certificate.pipaBasis,
+                issuedAtUtc = cleanArt.certificate.issuedAtUtc,
+                discoveredProfileId = cleanArt.certificate.discoveredProfileId,
+                leakFingerprintsSealSha256 = cleanArt.certificate.leakFingerprintsSealSha256,
+            )
+            val err = assertFailsWith<OnboardingError>("R3 BLOCKER-2 air-lock must reject injected payload '$raw'") {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    cleanArt.copy(
+                        scrubbedBytes = injectedBytes,
+                        certificate = cleanArt.certificate.copy(
+                            scrubbedOutputSha256 = injSha,
+                            certificateSha256 = forgedSha,
+                        ),
+                    ),
+                )
+            }
+            assertEquals("ERR_SW00_UNREDACTED_PII_LEAK", err.code, "Air-lock mismatch for '$raw'")
+        }
+    }
 }

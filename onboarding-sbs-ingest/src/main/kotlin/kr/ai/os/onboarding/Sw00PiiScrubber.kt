@@ -280,7 +280,7 @@ object Sw00IntakeFirewall {
 object Sw00LocalPiiScrubber {
     val CP949: Charset = Charset.forName("x-windows-949")
 
-    private const val PII_SEP = """(?:[\s\u00A0]*[-‐‑‒–—][\s\u00A0]*|[\s\u00A0]+)"""
+    private const val PII_SEP = """(?:[\s\u00A0]*[-‐‑‒–—\u2212\u2015\uFE63][\s\u00A0]*|[\s\u00A0]+)"""
 
     // RRN (1-4) and FRN (5-8), separated by hyphen/dash (with optional spaces) or whitespace/NBSP/newline.
     private val RRN_FRN_HYPHEN_REGEX = Regex(
@@ -292,10 +292,10 @@ object Sw00LocalPiiScrubber {
         """(?<!\d)(\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))([1-8]\d{6})(?:\.0+)?(?!\d)""",
     )
 
-    // Korean mobile phones (010/011/016/017/018/019), hyphenated, en/em-dash, dot, whitespace/NBSP/newline, international +82, or compact 10-11 digits.
+    // Korean mobile phones (010/011/016/017/018/019), hyphenated, parenthesized prefix, en/em-dash, dot, whitespace/NBSP/newline, international +82, or compact 10-11 digits.
     private const val PHONE_SEP = """(?:$PII_SEP|[\s\u00A0]*\.[\s\u00A0]*)?"""
     private val PHONE_REGEX = Regex(
-        """(?<!\d)(?:(?:\+?82${PHONE_SEP}0?1[016789]|01[016789])${PHONE_SEP}\d{3,4}${PHONE_SEP}\d{4})(?!\d)""",
+        """(?<!\d)(?:(?:\+?82${PHONE_SEP}(?:\(0?1[016789]\)|0?1[016789])|(?:\(01[016789]\)|01[016789]))${PHONE_SEP}\d{3,4}${PHONE_SEP}\d{4})(?!\d)""",
     )
 
     // Hyphenated, en/em-dash, or whitespace-separated Korean bank account numbers (11..15 digits).
@@ -943,22 +943,25 @@ object Sw00LocalPiiScrubber {
     )
 
     internal fun foldFullWidthAscii(s: String): String {
-        val sb = StringBuilder(s.length)
-        for (ch in s) {
-            // BLOCKER-2: Strip invisible Unicode format/zero-width chars (\u200B, \u200C, \u200D, \uFEFF, \u00AD, \u2060, fillers).
-            if (Character.getType(ch) == Character.FORMAT.toInt() ||
+        val nfc = CanonicalJson.normalizeNfc(s)
+        val sb = StringBuilder(nfc.length)
+        for (ch in nfc) {
+            val chType = Character.getType(ch)
+            // BLOCKER-2: Strip invisible Unicode format/zero-width chars, non-spacing combining marks (\u034F, \uFE00..\uFE0F), and Hangul fillers.
+            if (chType == Character.FORMAT.toInt() ||
+                chType == Character.NON_SPACING_MARK.toInt() ||
                 ch == '\u180E' || ch == '\u3164' || ch == '\uFFA0' || ch == '\u115F' || ch == '\u1160'
             ) {
                 continue
             }
             when {
+                chType == Character.SPACE_SEPARATOR.toInt() -> sb.append(' ')
                 ch in '\uFF10'..'\uFF19' -> sb.append((ch.code - 0xFF10 + '0'.code).toChar())
                 ch in '\uFF21'..'\uFF3A' -> sb.append((ch.code - 0xFF21 + 'A'.code).toChar())
                 ch in '\uFF41'..'\uFF5A' -> sb.append((ch.code - 0xFF41 + 'a'.code).toChar())
                 ch == '\uFF3F' -> sb.append('_')
-                ch == '\uFF0D' -> sb.append('-')
+                ch == '\uFF0D' || ch == '\u2212' || ch == '\u2015' || ch == '\uFE63' || ch in '\u2010'..'\u2014' -> sb.append('-')
                 ch == '\uFF0B' -> sb.append('+')
-                ch == '\u3000' -> sb.append(' ')
                 ch == '\uFF20' -> sb.append('\u0040')
                 ch == '\uFF0E' -> sb.append('.')
                 ch == '\uFF05' -> sb.append('%')
