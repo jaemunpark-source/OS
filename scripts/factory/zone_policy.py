@@ -1,14 +1,21 @@
-"""Deterministic Default-RED Zone Classifier and Factory Security Helpers.
+"""Deterministic 3-Zone Classifier (Default-RED: RED > ARENA > GREEN) & Factory Guards.
 
 Mirrors `.github/workflows/ci.yml` and `.github/CODEOWNERS` byte-for-byte.
-Only explicitly allowlisted non-core product/doc/task paths can classify GREEN;
-every unrecognized path (including root launchers like `gradlew`) defaults RED.
+- RED (Default fail-closed): core floor, specs, CI/build/factory/bakeoff governance,
+  existing test edits, and any unrecognized path -> manual founder gate.
+- ARENA (Unsolved Frontier): production paths for active/deferred frontier bake-off
+  subsystems -> NEVER auto-merges on unit tests alone; requires tournament victory
+  via `bakeoff_runner.py` strictly beating the naive baseline + passing stub-swap.
+- GREEN (Explicit Leaf Allowlist): isolated leaf modules behind off-switches,
+  non-executable docs/cards/queues, and brand-new (`status = A`) tests -> eligible
+  for hands-free auto-merge after CI + independent 2nd-model review pass.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from fnmatch import fnmatch
+import posixpath
 import re
 from typing import Iterable
 
@@ -21,6 +28,7 @@ RED_PATH_PREFIXES: tuple[str, ...] = (
     "gradle/",
     "docker/",
     "scripts/factory/",
+    "bakeoffs/",
 )
 
 RED_EXACT_FILES: frozenset[str] = frozenset(
@@ -33,6 +41,37 @@ RED_EXACT_FILES: frozenset[str] = frozenset(
         "AGENTS.md",
         "tasks/acceptance_specs.md",
     }
+)
+
+# Active Stage-2 Arenas (#1 Memory/30d Context, #2 Unseen-Schema Induction,
+# #3 Messy Bundle Reconciliation) + Deferred Arenas (#4 Rule Factory, #5 OCR).
+# Only production `src/main/` paths classify ARENA; existing test edits remain RED.
+ARENA_PATH_PREFIXES: tuple[str, ...] = (
+    "memory-engine/src/main/",
+    "onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/schema/",
+    "onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/induction/",
+    "adapter-kr-docs/src/main/kotlin/kr/ai/os/ingest/reconcile/",
+    "layer1-accounting/src/main/kotlin/kr/ai/os/accounting/reconcile/",
+    "rule-factory-l15/src/main/",
+    "adapter-kr-docs/src/main/kotlin/kr/ai/os/ingest/ocr/",
+)
+
+ARENA_EXACT_FILES: frozenset[str] = frozenset(
+    {
+        "onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/Sw00ErpNormalizer.kt",
+        "onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/Sw00FreeScanEngine.kt",
+    }
+)
+
+ARENA_PATH_GLOBS: tuple[str, ...] = (
+    "onboarding-sbs-ingest/src/main/*UnseenSchema*.kt",
+    "onboarding-sbs-ingest/src/main/*SchemaInduction*.kt",
+    "onboarding-sbs-ingest/src/main/*SchemaMapper*.kt",
+    "adapter-kr-docs/src/main/*BundleReconcil*.kt",
+    "adapter-kr-docs/src/main/*P2pReconcil*.kt",
+    "layer1-accounting/src/main/*BundleReconcil*.kt",
+    "layer1-accounting/src/main/*P2pReconcil*.kt",
+    "adapter-kr-docs/src/main/*OcrExtract*.kt",
 )
 
 GREEN_MODULE_PREFIXES: tuple[str, ...] = (
@@ -99,6 +138,9 @@ AUTH_FAILURE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b401\b", re.IGNORECASE),
 )
 
+ALLOWED_PATHS_MARKER_RX = re.compile(r"<!--\s*allowed-paths:(.*?)-->", re.IGNORECASE | re.DOTALL)
+_GLOB_META_RX = re.compile(r"[*?\[]")
+
 
 @dataclass(frozen=True)
 class FileChange:
@@ -110,7 +152,7 @@ class FileChange:
 
 @dataclass(frozen=True)
 class ZoneDecision:
-    zone: str  # "RED" or "GREEN"
+    zone: str  # "RED" | "ARENA" | "GREEN"
     fast_scope: bool
     reasons: tuple[str, ...]
     required_labels: tuple[str, ...]
@@ -121,10 +163,21 @@ class ZoneDecision:
 
 
 def _normalize_path(raw_path: str) -> str:
-    path = raw_path
-    while path.startswith("./"):
-        path = path[2:]
-    return path.lstrip("/")
+    """Canonicalize repo-relative POSIX paths; preserve leading `..` so callers fail closed."""
+    path = raw_path.replace("\\", "/")
+    while path.startswith(("/", "./")):
+        if path.startswith("/"):
+            path = path[1:]
+        elif path.startswith("./"):
+            path = path[2:]
+    if not path:
+        return ""
+    norm = posixpath.normpath(path)
+    return "" if norm == "." else norm
+
+
+def _has_parent_traversal(path: str) -> bool:
+    return not path or ".." in path.split("/")
 
 
 def _normalize_status(status: str) -> str:
@@ -141,6 +194,14 @@ def _is_protected_test_file(path: str) -> bool:
 
 def _is_test_tree_file(path: str) -> bool:
     return "/src/test/" in path or path.startswith("src/test/")
+
+
+def _is_arena_path(path: str) -> bool:
+    if path in ARENA_EXACT_FILES:
+        return True
+    if any(path.startswith(p) for p in ARENA_PATH_PREFIXES):
+        return True
+    return any(fnmatch(path, glob) for glob in ARENA_PATH_GLOBS)
 
 
 def _is_fast_scope_path(path: str) -> bool:
@@ -163,10 +224,11 @@ def _is_explicit_green_path(path: str) -> bool:
 
 
 def classify_changes(changes: Iterable[FileChange]) -> ZoneDecision:
-    """Default-RED classifier matching `ci.yml` and `CODEOWNERS`.
+    """Default-RED 3-zone classifier (`RED > ARENA > GREEN`) matching `ci.yml` & `CODEOWNERS`.
 
-    Any empty diff, unrecognized path, root script/launcher, `**/build.gradle.kts`,
-    Red-Zone directory, or `M`/`R`/`D`/`T` change to an existing test file forces RED.
+    Any empty diff, path traversal, unrecognized path, root script/launcher, `**/build.gradle.kts`,
+    Red-Zone directory (incl. `bakeoffs/`), or `M`/`R`/`D`/`T` change to an existing
+    test file forces RED. Unsolved frontier production paths force ARENA (never auto-merged).
     Brand-new (`status == 'A'`) tests inside allowlisted Green modules stay GREEN.
     """
     change_list = list(changes)
@@ -178,7 +240,8 @@ def classify_changes(changes: Iterable[FileChange]) -> ZoneDecision:
             required_labels=(),
         )
 
-    reasons: list[str] = []
+    red_reasons: list[str] = []
+    arena_reasons: list[str] = []
     labels: set[str] = set()
     fast_scope = True
 
@@ -187,13 +250,19 @@ def classify_changes(changes: Iterable[FileChange]) -> ZoneDecision:
         st = _normalize_status(item.status)
         explicit_red = False
 
+        if _has_parent_traversal(path):
+            red_reasons.append(f"INVALID_OR_TRAVERSAL_PATH:{item.path}")
+            explicit_red = True
+            fast_scope = False
+            continue
+
         if path.startswith("core-layer0/"):
-            reasons.append(f"CORE_LAYER0:{path}")
+            red_reasons.append(f"CORE_LAYER0:{path}")
             labels.add("allow-core-layer0")
             explicit_red = True
 
         if path.startswith("docs/specs/"):
-            reasons.append(f"IMMUTABLE_SPECS:{path}")
+            red_reasons.append(f"IMMUTABLE_SPECS:{path}")
             labels.add("allow-spec-edit")
             explicit_red = True
 
@@ -206,31 +275,217 @@ def classify_changes(changes: Iterable[FileChange]) -> ZoneDecision:
                 if p not in ("core-layer0/", "docs/specs/")
             )
         ):
-            reasons.append(f"GOVERNANCE_OR_FACTORY:{path}")
+            red_reasons.append(f"GOVERNANCE_OR_FACTORY:{path}")
             explicit_red = True
 
         if _is_test_tree_file(path) and st in ("M", "R", "D", "T"):
-            reasons.append(f"EXISTING_TEST_MODIFIED:{path}")
+            red_reasons.append(f"EXISTING_TEST_MODIFIED:{path}")
             labels.add("allow-test-refactor")
             explicit_red = True
         elif _is_protected_test_file(path) and st in ("M", "R", "D", "T"):
-            reasons.append(f"FROZEN_TEST_MODIFIED:{path}")
+            red_reasons.append(f"FROZEN_TEST_MODIFIED:{path}")
             labels.add("allow-test-refactor")
             explicit_red = True
 
-        if not explicit_red and not _is_explicit_green_path(path):
-            reasons.append(f"UNALLOWLISTED_DEFAULT_RED:{path}")
+        if not explicit_red and _is_arena_path(path):
+            arena_reasons.append(f"FRONTIER_ARENA:{path}")
+            fast_scope = False
+        elif not explicit_red and not _is_explicit_green_path(path):
+            red_reasons.append(f"UNALLOWLISTED_DEFAULT_RED:{path}")
+            explicit_red = True
 
         if explicit_red or not _is_fast_scope_path(path):
             fast_scope = False
 
-    zone = "RED" if reasons else "GREEN"
+    if red_reasons:
+        zone = "RED"
+        reasons = tuple(dict.fromkeys(red_reasons + arena_reasons))
+    elif arena_reasons:
+        zone = "ARENA"
+        reasons = tuple(dict.fromkeys(arena_reasons))
+    else:
+        zone = "GREEN"
+        reasons = ()
+
     return ZoneDecision(
         zone=zone,
         fast_scope=fast_scope and zone == "GREEN",
-        reasons=tuple(dict.fromkeys(reasons)),
+        reasons=reasons,
         required_labels=tuple(sorted(labels)),
     )
+
+
+def normalize_allowed_pattern(raw_pattern: str) -> str:
+    """Validate and normalize a repo-relative exclusive `allowed_paths` pattern.
+
+    Rejects empty strings, absolute paths, backslashes, `//`, `.`/`..` segments,
+    and any glob metacharacter inside the first path segment (e.g. `*/*`, `a*`).
+    """
+    pat = raw_pattern.strip()
+    while pat.startswith("./"):
+        pat = pat[2:]
+    if (
+        not pat
+        or pat.startswith("/")
+        or "\\" in pat
+        or "//" in pat
+        or any(seg in ("", ".", "..") for seg in pat.rstrip("/").split("/"))
+    ):
+        raise ValueError(
+            f"Invalid allowed_paths pattern {raw_pattern!r}: must be normalized repo-relative without '..' or empty segments."
+        )
+    first_seg = pat.split("/", 1)[0]
+    if _GLOB_META_RX.search(first_seg):
+        raise ValueError(
+            f"Overly broad allowed_paths pattern {raw_pattern!r}: first path segment '{first_seg}' must be concrete (no wildcards)."
+        )
+    return pat
+
+
+def path_matches_allowed_pattern(raw_path: str, raw_pattern: str) -> bool:
+    """Match a repo-relative file path against a normalized prefix or glob pattern."""
+    path = _normalize_path(raw_path)
+    if _has_parent_traversal(path):
+        return False
+    pat = normalize_allowed_pattern(raw_pattern)
+    if pat.endswith("/**"):
+        prefix = pat[:-3].rstrip("/")
+        return path == prefix or path.startswith(prefix + "/")
+    if pat.endswith("/"):
+        return path.startswith(pat)
+    if _GLOB_META_RX.search(pat):
+        return fnmatch(path, pat)
+    return path == pat or path.startswith(pat + "/")
+
+
+def validate_allowed_paths(changes: Iterable[FileChange], allowed_patterns: Iterable[str]) -> tuple[str, ...]:
+    """Return sorted repo-relative paths that violate the declared `allowed_paths` lock."""
+    patterns = tuple(normalize_allowed_pattern(p) for p in allowed_patterns)
+    if not patterns:
+        return ()
+    violations: list[str] = []
+    for item in changes:
+        path = _normalize_path(item.path)
+        if _has_parent_traversal(path) or not any(path_matches_allowed_pattern(path, pat) for pat in patterns):
+            violations.append(path or item.path)
+    return tuple(sorted(dict.fromkeys(violations)))
+
+
+def _pattern_static_root(pattern: str) -> str:
+    """Return the longest complete non-glob directory prefix for conservative overlap detection."""
+    pat = normalize_allowed_pattern(pattern)
+    m = _GLOB_META_RX.search(pat)
+    if not m:
+        return pat.rstrip("/")
+    head = pat[: m.start()]
+    if "/" not in head:
+        return ""
+    return head.rsplit("/", 1)[0].rstrip("/")
+
+
+def patterns_may_overlap(raw_a: str, raw_b: str) -> bool:
+    """Fail-closed conservative overlap check between two `allowed_paths` patterns."""
+    a = normalize_allowed_pattern(raw_a)
+    b = normalize_allowed_pattern(raw_b)
+    if a == b:
+        return True
+    if not _GLOB_META_RX.search(a) and not _GLOB_META_RX.search(b):
+        a_clean = a.rstrip("/")
+        b_clean = b.rstrip("/")
+        return (
+            a_clean == b_clean
+            or a_clean.startswith(b_clean + "/")
+            or b_clean.startswith(a_clean + "/")
+        )
+    root_a = _pattern_static_root(a)
+    root_b = _pattern_static_root(b)
+    if not root_a or not root_b:
+        return True
+    if root_a == root_b:
+        return True
+    return root_a.startswith(root_b + "/") or root_b.startswith(root_a + "/")
+
+
+def find_concurrent_path_overlaps(
+    tasks: Iterable[tuple[str, tuple[str, ...], tuple[str, ...]]],
+) -> list[str]:
+    """Detect overlapping `allowed_paths` among tasks NOT ordered by `depends_on`.
+
+    Each input tuple is `(task_id, depends_on_ids, allowed_paths)`.
+    """
+    task_list = list(tasks)
+    deps_map = {tid: set(deps) for tid, deps, _ in task_list}
+
+    ancestors: dict[str, set[str]] = {}
+
+    def get_ancestors(tid: str) -> set[str]:
+        if tid in ancestors:
+            return ancestors[tid]
+        acc: set[str] = set()
+        for dep in deps_map.get(tid, ()):
+            acc.add(dep)
+            acc.update(get_ancestors(dep))
+        ancestors[tid] = acc
+        return acc
+
+    for tid, _, _ in task_list:
+        get_ancestors(tid)
+
+    overlaps: list[str] = []
+    for i in range(len(task_list)):
+        id_a, _, paths_a = task_list[i]
+        if not paths_a:
+            continue
+        for j in range(i + 1, len(task_list)):
+            id_b, _, paths_b = task_list[j]
+            if not paths_b:
+                continue
+            if id_a in ancestors[id_b] or id_b in ancestors[id_a]:
+                continue
+            for pa in paths_a:
+                for pb in paths_b:
+                    if patterns_may_overlap(pa, pb):
+                        overlaps.append(f"{id_a}({pa}) <-> {id_b}({pb})")
+    return overlaps
+
+
+def parse_allowed_paths_marker_checked(pr_body: str) -> tuple[tuple[str, ...], str | None]:
+    """Parse `<!-- allowed-paths: pat1, pat2 -->` fail-closed without raising.
+
+    Returns `(patterns, error_message)`:
+    - Zero markers -> `((), None)`
+    - Multiple markers -> `((), "MULTIPLE_ALLOWED_PATHS_MARKERS:...")`
+    - Empty/blank marker -> `((), "EMPTY_ALLOWED_PATHS_MARKER:...")`
+    - Malformed pattern -> `((), "INVALID_ALLOWED_PATHS_MARKER:...")`
+    """
+    if not pr_body:
+        return (), None
+    matches = ALLOWED_PATHS_MARKER_RX.findall(pr_body)
+    if not matches:
+        return (), None
+    if len(matches) > 1:
+        return (
+            (),
+            f"MULTIPLE_ALLOWED_PATHS_MARKERS: Found {len(matches)} allowed-paths markers in PR body; keep exactly one.",
+        )
+    raw_items = [tok.strip() for tok in matches[0].split(",") if tok.strip()]
+    if not raw_items:
+        return (), "EMPTY_ALLOWED_PATHS_MARKER: allowed-paths marker is present but lists zero paths."
+    normalized: list[str] = []
+    for tok in raw_items:
+        try:
+            normalized.append(normalize_allowed_pattern(tok))
+        except ValueError as exc:
+            return (), f"INVALID_ALLOWED_PATHS_MARKER: {exc}"
+    return tuple(dict.fromkeys(normalized)), None
+
+
+def parse_allowed_paths_marker(pr_body: str) -> tuple[str, ...]:
+    """Strict wrapper returning patterns or raising ValueError on malformed/empty/duplicate marker."""
+    patterns, err = parse_allowed_paths_marker_checked(pr_body)
+    if err:
+        raise ValueError(err)
+    return patterns
 
 
 def infer_builder_family(model: str | None) -> str:

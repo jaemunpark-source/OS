@@ -5,11 +5,14 @@
   "tasks": [
     {
       "id": "example-001-template",
-      "title": "Example single-purpose Green-Zone task (replace before live run)",
+      "title": "Example single-purpose Green-Zone leaf task (replace before live run)",
       "card": "tasks/cards/TEMPLATE.md",
       "branch": "feat/factory-example-001",
       "depends_on": [],
       "expected_zone": "GREEN",
+      "allowed_paths": [
+        "adapter-kr-docs/**"
+      ],
       "acceptance_ids": [
         "ACC-003"
       ],

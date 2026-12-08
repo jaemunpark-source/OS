@@ -113,16 +113,26 @@ jobs:
             fi
           fi
 
-          # 4. Default-RED classification using NUL-delimited unquoted paths (prevents Korean filename quote-bypass)
+          # 4. Default-RED 3-zone classification (RED > ARENA > GREEN) using NUL-delimited unquoted paths
           ZONE="GREEN"
           FAST_SCOPE="true"
           FILE_COUNT=0
           while IFS= read -r -d '' f; do
             FILE_COUNT=$((FILE_COUNT + 1))
-            # Check explicit RED overrides first (including any module build.gradle.kts, gradlew, specs, acceptance_specs)
+            # Check explicit RED overrides first (including any module build.gradle.kts, gradlew, specs, bakeoffs, acceptance_specs)
             case "$f" in
-              core-layer0/*|docs/specs/*|.github/*|contracts/*|build.gradle.kts|*/build.gradle.kts|settings.gradle.kts|gradle.properties|gradle/*|gradlew|gradlew.bat|AGENTS.md|docker/*|scripts/factory/*|tasks/acceptance_specs.md)
+              core-layer0/*|docs/specs/*|.github/*|contracts/*|build.gradle.kts|*/build.gradle.kts|settings.gradle.kts|gradle.properties|gradle/*|gradlew|gradlew.bat|AGENTS.md|docker/*|scripts/factory/*|bakeoffs/*|tasks/acceptance_specs.md)
                 ZONE="RED"
+                FAST_SCOPE="false"
+                continue
+                ;;
+            esac
+            # Check Frontier ARENA production paths (never auto-merged; requires tournament victory over naive baseline)
+            case "$f" in
+              memory-engine/src/main/*|onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/schema/*|onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/induction/*|onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/Sw00ErpNormalizer.kt|onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/Sw00FreeScanEngine.kt|onboarding-sbs-ingest/src/main/*UnseenSchema*.kt|onboarding-sbs-ingest/src/main/*SchemaInduction*.kt|onboarding-sbs-ingest/src/main/*SchemaMapper*.kt|adapter-kr-docs/src/main/kotlin/kr/ai/os/ingest/reconcile/*|layer1-accounting/src/main/kotlin/kr/ai/os/accounting/reconcile/*|adapter-kr-docs/src/main/*BundleReconcil*.kt|adapter-kr-docs/src/main/*P2pReconcil*.kt|layer1-accounting/src/main/*BundleReconcil*.kt|layer1-accounting/src/main/*P2pReconcil*.kt|rule-factory-l15/src/main/*|adapter-kr-docs/src/main/kotlin/kr/ai/os/ingest/ocr/*|adapter-kr-docs/src/main/*OcrExtract*.kt)
+                if [ "$ZONE" != "RED" ]; then
+                  ZONE="ARENA"
+                fi
                 FAST_SCOPE="false"
                 continue
                 ;;

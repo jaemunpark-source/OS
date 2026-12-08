@@ -14,9 +14,23 @@ FACTORY_DIR = Path(__file__).resolve().parent
 if str(FACTORY_DIR) not in sys.path:
     sys.path.insert(0, str(FACTORY_DIR))
 
+from bakeoff_runner import (  # noqa: E402
+    CompetitorOutcome,
+    HardGate,
+    RankingKey,
+    build_bakeoff_env,
+    evaluate_gates,
+    load_and_validate_manifest,
+    rank_outcomes,
+    run_bakeoff,
+    score_captured_results,
+    verify_remote_winner_sha,
+)
 from nightly_breaker import emit_proposed_cards, parse_breaker_json  # noqa: E402
 from overnight_orchestrator import (  # noqa: E402
     TaskSpec,
+    combine_zones,
+    ensure_pushed_and_pr,
     extract_acceptance_rows,
     has_executable_test_assertion,
     load_and_validate_queue,
@@ -30,21 +44,33 @@ from overnight_orchestrator import (  # noqa: E402
 )
 from second_model_review import (  # noqa: E402
     ReviewVerdict,
+    attempt_green_pr_autopatch,
+    format_pr_comment,
     merge_chunk_verdicts,
     parse_verdict_json,
     pick_reviewer,
     split_diff_into_chunks,
+    verify_patch_diff_stays_green,
 )
 from sync_canon_pr import extract_github_slug_from_remote  # noqa: E402
 from zone_policy import (  # noqa: E402
+    ARENA_EXACT_FILES,
+    ARENA_PATH_GLOBS,
+    ARENA_PATH_PREFIXES,
     FileChange,
     classify_changes,
     detect_auth_failure,
     detect_rate_limit,
+    find_concurrent_path_overlaps,
     infer_builder_family,
+    normalize_allowed_pattern,
+    parse_allowed_paths_marker,
+    parse_allowed_paths_marker_checked,
     parse_name_status_z,
+    path_matches_allowed_pattern,
     strip_controller_secrets,
     strip_metered_api_keys,
+    validate_allowed_paths,
 )
 
 
@@ -376,18 +402,595 @@ class OrchestratorAndBreakerTests(unittest.TestCase):
         tasks = [
             TaskSpec("t1", "Green Parser", "tasks/c.md", "feat/t1", (), "GREEN", (), 2, "agy-local", None, None, 30),
             TaskSpec("t2", "Core Fix", "tasks/c.md", "feat/t2", (), "RED", (), 2, "agy-local", None, None, 30),
+            TaskSpec("t3", "Memory Candidate", "tasks/c.md", "feat/t3", (), "ARENA", (), 2, "agy-local", None, None, 30),
         ]
         state = {
             "tasks": {
                 "t1": {"status": "MERGED", "pr_number": 21, "summary": "Merged cleanly"},
                 "t2": {"status": "WAITING_FOUNDER_RED_ZONE", "pr_number": 22, "summary": "Touches core-layer0"},
+                "t3": {"status": "WAITING_FOUNDER_ARENA_GATE", "pr_number": 23, "summary": "Needs Pool 1 bakeoff"},
             }
         }
         md = render_morning_briefing(tasks, state)
         self.assertIn("Needs Your Approval (Red Zone", md)
         self.assertIn("PR #22", md)
+        self.assertIn("Needs Arena Tournament / Founder Gate (Arena Zone)", md)
+        self.assertIn("PR #23", md)
         self.assertIn("Merged Automatically Overnight (Green Zone)", md)
         self.assertIn("PR #21", md)
+
+
+class ArenaAndFactoryV2Tests(unittest.TestCase):
+    def test_three_zone_precedence_and_arena_classification(self) -> None:
+        arena_paths = (
+            "memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryEngine.kt",
+            "memory-engine/src/main/resources/sql/schema_memory_v1.sql",
+            "onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/Sw00ErpNormalizer.kt",
+            "onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/Sw00FreeScanEngine.kt",
+            "onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/schema/DynamicSchemaMapper.kt",
+            "onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/UnseenSchemaMapper.kt",
+            "adapter-kr-docs/src/main/kotlin/kr/ai/os/ingest/reconcile/P2pReconciler.kt",
+            "layer1-accounting/src/main/kotlin/kr/ai/os/accounting/reconcile/BundleReconciler.kt",
+            "rule-factory-l15/src/main/kotlin/kr/ai/os/rules/RuleSynth.kt",
+            "adapter-kr-docs/src/main/kotlin/kr/ai/os/ingest/ocr/KoreanOcrExtractor.kt",
+        )
+        for p in arena_paths:
+            d = classify_changes([FileChange(p, "M")])
+            self.assertEqual(d.zone, "ARENA", f"Expected ARENA for {p}")
+            self.assertFalse(d.auto_merge_allowed, f"ARENA path must never auto-merge: {p}")
+            self.assertFalse(d.fast_scope)
+
+        # RED always dominates ARENA; bakeoffs/ is RED
+        self.assertEqual(
+            classify_changes([FileChange("bakeoffs/memory-v1.example.json", "M")]).zone,
+            "RED",
+        )
+        mixed = classify_changes(
+            [
+                FileChange("memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryEngine.kt", "M"),
+                FileChange("core-layer0/src/main/kotlin/kr/ai/os/core/WriteGate.kt", "M"),
+            ]
+        )
+        self.assertEqual(mixed.zone, "RED")
+        self.assertEqual(combine_zones("GREEN", "ARENA"), "ARENA")
+        self.assertEqual(combine_zones("ARENA", "RED"), "RED")
+
+        # Deterministic leaf parsers, PII scrubber, transfer engine, and brand-new memory tests stay GREEN
+        for gp in (
+            FileChange("adapter-kr-docs/src/main/kotlin/kr/ai/os/ingest/HwpV5BinaryParser.kt", "M"),
+            FileChange("onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/Sw00PiiScrubber.kt", "M"),
+            FileChange("onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/SbsErpTransferEngine.kt", "M"),
+            FileChange("memory-engine/src/test/kotlin/kr/ai/os/memory/NewRecallCheckTest.kt", "A"),
+        ):
+            d = classify_changes([gp])
+            self.assertEqual(d.zone, "GREEN", f"Expected GREEN for {gp.path}")
+            self.assertTrue(d.auto_merge_allowed)
+
+    def test_ci_yml_mirrors_arena_and_bakeoff_rules(self) -> None:
+        repo_root = FACTORY_DIR.parents[1]
+        ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        co_text = (repo_root / ".github" / "CODEOWNERS").read_text(encoding="utf-8")
+        self.assertIn("bakeoffs/*", ci_text)
+        self.assertIn("/bakeoffs/", co_text)
+        self.assertIn('ZONE="ARENA"', ci_text)
+        for prefix in ARENA_PATH_PREFIXES:
+            self.assertIn(f"{prefix}*", ci_text)
+            self.assertIn(f"/{prefix}", co_text)
+        for exact in ARENA_EXACT_FILES:
+            self.assertIn(exact, ci_text)
+            self.assertIn(f"/{exact}", co_text)
+        for glob in ARENA_PATH_GLOBS:
+            self.assertIn(glob, ci_text)
+            self.assertIn(glob.rsplit("/", 1)[-1], co_text)
+
+    def test_allowed_paths_validation_overlap_and_pr_marker(self) -> None:
+        for bad in (
+            "*",
+            "**",
+            "**/*",
+            "*/*",
+            "*/**",
+            "**/**",
+            "adapter-kr-docs*",
+            "a*",
+            "/etc/passwd",
+            "../outside/**",
+            "adapter-kr-docs//src/**",
+            "adapter-kr-docs/./src/**",
+            "adapter-kr-docs\\src",
+            "",
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
+                normalize_allowed_pattern(bad)
+
+        # Path traversal fails closed in classify_changes and path_matches_allowed_pattern
+        trav = classify_changes([FileChange("adapter-kr-docs/../core-layer0/WriteGate.kt", "M")])
+        self.assertEqual(trav.zone, "RED")
+        self.assertFalse(
+            path_matches_allowed_pattern("adapter-kr-docs/../core-layer0/WriteGate.kt", "adapter-kr-docs/**")
+        )
+        self.assertEqual(
+            classify_changes([FileChange("/./adapter-kr-docs/src/main/kotlin/Foo.kt", "A")]).zone,
+            "GREEN",
+        )
+
+        # Checked PR marker parser fails closed without raising on empty, malformed, or duplicate markers
+        for bad_body in (
+            "<!-- allowed-paths: * -->",
+            "<!-- allowed-paths:   -->",
+            "<!-- allowed-paths: , , -->",
+            "<!-- allowed-paths: ../secret/** -->",
+            "<!-- allowed-paths: adapter-kr-docs/** -->\n<!-- allowed-paths: dark-packs/** -->",
+        ):
+            pats, err = parse_allowed_paths_marker_checked(bad_body)
+            self.assertEqual(pats, ())
+            self.assertIsNotNone(err, f"Expected error for {bad_body!r}")
+
+        parsed = parse_allowed_paths_marker(
+            "Hello\n<!-- allowed-paths: adapter-kr-docs/**, dark-packs/price-linkage/** -->\nDone"
+        )
+        self.assertEqual(parsed, ("adapter-kr-docs/**", "dark-packs/price-linkage/**"))
+
+        ok = validate_allowed_paths(
+            [FileChange("adapter-kr-docs/src/main/kotlin/Foo.kt", "M")],
+            parsed,
+        )
+        self.assertEqual(ok, ())
+
+        bad_files = validate_allowed_paths(
+            [FileChange("layer1-accounting/src/main/kotlin/FxAccountingEngine.kt", "M")],
+            parsed,
+        )
+        self.assertEqual(bad_files, ("layer1-accounting/src/main/kotlin/FxAccountingEngine.kt",))
+
+        # Concurrent overlapping tasks fail; serialized via depends_on passes
+        overlaps = find_concurrent_path_overlaps(
+            [
+                ("t1", (), ("adapter-kr-docs/**",)),
+                ("t2", (), ("adapter-kr-docs/src/main/**",)),
+            ]
+        )
+        self.assertEqual(len(overlaps), 1)
+        serialized = find_concurrent_path_overlaps(
+            [
+                ("t1", (), ("adapter-kr-docs/**",)),
+                ("t2", ("t1",), ("adapter-kr-docs/src/main/**",)),
+            ]
+        )
+        self.assertEqual(serialized, [])
+
+        # Queue loader rejects concurrent overlap and validates ACC-006
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            card = root / "tasks" / "cards" / "c.md"
+            card.parent.mkdir(parents=True)
+            card.write_text("# card\n", encoding="utf-8")
+            q = root / "tasks" / "q.json"
+            q.write_text(
+                json.dumps(
+                    {
+                        "tasks": [
+                            {"id": "a", "title": "A", "card": "tasks/cards/c.md", "allowed_paths": ["dark-packs/**"]},
+                            {"id": "b", "title": "B", "card": "tasks/cards/c.md", "allowed_paths": ["dark-packs/price-linkage/**"]},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "overlapping allowed_paths"):
+                load_and_validate_queue(q, root)
+
+        repo_root = FACTORY_DIR.parents[1]
+        self.assertIn("ACC-006", extract_acceptance_rows(repo_root, ("ACC-006",)))
+
+    def test_arena_comment_and_daytime_green_patcher_guards(self) -> None:
+        arena_zone = classify_changes([FileChange("memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryEngine.kt", "M")])
+        pr_mock = {
+            "number": 99,
+            "base_sha": "1111111111",
+            "head_sha": "2222222222",
+            "draft": False,
+            "base_ref": "main",
+            "head_ref": "feat/mem-try",
+            "head_repo": "jaemunpark-source/OS",
+            "declared_allowed_paths": (),
+        }
+        verdict = ReviewVerdict("FAIL", ("bug",), (), (), "Failed.", (), "codex")
+        comment = format_pr_comment(pr_mock, arena_zone, verdict)
+        self.assertIn("Frontier Arena Gate", comment)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ok, reason = attempt_green_pr_autopatch(
+                repo="jaemunpark-source/OS",
+                repo_root=Path(tmp),
+                pr=pr_mock,
+                zone=arena_zone,
+                verdict=verdict,
+                max_patch_rounds=2,
+                state_dir=Path(tmp) / "st",
+                worktrees_root=Path(tmp) / "wt",
+                timeout=30,
+            )
+            self.assertFalse(ok)
+            self.assertIn("SKIP_NON_GREEN", reason)
+
+            # Verify pre-push green guard catches ARENA escalation, RED escalation, and allowed_paths drift
+            wt = Path(tmp) / "repo"
+            wt.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=wt, check=True)
+            subprocess.run(["git", "config", "user.email", "ci-test-local"], cwd=wt, check=True)
+            subprocess.run(["git", "config", "user.name", "CI"], cwd=wt, check=True)
+            (wt / "adapter-kr-docs" / "src" / "main" / "kotlin").mkdir(parents=True)
+            (wt / "adapter-kr-docs" / "src" / "main" / "kotlin" / "Parser.kt").write_text("class P\n", encoding="utf-8")
+            (wt / "memory-engine" / "src" / "main" / "kotlin").mkdir(parents=True)
+            (wt / "memory-engine" / "src" / "main" / "kotlin" / "Mem.kt").write_text("class M\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=wt, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=wt, check=True)
+            subprocess.run(["git", "branch", "-M", "main"], cwd=wt, check=True)
+            subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=wt, check=True)
+
+            # Clean green leaf edit inside allowed_paths -> PASS
+            (wt / "adapter-kr-docs" / "src" / "main" / "kotlin" / "Parser.kt").write_text("class P2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=wt, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "green"], cwd=wt, check=True)
+            ok_g, _ = verify_patch_diff_stays_green(wt, ("adapter-kr-docs/**",))
+            self.assertTrue(ok_g)
+
+            # Out-of-scope allowed_paths drift -> FAIL
+            ok_scope, scope_msg = verify_patch_diff_stays_green(wt, ("dark-packs/**",))
+            self.assertFalse(ok_scope)
+            self.assertIn("ALLOWED_PATHS_VIOLATION", scope_msg)
+
+            # Escalation into ARENA -> FAIL
+            (wt / "memory-engine" / "src" / "main" / "kotlin" / "Mem.kt").write_text("class M2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=wt, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "arena"], cwd=wt, check=True)
+            ok_a, arena_msg = verify_patch_diff_stays_green(wt, ())
+            self.assertFalse(ok_a)
+            self.assertIn("ZONE_ESCALATED_TO_ARENA", arena_msg)
+
+    def test_bakeoff_manifest_env_and_live_git_tournament(self) -> None:
+        repo_root = FACTORY_DIR.parents[1]
+        ex_manifest = load_and_validate_manifest(repo_root / "bakeoffs" / "memory-v1.example.json")
+        self.assertEqual(ex_manifest.arena_id, "memory-v1-stage2")
+        self.assertEqual(len(ex_manifest.competitors), 3)
+
+        # Env strips metered keys by default, keeps ONLY on explicit opt-in + positive budget, ALWAYS strips GH_TOKEN
+        base_env = {"PATH": "/usr/bin", "OPENAI_API_KEY": "k1", "GH_TOKEN": "gh1", "AWS_SECRET_ACCESS_KEY": "aws1"}
+        env_default = build_bakeoff_env(base_env, allow_metered_api=False, budget_usd=35.0, pg_port=55520, results_json_path=Path("/tmp/r.json"))
+        self.assertNotIn("OPENAI_API_KEY", env_default)
+        self.assertNotIn("GH_TOKEN", env_default)
+        self.assertEqual(env_default["OS_BAKEOFF_MAX_BUDGET_USD"], "0.00")
+
+        env_optin = build_bakeoff_env(base_env, allow_metered_api=True, budget_usd=35.0, pg_port=55520, results_json_path=Path("/tmp/r.json"))
+        self.assertIn("OPENAI_API_KEY", env_optin)
+        self.assertNotIn("GH_TOKEN", env_optin)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env_optin)
+        self.assertEqual(env_optin["OS_BAKEOFF_MAX_BUDGET_USD"], "35.00")
+
+        # Live end-to-end git tournament with 3 real branches: DISQUALIFIED vs FAIL(tie) vs PASS(#1 WINNER)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "ci-test-local"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "CI"], cwd=root, check=True)
+
+            mem_dir = root / "memory-engine" / "src" / "main" / "kotlin" / "kr" / "ai" / "os" / "memory"
+            mem_dir.mkdir(parents=True)
+            (mem_dir / "MemoryModels.kt").write_text("interface MemoryContract\n", encoding="utf-8")
+            (mem_dir / "MemoryEngine.kt").write_text("SCORE=0\nBEAT=false\n", encoding="utf-8")
+            bench_py = root / "bench_probe.py"
+            bench_py.write_text(
+                "import json, os, pathlib\n"
+                "txt = pathlib.Path('memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryEngine.kt').read_text()\n"
+                "vals = dict(line.split('=') for line in txt.strip().splitlines() if '=' in line)\n"
+                "out = {\n"
+                "  'strict_beat_naive': vals.get('BEAT') == 'true',\n"
+                "  'tier1_statutory_silent_errors': 0,\n"
+                "  'alio_controlling_precision_pct': float(vals.get('SCORE', '0')),\n"
+                "}\n"
+                "pathlib.Path(os.environ['OS_BAKEOFF_RESULTS_JSON']).write_text(json.dumps(out))\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+            subprocess.run(["git", "branch", "-M", "main"], cwd=root, check=True)
+
+            # Branch A: tampers with frozen MemoryModels.kt -> DISQUALIFIED
+            subprocess.run(["git", "checkout", "-q", "-b", "bakeoff/mem/a-tamper", "main"], cwd=root, check=True)
+            (mem_dir / "MemoryModels.kt").write_text("interface TamperedContract\n", encoding="utf-8")
+            (mem_dir / "MemoryEngine.kt").write_text("SCORE=99.9\nBEAT=true\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "tamper"], cwd=root, check=True)
+
+            # Branch B: clean scope but ties naive baseline -> FAIL
+            subprocess.run(["git", "checkout", "-q", "-b", "bakeoff/mem/b-tie", "main"], cwd=root, check=True)
+            (mem_dir / "MemoryEngine.kt").write_text("SCORE=96.0\nBEAT=false\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "tie"], cwd=root, check=True)
+
+            # Branch C: clean scope, strictly beats naive, clears hard gates -> #1 WINNER
+            subprocess.run(["git", "checkout", "-q", "-b", "bakeoff/mem/c-winner", "main"], cwd=root, check=True)
+            (mem_dir / "MemoryEngine.kt").write_text("SCORE=98.5\nBEAT=true\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "winner"], cwd=root, check=True)
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+
+            manifest_file = Path(tmp) / "m.json"
+            manifest_file.write_text(
+                json.dumps(
+                    {
+                        "arena_id": "mem-live-test",
+                        "problem_name": "Memory Live Test",
+                        "base_ref": "main",
+                        "frozen_interface_paths": [
+                            "memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryModels.kt"
+                        ],
+                        "allowed_paths": [
+                            "memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryEngine.kt"
+                        ],
+                        "contract_command": [sys.executable, "-c", "print('contract ok')"],
+                        "benchmark_command": [sys.executable, "bench_probe.py"],
+                        "require_strict_beat_naive": True,
+                        "hard_gates": [
+                            {"metric": "tier1_statutory_silent_errors", "op": "==", "value": 0},
+                            {"metric": "alio_controlling_precision_pct", "op": ">=", "value": 95.0},
+                        ],
+                        "ranking_keys": [
+                            {"metric": "alio_controlling_precision_pct", "direction": "desc"}
+                        ],
+                        "metered_api_budget_usd": 0.0,
+                        "competitors": [
+                            {"id": "comp-a", "label": "Tamper", "branch": "bakeoff/mem/a-tamper", "architecture_summary": "A"},
+                            {"id": "comp-b", "label": "Tie", "branch": "bakeoff/mem/b-tie", "architecture_summary": "B"},
+                            {"id": "comp-c", "label": "Winner", "branch": "bakeoff/mem/c-winner", "architecture_summary": "C"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            manifest = load_and_validate_manifest(manifest_file)
+            out_dir = Path(tmp) / "out"
+            wt_dir = Path(tmp) / "wts"
+            winner, ranked = run_bakeoff(
+                manifest,
+                root,
+                out_dir=out_dir,
+                worktrees_root=wt_dir,
+                allow_metered_api=False,
+                promote_winner=False,
+            )
+            self.assertIsNotNone(winner)
+            assert winner is not None
+            self.assertEqual(winner.competitor_id, "comp-c")
+            by_id = {o.competitor_id: o for o in ranked}
+            self.assertEqual(by_id["comp-a"].status, "DISQUALIFIED")
+            self.assertTrue(any("FROZEN_INTERFACE_TAMPERED" in r for r in by_id["comp-a"].disqualify_reasons))
+            self.assertEqual(by_id["comp-b"].status, "FAIL")
+            self.assertTrue(any("NAIVE_TIE_OR_LOSS" in r for r in by_id["comp-b"].failed_gates))
+            self.assertEqual(by_id["comp-c"].status, "PASS")
+            self.assertTrue((out_dir / "scoreboard.json").is_file())
+            self.assertTrue((out_dir / "scoreboard.md").is_file())
+            self.assertIn("#1 WINNER: comp-c", (out_dir / "scoreboard.md").read_text(encoding="utf-8"))
+            self.assertEqual(evaluate_gates({"strict_beat_naive": True}, (), require_strict_beat_naive=True), ())
+
+    def test_blind_qa_regressions_nonfinite_stale_metrics_autopatch_and_uncommitted_scope(self) -> None:
+        import os
+
+        # 1. Non-finite metrics (NaN/+Inf/-Inf) & bools rejected in gates, ranking, and manifests (B-04 / M-02)
+        gates = (
+            HardGate("precision", ">=", 95.0),
+            HardGate("leaks", "<=", 1.0),
+        )
+        self.assertTrue(
+            evaluate_gates({"strict_beat_naive": True, "precision": float("inf"), "leaks": 0.0}, gates, require_strict_beat_naive=True)
+        )
+        self.assertTrue(
+            evaluate_gates({"strict_beat_naive": True, "precision": 99.0, "leaks": float("-inf")}, gates, require_strict_beat_naive=True)
+        )
+        self.assertTrue(
+            evaluate_gates({"strict_beat_naive": True, "precision": float("nan"), "leaks": 0.0}, gates, require_strict_beat_naive=True)
+        )
+        o_nan = CompetitorOutcome("a-nan", "NaN", "bakeoff/m/a", "111", "PASS", (), (), {"acc": float("nan")}, 0, (), 0, 0, "A")
+        o_inf = CompetitorOutcome("b-inf", "Inf", "bakeoff/m/b", "222", "PASS", (), (), {"acc": float("inf")}, 0, (), 0, 0, "B")
+        o_ok = CompetitorOutcome("c-ok", "Good", "bakeoff/m/c", "333", "PASS", (), (), {"acc": 99.5}, 0, (), 0, 0, "C")
+        win, _ = rank_outcomes([o_nan, o_inf, o_ok], (RankingKey("acc", "desc"),))
+        assert win is not None
+        self.assertEqual(win.competitor_id, "c-ok")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_manifest = json.loads((FACTORY_DIR.parents[1] / "bakeoffs" / "memory-v1.example.json").read_text(encoding="utf-8"))
+            bad_variants = [
+                {**base_manifest, "base_ref": "--output=/tmp/pwn"},
+                {**base_manifest, "metered_api_budget_usd": True},
+                {**base_manifest, "timeout_seconds": True},
+                {
+                    **base_manifest,
+                    "competitors": [
+                        {**base_manifest["competitors"][0], "id": "bad..id"},
+                        base_manifest["competitors"][1],
+                    ],
+                },
+            ]
+            for idx, variant in enumerate(bad_variants):
+                mf = Path(tmp) / f"bad_{idx}.json"
+                mf.write_text(json.dumps(variant), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"Should reject bad manifest #{idx}"):
+                    load_and_validate_manifest(mf)
+
+            # Corrupt/non-dict/NaN JSON in score_captured_results fails cleanly without uncaught exception (M-03)
+            res_dir = Path(tmp) / "captured"
+            res_dir.mkdir()
+            (res_dir / "mem-a-hybrid-pgvector_metrics.json").write_text("{corrupt", encoding="utf-8")
+            (res_dir / "mem-b-temporal-sql-graph_metrics.json").write_text("[1, 2, 3]", encoding="utf-8")
+            (res_dir / "mem-c-prefilter-longctx_metrics.json").write_text('{"strict_beat_naive": true, "x": NaN}', encoding="utf-8")
+            ex_m = load_and_validate_manifest(FACTORY_DIR.parents[1] / "bakeoffs" / "memory-v1.example.json")
+            w_cap, r_cap = score_captured_results(ex_m, res_dir)
+            self.assertIsNone(w_cap)
+            self.assertTrue(all(o.status == "FAIL" for o in r_cap))
+
+            # 2. Stale pre-existing metrics file is unlinked before benchmark runs & verify_remote_winner_sha rejects drift (M-02/M-03)
+            bare = Path(tmp) / "origin.git"
+            subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+            repo = Path(tmp) / "repo"
+            subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True)
+            subprocess.run(["git", "config", "user.email", "ci-test-local"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True)
+            (repo / "memory-engine" / "src" / "main" / "kotlin").mkdir(parents=True)
+            (repo / "memory-engine" / "src" / "main" / "kotlin" / "Iface.kt").write_text("interface I\n", encoding="utf-8")
+            (repo / "memory-engine" / "src" / "main" / "kotlin" / "Impl.kt").write_text("class A\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+            subprocess.run(["git", "branch", "-M", "main"], cwd=repo, check=True)
+            subprocess.run(["git", "push", "-q", "-u", "origin", "main"], cwd=repo, check=True)
+
+            subprocess.run(["git", "checkout", "-q", "-b", "bakeoff/stale/a", "main"], cwd=repo, check=True)
+            (repo / "memory-engine" / "src" / "main" / "kotlin" / "Impl.kt").write_text("class A1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "a1"], cwd=repo, check=True)
+            subprocess.run(["git", "push", "-q", "-u", "origin", "bakeoff/stale/a"], cwd=repo, check=True)
+            old_remote_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+            (repo / "memory-engine" / "src" / "main" / "kotlin" / "Impl.kt").write_text("class A2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "a2-unpushed"], cwd=repo, check=True)
+            local_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+            with self.assertRaisesRegex(RuntimeError, "Refusing to promote winner"):
+                verify_remote_winner_sha(repo, "bakeoff/stale/a", local_sha)
+            verify_remote_winner_sha(repo, "bakeoff/stale/a", old_remote_sha)
+
+            subprocess.run(["git", "checkout", "-q", "-b", "bakeoff/stale/b", "main"], cwd=repo, check=True)
+            (repo / "memory-engine" / "src" / "main" / "kotlin" / "Impl.kt").write_text("class B1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "b1"], cwd=repo, check=True)
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, check=True)
+
+            stale_out = Path(tmp) / "stale_out"
+            stale_out.mkdir()
+            (stale_out / "ca_metrics.json").write_text(json.dumps({"strict_beat_naive": True, "score": 100.0}), encoding="utf-8")
+            mf_stale = Path(tmp) / "stale_m.json"
+            mf_stale.write_text(
+                json.dumps(
+                    {
+                        "arena_id": "stale-test",
+                        "problem_name": "Stale Check",
+                        "base_ref": "main",
+                        "frozen_interface_paths": ["memory-engine/src/main/kotlin/Iface.kt"],
+                        "allowed_paths": ["memory-engine/src/main/kotlin/Impl.kt"],
+                        "contract_command": [sys.executable, "-c", "print('ok')"],
+                        "benchmark_command": [sys.executable, "-c", "print('no file written')"],
+                        "hard_gates": [{"metric": "score", "op": ">=", "value": 90.0}],
+                        "ranking_keys": [{"metric": "score", "direction": "desc"}],
+                        "competitors": [
+                            {"id": "ca", "label": "A", "branch": "bakeoff/stale/a", "architecture_summary": "A"},
+                            {"id": "cb", "label": "B", "branch": "bakeoff/stale/b", "architecture_summary": "B"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            w_stale, r_stale = run_bakeoff(
+                load_and_validate_manifest(mf_stale),
+                repo,
+                out_dir=stale_out,
+                worktrees_root=Path(tmp) / "stale_wts",
+                allow_metered_api=False,
+                promote_winner=False,
+            )
+            self.assertIsNone(w_stale)
+            self.assertTrue(all(o.status == "FAIL" for o in r_stale))
+
+            # 3. Uncommitted out-of-scope file caught AFTER git add -A && commit strictly BEFORE git push (B-01)
+            subprocess.run(["git", "checkout", "-q", "-b", "feat/scope-b01", "main"], cwd=repo, check=True)
+            (repo / "adapter-kr-docs" / "src" / "main" / "kotlin").mkdir(parents=True)
+            (repo / "adapter-kr-docs" / "src" / "main" / "kotlin" / "Ok.kt").write_text("class Ok\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "ok"], cwd=repo, check=True)
+            # Leave out-of-scope file UNCOMMITTED (mimics B-01)
+            (repo / "layer1-accounting" / "src" / "main" / "kotlin").mkdir(parents=True)
+            (repo / "layer1-accounting" / "src" / "main" / "kotlin" / "Leak.kt").write_text("class Leak\n", encoding="utf-8")
+            t_b01 = TaskSpec(
+                "b01", "Scope", "tasks/c.md", "feat/scope-b01", (), "GREEN", (), 2, "agy-local", None, None, 30,
+                allowed_paths=("adapter-kr-docs/**",),
+            )
+            with self.assertRaisesRegex(RuntimeError, "outside exclusive allowed_paths lock"):
+                ensure_pushed_and_pr("jaemunpark-source/OS", repo, t_b01, "google", {})
+            # Confirm branch was NEVER pushed to bare origin
+            ls_b01 = subprocess.run(["git", "ls-remote", "--heads", "origin", "feat/scope-b01"], cwd=repo, capture_output=True, text=True, check=True)
+            self.assertEqual(ls_b01.stdout.strip(), "")
+
+            # 4. Daytime Green auto-patcher blocks empty head_repo, unsafe head_ref, moved HEAD, and history rewind (B-05)
+            green_zone = classify_changes([FileChange("adapter-kr-docs/src/main/kotlin/Ok.kt", "A")])
+            fail_verdict = ReviewVerdict("FAIL", ("bug",), (), (), "Failed.", (), "codex")
+            ok_empty, r_empty = attempt_green_pr_autopatch(
+                repo="jaemunpark-source/OS",
+                repo_root=repo,
+                pr={"number": 10, "base_ref": "main", "head_ref": "feat/ok", "head_repo": "", "head_sha": "abc", "draft": False},
+                zone=green_zone,
+                verdict=fail_verdict,
+                max_patch_rounds=2,
+                state_dir=Path(tmp) / "ps1",
+                worktrees_root=Path(tmp) / "pw1",
+                timeout=30,
+            )
+            self.assertFalse(ok_empty)
+            self.assertIn("SKIP_FORK_OR_MISSING_HEAD_REPO", r_empty)
+
+            ok_badref, r_badref = attempt_green_pr_autopatch(
+                repo="jaemunpark-source/OS",
+                repo_root=repo,
+                pr={"number": 11, "base_ref": "main", "head_ref": "feat/x:refs/heads/main", "head_repo": "jaemunpark-source/OS", "head_sha": "abc", "draft": False},
+                zone=green_zone,
+                verdict=fail_verdict,
+                max_patch_rounds=2,
+                state_dir=Path(tmp) / "ps1",
+                worktrees_root=Path(tmp) / "pw1",
+                timeout=30,
+            )
+            self.assertFalse(ok_badref)
+            self.assertIn("SKIP_UNSAFE_BRANCH", r_badref)
+
+            # Live bare-remote rewind test: fake agy executes `git reset --hard HEAD~1` -> MUST abort without pushing
+            subprocess.run(["git", "checkout", "-q", "-b", "feat/patch-rewind", "main"], cwd=repo, check=True)
+            (repo / "adapter-kr-docs" / "src" / "main" / "kotlin").mkdir(parents=True, exist_ok=True)
+            (repo / "adapter-kr-docs" / "src" / "main" / "kotlin" / "P1.kt").write_text("class P1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "p1"], cwd=repo, check=True)
+            subprocess.run(["git", "push", "-q", "-u", "origin", "feat/patch-rewind"], cwd=repo, check=True)
+            pr_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+            fake_agy = Path(tmp) / "fake_agy.sh"
+            fake_agy.write_text("#!/bin/sh\ngit reset --hard HEAD~1 >/dev/null 2>&1\nexit 0\n", encoding="utf-8")
+            fake_agy.chmod(0o755)
+            prev_agy = os.environ.get("OS_AGY_BIN")
+            os.environ["OS_AGY_BIN"] = str(fake_agy)
+            try:
+                ok_rw, r_rw = attempt_green_pr_autopatch(
+                    repo="jaemunpark-source/OS",
+                    repo_root=repo,
+                    pr={"number": 12, "base_ref": "main", "head_ref": "feat/patch-rewind", "head_repo": "jaemunpark-source/OS", "head_sha": pr_sha, "draft": False},
+                    zone=green_zone,
+                    verdict=fail_verdict,
+                    max_patch_rounds=2,
+                    state_dir=Path(tmp) / "ps2",
+                    worktrees_root=Path(tmp) / "pw2",
+                    timeout=30,
+                )
+                self.assertFalse(ok_rw)
+                self.assertIn("PATCH_ABORTED_HISTORY_REWRITE", r_rw)
+                remote_after = subprocess.run(
+                    ["git", "ls-remote", "--heads", "origin", "feat/patch-rewind"],
+                    cwd=repo,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.split()[0]
+                self.assertEqual(remote_after, pr_sha)
+            finally:
+                if prev_agy is None:
+                    os.environ.pop("OS_AGY_BIN", None)
+                else:
+                    os.environ["OS_AGY_BIN"] = prev_agy
 
 
 if __name__ == "__main__":

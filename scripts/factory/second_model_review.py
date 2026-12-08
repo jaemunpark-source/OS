@@ -37,12 +37,19 @@ from zone_policy import (  # noqa: E402
     classify_changes,
     detect_auth_failure,
     detect_rate_limit,
+    parse_allowed_paths_marker_checked,
+    parse_name_status_z,
+    strip_controller_secrets,
     strip_metered_api_keys,
+    validate_allowed_paths,
 )
 
 STATUS_CONTEXT = "second-model-review"
 MAX_CHUNK_CHARS = 75_000
 PENDING_EXPIRY_SECONDS = 900
+WATCH_PATCH_PG_PORT = 55490
+ALLOWED_PATCH_BRANCH_PREFIXES = ("feat/", "fix/", "chore/", "docs/")
+SAFE_PATCH_BRANCH_RX = re.compile(r"^[A-Za-z0-9._/-]+$")
 REVIEW_COMMENT_MARKER = "<!-- os-second-model-review -->"
 BUILDER_FAMILY_MARKER_RX = re.compile(r"<!--\s*builder-family:\s*(google|openai|anthropic)\s*-->", re.IGNORECASE)
 
@@ -286,7 +293,9 @@ def fetch_pr_context(repo: str, pr_number: int) -> dict[str, Any]:
     body = str(pr_data.get("body") or "")
     fam_match = BUILDER_FAMILY_MARKER_RX.search(body)
     declared_family = fam_match.group(1).lower() if fam_match else None
+    declared_allowed_paths, allowed_paths_error = parse_allowed_paths_marker_checked(body)
 
+    head_repo_obj = (pr_data.get("head") or {}).get("repo") or {}
     return {
         "number": int(pr_data["number"]),
         "title": str(pr_data.get("title") or ""),
@@ -296,10 +305,13 @@ def fetch_pr_context(repo: str, pr_number: int) -> dict[str, Any]:
         "base_sha": base_sha,
         "head_sha": head_sha,
         "head_ref": str(pr_data["head"]["ref"]),
+        "head_repo": str(head_repo_obj.get("full_name") or ""),
         "base_ref": str(pr_data["base"]["ref"]),
         "auto_merge": pr_data.get("auto_merge"),
         "labels": [str(lbl["name"]) for lbl in pr_data.get("labels", [])],
         "declared_builder_family": declared_family,
+        "declared_allowed_paths": declared_allowed_paths,
+        "allowed_paths_error": allowed_paths_error,
         "changes": changes,
         "diff": diff_proc.stdout,
     }
@@ -548,10 +560,10 @@ def invoke_reviewer_cli(reviewer: str, prompt: str, timeout: int = 300) -> tuple
 
 
 def disarm_auto_merge_if_armed(repo: str, pr_number: int) -> None:
-    """Explicitly cancel queued GitHub auto-merge before publishing status on any RED head."""
+    """Explicitly cancel queued GitHub auto-merge before publishing status on any non-GREEN (RED/ARENA) head."""
     proc = run_cmd(["gh", "pr", "merge", str(pr_number), "--repo", repo, "--disable-auto"], timeout=30)
     if proc.returncode != 0 and "not enabled" not in proc.stderr.lower():
-        raise RuntimeError(f"Failed to disarm auto-merge on RED PR #{pr_number}: {proc.stderr.strip()}")
+        raise RuntimeError(f"Failed to disarm auto-merge on non-GREEN PR #{pr_number}: {proc.stderr.strip()}")
 
 
 def post_commit_status(
@@ -627,6 +639,11 @@ def format_pr_comment(pr: dict[str, Any], zone: ZoneDecision, verdict: ReviewVer
     if zone.zone == "RED":
         lines.append(
             f"- **Red-Zone Gate:** Manual founder review/merge required (`{', '.join(zone.reasons[:6])}`)."
+        )
+    elif zone.zone == "ARENA":
+        lines.append(
+            "- **Frontier Arena Gate:** Auto-merge blocked — must win a `bakeoff_runner.py` tournament "
+            f"strictly beating the naive baseline and passing stub-swap (`{', '.join(zone.reasons[:6])}`)."
         )
     if verdict.behavior_changes:
         lines.append("\n### Observable Behavior Changes")
@@ -765,9 +782,69 @@ def review_pr(
     zone = classify_changes(pr["changes"])
     pair_tag = f"{pr['base_sha'][:10]}..{pr['head_sha'][:10]}"
 
-    # Disarm auto-merge BEFORE posting any status if the PR touches the Red Zone
-    if zone.zone == "RED" and pr.get("auto_merge") is not None:
+    # Disarm auto-merge BEFORE posting any status if the PR is not strictly GREEN (RED or ARENA)
+    if not zone.auto_merge_allowed and pr.get("auto_merge") is not None:
         disarm_auto_merge_if_armed(repo, pr_number)
+
+    allowed_err = pr.get("allowed_paths_error")
+    if allowed_err:
+        if pr.get("auto_merge") is not None:
+            disarm_auto_merge_if_armed(repo, pr_number)
+        verdict = ReviewVerdict(
+            verdict="FAIL",
+            blockers=(f"ALLOWED_PATHS_MARKER_INVALID: {allowed_err}",),
+            majors=(),
+            minors=(),
+            plain_english_summary=(
+                "PR body contains an invalid, empty, or duplicated allowed-paths marker; failing closed without merging."
+            ),
+            behavior_changes=(),
+            reviewer_engine="policy-guard",
+            chunks_reviewed=0,
+        )
+        if post_comment:
+            post_pr_comment(repo, pr_number, format_pr_comment(pr, zone, verdict))
+        if post_status:
+            post_commit_status(
+                repo,
+                pr["head_sha"],
+                "failure",
+                f"FAIL (invalid allowed-paths marker) [{zone.zone}] [{pair_tag}]",
+            )
+        return verdict, zone, pr
+
+    declared_allowed = tuple(pr.get("declared_allowed_paths") or ())
+    if declared_allowed:
+        scope_violations = validate_allowed_paths(pr["changes"], declared_allowed)
+        if scope_violations:
+            if pr.get("auto_merge") is not None:
+                disarm_auto_merge_if_armed(repo, pr_number)
+            verdict = ReviewVerdict(
+                verdict="FAIL",
+                blockers=tuple(
+                    f"ALLOWED_PATHS_VIOLATION:{p} (declared: {', '.join(declared_allowed)})"
+                    for p in scope_violations
+                ),
+                majors=(),
+                minors=(),
+                plain_english_summary=(
+                    f"PR modified {len(scope_violations)} file(s) outside its declared disjoint "
+                    "allowed_paths lock; failing closed without merging."
+                ),
+                behavior_changes=(),
+                reviewer_engine="policy-guard",
+                chunks_reviewed=0,
+            )
+            if post_comment:
+                post_pr_comment(repo, pr_number, format_pr_comment(pr, zone, verdict))
+            if post_status:
+                post_commit_status(
+                    repo,
+                    pr["head_sha"],
+                    "failure",
+                    f"FAIL (allowed_paths violation: {len(scope_violations)} files) [{zone.zone}] [{pair_tag}]",
+                )
+            return verdict, zone, pr
 
     if post_status:
         post_commit_status(
@@ -805,7 +882,7 @@ def review_pr(
         live_info = json.loads(live_check.stdout)
         if live_info.get("head") != pr["head_sha"] or live_info.get("base") != pr["base_sha"]:
             raise RuntimeError(f"PR #{pr_number} changed during review; discarding stale verdict.")
-        if zone.zone == "RED" and live_info.get("auto_merge"):
+        if not zone.auto_merge_allowed and live_info.get("auto_merge"):
             disarm_auto_merge_if_armed(repo, pr_number)
 
     if post_comment:
@@ -869,8 +946,231 @@ def is_review_current_for_pair(record: dict[str, str] | None, base_sha: str, hea
     return False
 
 
-def run_watch_loop(args: argparse.Namespace, repo: str) -> int:
-    print(f"[watch] Monitoring open non-draft PRs targeting main on {repo} every {args.interval}s (reviewer={args.reviewer})")
+def _load_watch_patch_state(state_file: Path) -> dict[str, Any]:
+    if state_file.is_file():
+        return json.loads(state_file.read_text(encoding="utf-8"))
+    return {"prs": {}}
+
+
+def _save_watch_patch_state(state_file: Path, data: dict[str, Any]) -> None:
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_file.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, state_file)
+
+
+def verify_patch_diff_stays_green(
+    worktree_dir: Path,
+    declared_allowed_paths: tuple[str, ...],
+) -> tuple[bool, str]:
+    """Fail-closed pre-push guard: daytime Green patcher may NEVER drift into RED/ARENA or out-of-scope."""
+    diff_z = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "diff", "-z", "--no-renames", "--name-status", "origin/main...HEAD"],
+        cwd=str(worktree_dir),
+        capture_output=True,
+        timeout=30,
+    )
+    if diff_z.returncode != 0:
+        return False, f"DIFF_CHECK_FAILED:{diff_z.stderr.decode(errors='replace').strip()}"
+    changes = parse_name_status_z(diff_z.stdout)
+    new_zone = classify_changes(changes)
+    if not new_zone.auto_merge_allowed:
+        return False, f"ZONE_ESCALATED_TO_{new_zone.zone}:{','.join(new_zone.reasons[:4])}"
+    if declared_allowed_paths:
+        violations = validate_allowed_paths(changes, declared_allowed_paths)
+        if violations:
+            return False, f"ALLOWED_PATHS_VIOLATION:{','.join(violations[:4])}"
+    return True, "GREEN_CLEAN"
+
+
+def _is_safe_watch_child(parent: Path, child: Path) -> bool:
+    if child.is_symlink():
+        return False
+    parent_res = parent.resolve()
+    child_res = child.resolve()
+    return child_res != parent_res and parent_res in child_res.parents
+
+
+def _stop_watch_pg18(worktree_dir: Path, pg_port: int) -> None:
+    stop_script = worktree_dir / "scripts" / "pg18_local.sh"
+    if not stop_script.is_file():
+        return
+    stop_env = strip_controller_secrets(os.environ.copy())
+    stop_env["OS_PG_PORT"] = str(pg_port)
+    proc = run_cmd(["bash", str(stop_script), "stop"], cwd=worktree_dir, timeout=30, env=stop_env)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed to stop PG18 in {worktree_dir.name}: {proc.stderr.strip()}")
+
+
+def attempt_green_pr_autopatch(
+    *,
+    repo: str,
+    repo_root: Path,
+    pr: dict[str, Any],
+    zone: ZoneDecision,
+    verdict: ReviewVerdict,
+    max_patch_rounds: int,
+    state_dir: Path,
+    worktrees_root: Path,
+    timeout: int,
+) -> tuple[bool, str]:
+    """Bounded daytime Green-Zone auto-patcher (max 0..2 rounds) for failed Remote-Agent PRs."""
+    if max_patch_rounds < 0 or max_patch_rounds > 2:
+        raise ValueError(f"max_patch_rounds must be in 0..2, got {max_patch_rounds}")
+    if max_patch_rounds == 0:
+        return False, "PATCH_ROUNDS_ZERO"
+    if not zone.auto_merge_allowed or pr.get("draft") or pr.get("base_ref") != "main":
+        return False, f"SKIP_NON_GREEN_OR_DRAFT:{zone.zone}"
+    if pr.get("allowed_paths_error"):
+        return False, f"SKIP_INVALID_ALLOWED_PATHS_MARKER:{pr['allowed_paths_error']}"
+    head_repo = str(pr.get("head_repo") or "").strip()
+    if not head_repo or head_repo.lower() != repo.lower():
+        return False, f"SKIP_FORK_OR_MISSING_HEAD_REPO:{head_repo or 'empty'}"
+    head_ref = str(pr.get("head_ref") or "").strip()
+    if (
+        not head_ref
+        or head_ref in ("main", "master", "HEAD")
+        or head_ref.startswith(("refs/", "-"))
+        or ".." in head_ref
+        or not head_ref.startswith(ALLOWED_PATCH_BRANCH_PREFIXES)
+        or not SAFE_PATCH_BRANCH_RX.fullmatch(head_ref)
+    ):
+        return False, f"SKIP_UNSAFE_BRANCH:{head_ref}"
+
+    pr_key = str(pr["number"])
+    head_sha = str(pr["head_sha"])
+    state_file = state_dir / "watch_patch_state.json"
+    st = _load_watch_patch_state(state_file)
+    rec = st.setdefault("prs", {}).setdefault(pr_key, {"rounds_used": 0, "patched_shas": []})
+    if head_sha in rec.get("patched_shas", []):
+        return False, "ALREADY_PATCHED_THIS_SHA"
+    if int(rec.get("rounds_used", 0)) >= max_patch_rounds:
+        return False, f"PATCH_ROUND_CAP_REACHED:{rec['rounds_used']}/{max_patch_rounds}"
+
+    agy_bin = find_agy_bin()
+    if not agy_bin:
+        return False, "AGY_BIN_MISSING"
+
+    rec["rounds_used"] = int(rec.get("rounds_used", 0)) + 1
+    rec.setdefault("patched_shas", []).append(head_sha)
+    rec["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _save_watch_patch_state(state_file, st)
+
+    worktrees_root.mkdir(parents=True, exist_ok=True)
+    wt_dir = worktrees_root / f"watch-patch-pr-{pr['number']}"
+    if not _is_safe_watch_child(worktrees_root, wt_dir):
+        return False, f"UNSAFE_WORKTREE_PATH:{wt_dir}"
+    if wt_dir.exists():
+        _stop_watch_pg18(wt_dir, WATCH_PATCH_PG_PORT)
+        rm_stale = run_cmd(["git", "worktree", "remove", "--force", str(wt_dir)], cwd=repo_root, timeout=30)
+        if rm_stale.returncode != 0:
+            return False, f"STALE_WORKTREE_REMOVE_FAILED:{rm_stale.stderr.strip()[:160]}"
+
+    fetch = run_cmd(["git", "fetch", "origin", "main", head_ref, "--quiet"], cwd=repo_root, timeout=60)
+    if fetch.returncode != 0:
+        return False, f"GIT_FETCH_FAILED:{fetch.stderr.strip()[:160]}"
+
+    add = run_cmd(
+        ["git", "worktree", "add", "--detach", str(wt_dir), f"origin/{head_ref}"],
+        cwd=repo_root,
+        timeout=60,
+    )
+    if add.returncode != 0:
+        return False, f"WORKTREE_ADD_FAILED:{add.stderr.strip()[:160]}"
+
+    declared_allowed = tuple(pr.get("declared_allowed_paths") or ())
+    try:
+        before_sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt_dir, timeout=15).stdout.strip()
+        if before_sha != head_sha:
+            return False, f"HEAD_MOVED_BEFORE_PATCH:{before_sha[:10]}!={head_sha[:10]}"
+        scope_note = (
+            f"- STRICT `allowed_paths` LOCK (touch ONLY): {', '.join(declared_allowed)}\n"
+            if declared_allowed
+            else ""
+        )
+        defects = "\n".join(
+            [f"- BLOCKER: {b}" for b in verdict.blockers] + [f"- MAJOR: {m}" for m in verdict.majors]
+        )
+        patch_prompt = (
+            f"ROLE: Bounded Daytime Green-Zone Auto-Patcher for PR #{pr['number']} (round {rec['rounds_used']}/{max_patch_rounds}).\n"
+            "- Stay STRICTLY inside GREEN-zone leaf paths. NEVER edit `core-layer0/`, `docs/specs/`, `.github/`, "
+            "`contracts/`, `**/build.gradle.kts`, `scripts/factory/`, `bakeoffs/`, ARENA paths (`memory-engine/src/main/`, "
+            "unseen-schema induction, bundle reconcile), or any existing file under `*/src/test/**`.\n"
+            f"{scope_note}"
+            "- Do NOT push to GitHub (controller verifies zone and pushes).\n"
+            f"- Use `OS_PG_PORT={WATCH_PATCH_PG_PORT}` if starting local PG18, run `./gradlew check --build-cache`, "
+            "stop local PG18 (`./scripts/pg18_local.sh stop`), commit cleanly on HEAD, and exit.\n\n"
+            f"### Independent Second-Model Review Defects to Fix\n{defects}\n"
+        )
+        worker_env = strip_controller_secrets(os.environ.copy())
+        worker_env["OS_PG_PORT"] = str(WATCH_PATCH_PG_PORT)
+        proc = run_cmd(
+            [
+                agy_bin,
+                "--output-format",
+                "json",
+                "--mode",
+                "auto",
+                "--dangerously-skip-permissions",
+                f"--print={patch_prompt}",
+            ],
+            cwd=wt_dir,
+            timeout=max(timeout, 600),
+            env=worker_env,
+        )
+        if proc.returncode != 0:
+            return False, f"AGY_PATCH_FAILED:exit={proc.returncode}"
+
+        dirty = run_cmd(["git", "status", "--porcelain"], cwd=wt_dir, timeout=15)
+        if dirty.returncode != 0 or dirty.stdout.strip():
+            return False, "DIRTY_WORKTREE_AFTER_PATCH"
+
+        after_sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt_dir, timeout=15).stdout.strip()
+        if not after_sha or after_sha == head_sha:
+            return False, "NO_COMMIT_PRODUCED"
+
+        anc = run_cmd(["git", "merge-base", "--is-ancestor", head_sha, after_sha], cwd=wt_dir, timeout=15)
+        if anc.returncode != 0:
+            return False, f"PATCH_ABORTED_HISTORY_REWRITE:{head_sha[:10]}..{after_sha[:10]}"
+
+        ok_green, reason = verify_patch_diff_stays_green(wt_dir, declared_allowed)
+        if not ok_green:
+            return False, f"PATCH_ABORTED_PRE_PUSH:{reason}"
+
+        push = run_cmd(
+            ["git", "push", "origin", f"HEAD:refs/heads/{head_ref}", f"--force-with-lease=refs/heads/{head_ref}:{head_sha}"],
+            cwd=wt_dir,
+            timeout=60,
+        )
+        if push.returncode != 0:
+            return False, f"GIT_PUSH_FAILED:{push.stderr.strip()[:160]}"
+        return True, f"PATCHED_ROUND_{rec['rounds_used']}:{after_sha[:10]}"
+    finally:
+        if wt_dir.exists() and _is_safe_watch_child(worktrees_root, wt_dir):
+            try:
+                _stop_watch_pg18(wt_dir, WATCH_PATCH_PG_PORT)
+            except RuntimeError as exc:
+                print(f"[watch] PG18 cleanup warning for PR #{pr['number']}: {exc}", file=sys.stderr)
+            run_cmd(["git", "worktree", "remove", "--force", str(wt_dir)], cwd=repo_root, timeout=30)
+
+
+def run_watch_loop(args: argparse.Namespace, repo: str, repo_root: Path) -> int:
+    if args.max_patch_rounds < 0 or args.max_patch_rounds > 2:
+        raise ValueError(f"--max-patch-rounds must be in 0..2, got {args.max_patch_rounds}")
+    patch_state_dir = (
+        Path(args.patch_state_dir)
+        if args.patch_state_dir
+        else (repo_root.parent / ".os-factory-state" / "watch-patcher")
+    )
+    patch_worktrees_dir = (
+        Path(args.patch_worktrees_dir)
+        if args.patch_worktrees_dir
+        else (repo_root.parent / ".os-factory-worktrees" / "watch-patcher")
+    )
+    print(
+        f"[watch] Monitoring open non-draft PRs targeting main on {repo} every {args.interval}s "
+        f"(reviewer={args.reviewer}, auto_patch_green={args.auto_patch_green}, max_patch_rounds={args.max_patch_rounds})"
+    )
     while True:
         proc = run_cmd(
             [
@@ -932,15 +1232,22 @@ def run_watch_loop(args: argparse.Namespace, repo: str) -> int:
                         and existing.get("state") == "success"
                         and item.get("autoMergeRequest") is None
                     ):
-                        pr_ctx = fetch_pr_context(repo, num)
-                        z = classify_changes(pr_ctx["changes"])
-                        if z.auto_merge_allowed and enable_auto_merge_if_green(repo, pr_ctx, z):
-                            print(f"[watch] Enabled auto-merge on green PR #{num}")
+                        try:
+                            pr_ctx = fetch_pr_context(repo, num)
+                            z = classify_changes(pr_ctx["changes"])
+                            declared_allowed = tuple(pr_ctx.get("declared_allowed_paths") or ())
+                            scope_ok = not pr_ctx.get("allowed_paths_error") and (
+                                not declared_allowed or not validate_allowed_paths(pr_ctx["changes"], declared_allowed)
+                            )
+                            if z.auto_merge_allowed and scope_ok and enable_auto_merge_if_green(repo, pr_ctx, z):
+                                print(f"[watch] Enabled auto-merge on green PR #{num}")
+                        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                            print(f"[watch] Auto-merge retry skipped for PR #{num}: {exc}", file=sys.stderr)
                     continue
 
                 print(f"[watch] Reviewing PR #{num} ({base_sha[:8]}..{sha[:8]}): {item.get('title', '')[:70]}")
                 try:
-                    verdict, zone, _ = review_pr(
+                    verdict, zone, pr_ctx = review_pr(
                         repo=repo,
                         pr_number=num,
                         reviewer=args.reviewer,
@@ -955,7 +1262,20 @@ def run_watch_loop(args: argparse.Namespace, repo: str) -> int:
                         f"({len(verdict.blockers)}B/{len(verdict.majors)}M, {verdict.chunks_reviewed} chunks) "
                         f"zone={zone.zone}"
                     )
-                except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                    if args.auto_patch_green and verdict.verdict == "FAIL" and zone.auto_merge_allowed:
+                        patched, patch_detail = attempt_green_pr_autopatch(
+                            repo=repo,
+                            repo_root=repo_root,
+                            pr=pr_ctx,
+                            zone=zone,
+                            verdict=verdict,
+                            max_patch_rounds=args.max_patch_rounds,
+                            state_dir=patch_state_dir,
+                            worktrees_root=patch_worktrees_dir,
+                            timeout=args.timeout,
+                        )
+                        print(f"[watch] PR #{num} daytime green auto-patch -> ok={patched} ({patch_detail})")
+                except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
                     print(f"[watch] PR #{num} deferred: {exc}", file=sys.stderr)
                     if "RATE_LIMIT" in str(exc):
                         time.sleep(max(args.interval, 300))
@@ -1014,6 +1334,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     watch.add_argument("--interval", type=int, default=60)
     watch.add_argument("--timeout", type=int, default=300)
     watch.add_argument("--auto-merge-green", action="store_true")
+    watch.add_argument("--auto-patch-green", action="store_true", help="Run bounded local agy auto-patch (max 2 rounds) on failed Green-Zone PRs")
+    watch.add_argument("--max-patch-rounds", type=int, default=2, help="Hard cap 0..2 patch rounds per failed Green-Zone PR")
+    watch.add_argument("--patch-state-dir", default=None)
+    watch.add_argument("--patch-worktrees-dir", default=None)
     watch.add_argument("--once", action="store_true")
 
     sub.add_parser("doctor", help="Check local gh/agy/codex/claude availability")
@@ -1030,7 +1354,7 @@ def main(argv: list[str] | None = None) -> int:
 
     repo = resolve_repo_slug(args.repo, repo_root)
     if args.command == "watch":
-        return run_watch_loop(args, repo)
+        return run_watch_loop(args, repo, repo_root)
 
     verdict, zone, pr = review_pr(
         repo=repo,

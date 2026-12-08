@@ -18,6 +18,7 @@
 /docs/specs/                        @jaemunpark-source
 /docker/                            @jaemunpark-source
 /scripts/factory/                   @jaemunpark-source
+/bakeoffs/                          @jaemunpark-source
 /tasks/acceptance_specs.md          @jaemunpark-source
 **/CoreLayer0Test.kt                @jaemunpark-source
 **/AdapterKrDocsTest.kt             @jaemunpark-source
@@ -25,3 +26,22 @@
 **/*RedTest.kt                      @jaemunpark-source
 **/*RedTests.kt                     @jaemunpark-source
 **/*CoreRedTests.kt                 @jaemunpark-source
+
+# Frontier ARENA Production Paths (never auto-merged; require tournament victory)
+/memory-engine/src/main/                                                    @jaemunpark-source
+/onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/schema/          @jaemunpark-source
+/onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/induction/       @jaemunpark-source
+/onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/Sw00ErpNormalizer.kt   @jaemunpark-source
+/onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/Sw00FreeScanEngine.kt  @jaemunpark-source
+/onboarding-sbs-ingest/src/main/**/*UnseenSchema*.kt                        @jaemunpark-source
+/onboarding-sbs-ingest/src/main/**/*SchemaInduction*.kt                     @jaemunpark-source
+/onboarding-sbs-ingest/src/main/**/*SchemaMapper*.kt                        @jaemunpark-source
+/adapter-kr-docs/src/main/kotlin/kr/ai/os/ingest/reconcile/                 @jaemunpark-source
+/layer1-accounting/src/main/kotlin/kr/ai/os/accounting/reconcile/           @jaemunpark-source
+/adapter-kr-docs/src/main/**/*BundleReconcil*.kt                            @jaemunpark-source
+/adapter-kr-docs/src/main/**/*P2pReconcil*.kt                               @jaemunpark-source
+/layer1-accounting/src/main/**/*BundleReconcil*.kt                          @jaemunpark-source
+/layer1-accounting/src/main/**/*P2pReconcil*.kt                             @jaemunpark-source
+/rule-factory-l15/src/main/                                                 @jaemunpark-source
+/adapter-kr-docs/src/main/kotlin/kr/ai/os/ingest/ocr/                       @jaemunpark-source
+/adapter-kr-docs/src/main/**/*OcrExtract*.kt                                @jaemunpark-source

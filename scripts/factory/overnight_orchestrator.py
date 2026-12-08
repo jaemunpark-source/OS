@@ -54,9 +54,12 @@ from zone_policy import (  # noqa: E402
     classify_changes,
     detect_auth_failure,
     detect_rate_limit,
+    find_concurrent_path_overlaps,
     infer_builder_family,
+    normalize_allowed_pattern,
     parse_name_status_z,
     strip_controller_secrets,
+    validate_allowed_paths,
 )
 
 STATE_LOCK = threading.Lock()
@@ -76,13 +79,24 @@ class TaskSpec:
     card_path: str
     branch: str
     depends_on: tuple[str, ...]
-    expected_zone: str  # "GREEN" or "RED"
+    expected_zone: str  # "GREEN" | "ARENA" | "RED"
     acceptance_ids: tuple[str, ...]
     max_fix_rounds: int
     builder_runner: str  # "agy-local" or "agy-remote"
     builder_model: str | None
     builder_effort: str | None
     timeout_minutes: int
+    allowed_paths: tuple[str, ...] = ()
+
+
+def combine_zones(*zones: str) -> str:
+    """Precedence: RED > ARENA > GREEN."""
+    norm = [z.strip().upper() for z in zones if z]
+    if "RED" in norm:
+        return "RED"
+    if "ARENA" in norm:
+        return "ARENA"
+    return "GREEN"
 
 
 def utc_now_iso() -> str:
@@ -193,8 +207,13 @@ def load_and_validate_queue(queue_path: Path, repo_root: Path) -> list[TaskSpec]
             )
 
         zone = str(item.get("expected_zone", "GREEN")).strip().upper()
-        if zone not in ("GREEN", "RED"):
-            raise ValueError(f"Task '{tid}' invalid expected_zone: {zone}")
+        if zone not in ("GREEN", "ARENA", "RED"):
+            raise ValueError(f"Task '{tid}' invalid expected_zone: {zone} (must be GREEN, ARENA, or RED)")
+
+        raw_allowed = item.get("allowed_paths") or []
+        if not isinstance(raw_allowed, list):
+            raise ValueError(f"Task '{tid}' allowed_paths must be a list of repo-relative path patterns.")
+        allowed_paths = tuple(normalize_allowed_pattern(str(p)) for p in raw_allowed if str(p).strip())
 
         branch = str(item.get("branch") or f"feat/factory-{tid}").strip()
         validate_branch_name(branch)
@@ -233,6 +252,7 @@ def load_and_validate_queue(queue_path: Path, repo_root: Path) -> list[TaskSpec]
                 builder_model=item.get("model"),
                 builder_effort=item.get("effort"),
                 timeout_minutes=timeout_min,
+                allowed_paths=allowed_paths,
             )
         )
 
@@ -258,6 +278,15 @@ def load_and_validate_queue(queue_path: Path, repo_root: Path) -> list[TaskSpec]
 
     for t in tasks:
         dfs(t.id)
+
+    overlaps = find_concurrent_path_overlaps(
+        [(t.id, t.depends_on, t.allowed_paths) for t in tasks]
+    )
+    if overlaps:
+        raise ValueError(
+            "Concurrent queue tasks declare overlapping allowed_paths (add depends_on or split paths): "
+            + "; ".join(overlaps)
+        )
 
     return tasks
 
@@ -301,6 +330,7 @@ def render_morning_briefing(tasks: list[TaskSpec], state: dict[str, Any]) -> str
 
     merged = by_status.get("MERGED", [])
     red_wait = by_status.get("WAITING_FOUNDER_RED_ZONE", [])
+    arena_wait = by_status.get("WAITING_FOUNDER_ARENA_GATE", [])
     failed = by_status.get("FAILED", [])
     rate_lim = by_status.get("RATE_LIMITED", [])
     running = by_status.get("RUNNING", [])
@@ -311,6 +341,7 @@ def render_morning_briefing(tasks: list[TaskSpec], state: dict[str, Any]) -> str
         "",
         f"- **Updated (UTC):** `{utc_now_iso()}`",
         f"- **Totals:** `{len(merged)}` merged · `{len(red_wait)}` awaiting founder Red-Zone click · "
+        f"`{len(arena_wait)}` awaiting Arena gate · "
         f"`{len(failed)}` blocked/escalated · `{len(rate_lim)}` rate-limited · "
         f"`{len(running)}` running · `{len(pending)}` queued",
         "",
@@ -319,6 +350,12 @@ def render_morning_briefing(tasks: list[TaskSpec], state: dict[str, Any]) -> str
     if red_wait:
         lines.append("## Needs Your Approval (Red Zone — Safety Wall Held)")
         for t, st in red_wait:
+            lines.append(f"- **PR #{st['pr_number']} — {t.title}** (`{t.id}`): {st['summary']}")
+        lines.append("")
+
+    if arena_wait:
+        lines.append("## Needs Arena Tournament / Founder Gate (Arena Zone)")
+        for t, st in arena_wait:
             lines.append(f"- **PR #{st['pr_number']} — {t.title}** (`{t.id}`): {st['summary']}")
         lines.append("")
 
@@ -517,6 +554,7 @@ def has_executable_test_assertion(kotlin_source: str) -> bool:
 def validate_test_writer_outputs(
     worktree_dir: Path,
     pre_hashes: dict[str, str],
+    allowed_paths: tuple[str, ...] = (),
 ) -> dict[str, str]:
     """Ensure Test-Writer created >=1 NEW executable AcceptanceLockedTest with assertions and touched nothing else."""
     changed_proc = run_cmd(
@@ -564,6 +602,19 @@ def validate_test_writer_outputs(
         raise RuntimeError(
             f"Test-Writer modified non-acceptance-test or pre-existing files (forbidden): {', '.join(bad_files)}"
         )
+
+    if allowed_paths:
+        from zone_policy import FileChange  # local import keeps module top clean
+
+        tw_scope_violations = validate_allowed_paths(
+            [FileChange(path=p, status="A") for p in touched_paths],
+            allowed_paths,
+        )
+        if tw_scope_violations:
+            raise RuntimeError(
+                f"Test-Writer wrote locked tests outside allowed_paths ({', '.join(allowed_paths)}): "
+                f"{', '.join(tw_scope_violations)}"
+            )
 
     post_hashes = snapshot_locked_acceptance_tests(worktree_dir)
     for rel, old_sha in pre_hashes.items():
@@ -678,15 +729,38 @@ def ensure_pushed_and_pr(
     if head_proc.returncode != 0 or not head_sha:
         raise RuntimeError(f"git rev-parse HEAD failed: {head_proc.stderr.strip()}")
 
-    # Verify locked acceptance test blobs on the EXACT commit about to be pushed (post-rebase!)
+    # Verify locked acceptance test blobs on the EXACT commit about to be pushed (post-commit & post-rebase!)
     if locked_test_hashes:
         blob_violations = verify_locked_blobs_at_commit(worktree_dir, head_sha, locked_test_hashes)
         if blob_violations:
             raise RuntimeError(f"Locked acceptance test tampered at push head {head_sha[:8]}: {blob_violations}")
 
+    # Enforce exclusive allowed_paths lock on the EXACT committed & rebased tree strictly BEFORE git push
+    if task.allowed_paths:
+        diff_z = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "diff", "-z", "--no-renames", "--name-status", f"origin/main...{head_sha}"],
+            cwd=str(worktree_dir),
+            capture_output=True,
+            timeout=20,
+        )
+        if diff_z.returncode != 0:
+            raise RuntimeError(f"Post-commit allowed_paths diff failed: {diff_z.stderr.decode(errors='replace').strip()}")
+        scope_violations = validate_allowed_paths(parse_name_status_z(diff_z.stdout), task.allowed_paths)
+        if scope_violations:
+            raise RuntimeError(
+                f"Builder committed files outside exclusive allowed_paths lock ({', '.join(task.allowed_paths)}): "
+                f"{list(scope_violations)}"
+            )
+
     push = run_cmd(["git", "push", "-u", "origin", task.branch, "--force-with-lease"], cwd=worktree_dir, timeout=60)
     if push.returncode != 0:
         raise RuntimeError(f"git push failed: {push.stderr.strip()}")
+
+    allowed_marker = (
+        f"<!-- allowed-paths: {', '.join(task.allowed_paths)} -->\n"
+        if task.allowed_paths
+        else ""
+    )
 
     existing = run_cmd(
         [
@@ -702,7 +776,7 @@ def ensure_pushed_and_pr(
             "--state",
             "open",
             "--json",
-            "number,isDraft,headRefName,baseRefName",
+            "number,isDraft,headRefName,baseRefName,body",
         ],
         cwd=worktree_dir,
         timeout=30,
@@ -713,12 +787,31 @@ def ensure_pushed_and_pr(
         pr_num = int(matching[0]["number"])
         if matching[0].get("isDraft"):
             run_cmd(["gh", "pr", "ready", str(pr_num), "--repo", repo], cwd=worktree_dir, timeout=30)
+        if allowed_marker:
+            from zone_policy import ALLOWED_PATHS_MARKER_RX
+
+            cur_body = str(matching[0].get("body") or "")
+            existing_markers = ALLOWED_PATHS_MARKER_RX.findall(cur_body)
+            if len(existing_markers) != 1 or allowed_marker.strip() not in cur_body:
+                cleaned_body = ALLOWED_PATHS_MARKER_RX.sub("", cur_body).lstrip()
+                new_body = allowed_marker + cleaned_body
+                edit_rc = run_cmd(
+                    ["gh", "pr", "edit", str(pr_num), "--repo", repo, "--body", new_body],
+                    cwd=worktree_dir,
+                    timeout=30,
+                )
+                if edit_rc.returncode != 0:
+                    raise RuntimeError(
+                        f"Failed to sync allowed-paths marker on existing PR #{pr_num}: {edit_rc.stderr.strip()}"
+                    )
         return pr_num, head_sha
 
     body = (
         f"<!-- builder-family: {builder_family} -->\n"
+        f"{allowed_marker}"
         f"Automated build-factory PR for task `{task.id}` (`{task.card_path}`).\n\n"
         f"- Expected zone: `{task.expected_zone}`\n"
+        f"- Allowed paths lock: `{', '.join(task.allowed_paths) or 'module-default'}`\n"
         f"- Acceptance specs: `{', '.join(task.acceptance_ids) or 'none'}`\n"
     )
     created = run_cmd(
@@ -836,7 +929,7 @@ def reconcile_waiting_red_prs(
             st = state["tasks"][t.id]
             status = st["status"]
             pr_num = st.get("pr_number")
-        if status != "WAITING_FOUNDER_RED_ZONE" or not pr_num:
+        if status not in ("WAITING_FOUNDER_RED_ZONE", "WAITING_FOUNDER_ARENA_GATE") or not pr_num:
             continue
         proc = run_cmd(
             ["gh", "pr", "view", str(pr_num), "--repo", repo, "--json", "state,baseRefName"],
@@ -850,8 +943,9 @@ def reconcile_waiting_red_prs(
                     with GIT_LOCK:
                         run_cmd(["git", "worktree", "remove", "--force", str(wt)], cwd=repo_root, timeout=30)
                 with STATE_LOCK:
+                    gate_label = "Arena-Zone" if status == "WAITING_FOUNDER_ARENA_GATE" else "Red-Zone"
                     state["tasks"][t.id]["status"] = "MERGED"
-                    state["tasks"][t.id]["summary"] = f"Founder merged Red-Zone PR #{pr_num} into main"
+                    state["tasks"][t.id]["summary"] = f"Founder merged {gate_label} PR #{pr_num} into main"
                     state["tasks"][t.id]["updated_at"] = utc_now_iso()
                 changed = True
     return changed
@@ -909,11 +1003,17 @@ def execute_task(
             acc_rows = extract_acceptance_rows(repo_root, task.acceptance_ids)
             pre_hashes = snapshot_locked_acceptance_tests(worktree_dir)
             update_task_state(summary="Layer 1 Test-Writer locking plain-English acceptance tests")
+            tw_allowed = (
+                f"Create new test files STRICTLY inside `allowed_paths`: {', '.join(task.allowed_paths)}.\n"
+                if task.allowed_paths
+                else ""
+            )
             tw_prompt = (
                 "ROLE: Clean-Room Test-Writer (Layer 1). You write ONLY brand-new locked behavioral tests "
                 "named `*AcceptanceLockedTest.kt` under `<module>/src/test/kotlin/...` implementing the "
                 "plain-English acceptance rows below with real assertions (never empty `@Test` bodies). "
-                "Do NOT implement production code. Do NOT edit any other file.\n\n"
+                "Do NOT implement production code. Do NOT edit any other file.\n"
+                f"{tw_allowed}\n"
                 f"### Task Card ({task.card_path})\n{card_text}\n\n"
                 f"### Locked Plain-English Acceptance Rows\n{acc_rows}\n\n"
                 "Create the new `*AcceptanceLockedTest.kt` file(s) with executable `@Test` assertions and exit."
@@ -929,7 +1029,11 @@ def execute_task(
                 timeout_seconds=timeout_sec,
                 worker_env=worker_env,
             )
-            locked_test_hashes = validate_test_writer_outputs(worktree_dir, pre_hashes)
+            locked_test_hashes = validate_test_writer_outputs(
+                worktree_dir,
+                pre_hashes,
+                allowed_paths=task.allowed_paths,
+            )
             tw_status = run_cmd(["git", "status", "--porcelain"], cwd=worktree_dir, timeout=20)
             if tw_status.returncode != 0:
                 raise RuntimeError(f"git status failed before committing locked tests: {tw_status.stderr.strip()}")
@@ -949,9 +1053,15 @@ def execute_task(
         # Builder pass (or resume interrupted session)
         conv_id: str | None = prior_conv_id
         update_task_state(summary="Builder agent implementing task in isolated worktree")
+        allowed_rule = (
+            f"- EXCLUSIVE `allowed_paths` LOCK (touch ONLY): {', '.join(task.allowed_paths)}\n"
+            if task.allowed_paths
+            else ""
+        )
         if conv_id:
             builder_prompt = (
-                f"Resume task `{task.id}` ({task.title}) in this worktree. "
+                f"Resume task `{task.id}` ({task.title}) in this worktree.\n"
+                f"{allowed_rule}"
                 "Finish any remaining implementation/tests, run local verification using env `OS_PG_PORT`, "
                 "stop local PG18 via `./scripts/pg18_local.sh stop`, commit cleanly, and exit."
             )
@@ -959,7 +1069,8 @@ def execute_task(
             builder_prompt = (
                 f"ROLE: Build-Factory Engineer executing task `{task.id}` ({task.title}) in an isolated worktree.\n"
                 "Follow `AGENTS.md` and `.agents/skills/pstack-eng/SKILL.md` strictly.\n"
-                "- NEVER edit existing test files, `**/build.gradle.kts`, `gradlew*`, or any `*AcceptanceLockedTest.kt` file.\n"
+                "- NEVER edit existing test files, `**/build.gradle.kts`, `gradlew*`, `bakeoffs/`, or any `*AcceptanceLockedTest.kt` file.\n"
+                f"{allowed_rule}"
                 "- Do NOT push to GitHub (controller handles git push and PR lifecycle).\n"
                 "- Keep changes tightly scoped to this task card.\n"
                 f"- Use `OS_PG_PORT={pg_port}` (already set in env) if starting local PG18, run `./gradlew check --build-cache`, "
@@ -997,7 +1108,7 @@ def execute_task(
             if diff_z.returncode != 0:
                 raise RuntimeError(f"Local zone diff failed: {diff_z.stderr.decode(errors='replace').strip()}")
             local_zone = classify_changes(parse_name_status_z(diff_z.stdout))
-            effective_zone = "RED" if (task.expected_zone == "RED" or local_zone.zone == "RED") else "GREEN"
+            effective_zone = combine_zones(task.expected_zone, local_zone.zone)
             update_task_state(
                 pr_number=pr_num,
                 zone=effective_zone,
@@ -1006,8 +1117,8 @@ def execute_task(
             )
 
             ci_ok, ci_msg = wait_for_ci_check(repo, pr_num, head_sha)
-            # Disarm auto-merge BEFORE posting review status whenever task or local diff is RED
-            if task.expected_zone == "RED" or not local_zone.auto_merge_allowed:
+            # Disarm auto-merge BEFORE posting review status whenever task or local diff is RED or ARENA
+            if effective_zone != "GREEN" or not local_zone.auto_merge_allowed:
                 disarm_auto_merge_if_armed(repo, pr_num)
 
             verdict: ReviewVerdict
@@ -1027,22 +1138,27 @@ def execute_task(
                 )
 
             if ci_ok and verdict.verdict == "PASS":
-                if (
-                    task.expected_zone == "RED"
-                    or not local_zone.auto_merge_allowed
-                    or not pr_zone.auto_merge_allowed
-                ):
+                final_zone = combine_zones(task.expected_zone, local_zone.zone, pr_zone.zone)
+                if final_zone != "GREEN" or not local_zone.auto_merge_allowed or not pr_zone.auto_merge_allowed:
                     if pr_ctx.get("auto_merge") is not None:
                         disarm_auto_merge_if_armed(repo, pr_num)
-                    red_reasons = list(dict.fromkeys(list(local_zone.reasons) + list(pr_zone.reasons)))
-                    if task.expected_zone == "RED":
-                        red_reasons.insert(0, "EXPLICIT_TASK_RED_ZONE")
+                    hold_reasons = list(dict.fromkeys(list(local_zone.reasons) + list(pr_zone.reasons)))
+                    if task.expected_zone in ("RED", "ARENA"):
+                        hold_reasons.insert(0, f"EXPLICIT_TASK_{task.expected_zone}_ZONE")
+                    wait_status = (
+                        "WAITING_FOUNDER_ARENA_GATE" if final_zone == "ARENA" else "WAITING_FOUNDER_RED_ZONE"
+                    )
+                    gate_text = (
+                        "paused for Arena tournament / founder approval"
+                        if final_zone == "ARENA"
+                        else "paused for founder approval"
+                    )
                     update_task_state(
-                        status="WAITING_FOUNDER_RED_ZONE",
-                        zone="RED",
+                        status=wait_status,
+                        zone=final_zone,
                         summary=(
-                            f"CI + 2nd-model review PASSED; paused for founder approval "
-                            f"({', '.join(red_reasons[:4])}). {verdict.plain_english_summary}"
+                            f"CI + 2nd-model review PASSED; {gate_text} "
+                            f"({', '.join(hold_reasons[:4])}). {verdict.plain_english_summary}"
                         ),
                     )
                     return
@@ -1103,11 +1219,15 @@ def execute_task(
                             f"PR #{pr_num} failed re-verification after behind-main update "
                             f"(ci_ok={re_ci_ok}, review={re_verdict.verdict}): {re_ci_msg[:180]}"
                         )
-                    if task.expected_zone == "RED" or not re_zone.auto_merge_allowed:
+                    re_final_zone = combine_zones(task.expected_zone, re_zone.zone)
+                    if re_final_zone != "GREEN" or not re_zone.auto_merge_allowed:
+                        wait_status = (
+                            "WAITING_FOUNDER_ARENA_GATE" if re_final_zone == "ARENA" else "WAITING_FOUNDER_RED_ZONE"
+                        )
                         update_task_state(
-                            status="WAITING_FOUNDER_RED_ZONE",
-                            zone="RED",
-                            summary="Post-update diff entered Red Zone; auto-merge disarmed for founder approval.",
+                            status=wait_status,
+                            zone=re_final_zone,
+                            summary=f"Post-update diff entered {re_final_zone} Zone; auto-merge disarmed for founder approval.",
                         )
                         return
                     if not enable_auto_merge_if_green(repo, re_ctx, re_zone):
@@ -1146,7 +1266,8 @@ def execute_task(
                 )
             fix_lines.append(
                 "\nFix every defect above without weakening tests or touching locked `*AcceptanceLockedTest.kt` files. "
-                "Re-verify locally, stop local PG18, commit on this branch, and exit."
+                + (f"Stay strictly inside `allowed_paths`: {', '.join(task.allowed_paths)}. " if task.allowed_paths else "")
+                + "Re-verify locally, stop local PG18, commit on this branch, and exit."
             )
             conv_id, _ = invoke_agy(
                 agy_bin=agy_bin,
@@ -1200,10 +1321,11 @@ def run_orchestrator(args: argparse.Namespace) -> int:
         for t in tasks:
             deps = ",".join(t.depends_on) if t.depends_on else "none"
             acc = ",".join(t.acceptance_ids) if t.acceptance_ids else "none"
+            paths = ",".join(t.allowed_paths) if t.allowed_paths else "module-default"
             fam = infer_builder_family(t.builder_model)
             print(
                 f"  - {t.id} [{t.expected_zone}] runner={t.builder_runner} family={fam} "
-                f"deps={deps} acc={acc} :: {t.title}"
+                f"deps={deps} acc={acc} paths={paths} :: {t.title}"
             )
         return 0
 
@@ -1279,11 +1401,12 @@ def run_orchestrator(args: argparse.Namespace) -> int:
                             continue
                         deps_met = all(state["tasks"][d]["status"] == "MERGED" for d in t.depends_on)
                         deps_blocked = any(
-                            state["tasks"][d]["status"] in ("FAILED", "WAITING_FOUNDER_RED_ZONE")
+                            state["tasks"][d]["status"]
+                            in ("FAILED", "WAITING_FOUNDER_RED_ZONE", "WAITING_FOUNDER_ARENA_GATE")
                             for d in t.depends_on
                         )
                         if deps_blocked:
-                            st["summary"] = "Paused: waiting on blocked or Red-Zone upstream task"
+                            st["summary"] = "Paused: waiting on blocked, Red-Zone, or Arena-Zone upstream task"
                             continue
                         if deps_met:
                             ready_tasks.append(t)
