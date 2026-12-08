@@ -5,6 +5,8 @@ import kr.ai.os.core.ActorRef
 import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
+import kr.ai.os.core.LedgerLegInput
+import kr.ai.os.core.ModuleTxExecutor
 import kr.ai.os.core.OriginSurface
 import kr.ai.os.core.OriginTaint
 import kr.ai.os.core.PeriodId
@@ -566,6 +568,8 @@ object StaffAiAndSplittingGuard {
     /**
      * Verifies in PostgreSQL (`t1_org_seat`, `t1_seat_holding`, `t1_agent_identity`) that the acting human
      * or sponsoring human seat holds active CFO authority so `isCfoCrossDepartmentRead` can never be caller-spoofed.
+     * Clamps seat verification time to `GREATEST(dbClockNow, entityChainLastAt, nowUtc)` so backdated `nowUtc`
+     * cannot resurrect expired acting CFO holdings.
      */
     fun verifyCfoCrossDeptReadAuthority(
         conn: Connection,
@@ -573,9 +577,23 @@ object StaffAiAndSplittingGuard {
         actor: ActorRef,
         nowUtc: Instant,
     ) {
+        val dbNow = conn.prepareStatement("SELECT clock_timestamp()").use { ps ->
+            ps.executeQuery().use { rs -> rs.next(); rs.getTimestamp(1).toInstant() }
+        }
+        val chainLastAt = conn.prepareStatement(
+            "SELECT MAX(last_recorded_at) FROM t3.entity_chain_head WHERE entity_id = ?",
+        ).use { ps ->
+            ps.setString(1, entityId.value)
+            ps.executeQuery().use { rs -> if (rs.next()) rs.getTimestamp(1)?.toInstant() else null }
+        }
+        var clampedNow = if (nowUtc.isAfter(dbNow)) nowUtc else dbNow
+        if (chainLastAt != null && chainLastAt.isAfter(clampedNow)) {
+            clampedNow = chainLastAt
+        }
+
         val targetSeatId = when (actor.actorKind) {
             ActorKind.HUMAN -> {
-                kr.ai.os.core.WriteGate.verifyActiveHumanSeat(conn, entityId, actor, nowUtc)
+                kr.ai.os.core.WriteGate.verifyActiveHumanSeat(conn, entityId, actor, clampedNow)
                 actor.seatId!!
             }
             ActorKind.AGENT -> {
@@ -658,6 +676,7 @@ object StaffAiAndSplittingGuard {
 
     /**
      * Deterministic rolling 24h & 30d `(counterparty, contract)` transaction-splitting guard (`쪼개기 결재 차단`).
+     * When `contractId == "__ANY__"` (wildcard policy), sums across ALL `contract_id`s for `(entity_id, counterparty_id)`.
      */
     fun assertNoTransactionSplitting(
         conn: Connection,
@@ -675,13 +694,14 @@ object StaffAiAndSplittingGuard {
         }
         val normCp = CanonicalJson.normalizeNfc(counterpartyId).trim()
         val normContract = CanonicalJson.normalizeNfc(contractId.orEmpty()).trim().ifEmpty { NO_CONTRACT_BUCKET }
+        val sumAllContracts = normContract == "__ANY__"
         conn.prepareStatement("SELECT pg_advisory_xact_lock(?)").use { ps ->
             ps.setLong(1, CanonicalJson.advisoryKeyInt64("AD_SPLIT_GUARD", "${entityId.value}:$normCp:$normContract"))
             ps.execute()
         }
         val effNow = clampMonotonicSpendClock(conn, entityId, nowUtc)
-        val prior24h = sumRollingSpend(conn, entityId, normCp, normContract, effNow.minusSeconds(86_400L), effNow)
-        val prior30d = sumRollingSpend(conn, entityId, normCp, normContract, effNow.minusSeconds(30L * 86_400L), effNow)
+        val prior24h = sumRollingSpend(conn, entityId, normCp, normContract, effNow.minusSeconds(86_400L), effNow, sumAllContracts)
+        val prior30d = sumRollingSpend(conn, entityId, normCp, normContract, effNow.minusSeconds(30L * 86_400L), effNow, sumAllContracts)
         val aiFlag = if (actor.actorKind == ActorKind.AGENT) " [HIGH_SEV_AI_SPLITTING_DEFECT]" else ""
         val cum24h = try {
             Math.addExact(prior24h, functionalKrwMinor)
@@ -773,7 +793,27 @@ object StaffAiAndSplittingGuard {
         contractId: String,
         fromUtc: Instant,
         toUtc: Instant,
+        sumAllContracts: Boolean,
     ): Long {
+        if (sumAllContracts) {
+            conn.prepareStatement(
+                """
+                SELECT COALESCE(SUM(functional_krw_minor), 0)
+                FROM approval_desk.splitting_spend_ledger
+                WHERE entity_id = ? AND counterparty_id = ?
+                  AND recorded_at_utc >= ? AND recorded_at_utc <= ?
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, counterpartyId)
+                ps.setTimestamp(3, Timestamp.from(fromUtc))
+                ps.setTimestamp(4, Timestamp.from(toUtc))
+                ps.executeQuery().use { rs ->
+                    rs.next()
+                    return rs.getLong(1)
+                }
+            }
+        }
         conn.prepareStatement(
             """
             SELECT COALESCE(SUM(functional_krw_minor), 0)
@@ -810,6 +850,7 @@ object StaffAiAndSplittingGuard {
         }
         val normCp = CanonicalJson.normalizeNfc(counterpartyId).trim()
         val normContract = CanonicalJson.normalizeNfc(contractId.orEmpty()).trim().ifEmpty { NO_CONTRACT_BUCKET }
+        val sumAllContracts = normContract == "__ANY__"
         exec.advisoryXactLock("AD_SPLIT_GUARD", "$normCp:$normContract")
         val maxTs = exec.queryReadOnly(
             sql = "SELECT MAX(recorded_at_utc) FROM approval_desk.splitting_spend_ledger WHERE entity_id = ?",
@@ -817,8 +858,8 @@ object StaffAiAndSplittingGuard {
             mapper = { rs -> if (rs.next()) rs.getTimestamp(1)?.toInstant() else null },
         )
         val effNow = if (maxTs != null && nowUtc.isBefore(maxTs)) maxTs else nowUtc
-        val prior24h = sumRollingSpend(exec, entityId, normCp, normContract, effNow.minusSeconds(86_400L), effNow)
-        val prior30d = sumRollingSpend(exec, entityId, normCp, normContract, effNow.minusSeconds(30L * 86_400L), effNow)
+        val prior24h = sumRollingSpend(exec, entityId, normCp, normContract, effNow.minusSeconds(86_400L), effNow, sumAllContracts)
+        val prior30d = sumRollingSpend(exec, entityId, normCp, normContract, effNow.minusSeconds(30L * 86_400L), effNow, sumAllContracts)
         val aiFlag = if (actor.actorKind == ActorKind.AGENT) " [HIGH_SEV_AI_SPLITTING_DEFECT]" else ""
         val cum24h = try {
             Math.addExact(prior24h, functionalKrwMinor)
@@ -896,22 +937,80 @@ object StaffAiAndSplittingGuard {
         contractId: String,
         fromUtc: Instant,
         toUtc: Instant,
-    ): Long = exec.queryReadOnly(
-        sql = """
-            SELECT COALESCE(SUM(functional_krw_minor), 0)
-            FROM approval_desk.splitting_spend_ledger
-            WHERE entity_id = ? AND counterparty_id = ? AND contract_id = ?
-              AND recorded_at_utc >= ? AND recorded_at_utc <= ?
-        """.trimIndent(),
-        binder = { ps ->
+        sumAllContracts: Boolean,
+    ): Long = if (sumAllContracts) {
+        exec.queryReadOnly(
+            sql = """
+                SELECT COALESCE(SUM(functional_krw_minor), 0)
+                FROM approval_desk.splitting_spend_ledger
+                WHERE entity_id = ? AND counterparty_id = ?
+                  AND recorded_at_utc >= ? AND recorded_at_utc <= ?
+            """.trimIndent(),
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, counterpartyId)
+                ps.setTimestamp(3, Timestamp.from(fromUtc))
+                ps.setTimestamp(4, Timestamp.from(toUtc))
+            },
+            mapper = { rs -> rs.next(); rs.getLong(1) },
+        )
+    } else {
+        exec.queryReadOnly(
+            sql = """
+                SELECT COALESCE(SUM(functional_krw_minor), 0)
+                FROM approval_desk.splitting_spend_ledger
+                WHERE entity_id = ? AND counterparty_id = ? AND contract_id = ?
+                  AND recorded_at_utc >= ? AND recorded_at_utc <= ?
+            """.trimIndent(),
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, counterpartyId)
+                ps.setString(3, contractId)
+                ps.setTimestamp(4, Timestamp.from(fromUtc))
+                ps.setTimestamp(5, Timestamp.from(toUtc))
+            },
+            mapper = { rs -> rs.next(); rs.getLong(1) },
+        )
+    }
+}
+
+/**
+ * B-06 Entity Application Freeze Guard:
+ * Enforces fail-closed `ERR_APPLICATION_FROZEN` across all primary and secondary mutating endpoints
+ * while `approval_desk.entity_shadow_policy.application_frozen = TRUE`.
+ */
+object EntityFreezeGuard {
+    fun assertNotFrozen(conn: Connection, entityId: EntityId) {
+        conn.prepareStatement(
+            "SELECT application_frozen, freeze_reason_code FROM approval_desk.entity_shadow_policy WHERE entity_id = ?",
+        ).use { ps ->
             ps.setString(1, entityId.value)
-            ps.setString(2, counterpartyId)
-            ps.setString(3, contractId)
-            ps.setTimestamp(4, Timestamp.from(fromUtc))
-            ps.setTimestamp(5, Timestamp.from(toUtc))
-        },
-        mapper = { rs -> rs.next(); rs.getLong(1) },
-    )
+            ps.executeQuery().use { rs ->
+                if (rs.next() && rs.getBoolean(1)) {
+                    throw Layer0Error(
+                        "ERR_APPLICATION_FROZEN",
+                        "Entity '${entityId.value}' application is frozen (${rs.getString(2)})",
+                    )
+                }
+            }
+        }
+    }
+
+    fun assertNotFrozen(exec: ModuleTxExecutor, entityId: EntityId) {
+        val frozenReason = exec.queryReadOnly(
+            sql = "SELECT application_frozen, freeze_reason_code FROM approval_desk.entity_shadow_policy WHERE entity_id = ?",
+            binder = { ps -> ps.setString(1, entityId.value) },
+            mapper = { rs ->
+                if (rs.next() && rs.getBoolean(1)) rs.getString(2) ?: "FROZEN" else null
+            },
+        )
+        if (frozenReason != null) {
+            throw Layer0Error(
+                "ERR_APPLICATION_FROZEN",
+                "Entity '${entityId.value}' application is frozen ($frozenReason)",
+            )
+        }
+    }
 }
 
 /**
@@ -984,6 +1083,7 @@ object Bt05DisabledBranchGuard {
         recordType: String,
         extraMetadata: Map<String, Any?> = emptyMap(),
         disabledBranches: Set<String> = DEFAULT_DISABLED_BRANCHES,
+        legs: List<LedgerLegInput> = emptyList(),
     ): String? {
         val explicitGate = extraMetadata["disabled_verified_branch"]?.toString()?.trim()
         if (!explicitGate.isNullOrEmpty() && (explicitGate == GATE_BT02_IMAGE_PDF_OCR_INTAKE || explicitGate in disabledBranches)) {
@@ -993,10 +1093,27 @@ object Bt05DisabledBranchGuard {
         if (intakeMode in setOf("IMAGE", "PDF", "OCR", "SCAN_PHOTO")) {
             return GATE_BT02_IMAGE_PDF_OCR_INTAKE
         }
-        val modUp = moduleId.trim().uppercase()
-        val rtLow = recordType.trim().lowercase()
+        val modTrim = moduleId.trim()
+        val rtTrim = recordType.trim()
+        val modUp = modTrim.uppercase()
+        val rtLow = rtTrim.lowercase()
+        val hasFixedAssetLeg = legs.any { leg ->
+            val acct = leg.accountOrBinId.trim().uppercase()
+            acct.startsWith("20") || acct.startsWith("8180")
+        }
+        val metaAcctCodes = buildList<String> {
+            extraMetadata["account_or_bin_id"]?.toString()?.let { add(it) }
+            (extraMetadata["account_codes"] as? Collection<*>)?.forEach { it?.toString()?.let { c -> add(c) } }
+        }
+        val hasFixedAssetMetaAcct = metaAcctCodes.any { code ->
+            val acct = code.trim().uppercase()
+            acct.startsWith("20") || acct.startsWith("8180")
+        }
         return when {
-            (rtLow.contains("fixed_asset") || rtLow.contains("depreciation") || modUp == "FA-01") && BRANCH_FIXED_ASSETS in disabledBranches ->
+            modTrim.isNotEmpty() && modTrim in disabledBranches -> modTrim
+            rtTrim.isNotEmpty() && rtTrim in disabledBranches -> rtTrim
+            (rtLow.contains("fixed_asset") || rtLow.contains("depreciation") || modUp == "FA-01" || hasFixedAssetLeg || hasFixedAssetMetaAcct) &&
+                BRANCH_FIXED_ASSETS in disabledBranches ->
                 BRANCH_FIXED_ASSETS
             (rtLow.contains("consolidation") || rtLow.contains("multi_entity_rollup") || modUp == "CONSOL-01") && BRANCH_MULTI_ENTITY_CONSOLIDATION in disabledBranches ->
                 BRANCH_MULTI_ENTITY_CONSOLIDATION

@@ -834,6 +834,38 @@ class WriteGate(private val writerPool: HikariDataSource) {
             }
         }
 
+        fun inspectAndHoldOutboxForUnwind(eventIds: List<UUID>): Pair<List<UUID>, List<UUID>> {
+            if (eventIds.isEmpty()) return emptyList<UUID>() to emptyList()
+            val heldOutboxIds = mutableListOf<UUID>()
+            val dispatchedOutboxIds = mutableListOf<UUID>()
+            conn.prepareStatement(
+                """
+                SELECT outbox_id, status
+                FROM public.outbound_dispatch_outbox
+                WHERE entity_id = ? AND linked_event_id = ANY(?)
+                FOR UPDATE
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, head.entityId)
+                ps.setArray(2, conn.createArrayOf("uuid", eventIds.toTypedArray()))
+                ps.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        val oid = rs.getObject("outbox_id") as UUID
+                        val st = rs.getString("status")
+                        if (st in setOf("QUEUED", "DISPATCHING")) {
+                            heldOutboxIds.add(oid)
+                        } else if (st in setOf("DISPATCHED", "SENT")) {
+                            dispatchedOutboxIds.add(oid)
+                        }
+                    }
+                }
+            }
+            if (heldOutboxIds.isNotEmpty()) {
+                outboxHoldUnwindInTx(heldOutboxIds)
+            }
+            return heldOutboxIds to dispatchedOutboxIds
+        }
+
         fun appendEntitlementModuleVersion(
             previousRowId: UUID,
             moduleId: String,
@@ -1240,6 +1272,17 @@ class WriteGate(private val writerPool: HikariDataSource) {
             actor: ActorRef,
             attributedPeriod: PeriodId,
         ): UUID {
+            val normPerson = CanonicalJson.normalizeNfc(newPersonTokenId).trim()
+            val normPrincipal = CanonicalJson.normalizeNfc(newPrincipalKeyId).trim()
+            if (normPerson.isEmpty() || normPrincipal.isEmpty() ||
+                normPerson.startsWith("AI_", ignoreCase = true) || normPerson.startsWith("AGENT_", ignoreCase = true) ||
+                normPrincipal.startsWith("AI_", ignoreCase = true) || normPrincipal.startsWith("AGENT_", ignoreCase = true)
+            ) {
+                throw Layer0Error(
+                    "ERR_HANDOVER_CREDENTIAL_INACTIVE",
+                    "Seat handover requires a concrete human (newPersonTokenId, newPrincipalKeyId)",
+                )
+            }
             val dbNow = dbClockNow(conn)
             if (effectiveFromUtc.isBefore(dbNow.minusSeconds(60))) {
                 throw Layer0Error(
@@ -1250,10 +1293,34 @@ class WriteGate(private val writerPool: HikariDataSource) {
             if (querySeatStatus(conn, head.entityId, seatId) != "ACTIVE") {
                 throw Layer0Error("ERR_SEAT_ABOLISHED_OR_INACTIVE", "Cannot hand over inactive/abolished seat $seatId")
             }
+            val targetCredActive = conn.prepareStatement(
+                """
+                SELECT status
+                FROM public.t1_person_credential
+                WHERE entity_id = ? AND person_token_id = ? AND principal_key_id = ? AND valid_to_seq IS NULL
+                ORDER BY valid_from_seq DESC
+                LIMIT 1
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, head.entityId)
+                ps.setString(2, normPerson)
+                ps.setString(3, normPrincipal)
+                ps.executeQuery().use { rs -> rs.next() && rs.getString("status") == "ACTIVE" }
+            }
+            if (!targetCredActive) {
+                throw Layer0Error(
+                    "ERR_HANDOVER_CREDENTIAL_INACTIVE",
+                    "Target handover principal ($normPerson/$normPrincipal) lacks an ACTIVE public.t1_person_credential for entity '${head.entityId}'",
+                )
+            }
             assertPeriodProvisioned(conn, attributedPeriod)
 
             val payloadJson = CanonicalJson.serialize(
-                mapOf("seat_id" to seatId, "new_person_token_id" to newPersonTokenId),
+                mapOf(
+                    "seat_id" to seatId,
+                    "new_person_token_id" to normPerson,
+                    "new_principal_key_id" to normPrincipal,
+                ),
             )
             val recId = UUID.randomUUID()
             val receipt = commitEventWithAct(
@@ -1303,8 +1370,8 @@ class WriteGate(private val writerPool: HikariDataSource) {
                 ps.setString(2, "hold_${UUID.randomUUID().toString().take(8)}")
                 ps.setString(3, head.entityId)
                 ps.setString(4, seatId)
-                ps.setString(5, newPersonTokenId)
-                ps.setString(6, newPrincipalKeyId)
+                ps.setString(5, normPerson)
+                ps.setString(6, normPrincipal)
                 ps.setTimestamp(7, Timestamp.from(CoreSealHash.truncateToMicros(effectiveFromUtc)))
                 ps.setLong(8, seq)
                 ps.executeUpdate()
@@ -1319,7 +1386,11 @@ class WriteGate(private val writerPool: HikariDataSource) {
         override val entityId: EntityId,
         override val effNow: Instant,
     ) : ModuleTxExecutor {
+        private enum class TokKind { WORD, QUOTED_IDENT, STRING_LITERAL, SEMICOLON, DOT, PUNCT }
+        private data class SqlTok(val kind: TokKind, val lower: String)
+
         companion object {
+            private const val READ_ONLY_SANDBOX_ROLE = "l0_module_readonly"
             private val SCHEMA_NAME_RX = Regex("^[a-z][a-z0-9_]*$")
             private val FORBIDDEN_MODULE_SCHEMAS = setOf(
                 "public",
@@ -1330,107 +1401,248 @@ class WriteGate(private val writerPool: HikariDataSource) {
                 "pg_toast",
                 "audit_ro",
             )
-            private val READ_ONLY_FORBIDDEN_RX = Regex(
-                """\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE|COPY|CALL|DO|EXECUTE|SET|RESET|SET_CONFIG|LOCK|LISTEN|NOTIFY|PREPARE|DEALLOCATE|VACUUM|ANALYZE)\b""",
-                RegexOption.IGNORE_CASE,
+            private val GLOBAL_FORBIDDEN_WORDS = setOf(
+                "create", "alter", "drop", "truncate", "grant", "revoke",
+                "copy", "call", "execute", "prepare", "deallocate", "reset",
+                "listen", "notify", "vacuum", "analyze", "security", "lock",
+                "uescape", "discard", "cluster", "reindex", "reassign",
+                "refresh", "checkpoint",
             )
-            private val FOR_LOCK_CLAUSE_RX = Regex(
-                """\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b""",
-                RegexOption.IGNORE_CASE,
+            private val GLOBAL_FORBIDDEN_IDENTIFIERS = setOf(
+                "set_config",
+                "pg_catalog",
+                "pg_advisory_lock",
+                "pg_advisory_xact_lock",
+                "pg_try_advisory_lock",
+                "pg_try_advisory_xact_lock",
+                "pg_terminate_backend",
+                "pg_cancel_backend",
+                "pg_reload_conf",
+                "pg_read_file",
+                "pg_read_binary_file",
+                "pg_ls_dir",
+                "lo_import",
+                "lo_export",
+                "dblink",
+                "dblink_exec",
             )
-            private val ON_CONFLICT_DO_RX = Regex(
-                """\bON\s+CONFLICT\b.*?\bDO\s+(?:UPDATE\s+SET|NOTHING)\b""",
-                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+            private val SET_CONTROL_TARGETS = setOf(
+                "role", "local", "session", "transaction", "constraints",
+                "search_path", "authorization", "session_authorization",
+                "time", "names", "seed", "xml",
             )
-            private val WRITE_DDL_FORBIDDEN_RX = Regex(
-                """\b(?:CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE|COPY|CALL|DO|EXECUTE|SET_CONFIG|RESET|PREPARE|DEALLOCATE)\b""",
-                RegexOption.IGNORE_CASE,
-            )
-            private val DOLLAR_QUOTE_RX = Regex("""\$(?:[a-zA-Z_][a-zA-Z0-9_]*)?\$""")
-            private val WRITE_TARGET_RX = Regex(
-                """\b(?:INSERT\s+INTO|UPDATE(?:\s+ONLY)?|DELETE\s+FROM(?:\s+ONLY)?|MERGE\s+INTO)\s+("?[a-zA-Z0-9_]+"?(?:\s*\.\s*"?[a-zA-Z0-9_]+"?)?)""",
-                RegexOption.IGNORE_CASE,
+            private val READ_ONLY_FORBIDDEN_WORDS = setOf(
+                "insert", "update", "delete", "merge", "into", "set", "do",
             )
 
-            private fun maskSqlCommentsAndStrings(sql: String): String {
-                val out = StringBuilder(sql.length)
-                var i = 0
+            private fun isIdentStart(c: Char): Boolean = c in 'a'..'z' || c in 'A'..'Z' || c == '_'
+            private fun isIdentPart(c: Char): Boolean = isIdentStart(c) || c in '0'..'9' || c == '$'
+
+            private fun tokenizePgSql(sql: String): List<SqlTok> {
+                val tokens = mutableListOf<SqlTok>()
                 val n = sql.length
+                var i = 0
                 while (i < n) {
                     val c = sql[i]
                     when {
+                        c.isWhitespace() -> i++
                         i + 1 < n && c == '-' && sql[i + 1] == '-' -> {
-                            while (i < n && sql[i] != '\n') {
-                                out.append(' ')
-                                i++
-                            }
+                            i += 2
+                            while (i < n && sql[i] != '\n') i++
                         }
                         i + 1 < n && c == '/' && sql[i + 1] == '*' -> {
-                            out.append("  ")
+                            var depth = 1
                             i += 2
-                            while (i < n && !(i + 1 < n && sql[i] == '*' && sql[i + 1] == '/')) {
-                                out.append(if (sql[i] == '\n') '\n' else ' ')
-                                i++
-                            }
-                            if (i < n) {
-                                out.append("  ")
-                                i += 2
-                            }
-                        }
-                        c == '\'' -> {
-                            out.append(' ')
-                            i++
-                            while (i < n) {
-                                if (sql[i] == '\'' && i + 1 < n && sql[i + 1] == '\'') {
-                                    out.append("  ")
+                            while (i < n && depth > 0) {
+                                if (i + 1 < n && sql[i] == '/' && sql[i + 1] == '*') {
+                                    depth++
                                     i += 2
-                                } else if (sql[i] == '\'') {
-                                    out.append(' ')
-                                    i++
-                                    break
+                                } else if (i + 1 < n && sql[i] == '*' && sql[i + 1] == '/') {
+                                    depth--
+                                    i += 2
                                 } else {
-                                    out.append(' ')
                                     i++
                                 }
                             }
+                            if (depth != 0) {
+                                throw Layer0Error("ERR_UNCLOSED_SQL_COMMENT", "Unclosed SQL block comment inside ModuleTxExecutor")
+                            }
+                        }
+                        c == '$' -> {
+                            var j = i + 1
+                            if (j < n && sql[j] == '$') {
+                                throw Layer0Error("ERR_DOLLAR_QUOTED_SQL_FORBIDDEN", "Dollar-quoted SQL strings are forbidden inside ModuleTxExecutor")
+                            }
+                            if (j < n && isIdentStart(sql[j])) {
+                                j++
+                                while (j < n && (sql[j] in 'a'..'z' || sql[j] in 'A'..'Z' || sql[j] in '0'..'9' || sql[j] == '_')) j++
+                                if (j < n && sql[j] == '$') {
+                                    throw Layer0Error("ERR_DOLLAR_QUOTED_SQL_FORBIDDEN", "Dollar-quoted SQL strings are forbidden inside ModuleTxExecutor")
+                                }
+                            }
+                            throw Layer0Error("ERR_DOLLAR_QUOTED_SQL_FORBIDDEN", "Raw '$' token is forbidden inside ModuleTxExecutor")
+                        }
+                        (c == 'u' || c == 'U') && i + 2 < n && sql[i + 1] == '&' && (sql[i + 2] == '\'' || sql[i + 2] == '"') -> {
+                            throw Layer0Error(
+                                "ERR_UNICODE_SQL_ESCAPE_FORBIDDEN",
+                                "PostgreSQL Unicode escape strings/identifiers (U&'...' / U&\"...\") are forbidden inside ModuleTxExecutor",
+                            )
+                        }
+                        (c == 'e' || c == 'E') && i + 1 < n && sql[i + 1] == '\'' -> {
+                            i += 2
+                            var closed = false
+                            while (i < n) {
+                                val ch = sql[i]
+                                if (ch == '\\') {
+                                    if (i + 1 >= n) break
+                                    i += 2
+                                } else if (ch == '\'') {
+                                    if (i + 1 < n && sql[i + 1] == '\'') {
+                                        i += 2
+                                    } else {
+                                        i++
+                                        closed = true
+                                        break
+                                    }
+                                } else {
+                                    i++
+                                }
+                            }
+                            if (!closed) {
+                                throw Layer0Error("ERR_UNCLOSED_SQL_STRING", "Unclosed PostgreSQL C-escape string literal")
+                            }
+                            tokens.add(SqlTok(TokKind.STRING_LITERAL, ""))
+                        }
+                        (c == 'b' || c == 'B' || c == 'x' || c == 'X' || c == 'n' || c == 'N') && i + 1 < n && sql[i + 1] == '\'' -> {
+                            i += 2
+                            var closed = false
+                            while (i < n) {
+                                if (sql[i] == '\'') {
+                                    if (i + 1 < n && sql[i + 1] == '\'') {
+                                        i += 2
+                                    } else {
+                                        i++
+                                        closed = true
+                                        break
+                                    }
+                                } else {
+                                    i++
+                                }
+                            }
+                            if (!closed) {
+                                throw Layer0Error("ERR_UNCLOSED_SQL_STRING", "Unclosed typed SQL string literal")
+                            }
+                            tokens.add(SqlTok(TokKind.STRING_LITERAL, ""))
+                        }
+                        c == '\'' -> {
+                            i++
+                            var closed = false
+                            while (i < n) {
+                                if (sql[i] == '\'') {
+                                    if (i + 1 < n && sql[i + 1] == '\'') {
+                                        i += 2
+                                    } else {
+                                        i++
+                                        closed = true
+                                        break
+                                    }
+                                } else {
+                                    i++
+                                }
+                            }
+                            if (!closed) {
+                                throw Layer0Error("ERR_UNCLOSED_SQL_STRING", "Unclosed SQL string literal")
+                            }
+                            tokens.add(SqlTok(TokKind.STRING_LITERAL, ""))
+                        }
+                        c == '"' -> {
+                            i++
+                            val sb = StringBuilder()
+                            var closed = false
+                            while (i < n) {
+                                if (sql[i] == '"') {
+                                    if (i + 1 < n && sql[i + 1] == '"') {
+                                        sb.append('"')
+                                        i += 2
+                                    } else {
+                                        i++
+                                        closed = true
+                                        break
+                                    }
+                                } else {
+                                    sb.append(sql[i])
+                                    i++
+                                }
+                            }
+                            if (!closed) {
+                                throw Layer0Error("ERR_UNCLOSED_SQL_IDENT", "Unclosed SQL quoted identifier")
+                            }
+                            tokens.add(SqlTok(TokKind.QUOTED_IDENT, sb.toString().lowercase()))
+                        }
+                        isIdentStart(c) -> {
+                            val start = i
+                            i++
+                            while (i < n && isIdentPart(sql[i])) i++
+                            val word = sql.substring(start, i)
+                            if (word.contains('$')) {
+                                throw Layer0Error("ERR_DOLLAR_QUOTED_SQL_FORBIDDEN", "Dollar sign inside SQL identifier is forbidden")
+                            }
+                            tokens.add(SqlTok(TokKind.WORD, word.lowercase()))
+                        }
+                        c == ';' -> {
+                            tokens.add(SqlTok(TokKind.SEMICOLON, ";"))
+                            i++
+                        }
+                        c == '.' -> {
+                            tokens.add(SqlTok(TokKind.DOT, "."))
+                            i++
                         }
                         else -> {
-                            out.append(c)
+                            tokens.add(SqlTok(TokKind.PUNCT, c.toString()))
                             i++
                         }
                     }
                 }
-                return out.toString()
+                return tokens
             }
 
-            private fun assertSingleStatement(maskedSql: String) {
-                if (DOLLAR_QUOTE_RX.containsMatchIn(maskedSql)) {
-                    throw Layer0Error("ERR_DOLLAR_QUOTED_SQL_FORBIDDEN", "Dollar-quoted SQL strings are forbidden inside ModuleTxExecutor")
+            private fun stripSingleTrailingSemicolonAndValidate(tokens: List<SqlTok>): List<SqlTok> {
+                val trimmed = if (tokens.isNotEmpty() && tokens.last().kind == TokKind.SEMICOLON) {
+                    tokens.dropLast(1)
+                } else {
+                    tokens
                 }
-                val trimmed = maskedSql.trim().removeSuffix(";").trim()
-                if (trimmed.contains(';')) {
+                if (trimmed.isEmpty()) {
+                    throw Layer0Error("ERR_READ_ONLY_QUERY_VIOLATION", "Empty SQL statement is forbidden inside ModuleTxExecutor")
+                }
+                if (trimmed.any { it.kind == TokKind.SEMICOLON }) {
                     throw Layer0Error("ERR_MULTI_STATEMENT_SQL_FORBIDDEN", "Multiple SQL statements are forbidden inside ModuleTxExecutor")
                 }
+                return trimmed
             }
 
-            private fun assertReadOnlySql(sql: String) {
-                val masked = maskSqlCommentsAndStrings(sql)
-                assertSingleStatement(masked)
-                val trimmed = masked.trim()
-                if (!trimmed.startsWith("SELECT", ignoreCase = true) && !trimmed.startsWith("WITH", ignoreCase = true)) {
-                    throw Layer0Error("ERR_READ_ONLY_QUERY_VIOLATION", "queryReadOnly accepts SELECT/WITH queries only")
-                }
-                val withoutForUpdate = FOR_LOCK_CLAUSE_RX.replace(trimmed, " ")
-                val forbidden = READ_ONLY_FORBIDDEN_RX.find(withoutForUpdate)
-                if (forbidden != null) {
-                    throw Layer0Error(
-                        "ERR_READ_ONLY_QUERY_VIOLATION",
-                        "Forbidden SQL keyword '${forbidden.value}' inside queryReadOnly",
-                    )
+            private fun assertNoGlobalForbiddenTokens(tokens: List<SqlTok>, errorCode: String) {
+                for (i in tokens.indices) {
+                    val tok = tokens[i]
+                    if (tok.kind == TokKind.WORD || tok.kind == TokKind.QUOTED_IDENT) {
+                        if (tok.lower in GLOBAL_FORBIDDEN_IDENTIFIERS) {
+                            throw Layer0Error(errorCode, "Forbidden SQL identifier '${tok.lower}' inside ModuleTxExecutor")
+                        }
+                    }
+                    if (tok.kind == TokKind.WORD && tok.lower in GLOBAL_FORBIDDEN_WORDS) {
+                        throw Layer0Error(errorCode, "Forbidden SQL keyword '${tok.lower}' inside ModuleTxExecutor")
+                    }
+                    if (tok.kind == TokKind.WORD && tok.lower == "set") {
+                        val nextWord = tokens.getOrNull(i + 1)?.takeIf { it.kind == TokKind.WORD }?.lower
+                        val prevWord = tokens.getOrNull(i - 1)?.takeIf { it.kind == TokKind.WORD }?.lower
+                        if (i == 0 || nextWord in SET_CONTROL_TARGETS || prevWord in setOf("local", "session", "transaction")) {
+                            throw Layer0Error(errorCode, "Forbidden SET control statement inside ModuleTxExecutor")
+                        }
+                    }
                 }
             }
 
-            private fun assertModuleOwnedWriteSql(allowedSchema: String, sql: String) {
+            private fun validateAllowedModuleSchema(allowedSchema: String): String {
                 val normSchema = allowedSchema.trim().lowercase()
                 if (!SCHEMA_NAME_RX.matches(normSchema) || normSchema in FORBIDDEN_MODULE_SCHEMAS) {
                     throw Layer0Error(
@@ -1438,16 +1650,139 @@ class WriteGate(private val writerPool: HikariDataSource) {
                         "Schema '$allowedSchema' is reserved for :core-layer0 typed WriteGate APIs",
                     )
                 }
-                val masked = maskSqlCommentsAndStrings(sql)
-                assertSingleStatement(masked)
-                val strippedConflict = ON_CONFLICT_DO_RX.replace(masked, " ")
-                val ddlHit = WRITE_DDL_FORBIDDEN_RX.find(strippedConflict)
-                if (ddlHit != null) {
-                    throw Layer0Error("ERR_MODULE_DDL_FORBIDDEN", "Forbidden DDL/DCL keyword '${ddlHit.value}' in executeModuleOwnedWrite")
+                return normSchema
+            }
+
+            private fun assertReadOnlySql(sql: String) {
+                val tokens = stripSingleTrailingSemicolonAndValidate(tokenizePgSql(sql))
+                val first = tokens.first()
+                if (first.kind != TokKind.WORD || (first.lower != "select" && first.lower != "with")) {
+                    throw Layer0Error("ERR_READ_ONLY_QUERY_VIOLATION", "queryReadOnly accepts SELECT/WITH queries only")
                 }
-                val targets = WRITE_TARGET_RX.findAll(strippedConflict).map { m ->
-                    m.groupValues[1].replace("\"", "").replace(Regex("\\s+"), "").lowercase()
-                }.toList()
+                assertNoGlobalForbiddenTokens(tokens, "ERR_READ_ONLY_QUERY_VIOLATION")
+                for (i in tokens.indices) {
+                    val tok = tokens[i]
+                    if (tok.kind == TokKind.WORD && tok.lower in READ_ONLY_FORBIDDEN_WORDS) {
+                        throw Layer0Error(
+                            "ERR_READ_ONLY_QUERY_VIOLATION",
+                            "Forbidden SQL keyword '${tok.lower}' inside queryReadOnly",
+                        )
+                    }
+                    if (tok.kind == TokKind.WORD && tok.lower == "for") {
+                        val n1 = tokens.getOrNull(i + 1)?.takeIf { it.kind == TokKind.WORD }?.lower
+                        if (n1 in setOf("update", "no", "share", "key")) {
+                            throw Layer0Error(
+                                "ERR_READ_ONLY_QUERY_VIOLATION",
+                                "Row-locking clause 'FOR $n1' is forbidden inside queryReadOnly; use queryModuleOwnedForUpdate for module tables",
+                            )
+                        }
+                    }
+                }
+            }
+
+            private fun assertModuleOwnedForUpdateSql(allowedSchema: String, sql: String): String {
+                val normSchema = validateAllowedModuleSchema(allowedSchema)
+                val tokens = stripSingleTrailingSemicolonAndValidate(tokenizePgSql(sql))
+                val first = tokens.first()
+                if (first.kind != TokKind.WORD || (first.lower != "select" && first.lower != "with")) {
+                    throw Layer0Error("ERR_READ_ONLY_QUERY_VIOLATION", "queryModuleOwnedForUpdate accepts SELECT/WITH queries only")
+                }
+                assertNoGlobalForbiddenTokens(tokens, "ERR_READ_ONLY_QUERY_VIOLATION")
+                for (i in tokens.indices) {
+                    val tok = tokens[i]
+                    if (tok.kind != TokKind.WORD) continue
+                    if (tok.lower == "update") {
+                        val prev1 = tokens.getOrNull(i - 1)?.takeIf { it.kind == TokKind.WORD }?.lower
+                        val prev2 = tokens.getOrNull(i - 2)?.takeIf { it.kind == TokKind.WORD }?.lower
+                        val prev3 = tokens.getOrNull(i - 3)?.takeIf { it.kind == TokKind.WORD }?.lower
+                        val isForUpdate = prev1 == "for" || (prev3 == "for" && prev2 == "no" && prev1 == "key")
+                        if (!isForUpdate) {
+                            throw Layer0Error("ERR_READ_ONLY_QUERY_VIOLATION", "Forbidden SQL keyword 'update' inside queryModuleOwnedForUpdate")
+                        }
+                    } else if (tok.lower in READ_ONLY_FORBIDDEN_WORDS) {
+                        throw Layer0Error("ERR_READ_ONLY_QUERY_VIOLATION", "Forbidden SQL keyword '${tok.lower}' inside queryModuleOwnedForUpdate")
+                    }
+                }
+                return normSchema
+            }
+
+            private fun extractQualifiedSchemaTarget(tokens: List<SqlTok>, startIdx: Int, dmlVerb: String): String {
+                var idx = startIdx
+                if (tokens.getOrNull(idx)?.let { it.kind == TokKind.WORD && it.lower == "only" } == true) {
+                    idx++
+                }
+                val schemaTok = tokens.getOrNull(idx)
+                val dotTok = tokens.getOrNull(idx + 1)
+                val tableTok = tokens.getOrNull(idx + 2)
+                val schemaOk = schemaTok != null && (schemaTok.kind == TokKind.WORD || schemaTok.kind == TokKind.QUOTED_IDENT)
+                val tableOk = tableTok != null && (tableTok.kind == TokKind.WORD || tableTok.kind == TokKind.QUOTED_IDENT)
+                if (!schemaOk || dotTok?.kind != TokKind.DOT || !tableOk) {
+                    throw Layer0Error(
+                        "ERR_MODULE_SCHEMA_BOUNDARY_VIOLATION",
+                        "DML verb '$dmlVerb' must specify an explicit schema-qualified table target",
+                    )
+                }
+                return "${schemaTok!!.lower}.${tableTok!!.lower}"
+            }
+
+            private fun assertModuleOwnedWriteSql(allowedSchema: String, sql: String): String {
+                val normSchema = validateAllowedModuleSchema(allowedSchema)
+                val tokens = stripSingleTrailingSemicolonAndValidate(tokenizePgSql(sql))
+                assertNoGlobalForbiddenTokens(tokens, "ERR_MODULE_DDL_FORBIDDEN")
+
+                val targets = mutableListOf<String>()
+                for (i in tokens.indices) {
+                    val tok = tokens[i]
+                    if (tok.kind != TokKind.WORD) continue
+                    when (tok.lower) {
+                        "do" -> {
+                            val next1 = tokens.getOrNull(i + 1)?.takeIf { it.kind == TokKind.WORD }?.lower
+                            val next2 = tokens.getOrNull(i + 2)?.takeIf { it.kind == TokKind.WORD }?.lower
+                            val isOnConflictDo = i > 0 && (next1 == "nothing" || (next1 == "update" && next2 == "set"))
+                            if (!isOnConflictDo) {
+                                throw Layer0Error("ERR_MODULE_DDL_FORBIDDEN", "Forbidden DDL/DCL keyword 'do' in executeModuleOwnedWrite")
+                            }
+                        }
+                        "into" -> {
+                            val prev = tokens.getOrNull(i - 1)?.takeIf { it.kind == TokKind.WORD }?.lower
+                            if (prev != "insert" && prev != "merge") {
+                                throw Layer0Error("ERR_MODULE_DDL_FORBIDDEN", "SELECT ... INTO is forbidden inside executeModuleOwnedWrite")
+                            }
+                        }
+                        "insert" -> {
+                            val next = tokens.getOrNull(i + 1)
+                            if (next?.kind != TokKind.WORD || next.lower != "into") {
+                                throw Layer0Error("ERR_MODULE_SCHEMA_BOUNDARY_VIOLATION", "INSERT must be followed by INTO schema.table")
+                            }
+                            targets.add(extractQualifiedSchemaTarget(tokens, i + 2, "INSERT INTO"))
+                        }
+                        "merge" -> {
+                            val next = tokens.getOrNull(i + 1)
+                            if (next?.kind != TokKind.WORD || next.lower != "into") {
+                                throw Layer0Error("ERR_MODULE_SCHEMA_BOUNDARY_VIOLATION", "MERGE must be followed by INTO schema.table")
+                            }
+                            targets.add(extractQualifiedSchemaTarget(tokens, i + 2, "MERGE INTO"))
+                        }
+                        "delete" -> {
+                            val next = tokens.getOrNull(i + 1)
+                            if (next?.kind != TokKind.WORD || next.lower != "from") {
+                                throw Layer0Error("ERR_MODULE_SCHEMA_BOUNDARY_VIOLATION", "DELETE must be followed by FROM schema.table")
+                            }
+                            targets.add(extractQualifiedSchemaTarget(tokens, i + 2, "DELETE FROM"))
+                        }
+                        "update" -> {
+                            val prev1 = tokens.getOrNull(i - 1)?.takeIf { it.kind == TokKind.WORD }?.lower
+                            val prev2 = tokens.getOrNull(i - 2)?.takeIf { it.kind == TokKind.WORD }?.lower
+                            val prev3 = tokens.getOrNull(i - 3)?.takeIf { it.kind == TokKind.WORD }?.lower
+                            val next1 = tokens.getOrNull(i + 1)?.takeIf { it.kind == TokKind.WORD }?.lower
+                            val isOnConflictDoUpdate = prev1 == "do" && next1 == "set"
+                            val isForUpdateLock = prev1 == "for" || (prev3 == "for" && prev2 == "no" && prev1 == "key")
+                            if (!isOnConflictDoUpdate && !isForUpdateLock) {
+                                targets.add(extractQualifiedSchemaTarget(tokens, i + 1, "UPDATE"))
+                            }
+                        }
+                    }
+                }
                 if (targets.isEmpty()) {
                     throw Layer0Error("ERR_MODULE_WRITE_TARGET_MISSING", "executeModuleOwnedWrite requires an explicit DML target in schema '$normSchema'")
                 }
@@ -1459,6 +1794,54 @@ class WriteGate(private val writerPool: HikariDataSource) {
                         )
                     }
                 }
+                return normSchema
+            }
+        }
+
+        private fun <T> executeUnderSandboxRole(
+            sandboxRole: String,
+            privilegeErrorCode: String,
+            action: () -> T,
+        ): T {
+            val sp = conn.setSavepoint()
+            try {
+                conn.createStatement().use { st ->
+                    st.execute("SET LOCAL ROLE $sandboxRole")
+                }
+                val result = action()
+                val (observedRole, observedEntity) = conn.createStatement().use { st ->
+                    st.executeQuery("SELECT current_user, current_setting('app.current_entity_id', true)").use { rs ->
+                        rs.next()
+                        rs.getString(1) to rs.getString(2)
+                    }
+                }
+                if (observedRole != sandboxRole || observedEntity != entityId.value) {
+                    throw Layer0Error(
+                        "ERR_MODULE_SANDBOX_TAMPER_DETECTED",
+                        "ModuleTxExecutor sandbox context mutated (role=$observedRole expected=$sandboxRole, entity=$observedEntity expected=${entityId.value})",
+                    )
+                }
+                conn.createStatement().use { st -> st.execute("RESET ROLE") }
+                conn.releaseSavepoint(sp)
+                return result
+            } catch (e: SQLException) {
+                runCatching { conn.rollback(sp) }.onFailure { e.addSuppressed(it) }
+                runCatching { conn.createStatement().use { st -> st.execute("RESET ROLE") } }.onFailure { e.addSuppressed(it) }
+                when (e.sqlState) {
+                    "42501", "25006" -> throw Layer0Error(
+                        privilegeErrorCode,
+                        "Sandbox role '$sandboxRole' denied SQL execution (sqlState=${e.sqlState}): ${e.message}",
+                    )
+                    "22023", "42704" -> throw Layer0Error(
+                        "ERR_MODULE_SCHEMA_ROLE_UNAVAILABLE",
+                        "Sandbox role '$sandboxRole' unavailable (sqlState=${e.sqlState}): ${e.message}",
+                    )
+                    else -> throw e
+                }
+            } catch (e: Throwable) {
+                runCatching { conn.rollback(sp) }.onFailure { e.addSuppressed(it) }
+                runCatching { conn.createStatement().use { st -> st.execute("RESET ROLE") } }.onFailure { e.addSuppressed(it) }
+                throw e
             }
         }
 
@@ -1468,9 +1851,26 @@ class WriteGate(private val writerPool: HikariDataSource) {
             mapper: (ResultSet) -> T,
         ): T {
             assertReadOnlySql(sql)
-            return conn.prepareStatement(sql).use { ps ->
-                binder(ps)
-                ps.executeQuery().use(mapper)
+            return executeUnderSandboxRole(READ_ONLY_SANDBOX_ROLE, "ERR_READ_ONLY_QUERY_VIOLATION") {
+                conn.prepareStatement(sql).use { ps ->
+                    binder(ps)
+                    ps.executeQuery().use(mapper)
+                }
+            }
+        }
+
+        override fun <T> queryModuleOwnedForUpdate(
+            allowedSchema: String,
+            sql: String,
+            binder: (PreparedStatement) -> Unit,
+            mapper: (ResultSet) -> T,
+        ): T {
+            val normSchema = assertModuleOwnedForUpdateSql(allowedSchema, sql)
+            return executeUnderSandboxRole("l0_mod_writer_$normSchema", "ERR_MODULE_SCHEMA_BOUNDARY_VIOLATION") {
+                conn.prepareStatement(sql).use { ps ->
+                    binder(ps)
+                    ps.executeQuery().use(mapper)
+                }
             }
         }
 
@@ -1479,10 +1879,12 @@ class WriteGate(private val writerPool: HikariDataSource) {
             sql: String,
             binder: (PreparedStatement) -> Unit,
         ): Int {
-            assertModuleOwnedWriteSql(allowedSchema, sql)
-            return conn.prepareStatement(sql).use { ps ->
-                binder(ps)
-                ps.executeUpdate()
+            val normSchema = assertModuleOwnedWriteSql(allowedSchema, sql)
+            return executeUnderSandboxRole("l0_mod_writer_$normSchema", "ERR_MODULE_SCHEMA_BOUNDARY_VIOLATION") {
+                conn.prepareStatement(sql).use { ps ->
+                    binder(ps)
+                    ps.executeUpdate()
+                }
             }
         }
 
@@ -1492,10 +1894,12 @@ class WriteGate(private val writerPool: HikariDataSource) {
             binder: (PreparedStatement) -> Unit,
             mapper: (ResultSet) -> T,
         ): T {
-            assertModuleOwnedWriteSql(allowedSchema, sql)
-            return conn.prepareStatement(sql).use { ps ->
-                binder(ps)
-                ps.executeQuery().use(mapper)
+            val normSchema = assertModuleOwnedWriteSql(allowedSchema, sql)
+            return executeUnderSandboxRole("l0_mod_writer_$normSchema", "ERR_MODULE_SCHEMA_BOUNDARY_VIOLATION") {
+                conn.prepareStatement(sql).use { ps ->
+                    binder(ps)
+                    ps.executeQuery().use(mapper)
+                }
             }
         }
 

@@ -6,7 +6,7 @@ import kr.ai.os.core.ActorRef
 import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
-import kr.ai.os.core.MemoryDeskPortLoader
+import kr.ai.os.core.MemoryDeskTestSupportLoader
 import kr.ai.os.core.MinorAmount
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.PgConfig
@@ -48,7 +48,7 @@ class Bt02Bt05RefusalOffTests {
         DatabasePool.bootstrapSchemaAndRoles(cfg, resetSchemas = false)
         DatabasePool.preProvisionPeriods(cfg, listOf(PeriodId("2026-10"), periodNov, PeriodId("2026-12")))
         ApprovalDeskSchemaBootstrap.bootstrap(cfg, resetApprovalSchema = false)
-        MemoryDeskPortLoader.load().bootstrapMemorySchemaForTest(cfg, resetSchemas = false)
+        MemoryDeskTestSupportLoader.load().bootstrapMemorySchema(cfg, resetSchemas = false)
 
         if (!::writerPool.isInitialized) {
             writerPool = DatabasePool.createPool(cfg, cfg.writerRole, cfg.writerPassword, "ad-refusal-writer", maxPoolSize = 8)

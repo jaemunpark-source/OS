@@ -238,6 +238,89 @@ object DatabasePool {
                     END IF;
                     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO $writerRole', v_fn.sig);
                 END LOOP;
+
+                -- 5. SafeModuleTxExecutor DB-layer least-privilege sandbox roles (NOLOGIN NOINHERIT;
+                --    l0_core_writer holds SET-only membership via SET LOCAL ROLE inside SAVEPOINT).
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_module_readonly') THEN
+                    CREATE ROLE l0_module_readonly NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+                END IF;
+                EXECUTE 'GRANT l0_module_readonly TO $writerRole WITH INHERIT FALSE, SET TRUE';
+                REVOKE ALL ON SCHEMA public, t3, pii_vault FROM l0_module_readonly;
+                REVOKE ALL ON ALL TABLES IN SCHEMA public, t3, pii_vault FROM l0_module_readonly;
+                REVOKE ALL ON ALL SEQUENCES IN SCHEMA public, t3, pii_vault FROM l0_module_readonly;
+                REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public, t3, pii_vault FROM l0_module_readonly;
+                IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'audit_ro') THEN
+                    REVOKE ALL ON SCHEMA audit_ro FROM l0_module_readonly;
+                    REVOKE ALL ON ALL TABLES IN SCHEMA audit_ro FROM l0_module_readonly;
+                END IF;
+                EXECUTE format('REVOKE TEMP ON DATABASE %I FROM l0_module_readonly', v_db);
+                GRANT USAGE ON SCHEMA public, t3 TO l0_module_readonly;
+                GRANT SELECT ON ALL TABLES IN SCHEMA public TO l0_module_readonly;
+                GRANT SELECT ON ALL TABLES IN SCHEMA t3 TO l0_module_readonly;
+                IF to_regprocedure('public.fn_period_partitions_provisioned(text)') IS NOT NULL THEN
+                    GRANT EXECUTE ON FUNCTION public.fn_period_partitions_provisioned(TEXT) TO l0_module_readonly;
+                END IF;
+                FOR v_schema IN
+                    SELECT nspname FROM pg_namespace
+                    WHERE nspname IN ('core_memory', 'brain', 'l1_acct', 'approval_desk', 'gateway', 'onboarding')
+                LOOP
+                    EXECUTE format('REVOKE ALL ON SCHEMA %I FROM l0_module_readonly', v_schema);
+                    EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM l0_module_readonly', v_schema);
+                    EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM l0_module_readonly', v_schema);
+                    EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA %I FROM l0_module_readonly', v_schema);
+                    EXECUTE format('GRANT USAGE ON SCHEMA %I TO l0_module_readonly', v_schema);
+                    EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO l0_module_readonly', v_schema);
+                END LOOP;
+
+                FOR v_schema IN
+                    SELECT nspname FROM pg_namespace
+                    WHERE nspname IN ('core_memory', 'brain', 'l1_acct', 'approval_desk', 'gateway', 'onboarding')
+                LOOP
+                    DECLARE
+                        v_mod_role TEXT := 'l0_mod_writer_' || v_schema;
+                        v_other TEXT;
+                    BEGIN
+                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_mod_role) THEN
+                            EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT', v_mod_role);
+                        END IF;
+                        EXECUTE format('GRANT %I TO $writerRole WITH INHERIT FALSE, SET TRUE', v_mod_role);
+                        EXECUTE format('REVOKE ALL ON SCHEMA public, t3, pii_vault FROM %I', v_mod_role);
+                        EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public, t3, pii_vault FROM %I', v_mod_role);
+                        EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public, t3, pii_vault FROM %I', v_mod_role);
+                        EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public, t3, pii_vault FROM %I', v_mod_role);
+                        IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'audit_ro') THEN
+                            EXECUTE format('REVOKE ALL ON SCHEMA audit_ro FROM %I', v_mod_role);
+                            EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA audit_ro FROM %I', v_mod_role);
+                        END IF;
+                        EXECUTE format('REVOKE TEMP ON DATABASE %I FROM %I', v_db, v_mod_role);
+                        EXECUTE format('GRANT USAGE ON SCHEMA public, t3 TO %I', v_mod_role);
+                        EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA public TO %I', v_mod_role);
+                        EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA t3 TO %I', v_mod_role);
+                        IF to_regprocedure('public.fn_forbid_mutation()') IS NOT NULL THEN
+                            EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_forbid_mutation() TO %I', v_mod_role);
+                        END IF;
+                        IF to_regprocedure('public.fn_t1_temporal_guard()') IS NOT NULL THEN
+                            EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_t1_temporal_guard() TO %I', v_mod_role);
+                        END IF;
+                        FOR v_other IN
+                            SELECT nspname FROM pg_namespace
+                            WHERE nspname IN ('core_memory', 'brain', 'l1_acct', 'approval_desk', 'gateway', 'onboarding')
+                        LOOP
+                            EXECUTE format('REVOKE ALL ON SCHEMA %I FROM %I', v_other, v_mod_role);
+                            EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM %I', v_other, v_mod_role);
+                            EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM %I', v_other, v_mod_role);
+                            EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA %I FROM %I', v_other, v_mod_role);
+                            EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', v_other, v_mod_role);
+                            EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', v_other, v_mod_role);
+                        END LOOP;
+                        EXECUTE format('GRANT INSERT, UPDATE ON ALL TABLES IN SCHEMA %I TO %I', v_schema, v_mod_role);
+                        EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', v_schema, v_mod_role);
+                        EXECUTE format('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA %I TO %I', v_schema, v_mod_role);
+                        IF v_schema = 'brain' THEN
+                            GRANT DELETE ON ALL TABLES IN SCHEMA brain TO l0_mod_writer_brain;
+                        END IF;
+                    END;
+                END LOOP;
             END
             ${'$'}${'$'};
             """.trimIndent(),

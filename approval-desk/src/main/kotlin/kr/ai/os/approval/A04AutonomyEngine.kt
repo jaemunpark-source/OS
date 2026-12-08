@@ -92,6 +92,7 @@ class A04AutonomyEngine(
             conn.autoCommit = false
             try {
                 ApprovalDeskRls.setEntityContextInTx(conn, entityId)
+                EntityFreezeGuard.assertNotFrozen(conn, entityId)
                 val insertedId = conn.prepareStatement(
                     """
                     INSERT INTO approval_desk.crutch_settled_outcome
@@ -159,6 +160,7 @@ class A04AutonomyEngine(
             conn.autoCommit = false
             try {
                 ApprovalDeskRls.setEntityContextInTx(conn, entityId)
+                EntityFreezeGuard.assertNotFrozen(conn, entityId)
                 conn.prepareStatement(
                     """
                     INSERT INTO approval_desk.crutch_blind_check
@@ -198,6 +200,7 @@ class A04AutonomyEngine(
         writeGate.withEntityChainTx(req.entityId, requestedNowUtc = req.nowUtc) { tx ->
             val exec = tx.moduleExecutor()
             val effNow = tx.effNow
+            EntityFreezeGuard.assertNotFrozen(exec, req.entityId)
             Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(exec, req.entityId, "STATUTORY", req.attributedPeriod)
             tx.assertPeriodProvisioned(req.attributedPeriod)
 
@@ -398,6 +401,7 @@ class A04AutonomyEngine(
     ): A04FallbackOutcome = writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
         val exec = tx.moduleExecutor()
         val effNow = tx.effNow
+        EntityFreezeGuard.assertNotFrozen(exec, entityId)
         val ent = loadCurrentEntitlement(exec, entityId, moduleId)
         if (actionSpec !in ent.graduatedActionSpecs) {
             return@withEntityChainTx A04FallbackOutcome(triggered = false)
@@ -830,7 +834,6 @@ class A04AutonomyEngine(
                 FROM public.entitlement_module
                 WHERE entity_id = ? AND module_id = ? AND valid_to_seq IS NULL
                 ORDER BY valid_from_seq DESC LIMIT 1
-                FOR UPDATE
             """.trimIndent(),
             binder = { ps ->
                 ps.setString(1, entityId.value)

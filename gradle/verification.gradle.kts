@@ -1362,6 +1362,9 @@ tasks.register("auditContractsRegistry") {
             val missing = mutableListOf<String>()
             val failClosedRx = Regex("""assertFailsWith\s*<\s*Layer0Error\s*>|catch\s*\(\s*\w+\s*:\s*Layer0Error\s*\)|assertRefusedClosed""")
             val zeroWriteRx = Regex("""assertZeroDbWrites|assertRefusedClosed|assertEquals\([^)]*(?:Count|Rows|0L?)""")
+            val refusalCodeAssertionRx = Regex(
+                """assertEquals\s*\(\s*(?:(?:[A-Za-z0-9_]+\.)?ERR_DISABLED_VERIFIED[A-Za-z0-9_]*|"(?:ERR_DISABLED_VERIFIED_BRANCH|ERR_HR03_PAYROLL_OUT_OF_PHASE1_SCOPE|ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY|ERR_BT02_[A-Z0-9_]+|ERR_BT05_[A-Z0-9_]+)")\s*,\s*[a-zA-Z0-9_]+\.code\s*\)|assertRefusedClosed""",
+            )
             val testBlocks = testSources.flatMap { src ->
                 val noComments = src
                     .replace(Regex("""/\*.*?\*/""", setOf(RegexOption.DOT_MATCHES_ALL)), " ")
@@ -1370,13 +1373,20 @@ tasks.register("auditContractsRegistry") {
                 if (parts.size <= 1) emptyList() else parts.drop(1)
             }
             for (item in items) {
-                val covered = testBlocks.any { block ->
-                    block.contains("\"$item\"") &&
-                        failClosedRx.containsMatchIn(block) &&
+                val matchingBlocks = testBlocks.filter { it.contains("\"$item\"") }
+                val covered = matchingBlocks.any { block ->
+                    failClosedRx.containsMatchIn(block) &&
+                        refusalCodeAssertionRx.containsMatchIn(block) &&
                         zeroWriteRx.containsMatchIn(block)
                 }
                 if (!covered) {
                     missing.add("DISABLED_VERIFIED_MISSING_RUNTIME_REFUSAL_OFF_TEST:$item")
+                }
+                // Reject decoy refusal-off tests that tag a DISABLED_VERIFIED branch string while asserting an unrelated error code.
+                for (block in matchingBlocks) {
+                    if (!refusalCodeAssertionRx.containsMatchIn(block) || !zeroWriteRx.containsMatchIn(block)) {
+                        missing.add("DISABLED_VERIFIED_DECOY_REFUSAL_TEST:$item")
+                    }
                 }
             }
             return missing
@@ -1386,7 +1396,20 @@ tasks.register("auditContractsRegistry") {
             setOf("synthetic_untested_disabled_branch"),
             listOf("@Test fun unrelated() { assertEquals(1, 1) }"),
         )
-        if (refusalSelfProbe.isEmpty()) {
+        val refusalDecoySelfProbe = verifyRefusalOffCoverage(
+            setOf("multi_entity_rollup_consolidation"),
+            listOf(
+                """
+                @Test fun decoy() {
+                    val b = "multi_entity_rollup_consolidation"
+                    val err = assertFailsWith<Layer0Error> { op() }
+                    assertEquals("ERR_SEAT_ABOLISHED_OR_INACTIVE", err.code)
+                    assertZeroDbWrites(b)
+                }
+                """.trimIndent(),
+            ),
+        )
+        if (refusalSelfProbe.isEmpty() || refusalDecoySelfProbe.none { it.startsWith("DISABLED_VERIFIED_DECOY_REFUSAL_TEST") }) {
             throw GradleException("auditContractsRegistry M-01 refusal-off self-check failed")
         }
 

@@ -144,8 +144,11 @@ CREATE TABLE IF NOT EXISTS approval_desk.entity_shadow_policy (
         'multi_stage_plant_standard_costing_tx03b',
         'live_popbill_etax_issuance_keys'
     ]::TEXT[],
+    coa_pack_id TEXT,
     updated_at_utc TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE approval_desk.entity_shadow_policy
+    ADD COLUMN IF NOT EXISTS coa_pack_id TEXT;
 
 CREATE TABLE IF NOT EXISTS approval_desk.lane_5a_simulation_log (
     sim_id UUID PRIMARY KEY,
@@ -565,6 +568,8 @@ CREATE TABLE IF NOT EXISTS approval_desk.recovery_quorum_request (
     quorum_reached_at_utc TIMESTAMPTZ,
     executable_after_utc TIMESTAMPTZ,
     initiated_by_seat_id TEXT NOT NULL CHECK (initiated_by_seat_id !~* '^(AI_|AGENT_)'),
+    new_holder_person_token_id TEXT CHECK (new_holder_person_token_id IS NULL OR new_holder_person_token_id !~* '^(AI_|AGENT_)'),
+    new_holder_principal_key_id TEXT CHECK (new_holder_principal_key_id IS NULL OR new_holder_principal_key_id !~* '^(AI_|AGENT_)'),
     executed_act_id UUID REFERENCES t3.sealed_act(act_id),
     cancelled_act_id UUID REFERENCES t3.sealed_act(act_id),
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -579,8 +584,66 @@ CREATE TABLE IF NOT EXISTS approval_desk.recovery_quorum_request (
     ),
     CONSTRAINT chk_rec_executed_act CHECK (
         state <> 'EXECUTED' OR executed_act_id IS NOT NULL
+    ),
+    CONSTRAINT chk_rec_handover_target_bound CHECK (
+        (
+            recovery_action = 'EMERGENCY_SEAT_HANDOVER'
+            AND new_holder_person_token_id IS NOT NULL AND btrim(new_holder_person_token_id) <> ''
+            AND new_holder_principal_key_id IS NOT NULL AND btrim(new_holder_principal_key_id) <> ''
+        )
+        OR (
+            recovery_action <> 'EMERGENCY_SEAT_HANDOVER'
+            AND new_holder_person_token_id IS NULL
+            AND new_holder_principal_key_id IS NULL
+        )
     )
 );
+ALTER TABLE approval_desk.recovery_quorum_request
+    ADD COLUMN IF NOT EXISTS new_holder_person_token_id TEXT;
+ALTER TABLE approval_desk.recovery_quorum_request
+    ADD COLUMN IF NOT EXISTS new_holder_principal_key_id TEXT;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'chk_rec_handover_target_bound'
+          AND conrelid = 'approval_desk.recovery_quorum_request'::regclass
+    ) THEN
+        ALTER TABLE approval_desk.recovery_quorum_request
+            ADD CONSTRAINT chk_rec_handover_target_bound CHECK (
+                (
+                    recovery_action = 'EMERGENCY_SEAT_HANDOVER'
+                    AND new_holder_person_token_id IS NOT NULL AND btrim(new_holder_person_token_id) <> ''
+                    AND new_holder_principal_key_id IS NOT NULL AND btrim(new_holder_principal_key_id) <> ''
+                )
+                OR (
+                    recovery_action <> 'EMERGENCY_SEAT_HANDOVER'
+                    AND new_holder_person_token_id IS NULL
+                    AND new_holder_principal_key_id IS NULL
+                )
+            );
+    END IF;
+END
+$$;
+CREATE OR REPLACE FUNCTION approval_desk.fn_forbid_recovery_target_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.entity_id IS DISTINCT FROM OLD.entity_id
+       OR NEW.quorum_id IS DISTINCT FROM OLD.quorum_id
+       OR NEW.target_seat_id IS DISTINCT FROM OLD.target_seat_id
+       OR NEW.recovery_action IS DISTINCT FROM OLD.recovery_action
+       OR NEW.new_holder_person_token_id IS DISTINCT FROM OLD.new_holder_person_token_id
+       OR NEW.new_holder_principal_key_id IS DISTINCT FROM OLD.new_holder_principal_key_id THEN
+        RAISE EXCEPTION 'ERR_RECOVERY_TARGET_IMMUTABLE: recovery quorum target fields are immutable once opened'
+            USING ERRCODE = '22000';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_rec_req_target_immutable ON approval_desk.recovery_quorum_request;
+CREATE TRIGGER trg_rec_req_target_immutable
+    BEFORE UPDATE ON approval_desk.recovery_quorum_request
+    FOR EACH ROW EXECUTE FUNCTION approval_desk.fn_forbid_recovery_target_mutation();
 CREATE INDEX IF NOT EXISTS idx_rec_req_entity_state
     ON approval_desk.recovery_quorum_request (entity_id, state, created_at_utc DESC);
 
@@ -641,7 +704,8 @@ CREATE TRIGGER trg_r2d_unwind_immutable
 
 -- View 1 (M-07): Realized margin and cash timeline driven by parameterized entity/pack COA account_class
 -- (6xx/7xx/9xx non-operating accounts are explicitly classified NON_OPERATING_* and never miscategorized as COGS).
-CREATE OR REPLACE VIEW approval_desk.v_m4_realized_margin_cash_timeline AS
+CREATE OR REPLACE VIEW approval_desk.v_m4_realized_margin_cash_timeline
+WITH (security_barrier = true) AS
 WITH classified_legs AS (
     SELECT
         l.entity_id,
@@ -654,11 +718,31 @@ WITH classified_legs AS (
     FROM public.ledger_leg l
     LEFT JOIN approval_desk.entity_coa_classification ec
       ON ec.entity_id = l.entity_id
+     AND ec.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
      AND ec.account_code = l.account_or_bin_id
+    LEFT JOIN approval_desk.entity_shadow_policy esp
+      ON esp.entity_id = l.entity_id
+     AND esp.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
     LEFT JOIN LATERAL (
         SELECT p.account_class
         FROM approval_desk.pack_coa_classification p
-        WHERE p.pack_id = 'kr_kgaap_default'
+        WHERE p.pack_id = COALESCE(
+            NULLIF(btrim(esp.coa_pack_id), ''),
+            (
+                SELECT pin.pack_id
+                FROM public.t1_entity_pack_pin pin
+                WHERE pin.entity_id = l.entity_id
+                  AND pin.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+                  AND pin.valid_to_seq IS NULL
+                  AND pin.status = 'ACTIVE'
+                  AND EXISTS (
+                      SELECT 1 FROM approval_desk.pack_coa_classification pc2 WHERE pc2.pack_id = pin.pack_id
+                  )
+                ORDER BY pin.valid_from_seq DESC
+                LIMIT 1
+            ),
+            'kr_kgaap_default'
+        )
           AND (
               (p.match_mode = 'EXACT' AND l.account_or_bin_id = p.account_pattern)
               OR (p.match_mode = 'PREFIX' AND left(l.account_or_bin_id, char_length(p.account_pattern)) = p.account_pattern)
@@ -703,7 +787,8 @@ SELECT
 FROM monthly;
 
 -- View 2: Pending pumeui queue + aggregate ignored-card counts (exact 1:1 grain, 0 person IDs)
-CREATE OR REPLACE VIEW approval_desk.v_m4_pending_pumeui_and_ignored_queue AS
+CREATE OR REPLACE VIEW approval_desk.v_m4_pending_pumeui_and_ignored_queue
+WITH (security_barrier = true) AS
 WITH pending AS (
     SELECT
         entity_id,
@@ -752,7 +837,8 @@ FULL OUTER JOIN ignored i
 WHERE COALESCE(p.entity_id, i.entity_id) = NULLIF(current_setting('app.current_entity_id', true), '');
 
 -- View 3: Object-level reversal and edit rates (strictly module/record_type level; 0 person IDs)
-CREATE OR REPLACE VIEW approval_desk.v_m4_object_reversal_edit_rates AS
+CREATE OR REPLACE VIEW approval_desk.v_m4_object_reversal_edit_rates
+WITH (security_barrier = true) AS
 SELECT
     entity_id,
     module_id,
@@ -777,7 +863,8 @@ WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
 GROUP BY entity_id, module_id, record_type;
 
 -- View 4: Commercial Act Art. 398 related-party pending board queue
-CREATE OR REPLACE VIEW approval_desk.v_m4_comm398_pending_queue AS
+CREATE OR REPLACE VIEW approval_desk.v_m4_comm398_pending_queue
+WITH (security_barrier = true) AS
 SELECT
     r.resolution_id,
     r.entity_id,
@@ -795,12 +882,16 @@ SELECT
     sp.urgency_tier,
     sp.status AS proposal_status
 FROM approval_desk.board_398_resolution r
-JOIN public.staged_proposal sp ON sp.proposal_id = r.proposal_id
+JOIN public.staged_proposal sp
+  ON sp.proposal_id = r.proposal_id
+ AND sp.entity_id = r.entity_id
 WHERE r.status = 'PENDING_BOARD_QUORUM'
-  AND r.entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
+  AND r.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND sp.entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
 
 -- View 5: A-04 module rung status & exact rolling 30d KST outcome health
-CREATE OR REPLACE VIEW approval_desk.v_m4_a04_module_rung_status AS
+CREATE OR REPLACE VIEW approval_desk.v_m4_a04_module_rung_status
+WITH (security_barrier = true) AS
 WITH latest_ent AS (
     SELECT DISTINCT ON (entity_id, module_id)
         entity_id,
@@ -905,17 +996,13 @@ BEGIN
         );
     END LOOP;
 
-    -- crutch_settled_outcome: ENABLE + FORCE RLS with strict fail-closed writes and cross-tenant SELECT isolation.
-    -- Narrow SELECT fallback when GUC is unset strictly preserves frozen Wave1Pr12CoreRedTests.kt:1317 compatibility.
+    -- crutch_settled_outcome: strict fail-closed ENABLE + FORCE RLS (0 rows when app.current_entity_id is unset).
     ALTER TABLE approval_desk.crutch_settled_outcome ENABLE ROW LEVEL SECURITY;
     ALTER TABLE approval_desk.crutch_settled_outcome FORCE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS pol_crutch_settled_outcome_select ON approval_desk.crutch_settled_outcome;
     CREATE POLICY pol_crutch_settled_outcome_select ON approval_desk.crutch_settled_outcome
         FOR SELECT
-        USING (
-            entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
-            OR (current_user = 'l0_core_writer' AND NULLIF(current_setting('app.current_entity_id', true), '') IS NULL)
-        );
+        USING (entity_id = NULLIF(current_setting('app.current_entity_id', true), ''));
     DROP POLICY IF EXISTS pol_crutch_settled_outcome_insert ON approval_desk.crutch_settled_outcome;
     CREATE POLICY pol_crutch_settled_outcome_insert ON approval_desk.crutch_settled_outcome
         FOR INSERT

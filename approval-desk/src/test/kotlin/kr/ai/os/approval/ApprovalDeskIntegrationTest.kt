@@ -9,7 +9,7 @@ import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
 import kr.ai.os.core.LedgerLegInput
-import kr.ai.os.core.MemoryDeskPortLoader
+import kr.ai.os.core.MemoryDeskTestSupportLoader
 import kr.ai.os.core.MinorAmount
 import kr.ai.os.core.OriginSurface
 import kr.ai.os.core.OriginTaint
@@ -92,7 +92,7 @@ class ApprovalDeskIntegrationTest {
         // Prove clean reset AND 100% idempotent DDL replay without touching :core-layer0.
         ApprovalDeskSchemaBootstrap.bootstrap(cfg, resetApprovalSchema = true)
         ApprovalDeskSchemaBootstrap.bootstrap(cfg, resetApprovalSchema = false)
-        MemoryDeskPortLoader.load().bootstrapMemorySchemaForTest(cfg, resetSchemas = true)
+        MemoryDeskTestSupportLoader.load().bootstrapMemorySchema(cfg, resetSchemas = true)
 
         writerPool = DatabasePool.createPool(cfg, cfg.writerRole, cfg.writerPassword, "ad-writer-test", maxPoolSize = 12)
         readerPool = DatabasePool.createPool(cfg, cfg.readerRole, cfg.readerPassword, "ad-reader-test", maxPoolSize = 4, autoCommit = true)
@@ -1606,7 +1606,7 @@ class ApprovalDeskIntegrationTest {
         }
         // Seed Graph C non-statutory playbook precedent sourced from rootSub.t3ActId via :memory-engine SPI so r2d quarantines it!
         writeGate.withEntityChainTx(mainEntity, requestedNowUtc = octTime.plusSeconds(20)) { tx ->
-            MemoryDeskPortLoader.load().seedActivePrecedentForTest(
+            MemoryDeskTestSupportLoader.load().seedActivePrecedent(
                 tx.moduleExecutor(),
                 PrecedentCommitCommand(
                     cardId = taintedCardId,
@@ -1615,8 +1615,8 @@ class ApprovalDeskIntegrationTest {
                     moduleId = "OPS-01",
                     compartmentId = "OPS",
                     scopeFilter = mapOf("party_id" to "CP_X"),
-                    validFromKst = LocalDate.of(2026, 10, 20),
-                    validToKst = LocalDate.of(2027, 1, 18),
+                    validFromLocalDate = LocalDate.of(2026, 10, 20),
+                    validToLocalDate = LocalDate.of(2027, 1, 18),
                     structuredDiffField = "freight_carrier_id",
                     structuredDiffValue = "CARRIER_A",
                     proseRuleText = "오염 전례 자동 격리 테스트",
@@ -3150,9 +3150,9 @@ class ApprovalDeskIntegrationTest {
             ),
         )
         val memDocId = UUID.randomUUID()
-        val memoryPort = MemoryDeskPortLoader.load()
+        val memoryTestSupport = MemoryDeskTestSupportLoader.load()
         writeGate.withEntityChainTx(mainEntity, requestedNowUtc = now.plusSeconds(17)) { tx ->
-            memoryPort.seedMemoryDocWithEmbeddingForTest(
+            memoryTestSupport.seedMemoryDocWithEmbedding(
                 exec = tx.moduleExecutor(),
                 entityId = mainEntity,
                 docId = memDocId,
@@ -3169,11 +3169,11 @@ class ApprovalDeskIntegrationTest {
             ),
         )
         assertEquals(1, memUnwind.purgedMemoryDocCount)
-        val docState = memoryPort.inspectMemoryDocForTest(writerPool, mainEntity, memDocId)
+        val docState = memoryTestSupport.inspectMemoryDoc(writerPool, mainEntity, memDocId)
         assertNotNull(docState)
         assertEquals("REVOKED", docState.first)
         assertFalse(docState.second)
-        assertEquals(0, memoryPort.countEmbeddingsForTest(writerPool, mainEntity, memDocId), "Revoked embeddings MUST be physically deleted")
+        assertEquals(0, memoryTestSupport.countEmbeddings(writerPool, mainEntity, memDocId), "Revoked embeddings MUST be physically deleted")
 
         // 4. M-07: C4 act-confusion replay — unrelated CFO 5D SIGN act or FN-01 unlock act replayed onto OPS-01 MUST fail!
         val cfoUnlockFn01Act = writerPool.connection.use { conn ->

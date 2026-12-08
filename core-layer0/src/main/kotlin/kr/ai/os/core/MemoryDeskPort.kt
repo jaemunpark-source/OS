@@ -24,6 +24,13 @@ interface ModuleTxExecutor {
         mapper: (ResultSet) -> T,
     ): T
 
+    fun <T> queryModuleOwnedForUpdate(
+        allowedSchema: String,
+        sql: String,
+        binder: (PreparedStatement) -> Unit = {},
+        mapper: (ResultSet) -> T,
+    ): T
+
     fun executeModuleOwnedWrite(
         allowedSchema: String,
         sql: String,
@@ -51,8 +58,8 @@ data class PrecedentCommitCommand(
     val moduleId: String,
     val compartmentId: String,
     val scopeFilter: Map<String, String>,
-    val validFromKst: LocalDate,
-    val validToKst: LocalDate,
+    val validFromLocalDate: LocalDate,
+    val validToLocalDate: LocalDate,
     val structuredDiffField: String,
     val structuredDiffValue: String,
     val proseRuleText: String,
@@ -73,8 +80,8 @@ data class PrecedentCardSnapshot(
     val ratificationChannel: String,
     val compartmentId: String,
     val scopeFilter: Map<String, String>,
-    val validFromKst: LocalDate,
-    val validToKst: LocalDate?,
+    val validFromLocalDate: LocalDate,
+    val validToLocalDate: LocalDate?,
     val proseRuleText: String,
     val createdBySeatId: String?,
     val sourceApprovalActId: UUID?,
@@ -93,7 +100,7 @@ data class Card5tDisputeCommand(
     val originTaint: OriginTaint,
     val signedAmountMinor: Long,
     val claimedAmountMinor: Long,
-    val wonGapMinor: Long,
+    val functionalGapMinor: Long,
     val claimSummaryText: String,
     val disposition: String,
     val rationaleCode: String,
@@ -151,31 +158,6 @@ interface MemoryDeskPort {
         entityId: EntityId,
         eventIds: List<UUID>,
         cardIds: List<String>,
-    ): Int
-
-    fun bootstrapMemorySchemaForTest(cfg: PgConfig, resetSchemas: Boolean = false)
-
-    fun seedActivePrecedentForTest(exec: ModuleTxExecutor, cmd: PrecedentCommitCommand)
-
-    fun seedMemoryDocWithEmbeddingForTest(
-        exec: ModuleTxExecutor,
-        entityId: EntityId,
-        docId: UUID,
-        sourceEventId: UUID,
-        compartmentId: String,
-        searchText: String,
-    )
-
-    fun inspectMemoryDocForTest(
-        pool: HikariDataSource,
-        entityId: EntityId,
-        docId: UUID,
-    ): Pair<String, Boolean>?
-
-    fun countEmbeddingsForTest(
-        pool: HikariDataSource,
-        entityId: EntityId,
-        docId: UUID,
     ): Int
 }
 

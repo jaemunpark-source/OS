@@ -414,6 +414,8 @@ data class RecoveryQuorumRequestView(
     val quorumReachedAtUtc: Instant?,
     val executableAfterUtc: Instant?,
     val executedActId: UUID?,
+    val newHolderPersonTokenId: String? = null,
+    val newHolderPrincipalKeyId: String? = null,
 )
 
 data class DigestBatchPlan(
@@ -520,6 +522,7 @@ data class EntityShadowPolicy(
     val applicationFrozen: Boolean = false,
     val freezeReasonCode: String? = null,
     val disabledBranches: Set<String> = Bt05DisabledBranchGuard.DEFAULT_DISABLED_BRANCHES,
+    val coaPackId: String? = null,
 )
 
 data class Bt03DiffReviewRequest(

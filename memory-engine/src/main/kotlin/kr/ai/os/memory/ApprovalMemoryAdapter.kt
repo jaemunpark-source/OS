@@ -7,7 +7,6 @@ import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
 import kr.ai.os.core.MemoryDeskPort
 import kr.ai.os.core.ModuleTxExecutor
-import kr.ai.os.core.PgConfig
 import kr.ai.os.core.PrecedentCardSnapshot
 import kr.ai.os.core.PrecedentCommitCommand
 import java.sql.Timestamp
@@ -74,8 +73,8 @@ class ApprovalMemoryAdapter : MemoryDeskPort {
                 ps.setArray(6, exec.createArrayOf("text", arrayOf(cmd.compartmentId)))
                 ps.setArray(7, exec.createArrayOf("text", arrayOf(wfType)))
                 ps.setString(8, CanonicalJson.serialize(cmd.scopeFilter))
-                ps.setObject(9, cmd.validFromKst)
-                ps.setObject(10, cmd.validToKst)
+                ps.setObject(9, cmd.validFromLocalDate)
+                ps.setObject(10, cmd.validToLocalDate)
                 ps.setString(11, predicateJson)
                 ps.setString(12, CanonicalJson.normalizeNfc(cmd.proseRuleText))
                 ps.setString(13, cmd.writeGateLane)
@@ -92,7 +91,8 @@ class ApprovalMemoryAdapter : MemoryDeskPort {
         exec: ModuleTxExecutor,
         entityId: EntityId,
         cardId: String,
-    ): PrecedentCardSnapshot? = exec.queryReadOnly(
+    ): PrecedentCardSnapshot? = exec.queryModuleOwnedForUpdate(
+        allowedSchema = "core_memory",
         sql = """
             SELECT row_id, card_id, entity_id, lifecycle_state, ratification_channel,
                    compartment_ids, scope_filter_json::text, valid_from_kst, valid_to_kst,
@@ -118,7 +118,8 @@ class ApprovalMemoryAdapter : MemoryDeskPort {
         revokeSeq: Long,
         revokeActId: UUID,
     ): Boolean {
-        val current = exec.queryReadOnly(
+        val current = exec.queryModuleOwnedForUpdate(
+            allowedSchema = "core_memory",
             sql = """
                 SELECT row_id, rule_code, title_ko, tier, lifecycle_state, ratification_channel,
                        precedent_domain, compartment_ids, workflow_types, conflict_domain_tags,
@@ -263,32 +264,43 @@ class ApprovalMemoryAdapter : MemoryDeskPort {
         sinceUtc: Instant,
     ): List<PrecedentCardSnapshot> {
         pool.connection.use { conn ->
-            conn.autoCommit = true
-            return conn.prepareStatement(
-                """
-                SELECT c.row_id, c.card_id, c.entity_id, c.lifecycle_state, c.ratification_channel,
-                       c.compartment_ids, c.scope_filter_json::text, c.valid_from_kst, c.valid_to_kst,
-                       c.structured_predicate::text, c.prose_rule_ko, c.created_by_seat_id,
-                       c.source_approval_act_id, c.source_event_id, c.revoked_by_act_id
-                FROM core_memory.b3b_playbook_card c
-                LEFT JOIN t3.sealed_act sa ON sa.act_id = c.source_approval_act_id
-                WHERE c.entity_id = ?
-                  AND c.ratification_channel = 'APPROVAL_CARD_ONETAP'
-                  AND c.valid_to_seq IS NULL
-                  AND COALESCE(sa.recorded_at_utc, (c.valid_from_kst::timestamp AT TIME ZONE 'Asia/Seoul')) >= ?
-                ORDER BY COALESCE(sa.recorded_at_utc, (c.valid_from_kst::timestamp AT TIME ZONE 'Asia/Seoul')) DESC,
-                         c.valid_from_seq DESC
-                """.trimIndent(),
-            ).use { ps ->
-                ps.setString(1, entityId.value)
-                ps.setTimestamp(2, Timestamp.from(sinceUtc))
-                ps.executeQuery().use { rs ->
-                    val out = mutableListOf<PrecedentCardSnapshot>()
-                    while (rs.next()) {
-                        out.add(mapSnapshotRow(rs))
-                    }
-                    out
+            conn.autoCommit = false
+            try {
+                conn.prepareStatement("SELECT set_config('app.current_entity_id', ?, true)").use { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.execute()
                 }
+                val rows = conn.prepareStatement(
+                    """
+                    SELECT c.row_id, c.card_id, c.entity_id, c.lifecycle_state, c.ratification_channel,
+                           c.compartment_ids, c.scope_filter_json::text, c.valid_from_kst, c.valid_to_kst,
+                           c.structured_predicate::text, c.prose_rule_ko, c.created_by_seat_id,
+                           c.source_approval_act_id, c.source_event_id, c.revoked_by_act_id
+                    FROM core_memory.b3b_playbook_card c
+                    LEFT JOIN t3.sealed_act sa ON sa.act_id = c.source_approval_act_id
+                    WHERE c.entity_id = ?
+                      AND c.ratification_channel = 'APPROVAL_CARD_ONETAP'
+                      AND c.valid_to_seq IS NULL
+                      AND COALESCE(sa.recorded_at_utc, (c.valid_from_kst::timestamp AT TIME ZONE 'Asia/Seoul')) >= ?
+                    ORDER BY COALESCE(sa.recorded_at_utc, (c.valid_from_kst::timestamp AT TIME ZONE 'Asia/Seoul')) DESC,
+                             c.valid_from_seq DESC
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.setTimestamp(2, Timestamp.from(sinceUtc))
+                    ps.executeQuery().use { rs ->
+                        val out = mutableListOf<PrecedentCardSnapshot>()
+                        while (rs.next()) {
+                            out.add(mapSnapshotRow(rs))
+                        }
+                        out
+                    }
+                }
+                conn.commit()
+                return rows
+            } catch (e: Throwable) {
+                runCatching { conn.rollback() }.onFailure { e.addSuppressed(it) }
+                throw e
             }
         }
     }
@@ -315,7 +327,7 @@ class ApprovalMemoryAdapter : MemoryDeskPort {
                 ps.setString(8, cmd.originTaint.name)
                 ps.setLong(9, cmd.signedAmountMinor)
                 ps.setLong(10, cmd.claimedAmountMinor)
-                ps.setLong(11, cmd.wonGapMinor)
+                ps.setLong(11, cmd.functionalGapMinor)
                 ps.setString(12, CanonicalJson.normalizeNfc(cmd.claimSummaryText))
                 ps.setString(13, cmd.disposition)
                 ps.setString(14, cmd.rationaleCode)
@@ -433,90 +445,6 @@ class ApprovalMemoryAdapter : MemoryDeskPort {
         return revokedDocIds.size
     }
 
-    override fun bootstrapMemorySchemaForTest(cfg: PgConfig, resetSchemas: Boolean) {
-        MemoryDatabaseBootstrap.bootstrapMemorySchema(cfg, resetMemorySchemas = resetSchemas)
-    }
-
-    override fun seedActivePrecedentForTest(exec: ModuleTxExecutor, cmd: PrecedentCommitCommand) {
-        commitOneTapPrecedent(exec, cmd)
-    }
-
-    override fun seedMemoryDocWithEmbeddingForTest(
-        exec: ModuleTxExecutor,
-        entityId: EntityId,
-        docId: UUID,
-        sourceEventId: UUID,
-        compartmentId: String,
-        searchText: String,
-    ) {
-        exec.executeModuleOwnedWrite(
-            allowedSchema = "brain",
-            sql = """
-                INSERT INTO brain.memory_docs (
-                    doc_id, entity_id, source_kind, source_event_id, compartment_id,
-                    doc_status, ai_discoverable, occurred_at_kst, search_text
-                ) VALUES (?,?,'EVENT_NOTE',?,?,'ACTIVE',TRUE,now(),?)
-            """.trimIndent(),
-            binder = { ps ->
-                ps.setObject(1, docId)
-                ps.setString(2, entityId.value)
-                ps.setObject(3, sourceEventId)
-                ps.setString(4, compartmentId)
-                ps.setString(5, searchText)
-            },
-        )
-        exec.executeModuleOwnedWrite(
-            allowedSchema = "brain",
-            sql = """
-                INSERT INTO brain.memory_embeddings (doc_id, model_id, entity_id, embedding_dim, embedding)
-                VALUES (?,'test-embed-v1',?,2,ARRAY[1,0]::DOUBLE PRECISION[])
-            """.trimIndent(),
-            binder = { ps ->
-                ps.setObject(1, docId)
-                ps.setString(2, entityId.value)
-            },
-        )
-    }
-
-    override fun inspectMemoryDocForTest(
-        pool: HikariDataSource,
-        entityId: EntityId,
-        docId: UUID,
-    ): Pair<String, Boolean>? {
-        pool.connection.use { conn ->
-            conn.autoCommit = true
-            return conn.prepareStatement(
-                "SELECT doc_status, ai_discoverable FROM brain.memory_docs WHERE entity_id = ? AND doc_id = ?",
-            ).use { ps ->
-                ps.setString(1, entityId.value)
-                ps.setObject(2, docId)
-                ps.executeQuery().use { rs ->
-                    if (!rs.next()) null else rs.getString(1) to rs.getBoolean(2)
-                }
-            }
-        }
-    }
-
-    override fun countEmbeddingsForTest(
-        pool: HikariDataSource,
-        entityId: EntityId,
-        docId: UUID,
-    ): Int {
-        pool.connection.use { conn ->
-            conn.autoCommit = true
-            return conn.prepareStatement(
-                "SELECT COUNT(*) FROM brain.memory_embeddings WHERE entity_id = ? AND doc_id = ?",
-            ).use { ps ->
-                ps.setString(1, entityId.value)
-                ps.setObject(2, docId)
-                ps.executeQuery().use { rs ->
-                    rs.next()
-                    rs.getInt(1)
-                }
-            }
-        }
-    }
-
     private fun mapSnapshotRow(rs: java.sql.ResultSet): PrecedentCardSnapshot {
         @Suppress("UNCHECKED_CAST")
         val comps = (rs.getArray("compartment_ids").array as Array<String>)
@@ -537,8 +465,8 @@ class ApprovalMemoryAdapter : MemoryDeskPort {
             ratificationChannel = rs.getString("ratification_channel"),
             compartmentId = comps.firstOrNull().orEmpty(),
             scopeFilter = scopeMap,
-            validFromKst = rs.getObject("valid_from_kst", LocalDate::class.java),
-            validToKst = rs.getObject("valid_to_kst", LocalDate::class.java),
+            validFromLocalDate = rs.getObject("valid_from_kst", LocalDate::class.java),
+            validToLocalDate = rs.getObject("valid_to_kst", LocalDate::class.java),
             proseRuleText = rs.getString("prose_rule_ko"),
             createdBySeatId = rs.getString("created_by_seat_id"),
             sourceApprovalActId = rs.getObject("source_approval_act_id") as? UUID,

@@ -5,15 +5,19 @@ import kr.ai.os.core.ActorKind
 import kr.ai.os.core.ActorRef
 import kr.ai.os.core.BatchItemDecision
 import kr.ai.os.core.CanonicalJson
+import kr.ai.os.core.Card5tDisputeCommand
 import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
 import kr.ai.os.core.LedgerLegInput
-import kr.ai.os.core.MemoryDeskPortLoader
+import kr.ai.os.core.MemoryDeskPort
+import kr.ai.os.core.MemoryDeskTestSupportLoader
 import kr.ai.os.core.MinorAmount
 import kr.ai.os.core.OriginTaint
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.PgConfig
+import kr.ai.os.core.PrecedentCommitCommand
+import kr.ai.os.core.PrecedentCardSnapshot
 import kr.ai.os.core.SubmitBundle
 import kr.ai.os.core.TaintEnvelope
 import kr.ai.os.core.WriteGate
@@ -105,7 +109,7 @@ class ApprovalDeskStage1SecurityTests {
         DatabasePool.bootstrapSchemaAndRoles(cfg, resetSchemas = false)
         DatabasePool.preProvisionPeriods(cfg, listOf(periodOct, periodNov, periodDec))
         ApprovalDeskSchemaBootstrap.bootstrap(cfg, resetApprovalSchema = false)
-        MemoryDeskPortLoader.load().bootstrapMemorySchemaForTest(cfg, resetSchemas = false)
+        MemoryDeskTestSupportLoader.load().bootstrapMemorySchema(cfg, resetSchemas = false)
 
         if (!::writerPool.isInitialized) {
             writerPool = DatabasePool.createPool(cfg, cfg.writerRole, cfg.writerPassword, "ad-s1-writer", maxPoolSize = 12)
@@ -960,35 +964,45 @@ class ApprovalDeskStage1SecurityTests {
             newPrincipalKey: String? = null,
             handoverEff: Instant? = null,
         ): RecoveryQuorumRequestView {
-            val req = authService.initiateRecoveryRequest(entityA, "REC_S1_2OF3", targetSeat, action, "S1_RECOVERY_TEST", cfoA, t0)
-            val voteHash = CanonicalJson.sha256Tagged(
-                CanonicalJson.serialize(
-                    mapOf(
-                        "schema" to "SignerSawCanonicalDoc_V1",
-                        "kind" to "RECOVERY_QUORUM_VOTE",
-                        "entity_id" to entityA.value,
-                        "request_id" to req.requestId.toString(),
-                        "quorum_id" to "REC_S1_2OF3",
-                        "target_seat_id" to targetSeat,
-                        "recovery_action" to action,
-                    ),
-                ),
+            val req = authService.initiateRecoveryRequest(
+                entityId = entityA,
+                quorumId = "REC_S1_2OF3",
+                targetSeatId = targetSeat,
+                recoveryAction = action,
+                reasonCode = "S1_RECOVERY_TEST",
+                initiator = cfoA,
+                nowUtc = t0,
+                newHolderPersonTokenId = newPersonTok,
+                newHolderPrincipalKeyId = newPrincipalKey,
             )
+            val voteDocMap = linkedMapOf<String, Any?>(
+                "schema" to "SignerSawCanonicalDoc_V1",
+                "kind" to "RECOVERY_QUORUM_VOTE",
+                "entity_id" to entityA.value,
+                "request_id" to req.requestId.toString(),
+                "quorum_id" to "REC_S1_2OF3",
+                "target_seat_id" to targetSeat,
+                "recovery_action" to action,
+            )
+            val execDocMap = linkedMapOf<String, Any?>(
+                "schema" to "SignerSawCanonicalDoc_V1",
+                "kind" to "RECOVERY_QUORUM_EXECUTE",
+                "entity_id" to entityA.value,
+                "request_id" to req.requestId.toString(),
+                "quorum_id" to "REC_S1_2OF3",
+                "target_seat_id" to targetSeat,
+                "recovery_action" to action,
+            )
+            if (action == "EMERGENCY_SEAT_HANDOVER") {
+                voteDocMap["new_holder_person_token_id"] = newPersonTok
+                voteDocMap["new_holder_principal_key_id"] = newPrincipalKey
+                execDocMap["new_holder_person_token_id"] = newPersonTok
+                execDocMap["new_holder_principal_key_id"] = newPrincipalKey
+            }
+            val voteHash = CanonicalJson.sha256Tagged(CanonicalJson.serialize(voteDocMap))
             authService.castRecoveryVote(entityA, req.requestId, cfoA, buildAssertion("cred_s1_cfo", cfoKeyPair, voteHash, ++cfoSignCount), rpId, originUrl, "TLSv1.3", t0.plusSeconds(2))
             authService.castRecoveryVote(entityA, req.requestId, ceoA, buildAssertion("cred_s1_ceo", ceoKeyPair, voteHash, ++ceoSignCount), rpId, originUrl, "TLSv1.3", t0.plusSeconds(4))
-            val execHash = CanonicalJson.sha256Tagged(
-                CanonicalJson.serialize(
-                    mapOf(
-                        "schema" to "SignerSawCanonicalDoc_V1",
-                        "kind" to "RECOVERY_QUORUM_EXECUTE",
-                        "entity_id" to entityA.value,
-                        "request_id" to req.requestId.toString(),
-                        "quorum_id" to "REC_S1_2OF3",
-                        "target_seat_id" to targetSeat,
-                        "recovery_action" to action,
-                    ),
-                ),
-            )
+            val execHash = CanonicalJson.sha256Tagged(CanonicalJson.serialize(execDocMap))
             return authService.executeRecoveryAfterTimelock(
                 entityId = entityA, requestId = req.requestId, executor = dirA, attributedPeriod = periodNov,
                 passkeyAssertion = buildAssertion("cred_s1_dir", dirKeyPair, execHash, ++dirSignCount),
@@ -1059,5 +1073,1169 @@ class ApprovalDeskStage1SecurityTests {
         val resLift = runRecovery("SEAT_CFO", "APPLICATION_FREEZE_LIFT", tFreeze.plusSeconds(5))
         assertEquals(RecoveryQuorumState.EXECUTED, resLift.state)
         assertFalse(authService.isEntityApplicationFrozen(entityA), "APPLICATION_FREEZE_LIFT MUST clear entity_shadow_policy.application_frozen")
+    }
+
+    // =========================================================================
+    // Blind Audit 083c4bac Closure Proofs (4 Blockers / 5 Majors / 3 Minors)
+    // =========================================================================
+
+    @Test
+    fun test10_blocker1_safeModuleTxExecutorExploits_all4VectorsAndRoleEscapeFailClosed() {
+        val ent = EntityId("ENT_S1_AUDIT_B1")
+        seedTenant(ent, "b1", withMatrixAndMandates = true)
+        val staff = ActorRef(ActorKind.HUMAN, "human:staff_b1", "SEAT_STAFF", "pers_staff_b1", "pkey_staff_b1")
+        val now = Instant.parse("2026-11-16T01:00:00Z")
+
+        val staged = writeGate.submit(
+            SubmitBundle(
+                entityId = ent, actor = staff, packId = "vendor.finance.v1", moduleId = "FN-01",
+                recordType = "fin.ap_voucher", occurredOn = LocalDate.of(2026, 11, 16),
+                attributedPeriod = periodNov, compartmentId = "FINANCE", stageAsProposal = true,
+                uiLaneLabel = "5C", exposureMinor = 1_000_000L, payload = mapOf("tag" to "B1_PROBE"),
+                nowUtc = now,
+            ),
+        )
+        val propId = staged.stagedProposalId!!
+
+        writeGate.withEntityChainTx(ent, requestedNowUtc = now.plusSeconds(10)) { tx ->
+            val exec = tx.moduleExecutor()
+
+            // Verify live DB sandbox role separation inside ModuleTxExecutor!
+            val roRole = exec.queryReadOnly("SELECT current_user") { rs -> rs.next(); rs.getString(1) }
+            assertEquals("l0_module_readonly", roRole, "queryReadOnly MUST run under l0_module_readonly")
+            val wrRole = exec.queryModuleOwnedWriteReturning(
+                "approval_desk",
+                """
+                INSERT INTO approval_desk.entity_shadow_policy (entity_id, shadow_year_5a_simulate, updated_at_utc)
+                VALUES (?, TRUE, ?)
+                ON CONFLICT (entity_id) DO UPDATE SET updated_at_utc = EXCLUDED.updated_at_utc
+                RETURNING current_user
+                """.trimIndent(),
+                binder = { ps -> ps.setString(1, ent.value); ps.setTimestamp(2, Timestamp.from(now.plusSeconds(10))) },
+            ) { rs -> rs.next(); rs.getString(1) }
+            assertEquals("l0_mod_writer_approval_desk", wrRole, "executeModuleOwnedWrite MUST run under l0_mod_writer_<schema>")
+
+            // Vector A: Nested block comment differential (/* /* */ ' */) + unclosed comment
+            assertEquals(
+                "ERR_READ_ONLY_QUERY_VIOLATION",
+                assertFailsWith<Layer0Error> {
+                    exec.queryReadOnly(
+                        "/* /* */ ' */ WITH x AS (UPDATE public.staged_proposal SET status = 'HACKED' WHERE proposal_id = '$propId' RETURNING 1) SELECT * FROM x /* ' */",
+                    ) { rs -> rs.next() }
+                }.code,
+            )
+            assertEquals(
+                "ERR_READ_ONLY_QUERY_VIOLATION",
+                assertFailsWith<Layer0Error> {
+                    exec.queryReadOnly(
+                        "/* /* */ ' */ WITH x AS (DELETE FROM pii_vault.dek RETURNING 1) SELECT * FROM x /* ' */",
+                    ) { rs -> rs.next() }
+                }.code,
+            )
+            assertEquals(
+                "ERR_UNCLOSED_SQL_COMMENT",
+                assertFailsWith<Layer0Error> {
+                    exec.queryReadOnly("/* /* */ SELECT 1") { rs -> rs.next() }
+                }.code,
+            )
+
+            // Vector B: PG C-escape string differential (E'\'')
+            val vecB1 = assertFailsWith<Layer0Error> {
+                exec.queryReadOnly(
+                    "SELECT E'\\'' ; WITH x AS (UPDATE public.staged_proposal SET status = 'HACKED' WHERE proposal_id = '$propId' RETURNING 1) SELECT * FROM x -- '",
+                ) { rs -> rs.next() }
+            }
+            assertTrue(vecB1.code in setOf("ERR_MULTI_STATEMENT_SQL_FORBIDDEN", "ERR_READ_ONLY_QUERY_VIOLATION"))
+            assertEquals(
+                "ERR_READ_ONLY_QUERY_VIOLATION",
+                assertFailsWith<Layer0Error> {
+                    exec.queryReadOnly(
+                        "WITH x AS (SELECT E'\\'' AS s), y AS (UPDATE public.staged_proposal SET status = 'HACKED' WHERE proposal_id = '$propId' RETURNING 1) SELECT * FROM x, y",
+                    ) { rs -> rs.next() }
+                }.code,
+            )
+
+            // Vector C: PG Unicode quoted identifier tenant hijack (pg_catalog.U&"\0073et_config")
+            assertEquals(
+                "ERR_UNICODE_SQL_ESCAPE_FORBIDDEN",
+                assertFailsWith<Layer0Error> {
+                    exec.queryReadOnly(
+                        "SELECT pg_catalog.U&\"\\0073et_config\"('app.current_entity_id', '${entityB.value}', true)",
+                    ) { rs -> rs.next() }
+                }.code,
+            )
+            assertEquals(
+                "ERR_READ_ONLY_QUERY_VIOLATION",
+                assertFailsWith<Layer0Error> {
+                    exec.queryReadOnly(
+                        "SELECT \"set_config\"('app.current_entity_id', '${entityB.value}', true)",
+                    ) { rs -> rs.next() }
+                }.code,
+            )
+            val curEntity = exec.queryReadOnly("SELECT current_setting('app.current_entity_id', true)") { rs ->
+                rs.next(); rs.getString(1)
+            }
+            assertEquals(ent.value, curEntity, "Tenant GUC MUST remain pinned to ${ent.value}")
+
+            // Vector D: Greedy ON CONFLICT ... DO NOTHING CTE swallow
+            assertEquals(
+                "ERR_MODULE_SCHEMA_BOUNDARY_VIOLATION",
+                assertFailsWith<Layer0Error> {
+                    exec.executeModuleOwnedWrite(
+                        "approval_desk",
+                        """
+                        WITH j AS (
+                            SELECT a.entity_id FROM approval_desk.entity_shadow_policy a
+                            JOIN approval_desk.entity_shadow_policy b ON conflict
+                        ),
+                        hijack AS (
+                            UPDATE public.staged_proposal SET status = 'HACKED' WHERE proposal_id = '$propId' RETURNING 1
+                        )
+                        INSERT INTO approval_desk.entity_shadow_policy (entity_id, shadow_year_5a_simulate)
+                        VALUES ('${ent.value}', TRUE)
+                        ON CONFLICT (entity_id) DO NOTHING
+                        """.trimIndent(),
+                    )
+                }.code,
+            )
+
+            // Vector E: Role escape attempts (RESET ROLE, SET ROLE, dollar quotes, multi-statement)
+            assertEquals(
+                "ERR_READ_ONLY_QUERY_VIOLATION",
+                assertFailsWith<Layer0Error> { exec.queryReadOnly("RESET ROLE") { rs -> rs.next() } }.code,
+            )
+            assertEquals(
+                "ERR_READ_ONLY_QUERY_VIOLATION",
+                assertFailsWith<Layer0Error> { exec.queryReadOnly("SET LOCAL ROLE l0_core_writer") { rs -> rs.next() } }.code,
+            )
+            assertEquals(
+                "ERR_DOLLAR_QUOTED_SQL_FORBIDDEN",
+                assertFailsWith<Layer0Error> { exec.queryReadOnly("SELECT \$\$hello\$\$") { rs -> rs.next() } }.code,
+            )
+            assertEquals(
+                "ERR_MULTI_STATEMENT_SQL_FORBIDDEN",
+                assertFailsWith<Layer0Error> {
+                    exec.executeModuleOwnedWrite(
+                        "approval_desk",
+                        "UPDATE approval_desk.entity_shadow_policy SET updated_at_utc = now() WHERE entity_id = '${ent.value}'; RESET ROLE",
+                    )
+                }.code,
+            )
+
+            // Confirm public.staged_proposal was NEVER mutated
+            val propStatus = exec.queryReadOnly(
+                "SELECT status FROM public.staged_proposal WHERE entity_id = ? AND proposal_id = ?",
+                binder = { ps -> ps.setString(1, ent.value); ps.setObject(2, propId) },
+            ) { rs -> assertTrue(rs.next()); rs.getString(1) }
+            assertEquals("PENDING_APPROVAL", propStatus)
+        }
+
+        // Direct DB-layer privilege defense-in-depth proof (bypassing Kotlin lexer completely):
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            try {
+                ApprovalDeskRls.setEntityContextInTx(conn, ent)
+                conn.createStatement().use { it.execute("SET LOCAL ROLE l0_module_readonly") }
+                for (blockedSql in listOf(
+                    "UPDATE public.staged_proposal SET status = 'HACKED' WHERE proposal_id = '$propId'",
+                    "UPDATE approval_desk.entity_shadow_policy SET shadow_year_5a_simulate = FALSE WHERE entity_id = '${ent.value}'",
+                    "SELECT COUNT(*) FROM pii_vault.dek",
+                )) {
+                    val sp = conn.setSavepoint()
+                    val ex = assertFailsWith<SQLException> {
+                        conn.createStatement().use { it.execute(blockedSql) }
+                    }
+                    assertEquals("42501", ex.sqlState, "l0_module_readonly MUST fail with 42501 on: $blockedSql")
+                    conn.rollback(sp)
+                }
+                conn.createStatement().use { it.execute("RESET ROLE") }
+                conn.createStatement().use { it.execute("SET LOCAL ROLE l0_mod_writer_approval_desk") }
+                for (blockedSql in listOf(
+                    "UPDATE public.staged_proposal SET status = 'HACKED' WHERE proposal_id = '$propId'",
+                    "DELETE FROM pii_vault.dek",
+                    "UPDATE t3.entity_chain_head SET policy_epoch = 999 WHERE entity_id = '${ent.value}'",
+                    "DELETE FROM approval_desk.entity_shadow_policy WHERE entity_id = '${ent.value}'",
+                )) {
+                    val sp = conn.setSavepoint()
+                    val ex = assertFailsWith<SQLException> {
+                        conn.createStatement().use { it.execute(blockedSql) }
+                    }
+                    assertEquals("42501", ex.sqlState, "l0_mod_writer_approval_desk MUST fail with 42501 on: $blockedSql")
+                    conn.rollback(sp)
+                }
+            } finally {
+                conn.rollback()
+                conn.autoCommit = true
+            }
+        }
+    }
+
+    @Test
+    fun test11_blocker2_splittingCapsBypass_decoyCounterpartyRotatingContractAndMultiCounterparty() {
+        val ent = EntityId("ENT_S1_AUDIT_B2")
+        seedTenant(ent, "b2", withMatrixAndMandates = true)
+        val staff = ActorRef(ActorKind.HUMAN, "human:staff_b2", "SEAT_STAFF", "pers_staff_b2", "pkey_staff_b2")
+        val finMgr = ActorRef(ActorKind.HUMAN, "human:fin_b2", "SEAT_FIN_MGR", "pers_fin_b2", "pkey_fin_b2")
+        val cfo = ActorRef(ActorKind.HUMAN, "human:cfo_b2", "SEAT_CFO", "pers_cfo_b2", "pkey_cfo_b2", hw2faVerified = true)
+        val now = Instant.parse("2026-11-16T02:00:00Z")
+
+        // Configure BOTH (CP_SPLIT_B2, __ANY__) = 5M AND (CP_SPLIT_B2, CTR_EXACT_1) = 3.5M!
+        deskEngine.configureEntitySplittingCapPolicy(
+            entityId = ent, rolling24hCapMinor = 5_000_000L, rolling30dCapMinor = 15_000_000L,
+            caller = cfo, counterpartyId = "CP_SPLIT_B2", contractId = "__ANY__", nowUtc = now,
+        )
+        deskEngine.configureEntitySplittingCapPolicy(
+            entityId = ent, rolling24hCapMinor = 3_500_000L, rolling30dCapMinor = 10_000_000L,
+            caller = cfo, counterpartyId = "CP_SPLIT_B2", contractId = "CTR_EXACT_1", nowUtc = now.plusSeconds(1),
+        )
+        deskEngine.configureEntitySplittingCapPolicy(
+            entityId = ent, rolling24hCapMinor = 5_000_000L, rolling30dCapMinor = 15_000_000L,
+            caller = cfo, counterpartyId = "CP_BATCH_ROT", contractId = "__ANY__", nowUtc = now.plusSeconds(2),
+        )
+        deskEngine.configureEntitySplittingCapPolicy(
+            entityId = ent, rolling24hCapMinor = 50_000_000L, rolling30dCapMinor = 150_000_000L,
+            caller = cfo, counterpartyId = "CP_MULTI_FIRST", contractId = "__ANY__", nowUtc = now.plusSeconds(3),
+        )
+        deskEngine.configureEntitySplittingCapPolicy(
+            entityId = ent, rolling24hCapMinor = 2_000_000L, rolling30dCapMinor = 6_000_000L,
+            caller = cfo, counterpartyId = "CP_MULTI_SECOND", contractId = "__ANY__", nowUtc = now.plusSeconds(4),
+        )
+
+        // 1. Legitimate ₩3M commit on (CP_SPLIT_B2, CTR_EXACT_1) succeeds (3M <= 3.5M exact and 3M <= 5M __ANY__).
+        val p1 = writeGate.submit(
+            SubmitBundle(
+                entityId = ent, actor = staff, packId = "vendor.finance.v1", moduleId = "FN-01",
+                recordType = "fin.ap_voucher", occurredOn = LocalDate.of(2026, 11, 16),
+                attributedPeriod = periodNov, compartmentId = "FINANCE", stageAsProposal = true,
+                uiLaneLabel = "5C", exposureMinor = 3_000_000L,
+                payload = mapOf("counterparty_id" to "CP_SPLIT_B2", "contract_id" to "CTR_EXACT_1"),
+                legs = listOf(
+                    LedgerLegInput(accountOrBinId = "5010_COGS", amount = MinorAmount(3_000_000L), functionalAmount = 3_000_000L, partyId = "CP_SPLIT_B2"),
+                    LedgerLegInput(accountOrBinId = "2510_AP", amount = MinorAmount(-3_000_000L), functionalAmount = -3_000_000L, partyId = "CP_SPLIT_B2"),
+                ),
+                nowUtc = now.plusSeconds(5),
+            ),
+        )
+        deskEngine.signSingleItemCard(
+            SingleItemSignRequest(
+                entityId = ent, proposalId = p1.stagedProposalId!!, actor = finMgr,
+                expectedContentSha256 = p1.contentSha256!!, attributedPeriod = periodNov,
+                workflowCategory = WorkflowCategory.ACCOUNTING_WORKFLOW,
+                counterpartyId = "CP_SPLIT_B2", contractId = "CTR_EXACT_1",
+                nowUtc = now.plusSeconds(6),
+            ),
+        )
+
+        // 2. PoC 5a: Decoy counterpartyId / decoy contractId contradicting staged proposal MUST fail closed!
+        val p2 = writeGate.submit(
+            SubmitBundle(
+                entityId = ent, actor = staff, packId = "vendor.finance.v1", moduleId = "FN-01",
+                recordType = "fin.ap_voucher", occurredOn = LocalDate.of(2026, 11, 16),
+                attributedPeriod = periodNov, compartmentId = "FINANCE", stageAsProposal = true,
+                uiLaneLabel = "5C", exposureMinor = 3_000_000L,
+                payload = mapOf("counterparty_id" to "CP_SPLIT_B2", "contract_id" to "CTR_EXACT_1"),
+                legs = listOf(
+                    LedgerLegInput(accountOrBinId = "5010_COGS", amount = MinorAmount(3_000_000L), functionalAmount = 3_000_000L, partyId = "CP_SPLIT_B2"),
+                    LedgerLegInput(accountOrBinId = "2510_AP", amount = MinorAmount(-3_000_000L), functionalAmount = -3_000_000L, partyId = "CP_SPLIT_B2"),
+                ),
+                nowUtc = now.plusSeconds(7),
+            ),
+        )
+        assertEquals(
+            "ERR_COUNTERPARTY_MISMATCH",
+            assertFailsWith<Layer0Error> {
+                deskEngine.signSingleItemCard(
+                    SingleItemSignRequest(
+                        entityId = ent, proposalId = p2.stagedProposalId!!, actor = finMgr,
+                        expectedContentSha256 = p2.contentSha256!!, attributedPeriod = periodNov,
+                        workflowCategory = WorkflowCategory.ACCOUNTING_WORKFLOW,
+                        counterpartyId = "CP_DECOY_FAKE",
+                        nowUtc = now.plusSeconds(8),
+                    ),
+                )
+            }.code,
+        )
+        assertEquals(
+            "ERR_CONTRACT_ID_MISMATCH",
+            assertFailsWith<Layer0Error> {
+                deskEngine.signSingleItemCard(
+                    SingleItemSignRequest(
+                        entityId = ent, proposalId = p2.stagedProposalId!!, actor = finMgr,
+                        expectedContentSha256 = p2.contentSha256!!, attributedPeriod = periodNov,
+                        workflowCategory = WorkflowCategory.ACCOUNTING_WORKFLOW,
+                        counterpartyId = "CP_SPLIT_B2", contractId = "CTR_DECOY",
+                        nowUtc = now.plusSeconds(9),
+                    ),
+                )
+            }.code,
+        )
+        assertEquals(
+            "ERR_COUNTERPARTY_MISMATCH",
+            assertFailsWith<Layer0Error> {
+                deskEngine.signBatchCard(
+                    entityId = ent,
+                    itemDecisions = listOf(BatchItemDecision(p2.stagedProposalId!!, "APPROVE", p2.contentSha256!!)),
+                    actor = finMgr,
+                    itemCounterparties = mapOf(p2.stagedProposalId!! to "CP_DECOY_FAKE"),
+                    nowUtc = now.plusSeconds(10),
+                )
+            }.code,
+        )
+        assertEquals(
+            "ERR_COUNTERPARTY_MISMATCH",
+            assertFailsWith<Layer0Error> {
+                deskEngine.signOptionsFirstCard(
+                    OptionsFirstSignRequest(
+                        entityId = ent, proposalId = p2.stagedProposalId!!, actor = finMgr,
+                        expectedContentSha256 = p2.contentSha256!!, attributedPeriod = periodNov,
+                        moduleId = "FN-01", packId = "vendor.finance.v1", recordType = "fin.ap_voucher",
+                        compartmentId = "FINANCE",
+                        options = listOf(
+                            OptionCandidate("OPT_A", "A", 3_000_000L, 0, 0, "REVERSIBLE", "risk_a", "sha256:opt_a", payload = mapOf("counterparty_id" to "CP_SPLIT_B2")),
+                            OptionCandidate("OPT_B", "B", 2_000_000L, 0, 0, "REVERSIBLE", "risk_b", "sha256:opt_b", payload = mapOf("counterparty_id" to "CP_SPLIT_B2")),
+                        ),
+                        chosenOptionCode = "OPT_A",
+                        outcomeWatch = OutcomeWatchSpec("ap_check", listOf("CP_SPLIT_B2"), 30),
+                        rationaleCode = "TEST_OPT",
+                        counterpartyId = "CP_DECOY_FAKE",
+                        nowUtc = now.plusSeconds(11),
+                    ),
+                )
+            }.code,
+        )
+
+        // 3. PoC 5b: Rotating contractId (CTR_ROTATED_2) MUST still be blocked by (CP_SPLIT_B2, __ANY__) = 5M cap (3M + 3M = 6M > 5M)!
+        val pRot = writeGate.submit(
+            SubmitBundle(
+                entityId = ent, actor = staff, packId = "vendor.finance.v1", moduleId = "FN-01",
+                recordType = "fin.ap_voucher", occurredOn = LocalDate.of(2026, 11, 16),
+                attributedPeriod = periodNov, compartmentId = "FINANCE", stageAsProposal = true,
+                uiLaneLabel = "5C", exposureMinor = 3_000_000L,
+                payload = mapOf("counterparty_id" to "CP_SPLIT_B2", "contract_id" to "CTR_ROTATED_2"),
+                nowUtc = now.plusSeconds(12),
+            ),
+        )
+        assertEquals(
+            "ERR_TRANSACTION_SPLITTING_BLOCKED",
+            assertFailsWith<Layer0Error> {
+                deskEngine.signSingleItemCard(
+                    SingleItemSignRequest(
+                        entityId = ent, proposalId = pRot.stagedProposalId!!, actor = finMgr,
+                        expectedContentSha256 = pRot.contentSha256!!, attributedPeriod = periodNov,
+                        workflowCategory = WorkflowCategory.ACCOUNTING_WORKFLOW,
+                        nowUtc = now.plusSeconds(13),
+                    ),
+                )
+            }.code,
+        )
+
+        // 4. Dual cap enforcement: ₩1M on CTR_EXACT_1 is within __ANY__ (4M <= 5M) BUT exceeds exact CTR_EXACT_1 cap (4M > 3.5M)!
+        val pExactBreach = writeGate.submit(
+            SubmitBundle(
+                entityId = ent, actor = staff, packId = "vendor.finance.v1", moduleId = "FN-01",
+                recordType = "fin.ap_voucher", occurredOn = LocalDate.of(2026, 11, 16),
+                attributedPeriod = periodNov, compartmentId = "FINANCE", stageAsProposal = true,
+                uiLaneLabel = "5C", exposureMinor = 1_000_000L,
+                payload = mapOf("counterparty_id" to "CP_SPLIT_B2", "contract_id" to "CTR_EXACT_1"),
+                nowUtc = now.plusSeconds(14),
+            ),
+        )
+        assertEquals(
+            "ERR_TRANSACTION_SPLITTING_BLOCKED",
+            assertFailsWith<Layer0Error> {
+                deskEngine.signSingleItemCard(
+                    SingleItemSignRequest(
+                        entityId = ent, proposalId = pExactBreach.stagedProposalId!!, actor = finMgr,
+                        expectedContentSha256 = pExactBreach.contentSha256!!, attributedPeriod = periodNov,
+                        workflowCategory = WorkflowCategory.ACCOUNTING_WORKFLOW,
+                        nowUtc = now.plusSeconds(15),
+                    ),
+                )
+            }.code,
+        )
+
+        // 5. Rotating contractId INSIDE a single signBatchCard (3M CTR_B1 + 3M CTR_B2 = 6M > 5M __ANY__) MUST fail closed atomically!
+        val b1 = writeGate.submit(
+            SubmitBundle(
+                entityId = ent, actor = staff, packId = "vendor.finance.v1", moduleId = "FN-01",
+                recordType = "fin.ap_voucher", occurredOn = LocalDate.of(2026, 11, 16),
+                attributedPeriod = periodNov, compartmentId = "FINANCE", stageAsProposal = true,
+                uiLaneLabel = "5C", exposureMinor = 3_000_000L,
+                payload = mapOf("counterparty_id" to "CP_BATCH_ROT", "contract_id" to "CTR_B1"),
+                nowUtc = now.plusSeconds(16),
+            ),
+        )
+        val b2 = writeGate.submit(
+            SubmitBundle(
+                entityId = ent, actor = staff, packId = "vendor.finance.v1", moduleId = "FN-01",
+                recordType = "fin.ap_voucher", occurredOn = LocalDate.of(2026, 11, 16),
+                attributedPeriod = periodNov, compartmentId = "FINANCE", stageAsProposal = true,
+                uiLaneLabel = "5C", exposureMinor = 3_000_000L,
+                payload = mapOf("counterparty_id" to "CP_BATCH_ROT", "contract_id" to "CTR_B2"),
+                nowUtc = now.plusSeconds(17),
+            ),
+        )
+        assertEquals(
+            "ERR_TRANSACTION_SPLITTING_BLOCKED",
+            assertFailsWith<Layer0Error> {
+                deskEngine.signBatchCard(
+                    entityId = ent,
+                    itemDecisions = listOf(
+                        BatchItemDecision(b1.stagedProposalId!!, "APPROVE", b1.contentSha256!!),
+                        BatchItemDecision(b2.stagedProposalId!!, "APPROVE", b2.contentSha256!!),
+                    ),
+                    actor = finMgr,
+                    nowUtc = now.plusSeconds(18),
+                )
+            }.code,
+        )
+
+        // 6. Multi-counterparty proposal: second counterparty (CP_MULTI_SECOND cap 2M) MUST still block 3M even if first counterparty cap is 50M!
+        val pMulti = writeGate.submit(
+            SubmitBundle(
+                entityId = ent, actor = staff, packId = "vendor.finance.v1", moduleId = "FN-01",
+                recordType = "fin.ap_voucher", occurredOn = LocalDate.of(2026, 11, 16),
+                attributedPeriod = periodNov, compartmentId = "FINANCE", stageAsProposal = true,
+                uiLaneLabel = "5C", exposureMinor = 3_000_000L,
+                payload = mapOf("counterparty_id" to "CP_MULTI_FIRST"),
+                legs = listOf(
+                    LedgerLegInput(accountOrBinId = "5010_COGS", amount = MinorAmount(3_000_000L), functionalAmount = 3_000_000L, partyId = "CP_MULTI_FIRST"),
+                    LedgerLegInput(accountOrBinId = "2510_AP", amount = MinorAmount(-3_000_000L), functionalAmount = -3_000_000L, partyId = "CP_MULTI_SECOND"),
+                ),
+                nowUtc = now.plusSeconds(19),
+            ),
+        )
+        assertEquals(
+            "ERR_TRANSACTION_SPLITTING_BLOCKED",
+            assertFailsWith<Layer0Error> {
+                deskEngine.signSingleItemCard(
+                    SingleItemSignRequest(
+                        entityId = ent, proposalId = pMulti.stagedProposalId!!, actor = finMgr,
+                        expectedContentSha256 = pMulti.contentSha256!!, attributedPeriod = periodNov,
+                        workflowCategory = WorkflowCategory.ACCOUNTING_WORKFLOW,
+                        nowUtc = now.plusSeconds(20),
+                    ),
+                )
+            }.code,
+        )
+    }
+
+    @Test
+    fun test12_blocker3_emergencySeatHandover_unvotedRecipientAndInactiveCredentialBlocked() {
+        val ent = EntityId("ENT_S1_AUDIT_B3")
+        seedTenant(ent, "b3", withMatrixAndMandates = true)
+        val cfo = ActorRef(ActorKind.HUMAN, "human:cfo_b3", "SEAT_CFO", "pers_cfo_b3", "pkey_cfo_b3", hw2faVerified = true)
+        val ceo = ActorRef(ActorKind.HUMAN, "human:ceo_b3", "SEAT_CEO", "pers_ceo_b3", "pkey_ceo_b3", hw2faVerified = true)
+        val dir = ActorRef(ActorKind.HUMAN, "human:dir_b3", "SEAT_DIR_IND", "pers_dir_b3", "pkey_dir_b3", hw2faVerified = true)
+        val kpCfo = genP256()
+        val kpCeo = genP256()
+        val kpDir = genP256()
+        val t0 = Instant.now().plusSeconds(10)
+
+        authService.registerWebAuthnPasskey(ent, "cred_b3_cfo", cfo.personTokenId!!, cfo.principalKeyId!!, rpId, b64(kpCfo), caller = cfo, nowUtc = t0)
+        authService.registerWebAuthnPasskey(ent, "cred_b3_ceo", ceo.personTokenId!!, ceo.principalKeyId!!, rpId, b64(kpCeo), caller = cfo, nowUtc = t0.plusSeconds(1))
+        authService.registerWebAuthnPasskey(ent, "cred_b3_dir", dir.personTokenId!!, dir.principalKeyId!!, rpId, b64(kpDir), caller = cfo, nowUtc = t0.plusSeconds(2))
+
+        // Seed active credentials for BOTH voted target and unvoted attacker (to prove substitution fails even when attacker has active cred!)
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            for ((tok, pk) in listOf("pers_voted_ok" to "pkey_voted_ok", "pers_unvoted_evil" to "pkey_unvoted_evil")) {
+                conn.prepareStatement(
+                    "INSERT INTO public.t1_person_credential (row_id, entity_id, person_token_id, principal_key_id, hw_key_id, status, valid_from_seq) VALUES (?,?,?,?,?,'ACTIVE',0)",
+                ).use { ps ->
+                    ps.setObject(1, UUID.randomUUID()); ps.setString(2, ent.value)
+                    ps.setString(3, tok); ps.setString(4, pk); ps.setString(5, "hw_$tok")
+                    ps.executeUpdate()
+                }
+            }
+            conn.commit()
+        }
+
+        // 1. Missing handover target at open -> ERR_RECOVERY_HANDOVER_TARGET_REQUIRED
+        assertEquals(
+            "ERR_RECOVERY_HANDOVER_TARGET_REQUIRED",
+            assertFailsWith<Layer0Error> {
+                authService.initiateRecoveryRequest(
+                    entityId = ent, quorumId = "REC_S1_2OF3", targetSeatId = "SEAT_OPS_LEAD",
+                    recoveryAction = "EMERGENCY_SEAT_HANDOVER", reasonCode = "MISSING_TARGET",
+                    initiator = cfo, nowUtc = t0.plusSeconds(3),
+                )
+            }.code,
+        )
+
+        // 2. Principal without ACTIVE public.t1_person_credential -> ERR_HANDOVER_CREDENTIAL_INACTIVE at open AND in WriteGateTx!
+        assertEquals(
+            "ERR_HANDOVER_CREDENTIAL_INACTIVE",
+            assertFailsWith<Layer0Error> {
+                authService.initiateRecoveryRequest(
+                    entityId = ent, quorumId = "REC_S1_2OF3", targetSeatId = "SEAT_OPS_LEAD",
+                    recoveryAction = "EMERGENCY_SEAT_HANDOVER", reasonCode = "GHOST_TARGET",
+                    initiator = cfo, nowUtc = t0.plusSeconds(4),
+                    newHolderPersonTokenId = "pers_no_cred", newHolderPrincipalKeyId = "pkey_no_cred",
+                )
+            }.code,
+        )
+        assertEquals(
+            "ERR_HANDOVER_CREDENTIAL_INACTIVE",
+            assertFailsWith<Layer0Error> {
+                writeGate.withEntityChainTx(ent, requestedNowUtc = t0.plusSeconds(5)) { tx ->
+                    tx.handoverSeatInTx(
+                        seatId = "SEAT_OPS_LEAD",
+                        newPersonTokenId = "pers_no_cred",
+                        newPrincipalKeyId = "pkey_no_cred",
+                        effectiveFromUtc = t0.plusSeconds(5),
+                        attributedPeriod = periodNov,
+                        actor = cfo,
+                    )
+                }
+            }.code,
+        )
+
+        // 3. Open quorum bound to ("pers_voted_ok", "pkey_voted_ok"), vote 2-of-3, then try substituting ("pers_unvoted_evil", "pkey_unvoted_evil")!
+        val req = authService.initiateRecoveryRequest(
+            entityId = ent, quorumId = "REC_S1_2OF3", targetSeatId = "SEAT_OPS_LEAD",
+            recoveryAction = "EMERGENCY_SEAT_HANDOVER", reasonCode = "HANDOVER_BINDING_TEST",
+            initiator = cfo, nowUtc = t0.plusSeconds(6),
+            newHolderPersonTokenId = "pers_voted_ok", newHolderPrincipalKeyId = "pkey_voted_ok",
+        )
+        val voteHash = CanonicalJson.sha256Tagged(
+            CanonicalJson.serialize(
+                mapOf(
+                    "schema" to "SignerSawCanonicalDoc_V1",
+                    "kind" to "RECOVERY_QUORUM_VOTE",
+                    "entity_id" to ent.value,
+                    "request_id" to req.requestId.toString(),
+                    "quorum_id" to "REC_S1_2OF3",
+                    "target_seat_id" to "SEAT_OPS_LEAD",
+                    "recovery_action" to "EMERGENCY_SEAT_HANDOVER",
+                    "new_holder_person_token_id" to "pers_voted_ok",
+                    "new_holder_principal_key_id" to "pkey_voted_ok",
+                ),
+            ),
+        )
+        authService.castRecoveryVote(ent, req.requestId, cfo, buildAssertion("cred_b3_cfo", kpCfo, voteHash, 1L), rpId, originUrl, "TLSv1.3", t0.plusSeconds(8))
+        authService.castRecoveryVote(ent, req.requestId, ceo, buildAssertion("cred_b3_ceo", kpCeo, voteHash, 1L), rpId, originUrl, "TLSv1.3", t0.plusSeconds(10))
+
+        // Direct DB mutation of bound handover target MUST be blocked by immutability trigger!
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            try {
+                ApprovalDeskRls.setEntityContextInTx(conn, ent)
+                assertFailsWith<SQLException> {
+                    conn.prepareStatement(
+                        "UPDATE approval_desk.recovery_quorum_request SET new_holder_person_token_id = 'pers_unvoted_evil' WHERE request_id = ?",
+                    ).use { ps -> ps.setObject(1, req.requestId); ps.executeUpdate() }
+                }
+            } finally {
+                conn.rollback()
+                conn.autoCommit = true
+            }
+        }
+
+        // Execution attempting to substitute unvoted attacker MUST fail closed with ERR_HANDOVER_TARGET_MISMATCH!
+        val execHash = CanonicalJson.sha256Tagged(
+            CanonicalJson.serialize(
+                mapOf(
+                    "schema" to "SignerSawCanonicalDoc_V1",
+                    "kind" to "RECOVERY_QUORUM_EXECUTE",
+                    "entity_id" to ent.value,
+                    "request_id" to req.requestId.toString(),
+                    "quorum_id" to "REC_S1_2OF3",
+                    "target_seat_id" to "SEAT_OPS_LEAD",
+                    "recovery_action" to "EMERGENCY_SEAT_HANDOVER",
+                    "new_holder_person_token_id" to "pers_voted_ok",
+                    "new_holder_principal_key_id" to "pkey_voted_ok",
+                ),
+            ),
+        )
+        assertEquals(
+            "ERR_HANDOVER_TARGET_MISMATCH",
+            assertFailsWith<Layer0Error> {
+                authService.executeRecoveryAfterTimelock(
+                    entityId = ent, requestId = req.requestId, executor = dir, attributedPeriod = periodNov,
+                    passkeyAssertion = buildAssertion("cred_b3_dir", kpDir, execHash, 1L),
+                    nowUtc = t0.plusSeconds(25L * 3600L),
+                    newHolderPersonTokenId = "pers_unvoted_evil",
+                    newHolderPrincipalKeyId = "pkey_unvoted_evil",
+                    handoverEffectiveFromUtc = t0.plusSeconds(25L * 3600L),
+                )
+            }.code,
+        )
+        // Seat holder MUST still be original pers_ops_b3 (zero unauthorized seat mutation)!
+        writerPool.connection.use { conn ->
+            val curHolder = conn.prepareStatement(
+                "SELECT person_token_id FROM public.t1_seat_holding WHERE entity_id = ? AND seat_id = 'SEAT_OPS_LEAD' AND valid_to_seq IS NULL ORDER BY valid_from_seq DESC LIMIT 1",
+            ).use { ps -> ps.setString(1, ent.value); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getString(1) } }
+            assertEquals("pers_ops_b3", curHolder)
+        }
+    }
+
+    @Test
+    fun test13_blocker4_m4SecurityBarrierNoSideChannelLeak_andCrutchSettledOutcomeUnsetGucZeroRows() {
+        val entA = EntityId("ENT_S1_AUDIT_B4A")
+        val entB = EntityId("ENT_S1_AUDIT_B4B")
+        seedTenant(entA, "b4a", withMatrixAndMandates = true)
+        seedTenant(entB, "b4b", withMatrixAndMandates = true)
+        val staffB = ActorRef(ActorKind.HUMAN, "human:staff_b4b", "SEAT_STAFF", "pers_staff_b4b", "pkey_staff_b4b")
+        val now = Instant.parse("2026-11-16T03:00:00Z")
+
+        // 1. Verify ALL 5 M4 views carry security_barrier=true in pg_class.reloptions!
+        val expectedViews = setOf(
+            "v_m4_realized_margin_cash_timeline",
+            "v_m4_pending_pumeui_and_ignored_queue",
+            "v_m4_object_reversal_edit_rates",
+            "v_m4_comm398_pending_queue",
+            "v_m4_a04_module_rung_status",
+        )
+        writerPool.connection.use { conn ->
+            val securedViews = mutableSetOf<String>()
+            conn.prepareStatement(
+                """
+                SELECT c.relname, c.reloptions
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'approval_desk' AND c.relkind = 'v'
+                """.trimIndent(),
+            ).use { ps ->
+                ps.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        @Suppress("UNCHECKED_CAST")
+                        val opts = (rs.getArray(2)?.array as? Array<String>)?.toSet() ?: emptySet()
+                        if ("security_barrier=true" in opts) securedViews.add(rs.getString(1))
+                    }
+                }
+            }
+            assertEquals(expectedViews, securedViews, "ALL 5 M4 views MUST have security_barrier=true")
+        }
+
+        // 2. Seed CASH_BLOCKING Art. 398 pending proposal on entB, then run exact division-by-zero predicate-pushdown query as l0_pack_reader on entA!
+        deskEngine.registerRelatedParty(entB, "CP_RP_SIDECHAN", "SEAT_CEO", "pers_ceo_b4b", "pkey_ceo_b4b", "CONTROLLED_CORP", now)
+        val propB = writeGate.submit(
+            SubmitBundle(
+                entityId = entB, actor = staffB, packId = "vendor.finance.v1", moduleId = "FN-01",
+                recordType = "fin.ap_voucher", occurredOn = LocalDate.of(2026, 11, 16),
+                attributedPeriod = periodNov, compartmentId = "FINANCE", stageAsProposal = true,
+                uiLaneLabel = "5D", isSpotOverride = true, exposureMinor = 9_000_000L,
+                payload = mapOf("counterparty_id" to "CP_RP_SIDECHAN"),
+                nowUtc = now.plusSeconds(1),
+            ),
+        )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            val urg = conn.prepareStatement("SELECT urgency_tier FROM public.staged_proposal WHERE proposal_id = ?").use { ps ->
+                ps.setObject(1, propB.stagedProposalId!!)
+                ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getString(1) }
+            }
+            if (urg != "CASH_BLOCKING") {
+                conn.prepareStatement("UPDATE public.staged_proposal SET urgency_tier = 'CASH_BLOCKING' WHERE proposal_id = ?").use { ps ->
+                    ps.setObject(1, propB.stagedProposalId!!); ps.executeUpdate()
+                }
+            }
+            conn.commit()
+        }
+        deskEngine.openComm398BoardResolution(entB, propB.stagedProposalId!!, "CP_RP_SIDECHAN", 9_000_000L, 3)
+
+        readerPool.connection.use { conn ->
+            conn.autoCommit = false
+            try {
+                ApprovalDeskRls.setEntityContextInTx(conn, entA)
+                conn.createStatement().use { it.execute("SET LOCAL enable_nestloop = off") }
+                val rows = conn.prepareStatement(
+                    """
+                    SELECT resolution_id
+                    FROM approval_desk.v_m4_comm398_pending_queue
+                    WHERE 1 / (CASE WHEN urgency_tier = 'CASH_BLOCKING' THEN 0 ELSE 1 END) = 1
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.executeQuery().use { rs ->
+                        var count = 0
+                        while (rs.next()) count++
+                        count
+                    }
+                }
+                assertEquals(0, rows, "security_barrier=true MUST block division-by-zero side-channel probe across tenants")
+            } finally {
+                conn.rollback()
+                conn.autoCommit = true
+            }
+        }
+
+        // 3. Seed crutch_settled_outcome on entB and prove l0_core_writer with UNSET GUC sees strictly 0 rows!
+        val a04 = A04AutonomyEngine(writerPool, authService, writeGate)
+        a04.recordSettledOutcome(
+            entityId = entB, moduleId = "MF-01", actionSpec = "mf01.internal_wo_resequence",
+            diversityKey = "WO_RLS_1", exposureMinor = 1_500_000L, settledOn = LocalDate.of(2026, 11, 16),
+        )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            try {
+                conn.createStatement().use { it.execute("RESET app.current_entity_id") }
+                val unsetCount = conn.prepareStatement("SELECT COUNT(*) FROM approval_desk.crutch_settled_outcome").use { ps ->
+                    ps.executeQuery().use { rs -> rs.next(); rs.getLong(1) }
+                }
+                assertEquals(0L, unsetCount, "pol_crutch_settled_outcome_select MUST return 0 rows for l0_core_writer when app.current_entity_id is unset")
+            } finally {
+                conn.rollback()
+                conn.autoCommit = true
+            }
+        }
+    }
+
+    @Test
+    fun test14_major1_and_major2_planChildEffNowAndComm398_cfoBackdateAndUnauthPasskeyBlocked() {
+        val ent = EntityId("ENT_S1_AUDIT_M12")
+        seedTenant(ent, "m12", withMatrixAndMandates = true)
+        val staff = ActorRef(ActorKind.HUMAN, "human:staff_m12", "SEAT_STAFF", "pers_staff_m12", "pkey_staff_m12")
+        val cfo = ActorRef(ActorKind.HUMAN, "human:cfo_m12", "SEAT_CFO", "pers_cfo_m12", "pkey_cfo_m12", hw2faVerified = true)
+        val t0 = Instant.parse("2026-11-16T04:00:00Z")
+
+        // Disable shadow simulation so COMMIT_5A path is live for this test entity
+        deskEngine.configureEntityShadowPolicy(ent, shadowYear5aSimulate = false, caller = cfo, nowUtc = t0)
+        deskEngine.configureEntitySplittingCapPolicy(ent, 100_000_000L, 300_000_000L, caller = cfo, nowUtc = t0.plusSeconds(1))
+
+        // MAJOR-1a: Expired execution plan with backdated nowUtc MUST fail closed with ERR_PLAN_EXPIRED via effNow!
+        val (expPlanId, _) = deskEngine.stagePlanFirstCard(
+            PlanFirstRequest(
+                entityId = ent, proposer = staff, moduleId = "OPS-01",
+                planTier = PlanTier.TIER_A_MANDATE_CHILD, planTitleKo = "만료 테스트 계획",
+                parentMandateId = "MND_S1_MRO", aggregateCap = MinorAmount(5_000_000L),
+                allowedSteps = listOf(PlanAllowedStep("commercial.v1", "mro_contract_calloff", "MRO-1", listOf("CP_MRO_S1"), 2_000_000L, 500)),
+                interruptTriggers = listOf("PRICE_DRIFT_GT_5PCT"),
+                validFromUtc = t0, validToUtc = t0.plusSeconds(3600L),
+                attributedPeriod = periodNov, nowUtc = t0.plusSeconds(2),
+            ),
+        )
+        deskEngine.approvePlanFirstCard(ent, expPlanId, cfo, periodNov, nowUtc = t0.plusSeconds(10))
+        // Advance entity chain past validToUtc (t0 + 3600s)
+        deskEngine.configureEntitySplittingCapPolicy(ent, 100_000_000L, 300_000_000L, caller = cfo, nowUtc = t0.plusSeconds(7200L))
+        assertEquals(
+            "ERR_PLAN_EXPIRED",
+            assertFailsWith<Layer0Error> {
+                deskEngine.executePlanChildStep(
+                    entityId = ent, planId = expPlanId, actor = cfo, requestedLane = ApprovalLane.COMMIT_5A,
+                    partyId = "CP_MRO_S1", amountMinor = 1_000_000L, unitPriceDriftBps = 0,
+                    nowUtc = t0.plusSeconds(1800L), // backdated BEFORE validToUtc!
+                    attributedPeriod = periodNov,
+                )
+            }.code,
+        )
+
+        // MAJOR-1b: Post-approval related-party registration MUST block executePlanChildStep with ERR_COMM398_RELATED_PARTY_REQUIRES_5D_BOARD!
+        val tPlan2 = t0.plusSeconds(7210L)
+        val (rpPlanId, _) = deskEngine.stagePlanFirstCard(
+            PlanFirstRequest(
+                entityId = ent, proposer = staff, moduleId = "OPS-01",
+                planTier = PlanTier.TIER_A_MANDATE_CHILD, planTitleKo = "특수관계인 차단 계획",
+                parentMandateId = "MND_S1_MRO", aggregateCap = MinorAmount(5_000_000L),
+                allowedSteps = listOf(PlanAllowedStep("commercial.v1", "mro_contract_calloff", "MRO-2", listOf("CP_MRO_S1"), 2_000_000L, 500)),
+                interruptTriggers = listOf("PRICE_DRIFT_GT_5PCT"),
+                validFromUtc = tPlan2, validToUtc = tPlan2.plusSeconds(86_400L),
+                attributedPeriod = periodNov, nowUtc = tPlan2.plusSeconds(1),
+            ),
+        )
+        deskEngine.approvePlanFirstCard(ent, rpPlanId, cfo, periodNov, nowUtc = tPlan2.plusSeconds(5))
+        deskEngine.registerRelatedParty(ent, "CP_MRO_S1", "SEAT_CEO", "pers_ceo_m12", "pkey_ceo_m12", "CONTROLLED_CORP", tPlan2.plusSeconds(10))
+        assertEquals(
+            "ERR_COMM398_RELATED_PARTY_REQUIRES_5D_BOARD",
+            assertFailsWith<Layer0Error> {
+                deskEngine.executePlanChildStep(
+                    entityId = ent, planId = rpPlanId, actor = cfo, requestedLane = ApprovalLane.COMMIT_5A,
+                    partyId = "CP_MRO_S1", amountMinor = 1_000_000L, unitPriceDriftBps = 0,
+                    nowUtc = tPlan2.plusSeconds(15), attributedPeriod = periodNov,
+                )
+            }.code,
+        )
+
+        // MAJOR-2a: Backdated nowUtc MUST NOT resurrect an expired acting CFO on M4CfoScoreboardService!
+        val entAct = EntityId("ENT_S1_AUDIT_M2_ACT")
+        seedTenant(entAct, "m2act", withMatrixAndMandates = false)
+        val actingCfo = ActorRef(ActorKind.HUMAN, "human:acting_cfo_m2", "SEAT_CFO", "pers_acting_cfo_m2", "pkey_acting_cfo_m2", hw2faVerified = true)
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                "INSERT INTO public.t1_person_credential (row_id, entity_id, person_token_id, principal_key_id, hw_key_id, status, valid_from_seq) VALUES (?,?,?,?,?,'ACTIVE',0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID()); ps.setString(2, entAct.value)
+                ps.setString(3, actingCfo.personTokenId!!); ps.setString(4, actingCfo.principalKeyId!!); ps.setString(5, "hw_acting_m2")
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                """
+                INSERT INTO public.t1_seat_holding
+                    (row_id, holding_id, entity_id, seat_id, person_token_id, principal_key_id, holding_type, effective_from_utc, valid_to_utc, valid_from_seq)
+                VALUES (?,?,?,?,?,?,'ACTING',?,?,0)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID()); ps.setString(2, "hold_acting_expired_m2")
+                ps.setString(3, entAct.value); ps.setString(4, "SEAT_CFO")
+                ps.setString(5, actingCfo.personTokenId!!); ps.setString(6, actingCfo.principalKeyId!!)
+                ps.setTimestamp(7, Timestamp.from(Instant.parse("2026-01-01T00:00:00Z")))
+                ps.setTimestamp(8, Timestamp.from(Instant.parse("2026-11-05T00:00:00Z")))
+                ps.executeUpdate()
+            }
+            conn.commit()
+        }
+        assertEquals(
+            "ERR_M4_CFO_AUTHORITY_REQUIRED",
+            assertFailsWith<Layer0Error> {
+                m4Scoreboard.queryPendingPumeuiAndIgnoredQueue(entAct, actingCfo, nowUtc = Instant.parse("2026-11-02T00:00:00Z"))
+            }.code,
+        )
+
+        // MAJOR-2b: Deprecated unauthenticated registerWebAuthnPasskey MUST fail closed EVEN on a fresh entity with 0 passkeys!
+        val kpGenesis = genP256()
+        val cfoFresh = ActorRef(ActorKind.HUMAN, "human:cfo_m2act", "SEAT_CFO", "pers_cfo_m2act", "pkey_cfo_m2act", hw2faVerified = true)
+        @Suppress("DEPRECATION")
+        assertEquals(
+            "ERR_WEBAUTHN_CALLER_REQUIRED",
+            assertFailsWith<Layer0Error> {
+                authService.registerWebAuthnPasskey(
+                    entAct, "cred_genesis_unauth", cfoFresh.personTokenId!!, cfoFresh.principalKeyId!!, rpId, b64(kpGenesis),
+                )
+            }.code,
+        )
+    }
+
+    @Test
+    fun test15_major3_frozenEntityBlocksAllSecondaryMutatingEndpoints() {
+        val ent = EntityId("ENT_S1_AUDIT_M3")
+        seedTenant(ent, "m3", withMatrixAndMandates = true)
+        val staff = ActorRef(ActorKind.HUMAN, "human:staff_m3", "SEAT_STAFF", "pers_staff_m3", "pkey_staff_m3")
+        val opsLead = ActorRef(ActorKind.HUMAN, "human:ops_m3", "SEAT_OPS_LEAD", "pers_ops_m3", "pkey_ops_m3")
+        val cfo = ActorRef(ActorKind.HUMAN, "human:cfo_m3", "SEAT_CFO", "pers_cfo_m3", "pkey_cfo_m3", hw2faVerified = true)
+        val now = Instant.parse("2026-11-16T05:00:00Z")
+        val a04 = A04AutonomyEngine(writerPool, authService, writeGate)
+
+        // Seed a staged proposal + related party + board resolution BEFORE freezing
+        deskEngine.registerRelatedParty(ent, "CP_RP_M3", "SEAT_CEO", "pers_ceo_m3", "pkey_ceo_m3", "CONTROLLED_CORP", now)
+        val prop = writeGate.submit(
+            SubmitBundle(
+                entityId = ent, actor = staff, packId = "vendor.finance.v1", moduleId = "FN-01",
+                recordType = "fin.ap_voucher", occurredOn = LocalDate.of(2026, 11, 16),
+                attributedPeriod = periodNov, compartmentId = "FINANCE", stageAsProposal = true,
+                uiLaneLabel = "5D", exposureMinor = 2_000_000L, payload = mapOf("counterparty_id" to "CP_RP_M3"),
+                nowUtc = now.plusSeconds(1),
+            ),
+        )
+        val resId = deskEngine.openComm398BoardResolution(ent, prop.stagedProposalId!!, "CP_RP_M3", 2_000_000L, 3)
+
+        // Freeze entity application!
+        authService.freezeEntityApplication(ent, "INCIDENT_M3_LOCKDOWN", cfo, nowUtc = now.plusSeconds(5))
+        assertTrue(authService.isEntityApplicationFrozen(ent))
+
+        // ALL 4 A04AutonomyEngine mutating endpoints MUST reject with ERR_APPLICATION_FROZEN!
+        assertEquals(
+            "ERR_APPLICATION_FROZEN",
+            assertFailsWith<Layer0Error> {
+                a04.recordSettledOutcome(ent, "MF-01", "mf01.internal_wo_resequence", "DIV_1", 1_500_000L, LocalDate.of(2026, 11, 16))
+            }.code,
+        )
+        assertEquals(
+            "ERR_APPLICATION_FROZEN",
+            assertFailsWith<Layer0Error> {
+                a04.recordBlindCheck(ent, "MF-01", "mf01.internal_wo_resequence", sampleSize = 15, defectCount = 0, passed = true, checkedAtUtc = now.plusSeconds(6), reviewerSeatId = "SEAT_CFO")
+            }.code,
+        )
+        assertEquals(
+            "ERR_APPLICATION_FROZEN",
+            assertFailsWith<Layer0Error> {
+                a04.graduateActionSpec(
+                    A04GraduationRequest(
+                        entityId = ent, moduleId = "MF-01", actionSpec = "mf01.internal_wo_resequence",
+                        mandateId = "MND_S1_MRO", ownerActor = opsLead, cfoActor = cfo, attributedPeriod = periodNov,
+                        twelveMonthReplayPassed = true, r2dUndoReplayPassed = true, preDispatchCutoffConfigured = true,
+                        nowUtc = now.plusSeconds(7),
+                    ),
+                )
+            }.code,
+        )
+        assertEquals(
+            "ERR_APPLICATION_FROZEN",
+            assertFailsWith<Layer0Error> {
+                a04.evaluateAndEnforceAutoFallback(ent, "MF-01", "mf01.internal_wo_resequence", periodNov, nowUtc = now.plusSeconds(8))
+            }.code,
+        )
+
+        // ALL 6+ ApprovalDeskEngine secondary mutating endpoints MUST reject with ERR_APPLICATION_FROZEN!
+        assertEquals(
+            "ERR_APPLICATION_FROZEN",
+            assertFailsWith<Layer0Error> {
+                deskEngine.revertTeamPrecedent(ent, "prec_any", cfo, periodNov, nowUtc = now.plusSeconds(9))
+            }.code,
+        )
+        assertEquals(
+            "ERR_APPLICATION_FROZEN",
+            assertFailsWith<Layer0Error> {
+                deskEngine.recordTruthConflict5T(
+                    entityId = ent, compartmentId = "FINANCE", contractId = "CTR-1", partyId = "CP_1",
+                    claimChannel = "EMAIL_FORWARD", originTaint = OriginTaint.EXTERNAL_UNTRUSTED,
+                    signedAmountMinor = 1_000_000L, claimedAmountMinor = 1_200_000L,
+                    claimSummaryKo = "동결 상태 테스트", disposition = TruthConflictDisposition.REJECT_UNSUPPORTED_CLAIM,
+                    rationaleCode = "FREEZE_TEST", actor = cfo, nowUtc = now.plusSeconds(10),
+                )
+            }.code,
+        )
+        assertEquals(
+            "ERR_APPLICATION_FROZEN",
+            assertFailsWith<Layer0Error> {
+                deskEngine.openComm398BoardResolution(ent, prop.stagedProposalId!!, "CP_RP_M3", 2_000_000L, 3)
+            }.code,
+        )
+        assertEquals(
+            "ERR_APPLICATION_FROZEN",
+            assertFailsWith<Layer0Error> {
+                deskEngine.castComm398BoardVote(ent, resId, cfo, nowUtc = now.plusSeconds(11))
+            }.code,
+        )
+        assertEquals(
+            "ERR_APPLICATION_FROZEN",
+            assertFailsWith<Layer0Error> {
+                deskEngine.configureLane5bRolloutGate(ent, "FN-01", 5, true, "sha256:abc", null, enableLane5b = false, nowUtc = now.plusSeconds(12))
+            }.code,
+        )
+        assertEquals(
+            "ERR_APPLICATION_FROZEN",
+            assertFailsWith<Layer0Error> {
+                deskEngine.recordBt03DiffReview(
+                    Bt03DiffReviewRequest(
+                        entityId = ent, attributedPeriod = periodNov, reviewKind = "ERP_DIFF_REVIEW",
+                        erpReferenceId = "ERP-1", diffWonMinor = 0L, exceptionCode = "NONE",
+                        reviewer = cfo, nowUtc = now.plusSeconds(13),
+                    ),
+                )
+            }.code,
+        )
+        // Recovery path stays exempt while frozen!
+        val liftReq = authService.initiateRecoveryRequest(ent, "REC_S1_2OF3", "SEAT_CFO", "APPLICATION_FREEZE_LIFT", "UNFREEZE_TEST", cfo, now.plusSeconds(14))
+        assertEquals(RecoveryQuorumState.PENDING_VOTES, liftReq.state)
+    }
+
+    @Test
+    fun test16_major4_and_major5_fixedAsset20xx8180Legs_customDisabledBranches_lane5bSplittingAndRouteActionClockClamp() {
+        val ent = EntityId("ENT_S1_AUDIT_M45")
+        seedTenant(ent, "m45", withMatrixAndMandates = true)
+        val staff = ActorRef(ActorKind.HUMAN, "human:staff_m45", "SEAT_STAFF", "pers_staff_m45", "pkey_staff_m45")
+        val finMgr = ActorRef(ActorKind.HUMAN, "human:fin_m45", "SEAT_FIN_MGR", "pers_fin_m45", "pkey_fin_m45")
+        val cfo = ActorRef(ActorKind.HUMAN, "human:cfo_m45", "SEAT_CFO", "pers_cfo_m45", "pkey_cfo_m45", hw2faVerified = true)
+        val agent = ActorRef(ActorKind.AGENT, "agent:ops_m45", agentId = "AGENT_OPS_M45", sponsorSeatId = "SEAT_OPS_LEAD")
+        val now = Instant.parse("2026-11-16T06:00:00Z")
+
+        // MAJOR-4a: Smuggled 20xx/8180 fixed-asset depreciation legs inside generic FN-01 / fin.ap_voucher MUST fail closed!
+        val faProp = writeGate.submit(
+            SubmitBundle(
+                entityId = ent, actor = staff, packId = "vendor.finance.v1", moduleId = "FN-01",
+                recordType = "fin.ap_voucher", occurredOn = LocalDate.of(2026, 11, 16),
+                attributedPeriod = periodNov, compartmentId = "FINANCE", stageAsProposal = true,
+                uiLaneLabel = "5C", exposureMinor = 2_000_000L, payload = mapOf("counterparty_id" to "CP_GENERIC"),
+                legs = listOf(
+                    LedgerLegInput(accountOrBinId = "20100_MACHINERY", amount = MinorAmount(2_000_000L), functionalAmount = 2_000_000L),
+                    LedgerLegInput(accountOrBinId = "81800_DEPRECIATION", amount = MinorAmount(-2_000_000L), functionalAmount = -2_000_000L),
+                ),
+                nowUtc = now,
+            ),
+        )
+        assertEquals(
+            "ERR_DISABLED_VERIFIED_BRANCH",
+            assertFailsWith<Layer0Error> {
+                deskEngine.signSingleItemCard(
+                    SingleItemSignRequest(
+                        entityId = ent, proposalId = faProp.stagedProposalId!!, actor = finMgr,
+                        expectedContentSha256 = faProp.contentSha256!!, attributedPeriod = periodNov,
+                        workflowCategory = WorkflowCategory.ACCOUNTING_WORKFLOW,
+                        nowUtc = now.plusSeconds(1),
+                    ),
+                )
+            }.code,
+        )
+
+        // MAJOR-4b: Per-entity entity_shadow_policy.disabled_branches is loaded & enforced dynamically!
+        deskEngine.configureEntityShadowPolicy(
+            entityId = ent, shadowYear5aSimulate = false, caller = cfo, nowUtc = now.plusSeconds(2),
+            disabledBranches = Bt05DisabledBranchGuard.DEFAULT_DISABLED_BRANCHES + "custom_entity_gate_z",
+        )
+        assertEquals(
+            "ERR_DISABLED_VERIFIED_BRANCH",
+            assertFailsWith<Layer0Error> {
+                deskEngine.routeAction(
+                    LaneRouteRequest(
+                        entityId = ent, actor = agent,
+                        actionSpec = ActionSpecMeta("vendor.finance.v1", "FN-01", "ap.post", "fin.ap_voucher", WorkflowCategory.ACCOUNTING_WORKFLOW),
+                        attributedPeriod = periodNov, amount = MinorAmount(100_000L),
+                        extraMetadata = mapOf("disabled_verified_branch" to "custom_entity_gate_z"),
+                        nowUtc = now.plusSeconds(3),
+                    ),
+                )
+            }.code,
+        )
+
+        // MAJOR-5a: commitLane5bReversibleAction MUST enforce splitting caps!
+        // Unlock C4 Lane 5B for OPS-01 and set 5M splitting cap + 10M LANE_5B_VELOCITY quota!
+        val unlockProp = writeGate.submit(
+            SubmitBundle(
+                entityId = ent, actor = staff, packId = "sys.core", moduleId = "OPS-01",
+                recordType = "sys.c4_lane5b_unlock", occurredOn = LocalDate.of(2026, 11, 16),
+                attributedPeriod = periodNov, compartmentId = "GOV", stageAsProposal = true,
+                uiLaneLabel = "5D", requires2fa = true, exposureMinor = 0L, payload = mapOf("module_id" to "OPS-01"),
+                nowUtc = now.plusSeconds(4),
+            ),
+        )
+        val unlockSign = deskEngine.signSingleItemCard(
+            SingleItemSignRequest(
+                entityId = ent, proposalId = unlockProp.stagedProposalId!!, actor = cfo,
+                expectedContentSha256 = unlockProp.contentSha256!!, attributedPeriod = periodNov,
+                workflowCategory = WorkflowCategory.NON_STATUTORY_TEAM_OPS, nowUtc = now.plusSeconds(5),
+            ),
+        )
+        deskEngine.configureLane5bRolloutGate(ent, "OPS-01", 6, true, "sha256:m45_replay_ok", unlockSign.t3ActId, true, now.plusSeconds(6))
+        deskEngine.configureEntitySplittingCapPolicy(ent, 5_000_000L, 15_000_000L, caller = cfo, counterpartyId = "CP_5B_SPLIT", contractId = "__ANY__", nowUtc = now.plusSeconds(7))
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                """
+                INSERT INTO public.quota_policy (row_id, entity_id, counter_namespace, scope_key, window_kind, limit_minor, unit_code, unit_scale, breach_action, valid_from_seq)
+                VALUES (?,?,'LANE_5B_VELOCITY','OPS-01','SLIDING_24H',10000000,'KRW',0,'BLOCK',0)
+                """.trimIndent(),
+            ).use { ps -> ps.setObject(1, UUID.randomUUID()); ps.setString(2, ent.value); ps.executeUpdate() }
+            conn.commit()
+        }
+        val revSpec = ActionSpecMeta(
+            packId = "commercial.v1", moduleId = "OPS-01", actionSpec = "ops.internal_tag",
+            recordType = "ops.internal_tag", workflowCategory = WorkflowCategory.NON_STATUTORY_TEAM_OPS,
+            isBinding = false, isReversibleInternal = true,
+        )
+        val c1 = deskEngine.commitLane5bReversibleAction(
+            entityId = ent, actor = agent, actionSpec = revSpec, attributedPeriod = periodNov,
+            amount = MinorAmount(3_000_000L), counterpartyId = "CP_5B_SPLIT", contractId = "CTR_5B_1",
+            nowUtc = now.plusSeconds(8),
+        )
+        assertEquals(ApprovalLane.COMMIT_5B, c1.lane)
+        // Second ₩3M via commitLane5bReversibleAction pushes 24h spend to ₩6M > ₩5M cap -> ERR_TRANSACTION_SPLITTING_BLOCKED!
+        assertEquals(
+            "ERR_TRANSACTION_SPLITTING_BLOCKED",
+            assertFailsWith<Layer0Error> {
+                deskEngine.commitLane5bReversibleAction(
+                    entityId = ent, actor = agent, actionSpec = revSpec, attributedPeriod = periodNov,
+                    amount = MinorAmount(3_000_000L), counterpartyId = "CP_5B_SPLIT", contractId = "CTR_5B_2",
+                    nowUtc = now.plusSeconds(9),
+                )
+            }.code,
+        )
+        // Also verify 8180 leg smuggled into commitLane5bReversibleAction is blocked!
+        assertEquals(
+            "ERR_DISABLED_VERIFIED_BRANCH",
+            assertFailsWith<Layer0Error> {
+                deskEngine.commitLane5bReversibleAction(
+                    entityId = ent, actor = agent, actionSpec = revSpec, attributedPeriod = periodNov,
+                    amount = MinorAmount(100_000L),
+                    legs = listOf(
+                        LedgerLegInput(accountOrBinId = "8180_DEPR", amount = MinorAmount(100_000L), functionalAmount = 100_000L),
+                        LedgerLegInput(accountOrBinId = "2510_AP", amount = MinorAmount(-100_000L), functionalAmount = -100_000L),
+                    ),
+                    nowUtc = now.plusSeconds(10),
+                )
+            }.code,
+        )
+
+        // MAJOR-5b: routeAction clock clamping for expired blanket mandate AND recent LANE_5B_VELOCITY consumption!
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                """
+                INSERT INTO public.b3a_blanket_mandate
+                    (row_id, mandate_id, entity_id, pack_id, module_id, record_type, cash_direction,
+                     approved_party_ids, approved_item_ids, per_tx_cap_minor, rolling_cap_minor,
+                     currency_code, minor_unit_scale, valid_to_utc, valid_from_seq)
+                VALUES (?,'MND_EXP_CLAMP',?,'commercial.v1','OPS-01','mro_contract_calloff','OUTFLOW',
+                        ARRAY['CP_EXP_CLAMP'],NULL,5000000,30000000,'KRW',0,?,0)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID()); ps.setString(2, ent.value)
+                ps.setTimestamp(3, Timestamp.from(Instant.parse("2026-11-10T00:00:00Z")))
+                ps.executeUpdate()
+            }
+            conn.commit()
+        }
+        val expiredRoute = deskEngine.routeAction(
+            LaneRouteRequest(
+                entityId = ent, actor = agent,
+                actionSpec = ActionSpecMeta("commercial.v1", "OPS-01", "mro.calloff", "mro_contract_calloff", WorkflowCategory.NON_STATUTORY_TEAM_OPS, allowsAutoMandate = true),
+                attributedPeriod = periodNov, amount = MinorAmount(1_000_000L),
+                counterpartyId = "CP_EXP_CLAMP",
+                nowUtc = Instant.parse("2026-11-05T00:00:00Z"), // backdated BEFORE valid_to_utc!
+            ),
+        )
+        assertEquals(ApprovalLane.STAGE_5C_DEPT, expiredRoute.lane, "Backdated req.nowUtc MUST NOT resurrect expired blanket mandate")
+
+        // Consume another ₩5M on LANE_5B_VELOCITY (total ₩8M / ₩10M cap), then try routing ₩4M with backdated nowUtc (-48h)!
+        val c2 = deskEngine.commitLane5bReversibleAction(
+            entityId = ent, actor = agent, actionSpec = revSpec, attributedPeriod = periodNov,
+            amount = MinorAmount(5_000_000L), counterpartyId = null,
+            nowUtc = now.plusSeconds(12),
+        )
+        assertEquals(ApprovalLane.COMMIT_5B, c2.lane)
+        val backdatedVelocityRoute = deskEngine.routeAction(
+            LaneRouteRequest(
+                entityId = ent, actor = agent, actionSpec = revSpec, attributedPeriod = periodNov,
+                amount = MinorAmount(4_000_000L),
+                nowUtc = now.minusSeconds(48L * 3600L), // backdated 48h to try dodging recent ₩8M consumption!
+            ),
+        )
+        assertEquals(ApprovalLane.STAGE_5C_DEPT, backdatedVelocityRoute.lane, "Backdated req.nowUtc MUST NOT bypass LANE_5B_VELOCITY rolling quota")
+        assertEquals("LANE5B_VELOCITY_CAP_EXCEEDED_STAGE_5C", backdatedVelocityRoute.reasonCode)
+    }
+
+    @Test
+    fun test17_minor1_2_3_spiPurity_rlsWeeklyDigest_andPerEntityCoaPackView() {
+        // MINOR-1: Production MemoryDeskPort MUST have ZERO *ForTest methods, and DTOs use neutral field names!
+        val testHelperMethods = MemoryDeskPort::class.java.methods.filter { it.name.contains("ForTest", ignoreCase = true) }
+        assertTrue(testHelperMethods.isEmpty(), "MemoryDeskPort must not expose *ForTest methods: $testHelperMethods")
+        val cmdFieldNames = PrecedentCommitCommand::class.java.declaredFields.map { it.name }.toSet()
+        assertTrue("validFromLocalDate" in cmdFieldNames && "validToLocalDate" in cmdFieldNames)
+        val snapFieldNames = PrecedentCardSnapshot::class.java.declaredFields.map { it.name }.toSet()
+        assertTrue("validFromLocalDate" in snapFieldNames && "validToLocalDate" in snapFieldNames)
+        val c5tFieldNames = Card5tDisputeCommand::class.java.declaredFields.map { it.name }.toSet()
+        assertTrue("functionalGapMinor" in c5tFieldNames)
+
+        // MINOR-2: queryWeeklyPrecedentDigest binds app.current_entity_id in transaction and runs cleanly under FORCE RLS!
+        val ent = EntityId("ENT_S1_AUDIT_MIN")
+        seedTenant(ent, "min", withMatrixAndMandates = true)
+        val cfo = ActorRef(ActorKind.HUMAN, "human:cfo_min", "SEAT_CFO", "pers_cfo_min", "pkey_cfo_min", hw2faVerified = true)
+        val now = Instant.parse("2026-11-16T07:00:00Z")
+        val digest = deskEngine.queryWeeklyPrecedentDigest(ent, now)
+        assertTrue(digest.isEmpty())
+
+        // MINOR-3: v_m4_realized_margin_cash_timeline resolves per-entity COA pack from entity_shadow_policy.coa_pack_id!
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                """
+                INSERT INTO approval_desk.pack_coa_classification (pack_id, account_pattern, match_mode, account_class)
+                VALUES ('custom_ifrs_pack_v1', '9100_CUSTOM_REV', 'EXACT', 'REVENUE')
+                ON CONFLICT (pack_id, account_pattern, match_mode) DO UPDATE SET account_class = EXCLUDED.account_class
+                """.trimIndent(),
+            ).use { it.executeUpdate() }
+            conn.commit()
+        }
+        deskEngine.configureEntityShadowPolicy(
+            entityId = ent, shadowYear5aSimulate = true, caller = cfo, nowUtc = now.plusSeconds(1),
+            coaPackId = "custom_ifrs_pack_v1",
+        )
+        writeGate.submit(
+            SubmitBundle(
+                entityId = ent, actor = cfo, packId = "vendor.finance.v1", moduleId = "FN-01",
+                recordType = "fin.ar_invoice", occurredOn = LocalDate.of(2026, 11, 16),
+                attributedPeriod = periodNov, compartmentId = "FINANCE",
+                payload = mapOf("tag" to "CUSTOM_COA_PACK"),
+                legs = listOf(
+                    LedgerLegInput(accountOrBinId = "1010_CASH", amount = MinorAmount(4_200_000L), functionalAmount = 4_200_000L, isCashLeg = true),
+                    LedgerLegInput(accountOrBinId = "9100_CUSTOM_REV", amount = MinorAmount(-4_200_000L), functionalAmount = -4_200_000L),
+                ),
+                nowUtc = now.plusSeconds(2),
+            ),
+        )
+        val timeline = m4Scoreboard.queryRealizedMarginCashTimeline(ent, cfo, nowUtc = Instant.now())
+        val novRow = timeline.firstOrNull { it.attributedPeriod == periodNov.value }
+        assertNotNull(novRow, "Expected M4 margin/cash timeline row for ${ent.value} / $periodNov")
+        assertEquals(4_200_000L, novRow.realizedRevenueMinor, "v_m4_realized_margin_cash_timeline MUST resolve custom_ifrs_pack_v1 revenue classification")
     }
 }

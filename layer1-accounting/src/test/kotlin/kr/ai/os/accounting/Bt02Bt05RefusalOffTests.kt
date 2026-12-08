@@ -6,6 +6,8 @@ import kr.ai.os.core.ActorRef
 import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
+import kr.ai.os.core.LedgerLegInput
+import kr.ai.os.core.MinorAmount
 import kr.ai.os.core.OutboxClaimedItem
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.PgConfig
@@ -234,21 +236,64 @@ class Bt02Bt05RefusalOffTests {
     }
 
     @Test
-    fun test03_refusalOff_multiEntityRollupConsolidation_crossEntityActorZeroWrites() {
+    fun test03_refusalOff_multiEntityRollupConsolidation_disabledVerifiedZeroWrites() {
         ensureBootstrappedAndSeeded()
         val disabledBranch = "multi_entity_rollup_consolidation"
+        val beforeA = snapshotCounts(entityA)
         val beforeB = snapshotCounts(entityB)
-        val err = assertFailsWith<Layer0Error> {
-            coreService.transitionPeriodState(
-                entityId = entityB,
+        val balancedLegs = listOf(
+            LedgerLegInput(
                 bookId = "STATUTORY",
-                period = periodNov,
-                targetState = "CLOSING",
-                actor = cfoA,
-                nowUtc = Instant.parse("2026-11-15T02:00:00Z"),
+                compartmentId = "FINANCE",
+                resourceClass = "CURRENCY",
+                accountOrBinId = KoreanAccounts.CASH_BANK,
+                amount = MinorAmount(1_000_000L),
+                functionalAmount = 1_000_000L,
+            ),
+            LedgerLegInput(
+                bookId = "STATUTORY",
+                compartmentId = "FINANCE",
+                resourceClass = "CURRENCY",
+                accountOrBinId = KoreanAccounts.SALES_REVENUE,
+                amount = MinorAmount(-1_000_000L),
+                functionalAmount = -1_000_000L,
+            ),
+        )
+        val errByRecordType = assertFailsWith<Layer0Error> {
+            coreService.postJournalEntry(
+                JournalEntryRequest(
+                    entityId = entityA,
+                    actor = cfoA,
+                    occurredOn = LocalDate.of(2026, 11, 15),
+                    attributedPeriod = periodNov,
+                    recordType = "gl.multi_entity_rollup_consolidation",
+                    legs = balancedLegs,
+                    payload = mapOf("disabled_verified_branch" to disabledBranch),
+                    nowUtc = Instant.parse("2026-11-15T02:00:00Z"),
+                ),
             )
         }
-        assertEquals("ERR_SEAT_ABOLISHED_OR_INACTIVE", err.code)
+        assertEquals("ERR_DISABLED_VERIFIED_BRANCH", errByRecordType.code)
+        assertTrue(errByRecordType.message.contains("multi_entity_rollup_consolidation"))
+
+        val errByEntityList = assertFailsWith<Layer0Error> {
+            coreService.postJournalEntry(
+                JournalEntryRequest(
+                    entityId = entityA,
+                    actor = cfoA,
+                    occurredOn = LocalDate.of(2026, 11, 15),
+                    attributedPeriod = periodNov,
+                    recordType = "gl.journal_entry",
+                    legs = balancedLegs,
+                    payload = mapOf("consolidation_entity_ids" to listOf(entityA.value, entityB.value)),
+                    nowUtc = Instant.parse("2026-11-15T02:01:00Z"),
+                ),
+            )
+        }
+        assertEquals("ERR_DISABLED_VERIFIED_BRANCH", errByEntityList.code)
+        assertTrue(errByEntityList.message.contains("multi_entity_rollup_consolidation"))
+
+        assertZeroDbWrites(entityA, beforeA, disabledBranch)
         assertZeroDbWrites(entityB, beforeB, disabledBranch)
     }
 

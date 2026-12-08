@@ -501,6 +501,22 @@ class KoreanAccountingCoreService(
      * `상법 §398` related-party `>=2/3` board quorum + recusal, and exact `₩0` double-entry conservation.
      */
     fun postJournalEntry(req: JournalEntryRequest): Pair<UUID, UUID> {
+        val rtLow = req.recordType.trim().lowercase()
+        val explicitDisabledBranch = req.payload["disabled_verified_branch"]?.toString()?.trim()
+        val consolidationEntities = (req.payload["consolidation_entity_ids"] as? Collection<*>)
+            ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            ?.distinct()
+            ?: emptyList()
+        if (rtLow.contains("consolidation") ||
+            rtLow.contains("multi_entity_rollup") ||
+            explicitDisabledBranch == "multi_entity_rollup_consolidation" ||
+            consolidationEntities.size > 1
+        ) {
+            throw Layer0Error(
+                "ERR_DISABLED_VERIFIED_BRANCH",
+                "Feature/branch 'multi_entity_rollup_consolidation' is visibly switched off (DISABLED_VERIFIED); 0 DB writes permitted",
+            )
+        }
         if (req.actor.actorKind == ActorKind.AGENT) {
             throw Layer0Error("ERR_AGENT_NO_JEONGYEOL", "Agents cannot directly commit GL journal entries")
         }
