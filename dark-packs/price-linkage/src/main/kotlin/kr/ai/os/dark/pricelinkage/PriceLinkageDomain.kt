@@ -205,12 +205,20 @@ data class PriceLinkageContractSpec(
     val hasWrittenNonLinkageAgreement: Boolean = false,
     val nonLinkageCoercionSuspected: Boolean = false,
     val aggregatedRenewalDurationDays: Int? = null,
+    val aggregatedSplitVatIncludedAmountMinor: Long? = null,
+    val contractSplittingSuspected: Boolean = false,
     val contractRenewedOn: LocalDate? = null,
     val inputLines: List<PriceLinkageInputLine>,
 ) {
     init {
         if (contractCode.isBlank() || counterpartyPartyId.isBlank()) {
             throw DarkPackError("ERR_INVALID_CONTRACT_SPEC", "contractCode and counterpartyPartyId must be non-blank")
+        }
+        if (currencyCode != "KRW") {
+            throw DarkPackError(
+                "ERR_UNSUPPORTED_CURRENCY",
+                "R3-02 statutory price-linkage supports KRW minor units only, got '$currencyCode'",
+            )
         }
         if (effectiveToOn.isBefore(effectiveFromOn)) {
             throw DarkPackError("ERR_INVALID_CONTRACT_DURATION", "effectiveToOn < effectiveFromOn")
@@ -221,6 +229,12 @@ data class PriceLinkageContractSpec(
         if (supplyAmountMinor <= 0 || vatAmountMinor < 0) {
             throw DarkPackError("ERR_INVALID_CONTRACT_AMOUNT", "supplyAmountMinor must be > 0 and vatAmountMinor >= 0")
         }
+        if (aggregatedSplitVatIncludedAmountMinor != null && aggregatedSplitVatIncludedAmountMinor <= 0L) {
+            throw DarkPackError(
+                "ERR_INVALID_CONTRACT_AMOUNT",
+                "aggregatedSplitVatIncludedAmountMinor must be > 0 when provided",
+            )
+        }
         if (baseUnitPriceMinor <= 0 || deliveredQty < 0) {
             throw DarkPackError("ERR_INVALID_UNIT_OR_QTY", "baseUnitPriceMinor must be > 0 and deliveredQty >= 0")
         }
@@ -230,6 +244,9 @@ data class PriceLinkageContractSpec(
     }
 
     val vatIncludedContractAmountMinor: Long get() = Math.addExact(supplyAmountMinor, vatAmountMinor)
+
+    val effectiveVatIncludedContractAmountMinor: Long
+        get() = maxOf(vatIncludedContractAmountMinor, aggregatedSplitVatIncludedAmountMinor ?: 0L)
 
     val effectiveContractSigningDate: LocalDate
         get() = if (contractRenewedOn != null && contractRenewedOn.isAfter(contractSignedOn)) {
@@ -281,6 +298,7 @@ data class PriceLinkageEligibilityResult(
     val eligible: Boolean,
     val reasonCode: String,
     val vatIncludedContractAmountMinor: Long,
+    val effectiveVatIncludedContractAmountMinor: Long = vatIncludedContractAmountMinor,
     val effectiveDurationDays: Int,
     val eligibleInputCount: Int,
 ) {
@@ -288,6 +306,7 @@ data class PriceLinkageEligibilityResult(
         "eligible" to eligible,
         "reason_code" to reasonCode,
         "vat_included_contract_amount_minor" to vatIncludedContractAmountMinor,
+        "effective_vat_included_contract_amount_minor" to effectiveVatIncludedContractAmountMinor,
         "effective_duration_days" to effectiveDurationDays,
         "eligible_input_count" to eligibleInputCount,
     )

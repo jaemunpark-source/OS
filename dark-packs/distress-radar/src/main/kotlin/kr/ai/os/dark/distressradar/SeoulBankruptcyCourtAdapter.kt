@@ -3,6 +3,8 @@ package kr.ai.os.dark.distressradar
 import kr.ai.os.dark.wall.DarkCanonicalJson
 import kr.ai.os.dark.wall.DarkPackError
 import java.net.URI
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 
@@ -28,6 +30,7 @@ data class ScourtParseResult(
  */
 object SeoulBankruptcyCourtAdapter {
     const val ALLOWED_HOST = "slb.scourt.go.kr"
+    const val ALLOWED_BOARD_PATH = "/dcboard/new/DcNewsListAction.work"
     val ALLOWED_CORPORATE_GUBUN: Set<Int> = setOf(41, 47, 172)
 
     private val FORBIDDEN_URL_OR_HTML_TOKENS = listOf(
@@ -54,9 +57,23 @@ object SeoulBankruptcyCourtAdapter {
         return uri
     }
 
+    private fun decodePercentStrict(raw: String, label: String): String = try {
+        DarkCanonicalJson.normalizeNfc(URLDecoder.decode(raw, StandardCharsets.UTF_8))
+    } catch (e: IllegalArgumentException) {
+        throw DarkPackError("ERR_SCOURT_INVALID_URI_ENCODING", "Malformed percent-encoding in $label: '$raw'")
+    }
+
     fun validateBoardUri(uri: URI, allowLoopbackForTest: Boolean = false) {
-        val rawLower = uri.toString().lowercase()
-        if (FORBIDDEN_URL_OR_HTML_TOKENS.any { rawLower.contains(it) }) {
+        val decodedPath = decodePercentStrict(uri.rawPath.orEmpty(), "path")
+        val decodedQuery = decodePercentStrict(uri.rawQuery.orEmpty(), "query")
+        val decodedFragment = decodePercentStrict(uri.rawFragment.orEmpty(), "fragment")
+        val inspectedTargets = listOf(
+            DarkCanonicalJson.normalizeNfc(uri.toString()).lowercase(),
+            decodedPath.lowercase(),
+            decodedQuery.lowercase(),
+            decodedFragment.lowercase(),
+        )
+        if (inspectedTargets.any { target -> FORBIDDEN_URL_OR_HTML_TOKENS.any { target.contains(it) } }) {
             throw DarkPackError(
                 "ERR_SCOURT_CAPTCHA_OR_INDIVIDUAL_LOOKUP_FORBIDDEN",
                 "Individual case search or CAPTCHA-gated endpoint is strictly forbidden: $uri",
@@ -72,12 +89,23 @@ object SeoulBankruptcyCourtAdapter {
         if (scheme != "https" && !(allowLoopbackForTest && isLoopback)) {
             throw DarkPackError("ERR_TLS_REQUIRED", "Only HTTPS is permitted for '$ALLOWED_HOST', got scheme '$scheme'")
         }
+        if (uri.path != ALLOWED_BOARD_PATH || uri.rawPath != ALLOWED_BOARD_PATH) {
+            throw DarkPackError(
+                "ERR_SCOURT_PATH_FORBIDDEN",
+                "Only '$ALLOWED_BOARD_PATH' corporate notice board path is permitted, got '${uri.rawPath}'",
+            )
+        }
         val gubunValues = uri.rawQuery.orEmpty()
             .split('&')
             .filter { it.isNotEmpty() }
             .mapNotNull { pair ->
                 val parts = pair.split('=', limit = 2)
-                if (parts[0].equals("gubun", ignoreCase = true)) parts.getOrNull(1) ?: "" else null
+                val key = decodePercentStrict(parts[0], "query_key")
+                if (key.equals("gubun", ignoreCase = true)) {
+                    decodePercentStrict(parts.getOrNull(1) ?: "", "query_value")
+                } else {
+                    null
+                }
             }
         if (gubunValues.isEmpty()) {
             throw DarkPackError("ERR_SCOURT_MISSING_GUBUN", "Missing corporate board gubun parameter in $uri")

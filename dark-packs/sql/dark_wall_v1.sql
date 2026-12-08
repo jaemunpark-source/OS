@@ -209,11 +209,24 @@ CREATE TABLE IF NOT EXISTS dark_packs.distress_radar_factual_alert (
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT chk_dr_law_window CHECK (as_of_date BETWEEN law_effective_from_date AND law_effective_through_date),
     CONSTRAINT chk_dr_pit_no_future_lookahead CHECK (max_rcept_dt IS NULL OR max_rcept_dt <= as_of_date),
-    -- Recursive Credit Information Act §§2, 6 fence covering both top-level and nested JSONB objects/arrays.
+    -- Recursive Credit Information Act §§2, 6 fence covering keys (snake_case, camelCase, hyphenated, Korean),
+    -- string values (including factual_summary_ko), and strict factual metric_name allowlisting.
     CONSTRAINT chk_dr_credit_info_act_no_scores CHECK (
         NOT jsonb_path_exists(
             factual_flags_json,
-            '$.** ? (@.type() == "object") .keyvalue() ? (@.key like_regex "(^|_)(credit_score|credit_rating|credit_grade|grade|rating|default_probability|probability_of_default|pd_bps|risk_score|risk_grade|composite_score|pooled_score|cross_tenant|bureau_score)($|_)" flag "i")'
+            '$.** ? (@.type() == "object") .keyvalue() ? (@.key like_regex "(credit[_[:space:]-]?(score|rating|grade)|default[_[:space:]-]?probability|probability[_[:space:]-]?of[_[:space:]-]?default|pd[_[:space:]-]?bps|risk[_[:space:]-]?(score|grade|rating)|composite[_[:space:]-]?score|pooled[_[:space:]-]?score|cross[_[:space:]-]?tenant|bureau[_[:space:]-]?score|신용점수|신용등급|신용평점|부도확률|(^|[_[:space:]-])(grade|rating)($|[_[:space:]-]))" flag "i")'
+        )
+        AND NOT jsonb_path_exists(
+            factual_flags_json,
+            '$.** ? (@.type() == "string" && @ like_regex "(credit[_[:space:]-]?(score|rating|grade)|default[_[:space:]-]?probability|probability[_[:space:]-]?of[_[:space:]-]?default|pd[_[:space:]-]?bps|risk[_[:space:]-]?(score|grade|rating)|composite[_[:space:]-]?score|pooled[_[:space:]-]?score|cross[_[:space:]-]?tenant|bureau[_[:space:]-]?score|신용점수|신용등급|신용평점|부도확률)" flag "i")'
+        )
+        AND NOT jsonb_path_exists(
+            factual_flags_json,
+            '$.** ? (@.type() == "object") .keyvalue() ? ((@.key == "metric_name" || @.key == "metricName") && (@.value.type() != "string" || !(@.value like_regex "^(consecutive_operating_loss_years|capital_impairment_pct_bps|audit_opinion_going_concern|scourt_board_gubun|nts_status_code_num)$")))'
+        )
+        AND NOT jsonb_path_exists(
+            factual_flags_json,
+            '$.** ? (@.type() == "object") .keyvalue() ? ((@.key == "factual_summary_ko" || @.key == "factualSummaryKo") && @.value.type() == "string" && @.value like_regex "(^|[_[:space:]-])(grade|rating)($|[_[:space:]-])" flag "i")'
         )
     )
 );

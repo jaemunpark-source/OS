@@ -126,6 +126,27 @@ class DistressRadarAdaptersTest {
             }
         }
 
+        // Arbitrary path on slb.scourt.go.kr MUST be rejected fail-closed
+        try {
+            SeoulBankruptcyCourtAdapter.validateBoardUri(URI.create("https://slb.scourt.go.kr/dcboard/new/OtherAction.work?gubun=41"))
+            fail("Expected ERR_SCOURT_PATH_FORBIDDEN for arbitrary path")
+        } catch (e: DarkPackError) {
+            assertEquals("ERR_SCOURT_PATH_FORBIDDEN", e.code)
+        }
+
+        // Percent-encoded forbidden tokens in query MUST be decoded and rejected
+        for (encodedUrl in listOf(
+            "https://slb.scourt.go.kr/dcboard/new/DcNewsListAction.work?gubun=41&q=%63%61%70%74%63%68%61",
+            "https://slb.scourt.go.kr/dcboard/new/DcNewsListAction.work?gubun=41&q=%EC%82%AC%EA%B1%B4%EA%B2%80%EC%83%89",
+        )) {
+            try {
+                SeoulBankruptcyCourtAdapter.validateBoardUri(URI.create(encodedUrl))
+                fail("Expected ERR_SCOURT_CAPTCHA_OR_INDIVIDUAL_LOOKUP_FORBIDDEN for percent-encoded URI: $encodedUrl")
+            } catch (e: DarkPackError) {
+                assertEquals("ERR_SCOURT_CAPTCHA_OR_INDIVIDUAL_LOOKUP_FORBIDDEN", e.code)
+            }
+        }
+
         // CAPTCHA / individual case lookup markup MUST be rejected fail-closed
         val captchaHtml = """<html><body><form id="captchaForm">자동입력방지 문자 입력</form></body></html>"""
         try {

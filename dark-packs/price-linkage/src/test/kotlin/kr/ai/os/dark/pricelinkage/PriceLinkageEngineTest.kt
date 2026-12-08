@@ -39,6 +39,8 @@ class PriceLinkageEngineTest {
         hasNonLinkageAgreement: Boolean = false,
         coercionSuspected: Boolean = false,
         aggregatedRenewalDays: Int? = null,
+        aggregatedSplitVatIncludedAmountMinor: Long? = null,
+        contractSplittingSuspected: Boolean = false,
         lines: List<PriceLinkageInputLine>,
     ): PriceLinkageContractSpec = PriceLinkageContractSpec(
         entityId = entityId,
@@ -55,6 +57,8 @@ class PriceLinkageEngineTest {
         hasWrittenNonLinkageAgreement = hasNonLinkageAgreement,
         nonLinkageCoercionSuspected = coercionSuspected,
         aggregatedRenewalDurationDays = aggregatedRenewalDays,
+        aggregatedSplitVatIncludedAmountMinor = aggregatedSplitVatIncludedAmountMinor,
+        contractSplittingSuspected = contractSplittingSuspected,
         inputLines = lines,
     )
 
@@ -340,6 +344,63 @@ class PriceLinkageEngineTest {
         assertFalse(pktExact.eligibility.eligible)
         assertEquals(pktExact.eligibility.reasonCode, "INELIGIBLE_CONTRACT_UNDER_100M_KRW_VAT_INCL")
         assertEquals(pktExact.unitDeltaMinor, 0L)
+
+        // Packet 10B: Two split ₩60M contracts (₩54,545,455 supply + ₩5,454,545 VAT each -> ₩120M aggregated)
+        // MUST clear the >₩1억 VAT-included statutory floor and compute the exact adjustment!
+        val splitLine = PriceLinkageInputLine(
+            inputCode = "ENG-ELEC-SPLIT",
+            inputNameKo = "전력",
+            category = MajorInputCategory.MAJOR_ENERGY,
+            energyKind = EnergyInputKind.KEPCO_TOU_ELECTRICITY,
+            contractInputCostMinor = 10_909_091L, // 20% of ₩54,545,455 supply
+            baseInputCostPerUnitMinor = 2_000L,
+            baseIndex = ScaledDecimal.parseExact("100.00"),
+            comparisonIndex = ScaledDecimal.parseExact("110.00"), // exact +10%
+            indexProvenance = IndexSourceProvenance(LinkageIndexSource.KEPCO_TOU_TARIFF, "KEPCO_2026_12", postEffectiveDate),
+            triggerBps = 500,
+        )
+        val specSplitOver100m = baseContract(
+            contractCode = "PKT-10B-SPLIT-2X60M-ELIGIBLE",
+            supplyMinor = 54_545_455L,
+            vatMinor = 5_454_545L,
+            baseUnitPriceMinor = 10_000L,
+            deliveredQty = 5_000L,
+            aggregatedSplitVatIncludedAmountMinor = 120_000_000L,
+            lines = listOf(splitLine),
+        )
+        assertEquals(60_000_000L, specSplitOver100m.vatIncludedContractAmountMinor)
+        assertEquals(120_000_000L, specSplitOver100m.effectiveVatIncludedContractAmountMinor)
+        val pktSplitOver = shadowEngine.evaluateDraftPacket(specSplitOver100m, activeLawStamp)
+        assertTrue(pktSplitOver.eligibility.eligible, "Aggregated split ₩120M contracts MUST clear >₩1억 floor")
+        assertEquals(60_000_000L, pktSplitOver.eligibility.vatIncludedContractAmountMinor)
+        assertEquals(120_000_000L, pktSplitOver.eligibility.effectiveVatIncludedContractAmountMinor)
+        assertEquals(200L, pktSplitOver.unitDeltaMinor) // 2000 * 10% = +200
+        assertEquals(1_000_000L, pktSplitOver.totalAdjustmentMinor) // 200 * 5000
+
+        // Aggregated split exactly ₩100,000,000 remains ineligible (<= ₩1억)
+        val pktSplitExact100m = shadowEngine.evaluateDraftPacket(
+            specSplitOver100m.copy(
+                contractCode = "PKT-10C-SPLIT-EXACT-100M",
+                aggregatedSplitVatIncludedAmountMinor = 100_000_000L,
+            ),
+            activeLawStamp,
+        )
+        assertFalse(pktSplitExact100m.eligibility.eligible)
+        assertEquals("INELIGIBLE_CONTRACT_UNDER_100M_KRW_VAT_INCL", pktSplitExact100m.eligibility.reasonCode)
+
+        // Suspected contract splitting (쪼개기) evasion MUST fail closed
+        try {
+            shadowEngine.evaluateDraftPacket(
+                specSplitOver100m.copy(
+                    contractCode = "PKT-10D-SPLIT-EVASION",
+                    contractSplittingSuspected = true,
+                ),
+                activeLawStamp,
+            )
+            fail("Expected ERR_CONTRACT_SPLITTING_EVASION_VOID")
+        } catch (e: DarkPackError) {
+            assertEquals("ERR_CONTRACT_SPLITTING_EVASION_VOID", e.code)
+        }
     }
 
     @Test
@@ -619,13 +680,22 @@ class PriceLinkageEngineTest {
             triggerBps = 500,
         )
 
-        // 3. Stale law stamp MUST fail closed with ERR_DARK_LAW_VERSION_STALE
+        // 3. Stale law stamp MUST fail closed with ERR_DARK_LAW_VERSION_STALE, and blank lawVersion with ERR_DARK_LAW_VERSION_MISSING
         val staleStamp = activeLawStamp.copy(asOfDate = LocalDate.of(2028, 1, 2))
         try {
             shadowEngine.evaluateDraftPacket(baseContract("STALE-CTR", lines = listOf(validLine)), staleStamp)
             fail("Expected ERR_DARK_LAW_VERSION_STALE")
         } catch (e: DarkPackError) {
             assertEquals(e.code, "ERR_DARK_LAW_VERSION_STALE")
+        }
+        try {
+            shadowEngine.evaluateDraftPacket(
+                baseContract("BLANK-LAW-CTR", lines = listOf(validLine)),
+                activeLawStamp.copy(lawVersion = "   "),
+            )
+            fail("Expected ERR_DARK_LAW_VERSION_MISSING")
+        } catch (e: DarkPackError) {
+            assertEquals("ERR_DARK_LAW_VERSION_MISSING", e.code)
         }
 
         // 4. Coerced non-linkage agreement MUST fail closed
@@ -637,6 +707,29 @@ class PriceLinkageEngineTest {
             fail("Expected ERR_COERCED_NON_LINKAGE_VOID")
         } catch (e: DarkPackError) {
             assertEquals(e.code, "ERR_COERCED_NON_LINKAGE_VOID")
+        }
+
+        // 5. Non-KRW currency MUST fail closed
+        try {
+            baseContract("USD-CTR", lines = listOf(validLine)).copy(currencyCode = "USD")
+            fail("Expected ERR_UNSUPPORTED_CURRENCY")
+        } catch (e: DarkPackError) {
+            assertEquals("ERR_UNSUPPORTED_CURRENCY", e.code)
+        }
+
+        // 6. Future index provenance referenceDate > asOfDate MUST fail closed
+        val futureLine = validLine.copy(
+            indexProvenance = IndexSourceProvenance(
+                LinkageIndexSource.KEPCO_TOU_TARIFF,
+                "KEPCO_FUTURE",
+                postEffectiveDate.plusDays(1),
+            ),
+        )
+        try {
+            shadowEngine.evaluateDraftPacket(baseContract("FUTURE-IDX-CTR", lines = listOf(futureLine)), activeLawStamp)
+            fail("Expected ERR_FUTURE_INDEX_REFERENCE_DATE")
+        } catch (e: DarkPackError) {
+            assertEquals("ERR_FUTURE_INDEX_REFERENCE_DATE", e.code)
         }
     }
 }

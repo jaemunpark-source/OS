@@ -319,6 +319,34 @@ class DarkWallPgLiveTest {
             """.trimIndent(),
             "DB CHECK forbids nested factual_flags credit_score/credit_grade",
         )
+        val bypassedPayloads = listOf(
+            "camelCase creditScore" to """{"factual_flags": [{"code": "X", "creditScore": 720}]}""",
+            "camelCase creditGrade" to """{"factual_flags": [{"code": "X", "creditGrade": "BBB-"}]}""",
+            "camelCase defaultProbability" to """{"factual_flags": [{"code": "X", "defaultProbability": 1500}]}""",
+            "Korean 신용등급 key" to """{"신용등급": "BBB-"}""",
+            "Korean 신용등급 summary value" to """{"factual_flags": [{"metric_name": "nts_status_code_num", "factual_summary_ko": "신용등급 BBB- 판정"}]}""",
+            "metric_name credit_score" to """{"factual_flags": [{"metric_name": "credit_score", "metric_value_minor": 720}]}""",
+            "metricName credit_score" to """{"factual_flags": [{"metricName": "credit_score", "metric_value_minor": 720}]}""",
+            "unallowlisted metric_name" to """{"factual_flags": [{"metric_name": "custom_rank", "metric_value_minor": 1}]}""",
+        )
+        for ((label, payload) in bypassedPayloads) {
+            assertCheckConstraintViolation(
+                cfg.darkEphemeralWriterRole,
+                cfg.darkEphemeralWriterPassword,
+                """
+                INSERT INTO dark_packs.distress_radar_factual_alert (
+                    alert_id, entity_id, counterparty_party_id, law_statute_id, law_version,
+                    as_of_date, law_effective_from_date, law_effective_through_date, max_rcept_dt,
+                    factual_flags_json, evidence_sources_json, alert_sha256
+                ) VALUES (
+                    '${UUID.randomUUID()}', 'E1', 'P1', 'KR_CREDIT_INFO_ACT_S2_S6', 'V1',
+                    DATE '2026-12-07', DATE '2026-01-01', DATE '2027-12-31', DATE '2026-12-07',
+                    '$payload'::jsonb, '[]'::jsonb, 'sha256:bad_bypass'
+                )
+                """.trimIndent(),
+                "DB CHECK forbids $label",
+            )
+        }
         assertCheckConstraintViolation(
             cfg.darkEphemeralWriterRole,
             cfg.darkEphemeralWriterPassword,
@@ -376,6 +404,14 @@ class DarkWallPgLiveTest {
             fail("Expected ERR_DARK_LAW_VERSION_STALE")
         } catch (e: DarkPackError) {
             assertEquals("ERR_DARK_LAW_VERSION_STALE", e.code)
+        }
+
+        // Blank lawVersion -> ERR_DARK_LAW_VERSION_MISSING
+        try {
+            DarkLeafRuntimeGuard.assertRunnable(shadowPolicy, baseStamp.copy(lawVersion = "   "))
+            fail("Expected ERR_DARK_LAW_VERSION_MISSING")
+        } catch (e: DarkPackError) {
+            assertEquals("ERR_DARK_LAW_VERSION_MISSING", e.code)
         }
 
         // Pre-effective law (asOfDate < lawEffectiveFromDate) -> ERR_DARK_LAW_VERSION_NOT_YET_EFFECTIVE

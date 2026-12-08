@@ -202,14 +202,64 @@ class DistressRadarEngineTest {
             lawStamp = lawStamp,
         ).single()
         assertTrue(emptyNormPkt.flags.isEmpty(), "Empty normalized corp name must never produce spurious matches")
+        // 5. Same-day 정정공시 reverse-order regression: amendment rcept_no=20260331000200 (-900M) fed BEFORE
+        //    original rcept_no=20260331000100 (+500M) on same date 20260331 MUST let -900M win in both TSV & JSON!
+        val sameDayTsv = listOf(
+            "고유번호\t회사명\t사업연도\t재무제표종류\t접수번호\t접수일자\t항목명\t당기\t감사의견\t강조사항",
+            "00888001\t주식회사 당일정정기업\t2024\tCFS\t20250331000100\t20250331\t영업이익\t-100,000,000\t적정\t",
+            "00888001\t주식회사 당일정정기업\t2025\tCFS\t20260331000200\t20260331\t영업이익\t-900,000,000\t적정\t",
+            "00888001\t주식회사 당일정정기업\t2025\tCFS\t20260331000100\t20260331\t영업이익\t500,000,000\t적정\t",
+        ).joinToString("\n").toByteArray(cp949)
+        val sameDayTsvParsed = OpenDartPitAdapter.parseBulkCp949Tsv(sameDayTsv, asOf)
+        val fy25TsvFacts = sameDayTsvParsed.admittedFacts.filter { it.fiscalYear == 2025 }
+        assertEquals(2, fy25TsvFacts.size, "Same-day original and amendment filings MUST stay distinct facts")
+        assertEquals(500_000_000L, fy25TsvFacts.single { it.rceptNo == "20260331000100" }.operatingProfitMinor)
+        assertEquals(-900_000_000L, fy25TsvFacts.single { it.rceptNo == "20260331000200" }.operatingProfitMinor)
+        val sameDayTarget = CounterpartyRadarTarget(entityId, "P_SAMEDAY", "주식회사 당일정정기업", dartCorpCode = "00888001")
+        val sameDayTsvPkt = engine.evaluateSingleTenantCounterparties(
+            entityId,
+            listOf(sameDayTarget),
+            openDartResult = sameDayTsvParsed,
+            lawStamp = lawStamp,
+        ).single()
+        val tsvLossFlag = sameDayTsvPkt.flags.singleOrNull { it.code == FactualDistressFlagCode.CONSECUTIVE_OPERATING_LOSS_2Y }
+        assertTrue(tsvLossFlag != null, "Amendment rcept_no=20260331000200 (-900M) MUST beat original 20260331000100 (+500M) in TSV")
+        assertTrue(tsvLossFlag.evidenceRef.contains("rcept_no=20260331000200"))
+
+        val sameDayApiJson = """
+            {
+              "status": "000",
+              "list": [
+                {"corp_code":"00888001","corp_name":"주식회사 당일정정기업","bsns_year":"2024","fs_div":"CFS","rcept_no":"20250331000100","rcept_dt":"20250331","operating_profit_minor":-100000000},
+                {"corp_code":"00888001","corp_name":"주식회사 당일정정기업","bsns_year":"2025","fs_div":"CFS","rcept_no":"20260331000200","rcept_dt":"20260331","operating_profit_minor":-900000000},
+                {"corp_code":"00888001","corp_name":"주식회사 당일정정기업","bsns_year":"2025","fs_div":"CFS","rcept_no":"20260331000100","rcept_dt":"20260331","operating_profit_minor":500000000}
+              ]
+            }
+        """.trimIndent()
+        val sameDayJsonParsed = OpenDartPitAdapter.parseApiReceiptJson(sameDayApiJson, asOf)
+        assertEquals(2, sameDayJsonParsed.admittedFacts.count { it.fiscalYear == 2025 })
+        val sameDayJsonPkt = engine.evaluateSingleTenantCounterparties(
+            entityId,
+            listOf(sameDayTarget),
+            openDartResult = sameDayJsonParsed,
+            lawStamp = lawStamp,
+        ).single()
+        val jsonLossFlag = sameDayJsonPkt.flags.singleOrNull { it.code == FactualDistressFlagCode.CONSECUTIVE_OPERATING_LOSS_2Y }
+        assertTrue(jsonLossFlag != null, "Amendment rcept_no=20260331000200 (-900M) MUST beat original 20260331000100 (+500M) in JSON")
+        assertTrue(jsonLossFlag.evidenceRef.contains("rcept_no=20260331000200"))
     }
 
     @Test
     fun testHardLegalFenceRejectsCreditScoreAndCrossTenantPoolingAndPersistsToDarkPacks() {
-        // 1. CreditInfoActFence rejects any attempted credit_score / credit_rating / grade field
+        // 1. CreditInfoActFence rejects any attempted credit_score / credit_rating / grade / camelCase / Korean / metric_name bypass
         //    AND does NOT false-positive on benign keys containing 'rating' substring like 'operating_profit'
         CreditInfoActFence.assertNoCreditScoreOrGradeFields(mapOf("operating_profit" to -100L, "operating_margin_bps" to 500L))
-        for (badKey in listOf("credit_score", "credit_rating", "credit_grade", "grade", "rating", "risk_rating", "default_probability", "pooled_score")) {
+        for (badKey in listOf(
+            "credit_score", "credit_rating", "credit_grade", "grade", "rating", "risk_rating",
+            "default_probability", "pooled_score", "creditScore", "creditGrade", "defaultProbability",
+            "probabilityOfDefault", "riskScore", "riskGrade", "compositeScore", "bureauScore",
+            "credit-score", "신용점수", "신용등급", "신용평점", "부도확률",
+        )) {
             try {
                 CreditInfoActFence.assertNoCreditScoreOrGradeFields(mapOf("nested" to mapOf(badKey to 750)))
                 fail("Expected ERR_CREDIT_INFO_ACT_FORBIDDEN_FIELD for '$badKey'")
@@ -217,21 +267,74 @@ class DistressRadarEngineTest {
                 assertEquals("ERR_CREDIT_INFO_ACT_FORBIDDEN_FIELD", e.code)
             }
         }
+        try {
+            CreditInfoActFence.assertNoCreditScoreOrGradeFields(mapOf("factual_flags" to listOf(mapOf("metric_name" to "credit_score"))))
+            fail("Expected ERR_CREDIT_INFO_ACT_FORBIDDEN_FIELD for metric_name='credit_score'")
+        } catch (e: DarkPackError) {
+            assertEquals("ERR_CREDIT_INFO_ACT_FORBIDDEN_FIELD", e.code)
+        }
+        try {
+            FactualDistressFlag(
+                code = FactualDistressFlagCode.NTS_CLOSURE_OR_SUSPENSION,
+                sourceSystem = "NTS_15081808",
+                observedDate = LocalDate.of(2026, 12, 7),
+                metricName = "credit_score",
+                metricValueMinor = 720L,
+                evidenceRef = "test",
+                factualSummaryKo = "사실조회",
+            )
+            fail("Expected ERR_CREDIT_INFO_ACT_FORBIDDEN_FIELD for FactualDistressFlag metricName='credit_score'")
+        } catch (e: DarkPackError) {
+            assertEquals("ERR_CREDIT_INFO_ACT_FORBIDDEN_FIELD", e.code)
+        }
+        try {
+            FactualDistressFlag(
+                code = FactualDistressFlagCode.NTS_CLOSURE_OR_SUSPENSION,
+                sourceSystem = "NTS_15081808",
+                observedDate = LocalDate.of(2026, 12, 7),
+                metricName = "nts_status_code_num",
+                metricValueMinor = 3L,
+                evidenceRef = "test",
+                factualSummaryKo = "신용등급 BBB- 판정",
+            )
+            fail("Expected ERR_CREDIT_INFO_ACT_FORBIDDEN_FIELD for FactualDistressFlag factualSummaryKo containing 신용등급")
+        } catch (e: DarkPackError) {
+            assertEquals("ERR_CREDIT_INFO_ACT_FORBIDDEN_FIELD", e.code)
+        }
+        try {
+            FactualDistressFlag(
+                code = FactualDistressFlagCode.NTS_CLOSURE_OR_SUSPENSION,
+                sourceSystem = "NTS_15081808",
+                observedDate = LocalDate.of(2026, 12, 7),
+                metricName = "unlisted_custom_metric",
+                metricValueMinor = 3L,
+                evidenceRef = "test",
+                factualSummaryKo = "국세청 사실조회",
+            )
+            fail("Expected ERR_CREDIT_INFO_ACT_FORBIDDEN_METRIC for unallowlisted metricName")
+        } catch (e: DarkPackError) {
+            assertEquals("ERR_CREDIT_INFO_ACT_FORBIDDEN_METRIC", e.code)
+        }
 
         // 2. Cross-tenant pooling MUST fail closed
         val engine = DistressRadarEngine(runtimePolicy = shadowPolicy())
+        val activeStamp = DistressRadarEngine.defaultCreditInfoLawStamp(LocalDate.of(2026, 12, 7))
         val mixedTargets = listOf(
             CounterpartyRadarTarget(entityId, "P1", "합성A"),
             CounterpartyRadarTarget(DarkEntityId("ENT_OTHER_TENANT_99"), "P2", "합성B"),
         )
         try {
-            engine.evaluateSingleTenantCounterparties(entityId, mixedTargets)
+            engine.evaluateSingleTenantCounterparties(
+                enclaveEntityId = entityId,
+                targets = mixedTargets,
+                lawStamp = activeStamp,
+            )
             fail("Expected ERR_CROSS_TENANT_POOLING_FORBIDDEN")
         } catch (e: DarkPackError) {
             assertEquals("ERR_CROSS_TENANT_POOLING_FORBIDDEN", e.code)
         }
 
-        // 3. Stale law stamp MUST fail closed with ERR_DARK_LAW_VERSION_STALE
+        // 3. Stale law stamp MUST fail closed with ERR_DARK_LAW_VERSION_STALE, and blank lawVersion with ERR_DARK_LAW_VERSION_MISSING
         try {
             engine.evaluateSingleTenantCounterparties(
                 enclaveEntityId = entityId,
@@ -241,6 +344,16 @@ class DistressRadarEngineTest {
             fail("Expected ERR_DARK_LAW_VERSION_STALE")
         } catch (e: DarkPackError) {
             assertEquals("ERR_DARK_LAW_VERSION_STALE", e.code)
+        }
+        try {
+            engine.evaluateSingleTenantCounterparties(
+                enclaveEntityId = entityId,
+                targets = listOf(CounterpartyRadarTarget(entityId, "P1", "합성A")),
+                lawStamp = activeStamp.copy(lawVersion = ""),
+            )
+            fail("Expected ERR_DARK_LAW_VERSION_MISSING")
+        } catch (e: DarkPackError) {
+            assertEquals("ERR_DARK_LAW_VERSION_MISSING", e.code)
         }
 
         // 4. Live PG18 read from dark_ro.v1_counterparties (l0_dark_readonly) + write to dark_packs.distress_radar_factual_alert

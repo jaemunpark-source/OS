@@ -69,6 +69,7 @@ object OpenDartPitAdapter {
         val fiscalYear: Int,
         val fsDiv: String,
         val rceptDt: LocalDate,
+        val rceptNo: String,
     )
 
     fun parseDateStrict(raw: String, fieldName: String): LocalDate {
@@ -207,7 +208,7 @@ object OpenDartPitAdapter {
                 "${rceptDt.format(YYYYMMDD)}000000"
             }
 
-            val key = FilingKey(corpCode, fiscalYear, fsDiv, rceptDt)
+            val key = FilingKey(corpCode, fiscalYear, fsDiv, rceptDt, rceptNo)
             val bucket = grouped.getOrPut(key) {
                 MutableOpenDartFiling(corpCode, corpName, fiscalYear, fsDiv, rceptNo, rceptDt)
             }
@@ -228,7 +229,7 @@ object OpenDartPitAdapter {
         }
 
         val admitted = grouped.values.map { it.toFact("OPENDART_BULK_CP949_TSV") }
-            .sortedWith(compareBy<OpenDartFilingFact> { it.corpCode }.thenBy { it.fiscalYear }.thenBy { it.rceptDt }.thenBy { it.fsDiv })
+            .sortedWith(compareBy<OpenDartFilingFact> { it.corpCode }.thenBy { it.fiscalYear }.thenBy { it.rceptDt }.thenBy { it.rceptNo }.thenBy { it.fsDiv })
 
         return OpenDartPitParseResult(
             admittedFacts = admitted,
@@ -271,7 +272,7 @@ object OpenDartPitAdapter {
                 ?: throw DarkPackError("ERR_OPENDART_INVALID_YEAR", "OpenDART JSON item missing valid bsns_year")
             val fsDiv = normalizeFsDiv(item.path("fs_div").asText(""))
             val rceptNo = DarkCanonicalJson.normalizeNfc(item.path("rcept_no").asText("").trim())
-            val key = FilingKey(corpCode, fiscalYear, fsDiv, rceptDt)
+            val key = FilingKey(corpCode, fiscalYear, fsDiv, rceptDt, rceptNo)
             val bucket = grouped.getOrPut(key) {
                 MutableOpenDartFiling(corpCode, corpName, fiscalYear, fsDiv, rceptNo, rceptDt)
             }
@@ -306,7 +307,7 @@ object OpenDartPitAdapter {
         }
 
         val admitted = grouped.values.map { it.toFact("OPENDART_API_JSON") }
-            .sortedWith(compareBy<OpenDartFilingFact> { it.corpCode }.thenBy { it.fiscalYear }.thenBy { it.rceptDt }.thenBy { it.fsDiv })
+            .sortedWith(compareBy<OpenDartFilingFact> { it.corpCode }.thenBy { it.fiscalYear }.thenBy { it.rceptDt }.thenBy { it.rceptNo }.thenBy { it.fsDiv })
 
         return OpenDartPitParseResult(
             admittedFacts = admitted,

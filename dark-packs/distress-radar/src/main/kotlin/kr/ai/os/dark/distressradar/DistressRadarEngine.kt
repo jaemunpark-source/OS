@@ -55,7 +55,7 @@ class DistressRadarEngine(
         targets: List<CounterpartyRadarTarget>,
         openDartResult: OpenDartPitParseResult = OpenDartPitParseResult(emptyList(), 0, null),
         scourtResult: ScourtParseResult = ScourtParseResult(emptyList(), 0),
-        lawStamp: LawVersionStamp = defaultCreditInfoLawStamp(LocalDate.of(2026, 12, 7)),
+        lawStamp: LawVersionStamp,
     ): List<FactualDistressAlertPacket> {
         DarkLeafRuntimeGuard.assertRunnable(runtimePolicy, lawStamp)
         CreditInfoActFence.assertSingleTenantEnclave(enclaveEntityId, targets.map { it.entityId })
@@ -97,7 +97,7 @@ class DistressRadarEngine(
         targets: List<CounterpartyRadarTarget>,
         openDartResult: OpenDartPitParseResult = OpenDartPitParseResult(emptyList(), 0, null),
         scourtResult: ScourtParseResult = ScourtParseResult(emptyList(), 0),
-        lawStamp: LawVersionStamp = defaultCreditInfoLawStamp(LocalDate.of(2026, 12, 7)),
+        lawStamp: LawVersionStamp,
     ): List<FactualDistressAlertPacket> {
         DarkLeafRuntimeGuard.assertRunnable(runtimePolicy, lawStamp)
         val packets = evaluateSingleTenantCounterparties(enclaveEntityId, targets, openDartResult, scourtResult, lawStamp)

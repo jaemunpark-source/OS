@@ -59,7 +59,7 @@ class PriceLinkageEngine(
 
     fun evaluateDraftPacket(
         spec: PriceLinkageContractSpec,
-        lawStamp: LawVersionStamp = defaultAct21340LawStamp(LocalDate.of(2026, 12, 7)),
+        lawStamp: LawVersionStamp,
         draftPacketId: UUID = UUID.randomUUID(),
     ): PriceLinkageDraftPacket {
         DarkLeafRuntimeGuard.assertRunnable(runtimePolicy, lawStamp)
@@ -69,6 +69,20 @@ class PriceLinkageEngine(
                 "ERR_COERCED_NON_LINKAGE_VOID",
                 "Written non-linkage agreement flagged for coercion is legally void under Subcontracting Act §16",
             )
+        }
+        if (spec.contractSplittingSuspected) {
+            throw DarkPackError(
+                "ERR_CONTRACT_SPLITTING_EVASION_VOID",
+                "Suspected contract splitting (쪼개기) to evade the >100M KRW VAT-included linkage floor is void under Subcontracting Act §16",
+            )
+        }
+        for (line in spec.inputLines) {
+            if (line.indexProvenance.referenceDate.isAfter(lawStamp.asOfDate)) {
+                throw DarkPackError(
+                    "ERR_FUTURE_INDEX_REFERENCE_DATE",
+                    "Index provenance referenceDate (${line.indexProvenance.referenceDate}) for '${line.inputCode}' exceeds asOfDate (${lawStamp.asOfDate})",
+                )
+            }
         }
 
         val contractLevelIneligibility = evaluateContractLevelEligibility(spec)
@@ -118,6 +132,7 @@ class PriceLinkageEngine(
             eligible = overallEligible,
             reasonCode = overallReason,
             vatIncludedContractAmountMinor = spec.vatIncludedContractAmountMinor,
+            effectiveVatIncludedContractAmountMinor = spec.effectiveVatIncludedContractAmountMinor,
             effectiveDurationDays = spec.effectiveDurationDays,
             eligibleInputCount = eligibleLineCount,
         )
@@ -154,7 +169,7 @@ class PriceLinkageEngine(
     fun evaluateAndPersistDraft(
         ephemeralWriterPool: HikariDataSource,
         spec: PriceLinkageContractSpec,
-        lawStamp: LawVersionStamp = defaultAct21340LawStamp(LocalDate.of(2026, 12, 7)),
+        lawStamp: LawVersionStamp,
         draftPacketId: UUID = UUID.randomUUID(),
     ): PriceLinkageDraftPacket {
         DarkLeafRuntimeGuard.assertRunnable(runtimePolicy, lawStamp)
@@ -224,7 +239,7 @@ class PriceLinkageEngine(
     private fun evaluateContractLevelEligibility(spec: PriceLinkageContractSpec): String? {
         if (spec.isPrincipalSmallEnterprise) return "EXEMPT_PRINCIPAL_SMALL_ENTERPRISE"
         if (spec.hasWrittenNonLinkageAgreement) return "EXEMPT_MUTUAL_NON_LINKAGE_AGREEMENT"
-        if (spec.vatIncludedContractAmountMinor <= STATUTORY_CONTRACT_VAT_INCL_FLOOR_KRW) {
+        if (spec.effectiveVatIncludedContractAmountMinor <= STATUTORY_CONTRACT_VAT_INCL_FLOOR_KRW) {
             return "INELIGIBLE_CONTRACT_UNDER_100M_KRW_VAT_INCL"
         }
         if (spec.effectiveDurationDays <= STATUTORY_DURATION_FLOOR_DAYS) {
