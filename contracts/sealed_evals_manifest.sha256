@@ -10,3 +10,8 @@
 f9e00800f365c3a9e8ff1ac99b09def77ee3f7c871b7f1ba4f5f571239b20d60  oracles/worked_examples_draft_v1.yaml
 3f01277c4c7604f4ee7d538e37be1ec81ef072e9946036bd1ff56b087ec0297e  planted-bugs/catalog-v1.json
 3cc0257ed81f207b91a74d877c249a481d50f5b4e10825186619e68aa2977c6c  specs/pr12a-core-red-tests-spec.md
+
+# Pending Wave-2 Holdout Trackers (authored strictly inside private jaemunpark-source/OS-sealed-evals; pinned here by SHA-256 only):
+# PENDING_WAVE2_HOLDOUT: bt02 — OCR scan/photo eval holdouts (behind Weeks 1-2 flat CSV/Excel/XML intake; :adapter-kr-docs DISABLED_VERIFIED gate)
+# PENDING_WAVE2_HOLDOUT: bt05 — Firm #1 single-entity P2P shadow bundle holdout (1 entity, 1 format, 1 P2P workflow; unsupported branches DISABLED_VERIFIED)
+# PENDING_WAVE2_HOLDOUT: t4 — CPA statutory & adversarial tax/close trap holdouts (independent T4 oracle & SW01/PBC verification)

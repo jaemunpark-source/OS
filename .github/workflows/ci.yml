@@ -3,6 +3,7 @@ name: CI
 on:
   pull_request:
     branches: [ main ]
+    types: [ opened, synchronize, reopened, labeled, unlabeled ]
   push:
     branches: [ main ]
 
@@ -10,31 +11,15 @@ jobs:
   check:
     runs-on: ubuntu-latest
 
-    services:
-      postgres:
-        image: postgres:18
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: os_layer0_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U postgres -d os_layer0_test"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=12
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: PR Diff Guards (core-layer0 freeze, specs immutability & golden test lock)
+      - name: PR Diff Guards (core-layer0 freeze, specs immutability & golden/red test lock)
         if: github.event_name == 'pull_request'
         env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           set -euo pipefail
@@ -43,43 +28,85 @@ jobs:
             BASE_REF="origin/main"
           fi
 
-          # 1. auditCoreLayer0Freeze: :core-layer0 stays frozen unless [allow-core-layer0]
+          # 1. auditCoreLayer0Freeze: :core-layer0 stays frozen unless founder label allow-core-layer0 is applied
           CORE_DIFF="$(git diff --name-only "$BASE_REF"...HEAD -- core-layer0/)"
           if [ -n "$CORE_DIFF" ]; then
-            if [[ "$PR_LABELS" != *"allow-core-layer0"* && "$PR_TITLE" != *"[allow-core-layer0]"* ]]; then
-              echo "ERROR: core-layer0/ modified without allow-core-layer0 label/marker:"
+            if [[ ",$PR_LABELS," != *",allow-core-layer0,"* ]]; then
+              echo "ERROR: core-layer0/ modified without founder GitHub label allow-core-layer0:"
               echo "$CORE_DIFF"
               exit 1
             fi
           fi
 
-          # 2. auditSpecsImmutable: docs/specs/ must stay untouched unless [allow-spec-edit]
+          # 2. auditSpecsImmutable: docs/specs/ must stay untouched unless founder label allow-spec-edit is applied
           SPECS_DIFF="$(git diff --name-only "$BASE_REF"...HEAD -- docs/specs/)"
           if [ -n "$SPECS_DIFF" ]; then
-            if [[ "$PR_LABELS" != *"allow-spec-edit"* && "$PR_TITLE" != *"[allow-spec-edit]"* ]]; then
-              echo "ERROR: docs/specs/ modified without allow-spec-edit label/marker:"
+            if [[ ",$PR_LABELS," != *",allow-spec-edit,"* ]]; then
+              echo "ERROR: docs/specs/ modified without founder GitHub label allow-spec-edit:"
               echo "$SPECS_DIFF"
               exit 1
             fi
           fi
 
-          # 3. auditGateIntegrity (PR diff guard): block deleted tests or weakened golden suites
+          # 3. auditGateIntegrity (PR diff guard): block deleted tests or edits to protected golden/red suites without founder label allow-test-refactor
           DELETED_TESTS="$(git diff --diff-filter=DR --name-only "$BASE_REF"...HEAD -- '*/src/test/**')"
           if [ -n "$DELETED_TESTS" ]; then
-            if [[ "$PR_LABELS" != *"allow-test-refactor"* && "$PR_TITLE" != *"[allow-test-refactor]"* ]]; then
-              echo "ERROR: Test files deleted/renamed without allow-test-refactor:"
+            if [[ ",$PR_LABELS," != *",allow-test-refactor,"* ]]; then
+              echo "ERROR: Test files deleted/renamed without founder GitHub label allow-test-refactor:"
               echo "$DELETED_TESTS"
               exit 1
             fi
           fi
-          GOLDEN_DIFF="$(git diff --name-only "$BASE_REF"...HEAD -- '**/*IntegrationTest.kt' '**/*AdversarialSuiteTest.kt' '**/CoreLayer0Test.kt' '**/AdapterKrDocsTest.kt' '**/*Golden*')"
+          GOLDEN_DIFF="$(git diff --name-only "$BASE_REF"...HEAD -- '**/*IntegrationTest.kt' '**/*AdversarialSuiteTest.kt' '**/CoreLayer0Test.kt' '**/AdapterKrDocsTest.kt' '**/*Golden*' '**/Wave1Pr12CoreRedTests.kt' '**/*RedTest.kt' '**/*RedTests.kt' '**/*CoreRedTests.kt')"
           if [ -n "$GOLDEN_DIFF" ]; then
-            if [[ "$PR_LABELS" != *"allow-test-refactor"* && "$PR_TITLE" != *"[allow-test-refactor]"* ]]; then
-              echo "ERROR: Protected golden test files edited without allow-test-refactor + Clean-Room Proof Packet:"
+            if [[ ",$PR_LABELS," != *",allow-test-refactor,"* ]]; then
+              echo "ERROR: Protected golden/red test files edited without founder GitHub label allow-test-refactor + Clean-Room Proof Packet:"
               echo "$GOLDEN_DIFF"
               exit 1
             fi
           fi
+
+      - name: Start PostgreSQL 18 with pgvector and pg_bigm
+        run: |
+          set -euo pipefail
+          docker build -t os-pg18-extensions - <<'DOCKERFILE'
+          FROM pgvector/pgvector:pg18
+          RUN set -eux; \
+              apt-get update && \
+              apt-get install -y --no-install-recommends build-essential ca-certificates curl postgresql-server-dev-18 && \
+              curl -fsSL https://github.com/pgbigm/pg_bigm/archive/refs/tags/v1.2-20261118.tar.gz -o /tmp/pg_bigm.tar.gz && \
+              mkdir -p /tmp/pg_bigm && \
+              tar -xzf /tmp/pg_bigm.tar.gz -C /tmp/pg_bigm --strip-components=1 && \
+              make -C /tmp/pg_bigm USE_PGXS=1 PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config install && \
+              rm -rf /tmp/pg_bigm /tmp/pg_bigm.tar.gz /var/lib/apt/lists/*
+          DOCKERFILE
+          docker run -d --name os-pg18 \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=os_layer0_test \
+            -p 127.0.0.1:5432:5432 \
+            os-pg18-extensions
+          for i in $(seq 1 30); do
+            if docker exec os-pg18 pg_isready -U postgres -d os_layer0_test >/dev/null 2>&1; then
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "ERROR: PostgreSQL 18 container failed to become ready"
+              docker logs os-pg18
+              exit 1
+            fi
+            sleep 1
+          done
+
+      - name: Smoke-test pgvector and pg_bigm extensions in os_layer0_test
+        run: |
+          set -euo pipefail
+          docker exec os-pg18 psql -v ON_ERROR_STOP=1 -U postgres -d os_layer0_test -c "
+            CREATE EXTENSION IF NOT EXISTS vector;
+            CREATE EXTENSION IF NOT EXISTS pg_bigm;
+            SELECT extname, extversion FROM pg_extension WHERE extname IN ('vector', 'pg_bigm') ORDER BY extname;
+            SELECT '[1,2,3]'::vector(3) <-> '[1,2,4]'::vector(3) AS vector_l2_dist, show_bigm('회계전표') AS kr_bigrams;
+          "
 
       - name: Set up Temurin OpenJDK 21
         uses: actions/setup-java@v4
@@ -100,4 +127,4 @@ jobs:
           OS_PG_DB: os_layer0_test
           OS_PG_ADMIN_USER: postgres
           OS_PG_ADMIN_PASSWORD: postgres
-        run: ./gradlew check --no-daemon --stacktrace
+        run: ./gradlew check --no-daemon --stacktrace --build-cache
