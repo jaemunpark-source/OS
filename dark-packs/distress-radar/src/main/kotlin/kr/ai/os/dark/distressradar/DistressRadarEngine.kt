@@ -20,6 +20,8 @@ import java.util.UUID
  *
  * - Runs strictly single-tenant inside the customer enclave (zero cross-customer pooling).
  * - Emits RAW FACTUAL FLAGS ONLY (zero credit score, credit grade, or default probability per 신용정보법 §§2, 6).
+ * - Evaluates current trailing distress state (recovery clears historical streaks/going-concern notes) and
+ *   merges partial OpenDART amendments chronologically while preferring CFS over OFS statements.
  * - Defaults strictly to DISABLED_VERIFIED; refuses runtime with 0 DB rows written and 0 model calls.
  */
 class DistressRadarEngine(
@@ -60,7 +62,7 @@ class DistressRadarEngine(
 
         val asOfDate = lawStamp.asOfDate
 
-        // Defense-in-depth PIT gate in case caller supplied unparsed OpenDartFilingFact list directly.
+        // Defense-in-depth PIT gate in case caller supplied OpenDartFilingFact list directly.
         val admittedDart = openDartResult.admittedFacts.filter { !it.rceptDt.isAfter(asOfDate) }
         val extraExcludedDart = openDartResult.admittedFacts.size - admittedDart.size
         val admittedNotices = scourtResult.admittedNotices.filter { !it.noticeDate.isAfter(asOfDate) }
@@ -109,6 +111,13 @@ class DistressRadarEngine(
         DarkLeafRuntimeGuard.assertRunnable(runtimePolicy, packet.lawStamp)
         val canonicalMap = packet.toCanonicalMap()
         CreditInfoActFence.assertNoCreditScoreOrGradeFields(canonicalMap)
+        val expectedSha = DarkCanonicalJson.sha256Tagged(DarkCanonicalJson.serialize(canonicalMap))
+        if (packet.canonicalAlertSha256 != expectedSha) {
+            throw DarkPackError(
+                "ERR_CANONICAL_HASH_MISMATCH",
+                "Persisted alert hash mismatch: packet=${packet.canonicalAlertSha256} vs canonical=$expectedSha",
+            )
+        }
         val flagsJson = DarkCanonicalJson.serialize(mapOf("factual_flags" to packet.flags.map { it.toCanonicalMap() }))
         val sourcesJson = DarkCanonicalJson.serialize(packet.evidenceSources)
 
@@ -150,6 +159,44 @@ class DistressRadarEngine(
         }
     }
 
+    /**
+     * Merges chronologically ordered PIT filings for one fiscal year (preferring CFS over OFS)
+     * so partial 정정공시 amendments override updated fields while preserving earlier non-null fields.
+     */
+    private fun mergeYearFilings(yearFilings: List<OpenDartFilingFact>): OpenDartFilingFact {
+        val preferredFsDiv = when {
+            yearFilings.any { it.fsDiv == "CFS" } -> "CFS"
+            yearFilings.any { it.fsDiv == "OFS" } -> "OFS"
+            else -> yearFilings.first().fsDiv
+        }
+        val scoped = yearFilings
+            .filter { it.fsDiv == preferredFsDiv || it.fsDiv == "UNKNOWN" }
+            .sortedWith(compareBy<OpenDartFilingFact> { it.rceptDt }.thenBy { it.rceptNo })
+
+        var merged = scoped.first()
+        for (next in scoped.drop(1)) {
+            val nextOpinion = if (next.auditOpinion != OpenDartAuditOpinion.UNKNOWN) next.auditOpinion else merged.auditOpinion
+            val nextGoingConcern = when {
+                next.hasGoingConcernUncertainty -> true
+                next.auditOpinion == OpenDartAuditOpinion.UNQUALIFIED -> false
+                else -> merged.hasGoingConcernUncertainty
+            }
+            merged = merged.copy(
+                corpName = next.corpName.ifBlank { merged.corpName },
+                fsDiv = preferredFsDiv,
+                rceptNo = next.rceptNo.ifBlank { merged.rceptNo },
+                rceptDt = maxOf(merged.rceptDt, next.rceptDt),
+                operatingProfitMinor = next.operatingProfitMinor ?: merged.operatingProfitMinor,
+                paidInCapitalMinor = next.paidInCapitalMinor ?: merged.paidInCapitalMinor,
+                totalEquityMinor = next.totalEquityMinor ?: merged.totalEquityMinor,
+                auditOpinion = nextOpinion,
+                hasGoingConcernUncertainty = nextGoingConcern,
+                sourceFormat = next.sourceFormat,
+            )
+        }
+        return merged
+    }
+
     private fun evaluateSingleCounterparty(
         target: CounterpartyRadarTarget,
         admittedDart: List<OpenDartFilingFact>,
@@ -161,58 +208,57 @@ class DistressRadarEngine(
         val flags = mutableListOf<FactualDistressFlag>()
         val sources = linkedSetOf<String>()
 
-        // 1. OpenDART multi-year PIT facts (keep latest filing per fiscal year where rcept_dt <= asOfDate)
         val corpFilingsByYear = if (!target.dartCorpCode.isNullOrBlank()) {
             admittedDart
                 .filter { it.corpCode == target.dartCorpCode }
                 .groupBy { it.fiscalYear }
-                .mapValues { (_, list) -> list.maxBy { it.rceptDt } }
+                .mapValues { (_, list) -> mergeYearFilings(list) }
                 .toSortedMap()
         } else {
             sortedMapOf()
         }
-        val latestFilings = corpFilingsByYear.values.toList()
-        val maxRceptDt = latestFilings.maxOfOrNull { it.rceptDt }
+        val mergedFilings = corpFilingsByYear.values.toList()
+        val maxRceptDt = mergedFilings.maxOfOrNull { it.rceptDt }
 
-        if (latestFilings.isNotEmpty()) {
-            sources.addAll(latestFilings.map { "${it.sourceFormat}:${it.studyPosture}" })
+        if (mergedFilings.isNotEmpty()) {
+            sources.addAll(mergedFilings.map { "${it.sourceFormat}:${it.studyPosture}" })
 
-            // Flag A: CONSECUTIVE_OPERATING_LOSS_2Y (2+ consecutive fiscal years with operating profit < 0)
-            val yearsSorted = corpFilingsByYear.keys.sorted()
-            var streak = 0
-            var maxStreak = 0
-            var lastYear: Int? = null
-            var streakEndFiling: OpenDartFilingFact? = null
-            for (yr in yearsSorted) {
-                val filing = corpFilingsByYear[yr] ?: continue
-                val op = filing.operatingProfitMinor
-                if (op != null && op < 0L) {
-                    streak = if (lastYear != null && yr == lastYear + 1) streak + 1 else 1
-                    if (streak >= maxStreak) {
-                        maxStreak = streak
-                        streakEndFiling = filing
+            // Flag A: CONSECUTIVE_OPERATING_LOSS_2Y — trailing consecutive loss streak ending at the
+            // most recent fiscal year with reported operating profit (clears automatically on recovery).
+            val yearsWithOp = corpFilingsByYear.entries
+                .filter { it.value.operatingProfitMinor != null }
+                .sortedBy { it.key }
+            if (yearsWithOp.isNotEmpty()) {
+                var trailingStreak = 0
+                var expectedYear: Int? = null
+                val latestOpFiling = yearsWithOp.last().value
+                for ((yr, filing) in yearsWithOp.asReversed()) {
+                    if (expectedYear != null && yr != expectedYear) break
+                    val op = filing.operatingProfitMinor ?: break
+                    if (op < 0L) {
+                        trailingStreak++
+                        expectedYear = yr - 1
+                    } else {
+                        break
                     }
-                } else {
-                    streak = 0
                 }
-                lastYear = yr
-            }
-            if (maxStreak >= 2 && streakEndFiling != null) {
-                flags.add(
-                    FactualDistressFlag(
-                        code = FactualDistressFlagCode.CONSECUTIVE_OPERATING_LOSS_2Y,
-                        sourceSystem = streakEndFiling.sourceFormat,
-                        observedDate = streakEndFiling.rceptDt,
-                        metricName = "consecutive_operating_loss_years",
-                        metricValueMinor = maxStreak.toLong(),
-                        evidenceRef = "rcept_no=${streakEndFiling.rceptNo};fy=${streakEndFiling.fiscalYear}",
-                        factualSummaryKo = "연속 ${maxStreak}개 사업연도 영업손실 공시 (접수일 ${streakEndFiling.rceptDt})",
-                    ),
-                )
+                if (trailingStreak >= 2) {
+                    flags.add(
+                        FactualDistressFlag(
+                            code = FactualDistressFlagCode.CONSECUTIVE_OPERATING_LOSS_2Y,
+                            sourceSystem = latestOpFiling.sourceFormat,
+                            observedDate = latestOpFiling.rceptDt,
+                            metricName = "consecutive_operating_loss_years",
+                            metricValueMinor = trailingStreak.toLong(),
+                            evidenceRef = "rcept_no=${latestOpFiling.rceptNo};fy=${latestOpFiling.fiscalYear}",
+                            factualSummaryKo = "최근 연속 ${trailingStreak}개 사업연도 영업손실 공시 (접수일 ${latestOpFiling.rceptDt})",
+                        ),
+                    )
+                }
             }
 
-            // Flag B: CAPITAL_IMPAIRMENT_PCT_BPS (latest PIT filing where paidInCapital > 0 and totalEquity < paidInCapital)
-            val latestCapitalFiling = latestFilings.lastOrNull { it.paidInCapitalMinor != null && it.totalEquityMinor != null }
+            // Flag B: CAPITAL_IMPAIRMENT_PCT_BPS (latest PIT fiscal year with paid-in capital & equity)
+            val latestCapitalFiling = mergedFilings.lastOrNull { it.paidInCapitalMinor != null && it.totalEquityMinor != null }
             if (latestCapitalFiling != null) {
                 val paidIn = latestCapitalFiling.paidInCapitalMinor!!
                 val equity = latestCapitalFiling.totalEquityMinor!!
@@ -235,18 +281,21 @@ class DistressRadarEngine(
                 }
             }
 
-            // Flag C: GOING_CONCERN_AUDIT_NOTE
-            val latestGcFiling = latestFilings.lastOrNull { it.hasGoingConcernUncertainty }
-            if (latestGcFiling != null) {
+            // Flag C: GOING_CONCERN_AUDIT_NOTE — evaluated strictly on the most recent fiscal year
+            // with audit opinion / going-concern reporting so clean subsequent audits clear prior notes.
+            val latestAuditFiling = mergedFilings.lastOrNull {
+                it.auditOpinion != OpenDartAuditOpinion.UNKNOWN || it.hasGoingConcernUncertainty
+            }
+            if (latestAuditFiling != null && latestAuditFiling.hasGoingConcernUncertainty) {
                 flags.add(
                     FactualDistressFlag(
                         code = FactualDistressFlagCode.GOING_CONCERN_AUDIT_NOTE,
-                        sourceSystem = latestGcFiling.sourceFormat,
-                        observedDate = latestGcFiling.rceptDt,
+                        sourceSystem = latestAuditFiling.sourceFormat,
+                        observedDate = latestAuditFiling.rceptDt,
                         metricName = "audit_opinion_going_concern",
                         metricValueMinor = 1L,
-                        evidenceRef = "rcept_no=${latestGcFiling.rceptNo};opinion=${latestGcFiling.auditOpinion.name}",
-                        factualSummaryKo = "감사보고서 계속기업 불확실성/비적정 의견 공시 (${latestGcFiling.auditOpinion.name})",
+                        evidenceRef = "rcept_no=${latestAuditFiling.rceptNo};opinion=${latestAuditFiling.auditOpinion.name}",
+                        factualSummaryKo = "감사보고서 계속기업 불확실성/비적정 의견 공시 (${latestAuditFiling.auditOpinion.name})",
                     ),
                 )
             }
@@ -254,8 +303,12 @@ class DistressRadarEngine(
 
         // 2. Seoul Bankruptcy Court zero-login corporate notice boards (gubun=41/47/172)
         val normTargetName = SeoulBankruptcyCourtAdapter.normalizeKoreanCorpName(target.canonicalName)
-        val matchedNotices = admittedNotices.filter { notice ->
-            SeoulBankruptcyCourtAdapter.normalizeKoreanCorpName(notice.debtorCorpName) == normTargetName
+        val matchedNotices = if (normTargetName.isNotEmpty()) {
+            admittedNotices.filter { notice ->
+                SeoulBankruptcyCourtAdapter.normalizeKoreanCorpName(notice.debtorCorpName) == normTargetName
+            }
+        } else {
+            emptyList()
         }
         for (notice in matchedNotices) {
             sources.add("SEOUL_BANKRUPTCY_COURT_GUBUN_${notice.boardGubun}")
@@ -293,25 +346,7 @@ class DistressRadarEngine(
         }
 
         val alertId = UUID.randomUUID()
-        val unsignedBody = linkedMapOf(
-            "alert_id" to alertId.toString(),
-            "entity_id" to target.entityId.value,
-            "counterparty_party_id" to target.partyId,
-            "canonical_name" to target.canonicalName,
-            "biz_reg_no" to target.bizRegNo,
-            "dart_corp_code" to target.dartCorpCode,
-            "law_stamp" to lawStamp.toCanonicalMap(),
-            "max_rcept_dt" to maxRceptDt?.toString(),
-            "excluded_future_lookahead_count" to totalExcludedFuture,
-            "single_tenant_enclave_only" to true,
-            "raw_factual_flags_only" to true,
-            "factual_flags" to flags.map { it.toCanonicalMap() },
-            "evidence_sources" to sources.toList(),
-        )
-        CreditInfoActFence.assertNoCreditScoreOrGradeFields(unsignedBody)
-        val sha = DarkCanonicalJson.sha256Tagged(DarkCanonicalJson.serialize(unsignedBody))
-
-        return FactualDistressAlertPacket(
+        val packetWithoutSha = FactualDistressAlertPacket(
             alertId = alertId,
             entityId = target.entityId,
             counterpartyPartyId = target.partyId,
@@ -324,7 +359,9 @@ class DistressRadarEngine(
             excludedFutureLookaheadCount = totalExcludedFuture,
             flags = flags,
             evidenceSources = sources.toList(),
-            canonicalAlertSha256 = sha,
+            canonicalAlertSha256 = "",
         )
+        val sha = DarkCanonicalJson.sha256Tagged(DarkCanonicalJson.serialize(packetWithoutSha.toCanonicalMap()))
+        return packetWithoutSha.copy(canonicalAlertSha256 = sha)
     }
 }

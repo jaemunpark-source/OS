@@ -86,16 +86,16 @@ data class KepcoTouUsageProfile(
     val midLoadKwh: Long,
     val peakLoadKwh: Long,
 ) {
+    val totalKwh: Long = Math.addExact(Math.addExact(lightLoadKwh, midLoadKwh), peakLoadKwh)
+
     init {
         if (lightLoadKwh < 0 || midLoadKwh < 0 || peakLoadKwh < 0) {
             throw DarkPackError("ERR_INVALID_KEPCO_USAGE", "kWh usage values must be non-negative")
         }
-        if (lightLoadKwh + midLoadKwh + peakLoadKwh <= 0L) {
+        if (totalKwh <= 0L) {
             throw DarkPackError("ERR_INVALID_KEPCO_USAGE", "Total KEPCO TOU kWh must be positive")
         }
     }
-
-    val totalKwh: Long get() = lightLoadKwh + midLoadKwh + peakLoadKwh
 }
 
 /**
@@ -205,6 +205,7 @@ data class PriceLinkageContractSpec(
     val hasWrittenNonLinkageAgreement: Boolean = false,
     val nonLinkageCoercionSuspected: Boolean = false,
     val aggregatedRenewalDurationDays: Int? = null,
+    val contractRenewedOn: LocalDate? = null,
     val inputLines: List<PriceLinkageInputLine>,
 ) {
     init {
@@ -213,6 +214,9 @@ data class PriceLinkageContractSpec(
         }
         if (effectiveToOn.isBefore(effectiveFromOn)) {
             throw DarkPackError("ERR_INVALID_CONTRACT_DURATION", "effectiveToOn < effectiveFromOn")
+        }
+        if (contractRenewedOn != null && contractRenewedOn.isBefore(contractSignedOn)) {
+            throw DarkPackError("ERR_INVALID_RENEWAL_DATE", "contractRenewedOn < contractSignedOn")
         }
         if (supplyAmountMinor <= 0 || vatAmountMinor < 0) {
             throw DarkPackError("ERR_INVALID_CONTRACT_AMOUNT", "supplyAmountMinor must be > 0 and vatAmountMinor >= 0")
@@ -226,6 +230,13 @@ data class PriceLinkageContractSpec(
     }
 
     val vatIncludedContractAmountMinor: Long get() = Math.addExact(supplyAmountMinor, vatAmountMinor)
+
+    val effectiveContractSigningDate: LocalDate
+        get() = if (contractRenewedOn != null && contractRenewedOn.isAfter(contractSignedOn)) {
+            contractRenewedOn
+        } else {
+            contractSignedOn
+        }
 
     val singleTermDurationDays: Int
         get() = Math.toIntExact((effectiveToOn.toEpochDay() - effectiveFromOn.toEpochDay()) + 1L)

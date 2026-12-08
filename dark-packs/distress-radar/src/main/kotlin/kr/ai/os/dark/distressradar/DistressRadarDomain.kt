@@ -45,21 +45,9 @@ data class FactualDistressFlag(
  * Hard legal fence enforcing Credit Information Act §§2, 6 and single-tenant enclave isolation.
  */
 object CreditInfoActFence {
-    private val FORBIDDEN_FIELD_TOKENS = setOf(
-        "credit_score",
-        "credit_rating",
-        "credit_grade",
-        "grade",
-        "rating",
-        "default_probability",
-        "probability_of_default",
-        "pd_bps",
-        "risk_score",
-        "risk_grade",
-        "composite_score",
-        "pooled_score",
-        "cross_tenant",
-        "bureau_score",
+    private val FORBIDDEN_FIELD_RX = Regex(
+        """(?:^|_)(credit_score|credit_rating|credit_grade|grade|rating|default_probability|probability_of_default|pd_bps|risk_score|risk_grade|composite_score|pooled_score|cross_tenant|bureau_score)(?:$|_)""",
+        RegexOption.IGNORE_CASE,
     )
 
     fun assertSingleTenantEnclave(enclaveEntityId: DarkEntityId, targetEntityIds: Collection<DarkEntityId>) {
@@ -77,7 +65,7 @@ object CreditInfoActFence {
             is Map<*, *> -> {
                 for ((k, v) in value) {
                     val keyLower = DarkCanonicalJson.normalizeNfc(k.toString()).lowercase()
-                    if (keyLower in FORBIDDEN_FIELD_TOKENS || FORBIDDEN_FIELD_TOKENS.any { keyLower.contains(it) }) {
+                    if (FORBIDDEN_FIELD_RX.containsMatchIn(keyLower)) {
                         throw DarkPackError(
                             "ERR_CREDIT_INFO_ACT_FORBIDDEN_FIELD",
                             "Credit Information Act §§2, 6 fence blocked forbidden scoring/grading field '$k' at $path",

@@ -731,26 +731,74 @@ tasks.register("auditDarkWallIsolation") {
             if (tests == 0) hits.add("$mod:EMPTY_TEST_SUITE")
         }
 
+        fun findDarkSqlWallViolations(cleanedSql: String): List<String> {
+            val found = mutableListOf<String>()
+            val grantStmtRx = Regex("""\bGRANT\s+([^;']+?)\s+\bTO\s+([^;']+)""", RegexOption.IGNORE_CASE)
+            val writeOrTempPrivRx = Regex("""\b(?:INSERT|UPDATE|DELETE|CREATE|TRUNCATE|TRIGGER|TEMP|ALL(?:\s+PRIVILEGES)?)\b""", RegexOption.IGNORE_CASE)
+            val forbiddenTargetSchemaRx = Regex(
+                """\b(?:public|t3|pii_vault|l1_acct|approval_desk|core_memory|brain|gateway|onboarding|audit_ro)\b""",
+                RegexOption.IGNORE_CASE,
+            )
+            val darkPacksTargetRx = Regex("""\bdark_packs\b""", RegexOption.IGNORE_CASE)
+            val darkRoTargetRx = Regex("""\bdark_ro\b""", RegexOption.IGNORE_CASE)
+
+            for (m in grantStmtRx.findAll(cleanedSql)) {
+                val clause = m.groupValues[1]
+                val grantees = m.groupValues[2]
+                    .split(',')
+                    .map { it.trim().trim('"').lowercase() }
+                    .filter { it.isNotEmpty() }
+
+                val hitsPublic = "public" in grantees
+                val hitsReadonly = "l0_dark_readonly" in grantees
+                val hitsEphemeral = "l0_dark_ephemeral_writer" in grantees
+
+                if (hitsPublic) {
+                    found.add("FORBIDDEN_GRANT_TO_PUBLIC:$clause")
+                }
+                if (hitsReadonly) {
+                    if (writeOrTempPrivRx.containsMatchIn(clause)) {
+                        found.add("FORBIDDEN_WRITE_OR_TEMP_GRANT_TO_DARK_READONLY:$clause")
+                    }
+                    if (forbiddenTargetSchemaRx.containsMatchIn(clause) || darkPacksTargetRx.containsMatchIn(clause)) {
+                        found.add("FORBIDDEN_SCHEMA_OR_TABLE_GRANT_TO_DARK_READONLY:$clause")
+                    }
+                }
+                if (hitsEphemeral) {
+                    if (forbiddenTargetSchemaRx.containsMatchIn(clause) || darkRoTargetRx.containsMatchIn(clause)) {
+                        found.add("FORBIDDEN_CORE_OR_RO_GRANT_TO_EPHEMERAL_WRITER:$clause")
+                    }
+                    if (Regex("""\b(?:DELETE|TRUNCATE|CREATE|TEMP|ALL(?:\s+PRIVILEGES)?)\b""", RegexOption.IGNORE_CASE).containsMatchIn(clause)) {
+                        found.add("FORBIDDEN_PRIVILEGE_GRANT_TO_EPHEMERAL_WRITER:$clause")
+                    }
+                }
+            }
+            return found
+        }
+
         val wallSql = File(darkRoot, "sql/dark_wall_v1.sql")
         if (!wallSql.exists()) {
             hits.add("sql/dark_wall_v1.sql:MISSING")
         } else {
             val cleanedSql = darkStripCommentsPreservingLineNumbers(wallSql.readText(), true)
-            val badReadonlyGrant = Regex(
-                """\bGRANT\s+[^;']*?\b(?:INSERT|UPDATE|DELETE|CREATE|TRUNCATE|TRIGGER|TEMP|ALL(?:\s+PRIVILEGES)?)\b[^;']*?\bTO\s+(?:PUBLIC|l0_dark_readonly)\b""",
-                RegexOption.IGNORE_CASE,
-            )
-            if (badReadonlyGrant.containsMatchIn(cleanedSql)) {
-                hits.add("sql/dark_wall_v1.sql:FORBIDDEN_WRITE_GRANT_TO_DARK_READONLY_OR_PUBLIC")
-            }
-            val badCoreGrantToEphemeral = Regex(
-                """\bGRANT\s+[^;']*?\bON\s+[^;']*?\b(?:public|t3|pii_vault|l1_acct|approval_desk|core_memory|brain|gateway|onboarding)\b[^;']*?\bTO\s+l0_dark_ephemeral_writer\b""",
-                RegexOption.IGNORE_CASE,
-            )
-            if (badCoreGrantToEphemeral.containsMatchIn(cleanedSql)) {
-                hits.add("sql/dark_wall_v1.sql:FORBIDDEN_CORE_GRANT_TO_EPHEMERAL_WRITER")
+            for (v in findDarkSqlWallViolations(cleanedSql)) {
+                hits.add("sql/dark_wall_v1.sql:$v")
             }
         }
+
+        // Negative self-check probes proving comma-separated grantees, pii_vault SELECT, and PUBLIC grants fail the guard
+        val negProbes = listOf(
+            "GRANT INSERT ON l1_acct.probe_guard_table TO l0_core_writer, l0_dark_readonly;",
+            "GRANT SELECT ON pii_vault.person_pii TO l0_dark_readonly;",
+            "GRANT USAGE ON SCHEMA public TO PUBLIC;",
+            "GRANT SELECT ON public.event TO l0_dark_ephemeral_writer;",
+        )
+        for (probe in negProbes) {
+            if (findDarkSqlWallViolations(probe).isEmpty()) {
+                throw GradleException("auditDarkWallIsolation negative self-check failed to reject: $probe")
+            }
+        }
+
         println("DARK_WALL_ISOLATION_MODULES=${settingsModules.size} VIOLATIONS=${hits.size}")
         if (hits.isNotEmpty()) {
             throw GradleException("Dark-wall isolation violations: $hits")

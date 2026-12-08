@@ -27,17 +27,18 @@ class DistressRadarEngineTest {
 
     @Test
     fun testPointInTimeRceptDtBlocksFutureLookaheadAndEmitsExactFactualFlagsOnReceiptDate() {
-        // Multi-year synthetic OpenDART CP949 TSV:
-        // - FY 2024 filed 2025-03-28 (Operating loss -500M)
-        // - FY 2025 filed 2026-03-31 (Operating loss -800M, Paid-in capital 1,000M, Equity 400M -> 6000 bps impairment, going concern note)
+        // Multi-year synthetic OpenDART CP949 TSV including downstream pre-tax row (법인세비용차감전계속영업이익)
+        // which MUST NOT overwrite 영업이익!
         val tsvText = listOf(
-            "고유번호\t회사명\t사업연도\t접수번호\t접수일자\t항목명\t당기\t감사의견\t강조사항",
-            "00999001\t주식회사 합성정밀부품\t2024\t20250328000101\t20250328\t영업이익\t-500,000,000\t적정\t",
-            "00999001\t주식회사 합성정밀부품\t2024\t20250328000101\t20250328\t자본금\t1,000,000,000\t적정\t",
-            "00999001\t주식회사 합성정밀부품\t2024\t20250328000101\t20250328\t자본총계\t1,200,000,000\t적정\t",
-            "00999001\t주식회사 합성정밀부품\t2025\t20260331000202\t20260331\t영업이익\t-800,000,000\t적정\t계속기업 관련 중요한 불확실성",
-            "00999001\t주식회사 합성정밀부품\t2025\t20260331000202\t20260331\t자본금\t1,000,000,000\t적정\t",
-            "00999001\t주식회사 합성정밀부품\t2025\t20260331000202\t20260331\t자본총계\t400,000,000\t적정\t",
+            "고유번호\t회사명\t사업연도\t재무제표종류\t접수번호\t접수일자\t항목명\t당기\t감사의견\t강조사항",
+            "00999001\t주식회사 합성정밀부품\t2024\tCFS\t20250328000101\t20250328\t영업이익\t-500,000,000\t적정\t",
+            "00999001\t주식회사 합성정밀부품\t2024\tCFS\t20250328000101\t20250328\t법인세비용차감전계속영업이익\t900,000,000\t적정\t",
+            "00999001\t주식회사 합성정밀부품\t2024\tCFS\t20250328000101\t20250328\t자본금\t1,000,000,000\t적정\t",
+            "00999001\t주식회사 합성정밀부품\t2024\tCFS\t20250328000101\t20250328\t자본총계\t1,200,000,000\t적정\t",
+            "00999001\t주식회사 합성정밀부품\t2025\tCFS\t20260331000202\t20260331\t영업이익\t-800,000,000\t적정\t계속기업 관련 중요한 불확실성",
+            "00999001\t주식회사 합성정밀부품\t2025\tCFS\t20260331000202\t20260331\t계속영업이익\t300,000,000\t적정\t",
+            "00999001\t주식회사 합성정밀부품\t2025\tCFS\t20260331000202\t20260331\t자본금\t1,000,000,000\t적정\t",
+            "00999001\t주식회사 합성정밀부품\t2025\tCFS\t20260331000202\t20260331\t자본총계\t400,000,000\t적정\t",
         ).joinToString("\n")
         val cp949Bytes = tsvText.toByteArray(cp949)
 
@@ -65,8 +66,9 @@ class DistressRadarEngineTest {
         // 1. Evaluate on 2026-03-15 (BEFORE 2026-03-31 rcept_dt): ZERO future look-ahead!
         val beforeDate = LocalDate.of(2026, 3, 15)
         val pitBefore = OpenDartPitAdapter.parseBulkCp949Tsv(cp949Bytes, beforeDate)
-        assertEquals(pitBefore.excludedFutureLookaheadCount, 3, "All 3 FY2025 rows with rcept_dt=2026-03-31 MUST be blocked on 2026-03-15")
-        assertEquals(pitBefore.maxAdmittedRceptDt, LocalDate.of(2025, 3, 28))
+        assertEquals(4, pitBefore.excludedFutureLookaheadCount, "All 4 FY2025 rows with rcept_dt=2026-03-31 MUST be blocked on 2026-03-15")
+        assertEquals(LocalDate.of(2025, 3, 28), pitBefore.maxAdmittedRceptDt)
+        assertEquals(-500_000_000L, pitBefore.admittedFacts.single().operatingProfitMinor, "법인세비용차감전계속영업이익 MUST NOT overwrite 영업이익")
 
         val alertsBefore = engine.evaluateSingleTenantCounterparties(
             enclaveEntityId = entityId,
@@ -84,8 +86,8 @@ class DistressRadarEngineTest {
         // 2. Evaluate on 2026-03-31 (ON rcept_dt) + Seoul Bankruptcy Court corporate board gubun=41 notice
         val onReceiptDate = LocalDate.of(2026, 3, 31)
         val pitOn = OpenDartPitAdapter.parseBulkCp949Tsv(cp949Bytes, onReceiptDate)
-        assertEquals(pitOn.excludedFutureLookaheadCount, 0)
-        assertEquals(pitOn.maxAdmittedRceptDt, onReceiptDate)
+        assertEquals(0, pitOn.excludedFutureLookaheadCount)
+        assertEquals(onReceiptDate, pitOn.maxAdmittedRceptDt)
 
         val courtHtml = """
             <table>
@@ -94,7 +96,7 @@ class DistressRadarEngineTest {
             </table>
         """.trimIndent()
         val courtParsed = SeoulBankruptcyCourtAdapter.parseCorporateNoticeBoardHtml(courtHtml, gubun = 41, asOfDate = onReceiptDate)
-        assertEquals(courtParsed.excludedFutureLookaheadCount, 1)
+        assertEquals(1, courtParsed.excludedFutureLookaheadCount)
 
         val alertsOn = engine.evaluateSingleTenantCounterparties(
             enclaveEntityId = entityId,
@@ -106,7 +108,6 @@ class DistressRadarEngineTest {
         val pktOn = alertsOn.single()
         val codesOn = pktOn.flags.map { it.code }.toSet()
         assertEquals(
-            codesOn,
             setOf(
                 FactualDistressFlagCode.CONSECUTIVE_OPERATING_LOSS_2Y,
                 FactualDistressFlagCode.CAPITAL_IMPAIRMENT_PCT_BPS,
@@ -114,10 +115,14 @@ class DistressRadarEngineTest {
                 FactualDistressFlagCode.REHABILITATION_COMMENCEMENT_NOTICE,
                 FactualDistressFlagCode.NTS_CLOSURE_OR_SUSPENSION,
             ),
+            codesOn,
         )
         val impairmentFlag = pktOn.flags.single { it.code == FactualDistressFlagCode.CAPITAL_IMPAIRMENT_PCT_BPS }
-        // Exact integer math: (1,000,000,000 - 400,000,000) * 10,000 / 1,000,000,000 = 6,000 bps (60.00%)
-        assertEquals(impairmentFlag.metricValueMinor, 6_000L)
+        assertEquals(6_000L, impairmentFlag.metricValueMinor)
+
+        // Canonical SHA-256 parity against exact serialized toCanonicalMap()
+        val expectedSha = DarkCanonicalJson.sha256Tagged(DarkCanonicalJson.serialize(pktOn.toCanonicalMap()))
+        assertEquals(expectedSha, pktOn.canonicalAlertSha256)
 
         // HARD LEGAL FENCE ASSERTION (신용정보법 §§2, 6): ZERO credit_score / credit_rating / grade / PD in serialized JSON!
         val jsonOut = DarkCanonicalJson.serialize(pktOn.toCanonicalMap()).lowercase()
@@ -127,14 +132,89 @@ class DistressRadarEngineTest {
     }
 
     @Test
+    fun testRecoveryClearsTrailingFlagsPartialAmendmentMergesAndCfsPreferredOverOfs() {
+        val engine = DistressRadarEngine(runtimePolicy = shadowPolicy())
+        val asOf = LocalDate.of(2026, 6, 1)
+        val lawStamp = DistressRadarEngine.defaultCreditInfoLawStamp(asOf)
+
+        // 1. Historical FY22-23 losses + going-concern note, then FY24-25 recovery to profit + clean UNQUALIFIED audit -> flags CLEAR!
+        val recoveredFacts = listOf(
+            OpenDartFilingFact("00777001", "회복기업", 2022, "CFS", "20230330001", LocalDate.of(2023, 3, 30), -100L, 1000L, 1200L, OpenDartAuditOpinion.ADVERSE, true, "OPENDART_API_JSON"),
+            OpenDartFilingFact("00777001", "회복기업", 2023, "CFS", "20240330001", LocalDate.of(2024, 3, 30), -200L, 1000L, 1100L, OpenDartAuditOpinion.UNQUALIFIED, true, "OPENDART_API_JSON"),
+            OpenDartFilingFact("00777001", "회복기업", 2024, "CFS", "20250330001", LocalDate.of(2025, 3, 30), 300L, 1000L, 1500L, OpenDartAuditOpinion.UNQUALIFIED, false, "OPENDART_API_JSON"),
+            OpenDartFilingFact("00777001", "회복기업", 2025, "CFS", "20260330001", LocalDate.of(2026, 3, 30), 500L, 1000L, 2000L, OpenDartAuditOpinion.UNQUALIFIED, false, "OPENDART_API_JSON"),
+        )
+        val recoveredTarget = CounterpartyRadarTarget(entityId, "P_RECOVER", "회복기업", dartCorpCode = "00777001")
+        val recoveredPkt = engine.evaluateSingleTenantCounterparties(
+            entityId,
+            listOf(recoveredTarget),
+            openDartResult = OpenDartPitParseResult(recoveredFacts, 0, LocalDate.of(2026, 3, 30)),
+            lawStamp = lawStamp,
+        ).single()
+        assertTrue(recoveredPkt.flags.isEmpty(), "Recovered company MUST have 0 stale distress flags, got ${recoveredPkt.flags}")
+
+        // 2. Non-consecutive losses (2023 loss / 2024 profit / 2025 loss) + paidInCapital==0 + equity>=paidInCapital -> NO flags
+        val nonConsecFacts = listOf(
+            OpenDartFilingFact("00777002", "교차손익기업", 2023, "OFS", "20240330001", LocalDate.of(2024, 3, 30), -100L, 0L, 0L, OpenDartAuditOpinion.UNQUALIFIED, false, "OPENDART_API_JSON"),
+            OpenDartFilingFact("00777002", "교차손익기업", 2024, "OFS", "20250330001", LocalDate.of(2025, 3, 30), 250L, 0L, 0L, OpenDartAuditOpinion.UNQUALIFIED, false, "OPENDART_API_JSON"),
+            OpenDartFilingFact("00777002", "교차손익기업", 2025, "OFS", "20260330001", LocalDate.of(2026, 3, 30), -50L, 0L, 500L, OpenDartAuditOpinion.UNQUALIFIED, false, "OPENDART_API_JSON"),
+        )
+        val nonConsecTarget = CounterpartyRadarTarget(entityId, "P_NONCONSEC", "교차손익기업", dartCorpCode = "00777002")
+        val nonConsecPkt = engine.evaluateSingleTenantCounterparties(
+            entityId,
+            listOf(nonConsecTarget),
+            openDartResult = OpenDartPitParseResult(nonConsecFacts, 0, LocalDate.of(2026, 3, 30)),
+            lawStamp = lawStamp,
+        ).single()
+        assertTrue(nonConsecPkt.flags.isEmpty(), "Non-consecutive losses & paidInCapital==0 MUST emit 0 flags")
+
+        // 3. Partial 정정공시 amendment (updates totalEquity only) preserves earlier operatingProfit & paidInCapital,
+        //    and CFS is preferred over OFS on same fiscal year!
+        val amendedFacts = listOf(
+            OpenDartFilingFact("00777003", "정정공시기업", 2024, "CFS", "20250330001", LocalDate.of(2025, 3, 30), -300L, 1000L, 1000L, OpenDartAuditOpinion.UNQUALIFIED, false, "OPENDART_API_JSON"),
+            // FY2025 OFS shows profit, CFS shows loss -> CFS must win!
+            OpenDartFilingFact("00777003", "정정공시기업", 2025, "OFS", "20260330001", LocalDate.of(2026, 3, 30), 999L, 1000L, 2000L, OpenDartAuditOpinion.UNQUALIFIED, false, "OPENDART_API_JSON"),
+            OpenDartFilingFact("00777003", "정정공시기업", 2025, "CFS", "20260330002", LocalDate.of(2026, 3, 30), -400L, 1000L, 900L, OpenDartAuditOpinion.UNQUALIFIED, false, "OPENDART_API_JSON"),
+            // Partial 정정공시 on 2026-04-10 updates ONLY totalEquity (null operatingProfit & null paidInCapital) -> must preserve -400L & 1000L!
+            OpenDartFilingFact("00777003", "정정공시기업", 2025, "CFS", "20260410001", LocalDate.of(2026, 4, 10), null, null, 300L, OpenDartAuditOpinion.UNKNOWN, false, "OPENDART_API_JSON"),
+        )
+        val amendedTarget = CounterpartyRadarTarget(entityId, "P_AMEND", "정정공시기업", dartCorpCode = "00777003")
+        val amendedPkt = engine.evaluateSingleTenantCounterparties(
+            entityId,
+            listOf(amendedTarget),
+            openDartResult = OpenDartPitParseResult(amendedFacts, 0, LocalDate.of(2026, 4, 10)),
+            lawStamp = lawStamp,
+        ).single()
+        assertEquals(
+            setOf(FactualDistressFlagCode.CONSECUTIVE_OPERATING_LOSS_2Y, FactualDistressFlagCode.CAPITAL_IMPAIRMENT_PCT_BPS),
+            amendedPkt.flags.map { it.code }.toSet(),
+        )
+        // Amended totalEquity=300 against preserved paidInCapital=1000 -> 7000 bps (70.00%)
+        assertEquals(7_000L, amendedPkt.flags.single { it.code == FactualDistressFlagCode.CAPITAL_IMPAIRMENT_PCT_BPS }.metricValueMinor)
+
+        // 4. Empty normalized corp name "(주)" MUST NOT falsely match a blank debtor court row
+        val emptyNormTarget = CounterpartyRadarTarget(entityId, "P_EMPTY_NORM", "(주)")
+        val blankNotice = ScourtCorporateNotice(41, "2026회합1", "(주)", "회생절차개시결정", LocalDate.of(2026, 3, 1))
+        val emptyNormPkt = engine.evaluateSingleTenantCounterparties(
+            entityId,
+            listOf(emptyNormTarget),
+            scourtResult = ScourtParseResult(listOf(blankNotice), 0),
+            lawStamp = lawStamp,
+        ).single()
+        assertTrue(emptyNormPkt.flags.isEmpty(), "Empty normalized corp name must never produce spurious matches")
+    }
+
+    @Test
     fun testHardLegalFenceRejectsCreditScoreAndCrossTenantPoolingAndPersistsToDarkPacks() {
         // 1. CreditInfoActFence rejects any attempted credit_score / credit_rating / grade field
-        for (badKey in listOf("credit_score", "credit_rating", "credit_grade", "grade", "default_probability", "pooled_score")) {
+        //    AND does NOT false-positive on benign keys containing 'rating' substring like 'operating_profit'
+        CreditInfoActFence.assertNoCreditScoreOrGradeFields(mapOf("operating_profit" to -100L, "operating_margin_bps" to 500L))
+        for (badKey in listOf("credit_score", "credit_rating", "credit_grade", "grade", "rating", "risk_rating", "default_probability", "pooled_score")) {
             try {
                 CreditInfoActFence.assertNoCreditScoreOrGradeFields(mapOf("nested" to mapOf(badKey to 750)))
                 fail("Expected ERR_CREDIT_INFO_ACT_FORBIDDEN_FIELD for '$badKey'")
             } catch (e: DarkPackError) {
-                assertEquals(e.code, "ERR_CREDIT_INFO_ACT_FORBIDDEN_FIELD")
+                assertEquals("ERR_CREDIT_INFO_ACT_FORBIDDEN_FIELD", e.code)
             }
         }
 
@@ -148,7 +228,7 @@ class DistressRadarEngineTest {
             engine.evaluateSingleTenantCounterparties(entityId, mixedTargets)
             fail("Expected ERR_CROSS_TENANT_POOLING_FORBIDDEN")
         } catch (e: DarkPackError) {
-            assertEquals(e.code, "ERR_CROSS_TENANT_POOLING_FORBIDDEN")
+            assertEquals("ERR_CROSS_TENANT_POOLING_FORBIDDEN", e.code)
         }
 
         // 3. Stale law stamp MUST fail closed with ERR_DARK_LAW_VERSION_STALE
@@ -160,7 +240,7 @@ class DistressRadarEngineTest {
             )
             fail("Expected ERR_DARK_LAW_VERSION_STALE")
         } catch (e: DarkPackError) {
-            assertEquals(e.code, "ERR_DARK_LAW_VERSION_STALE")
+            assertEquals("ERR_DARK_LAW_VERSION_STALE", e.code)
         }
 
         // 4. Live PG18 read from dark_ro.v1_counterparties (l0_dark_readonly) + write to dark_packs.distress_radar_factual_alert
@@ -179,7 +259,7 @@ class DistressRadarEngineTest {
                 )
             }
         }
-        assertEquals(targetsFromRo.size, 1)
+        assertEquals(1, targetsFromRo.size)
 
         val ntsClosedStub = OfflineStubNtsStatusClient(
             statusFixtures = mapOf(
@@ -201,10 +281,10 @@ class DistressRadarEngineTest {
                 targets = targetsFromRo,
                 lawStamp = DistressRadarEngine.defaultCreditInfoLawStamp(LocalDate.of(2026, 12, 7)),
             )
-            assertEquals(persisted.size, 1)
-            assertEquals(persisted.single().flags.single().code, FactualDistressFlagCode.NTS_CLOSURE_OR_SUSPENSION)
+            assertEquals(1, persisted.size)
+            assertEquals(FactualDistressFlagCode.NTS_CLOSURE_OR_SUSPENSION, persisted.single().flags.single().code)
             val (_, drCount) = DarkWallDatabase.countEphemeralRows(wrPool)
-            assertEquals(drCount, 1L)
+            assertEquals(1L, drCount)
         }
     }
 }

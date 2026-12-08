@@ -62,14 +62,32 @@ object SeoulBankruptcyCourtAdapter {
                 "Individual case search or CAPTCHA-gated endpoint is strictly forbidden: $uri",
             )
         }
+        val scheme = uri.scheme?.lowercase().orEmpty()
         val host = uri.host?.lowercase().orEmpty()
-        val hostAllowed = host == ALLOWED_HOST || (allowLoopbackForTest && (host == "127.0.0.1" || host == "localhost"))
+        val isLoopback = host == "127.0.0.1" || host == "localhost"
+        val hostAllowed = host == ALLOWED_HOST || (allowLoopbackForTest && isLoopback)
         if (!hostAllowed) {
             throw DarkPackError("ERR_SCOURT_HOST_FORBIDDEN", "Only '$ALLOWED_HOST' corporate notice boards are permitted, got '$host'")
         }
-        val gubunMatch = Regex("""(?:^|&)gubun=(\d+)(?:&|$)""").find(uri.rawQuery.orEmpty())
-            ?: throw DarkPackError("ERR_SCOURT_MISSING_GUBUN", "Missing corporate board gubun parameter in $uri")
-        assertCorporateGubun(gubunMatch.groupValues[1].toInt())
+        if (scheme != "https" && !(allowLoopbackForTest && isLoopback)) {
+            throw DarkPackError("ERR_TLS_REQUIRED", "Only HTTPS is permitted for '$ALLOWED_HOST', got scheme '$scheme'")
+        }
+        val gubunValues = uri.rawQuery.orEmpty()
+            .split('&')
+            .filter { it.isNotEmpty() }
+            .mapNotNull { pair ->
+                val parts = pair.split('=', limit = 2)
+                if (parts[0].equals("gubun", ignoreCase = true)) parts.getOrNull(1) ?: "" else null
+            }
+        if (gubunValues.isEmpty()) {
+            throw DarkPackError("ERR_SCOURT_MISSING_GUBUN", "Missing corporate board gubun parameter in $uri")
+        }
+        if (gubunValues.size > 1) {
+            throw DarkPackError("ERR_SCOURT_DUPLICATE_GUBUN", "Duplicate gubun query parameters rejected fail-closed: $uri")
+        }
+        val parsedGubun = gubunValues.single().toIntOrNull()
+            ?: throw DarkPackError("ERR_SCOURT_NON_CORPORATE_BOARD_FORBIDDEN", "Non-integer gubun parameter in $uri")
+        assertCorporateGubun(parsedGubun)
     }
 
     fun assertCorporateGubun(gubun: Int) {

@@ -72,13 +72,22 @@ data class ScaledDecimal(
             }
             val dotIdx = trimmed.indexOf('.')
             if (dotIdx < 0) {
-                return ScaledDecimal(trimmed.toLong(), 0)
+                return try {
+                    ScaledDecimal(trimmed.toLong(), 0)
+                } catch (e: NumberFormatException) {
+                    throw DarkPackError("ERR_INT64_OVERFLOW", "ScaledDecimal integer exceeds Int64 range: '$raw'")
+                }
             }
             val frac = trimmed.substring(dotIdx + 1)
             if (frac.length > 18) {
                 throw DarkPackError("ERR_INVALID_UNIT_SCALE", "Scale exceeds 18 digits: '$raw'")
             }
-            val unscaled = (trimmed.substring(0, dotIdx) + frac).toLong()
+            val unscaledStr = trimmed.substring(0, dotIdx) + frac
+            val unscaled = try {
+                unscaledStr.toLong()
+            } catch (e: NumberFormatException) {
+                throw DarkPackError("ERR_INT64_OVERFLOW", "ScaledDecimal unscaled digits exceed Int64 range: '$raw'")
+            }
             return ScaledDecimal(unscaled, frac.length.toShort())
         }
     }
@@ -210,7 +219,8 @@ object DarkCanonicalJson {
 
 /**
  * Mandatory law-version and as-of-date exam stamp carried by every dark-leaf calculator and exam.
- * Fails closed with ERR_DARK_LAW_VERSION_STALE whenever asOfDate > lawEffectiveThroughDate.
+ * Fails closed with ERR_DARK_LAW_VERSION_STALE whenever asOfDate > lawEffectiveThroughDate,
+ * and ERR_DARK_LAW_VERSION_NOT_YET_EFFECTIVE whenever asOfDate < lawEffectiveFromDate.
  */
 data class LawVersionStamp(
     val statuteId: String,
@@ -228,6 +238,12 @@ data class LawVersionStamp(
             throw DarkPackError(
                 "ERR_DARK_LAW_VERSION_INVALID_WINDOW",
                 "lawEffectiveThroughDate ($lawEffectiveThroughDate) < lawEffectiveFromDate ($lawEffectiveFromDate)",
+            )
+        }
+        if (asOfDate.isBefore(lawEffectiveFromDate)) {
+            throw DarkPackError(
+                "ERR_DARK_LAW_VERSION_NOT_YET_EFFECTIVE",
+                "Law version '$lawVersion' ($statuteId) is not effective until $lawEffectiveFromDate; asOfDate=$asOfDate rejected fail-closed",
             )
         }
         if (asOfDate.isAfter(lawEffectiveThroughDate)) {

@@ -1,5 +1,6 @@
 package kr.ai.os.dark.distressradar
 
+import com.fasterxml.jackson.databind.JsonNode
 import kr.ai.os.dark.wall.DarkCanonicalJson
 import kr.ai.os.dark.wall.DarkPackError
 import java.nio.charset.Charset
@@ -9,6 +10,7 @@ import java.time.format.DateTimeFormatter
 enum class OpenDartAuditOpinion {
     UNQUALIFIED,
     QUALIFIED,
+    NON_UNQUALIFIED,
     ADVERSE,
     DISCLAIMER,
     UNKNOWN,
@@ -18,6 +20,7 @@ data class OpenDartFilingFact(
     val corpCode: String,
     val corpName: String,
     val fiscalYear: Int,
+    val fsDiv: String = "UNKNOWN",
     val rceptNo: String,
     val rceptDt: LocalDate,
     val operatingProfitMinor: Long?,
@@ -39,7 +42,8 @@ data class OpenDartPitParseResult(
 /**
  * Pure Kotlin/JVM multi-year OpenDART bulk CP949 TSV + API receipt-date (`rcept_dt`) parser.
  *
- * Enforces strict point-in-time `rcept_dt <= asOfDate` gating (zero future look-ahead)
+ * Enforces strict point-in-time `rcept_dt <= asOfDate` gating (zero future look-ahead),
+ * separates CFS vs OFS statements, rejects floating-point/malformed amounts fail-closed,
  * and carries explicit internal clean-room study posture (`C3-02` / Copyright Act §7).
  */
 object OpenDartPitAdapter {
@@ -47,6 +51,25 @@ object OpenDartPitAdapter {
     private val CP949: Charset = Charset.forName("x-windows-949")
     private val YYYYMMDD = DateTimeFormatter.ofPattern("yyyyMMdd")
     private val GOING_CONCERN_KEYWORDS = listOf("계속기업", "going_concern", "going concern", "존속능력")
+
+    // Exact K-IFRS operating profit labels ONLY — prevents downstream pre-tax / continuing-ops rows
+    // (e.g. 법인세비용차감전계속영업이익, 계속영업이익, 중단영업이익) from overwriting 영업이익.
+    private val OPERATING_PROFIT_EXACT_LABELS = setOf(
+        "영업이익",
+        "영업이익(손실)",
+        "영업손실",
+        "영업손익",
+        "영업이익(영업손실)",
+        "operating_profit",
+        "operating_income",
+    )
+
+    private data class FilingKey(
+        val corpCode: String,
+        val fiscalYear: Int,
+        val fsDiv: String,
+        val rceptDt: LocalDate,
+    )
 
     fun parseDateStrict(raw: String, fieldName: String): LocalDate {
         val cleaned = DarkCanonicalJson.normalizeNfc(raw.trim())
@@ -80,14 +103,42 @@ object OpenDartPitAdapter {
         }
     }
 
+    private fun parseJsonExactIntegerMinor(node: JsonNode, fieldName: String): Long? {
+        if (node.isMissingNode || node.isNull) return null
+        if (node.isFloatingPointNumber) {
+            throw DarkPackError("ERR_FLOAT_FORBIDDEN", "Floating-point JSON number rejected in $fieldName: $node")
+        }
+        if (node.isIntegralNumber) {
+            if (!node.canConvertToLong()) {
+                throw DarkPackError("ERR_INT64_OVERFLOW", "Integer exceeds Int64 range in $fieldName: $node")
+            }
+            return node.longValue()
+        }
+        if (node.isTextual) {
+            return parseExactIntegerMinor(node.textValue(), fieldName)
+        }
+        throw DarkPackError("ERR_OPENDART_INVALID_AMOUNT", "Unsupported JSON type for $fieldName: ${node.nodeType}")
+    }
+
+    private fun normalizeFsDiv(raw: String?): String {
+        val norm = DarkCanonicalJson.normalizeNfc(raw?.trim().orEmpty()).uppercase()
+        return when {
+            norm.isEmpty() -> "UNKNOWN"
+            norm == "CFS" || norm.contains("연결") -> "CFS"
+            norm == "OFS" || norm.contains("개별") || norm.contains("별도") -> "OFS"
+            else -> norm
+        }
+    }
+
     private fun parseAuditOpinion(raw: String?): OpenDartAuditOpinion {
         val norm = DarkCanonicalJson.normalizeNfc(raw?.trim().orEmpty()).uppercase()
         return when {
             norm.isEmpty() -> OpenDartAuditOpinion.UNKNOWN
-            norm.contains("적정") && !norm.contains("부적정") || norm == "UNQUALIFIED" -> OpenDartAuditOpinion.UNQUALIFIED
             norm.contains("부적정") || norm == "ADVERSE" -> OpenDartAuditOpinion.ADVERSE
             norm.contains("의견거절") || norm == "DISCLAIMER" -> OpenDartAuditOpinion.DISCLAIMER
+            norm.contains("비적정") || norm == "NON_UNQUALIFIED" -> OpenDartAuditOpinion.NON_UNQUALIFIED
             norm.contains("한정") || norm == "QUALIFIED" -> OpenDartAuditOpinion.QUALIFIED
+            norm == "적정" || norm.contains("적정의견") || norm == "UNQUALIFIED" -> OpenDartAuditOpinion.UNQUALIFIED
             else -> OpenDartAuditOpinion.UNKNOWN
         }
     }
@@ -99,9 +150,6 @@ object OpenDartPitAdapter {
 
     /**
      * Parses multi-year OpenDART bulk TSV encoded in CP949 (`x-windows-949`).
-     * Supports header-mapped columns:
-     *   corp_code/고유번호, corp_name/회사명, bsns_year/사업연도, rcept_no/접수번호, rcept_dt/접수일자,
-     *   account_nm/항목명, thstrm_amount/당기, audit_opinion/감사의견, going_concern_note/강조사항
      */
     fun parseBulkCp949Tsv(rawBytes: ByteArray, asOfDate: LocalDate): OpenDartPitParseResult {
         val decoded = DarkCanonicalJson.normalizeNfc(String(rawBytes, CP949))
@@ -116,6 +164,7 @@ object OpenDartPitAdapter {
         val idxCorpCode = colIdx("corp_code", "고유번호", "종목코드")
         val idxCorpName = colIdx("corp_name", "회사명")
         val idxYear = colIdx("bsns_year", "사업연도")
+        val idxFsDiv = colIdx("fs_div", "재무제표종류", "재무제표구분", "개별/연결")
         val idxRceptNo = colIdx("rcept_no", "접수번호")
         val idxRceptDt = colIdx("rcept_dt", "접수일자")
         val idxAcctNm = colIdx("account_nm", "항목명")
@@ -130,7 +179,7 @@ object OpenDartPitAdapter {
             )
         }
 
-        val grouped = linkedMapOf<Triple<String, Int, LocalDate>, MutableOpenDartFiling>()
+        val grouped = linkedMapOf<FilingKey, MutableOpenDartFiling>()
         var excludedFuture = 0
 
         for (line in lines.drop(1)) {
@@ -151,15 +200,16 @@ object OpenDartPitAdapter {
             } catch (e: NumberFormatException) {
                 throw DarkPackError("ERR_OPENDART_INVALID_YEAR", "Invalid bsns_year: '$yearRaw'")
             }
+            val fsDiv = if (idxFsDiv >= 0) normalizeFsDiv(getCol(idxFsDiv)) else "UNKNOWN"
             val rceptNo = if (idxRceptNo >= 0 && getCol(idxRceptNo).isNotEmpty()) {
                 getCol(idxRceptNo)
             } else {
                 "${rceptDt.format(YYYYMMDD)}000000"
             }
 
-            val key = Triple(corpCode, fiscalYear, rceptDt)
+            val key = FilingKey(corpCode, fiscalYear, fsDiv, rceptDt)
             val bucket = grouped.getOrPut(key) {
-                MutableOpenDartFiling(corpCode, corpName, fiscalYear, rceptNo, rceptDt)
+                MutableOpenDartFiling(corpCode, corpName, fiscalYear, fsDiv, rceptNo, rceptDt)
             }
 
             val acct = if (idxAcctNm >= 0) getCol(idxAcctNm) else ""
@@ -178,7 +228,7 @@ object OpenDartPitAdapter {
         }
 
         val admitted = grouped.values.map { it.toFact("OPENDART_BULK_CP949_TSV") }
-            .sortedWith(compareBy<OpenDartFilingFact> { it.corpCode }.thenBy { it.fiscalYear }.thenBy { it.rceptDt })
+            .sortedWith(compareBy<OpenDartFilingFact> { it.corpCode }.thenBy { it.fiscalYear }.thenBy { it.rceptDt }.thenBy { it.fsDiv })
 
         return OpenDartPitParseResult(
             admittedFacts = admitted,
@@ -189,7 +239,7 @@ object OpenDartPitAdapter {
 
     /**
      * Parses OpenDART REST JSON response (`list[]` items with `rcept_dt`, `corp_code`, `bsns_year`, etc.)
-     * with strict point-in-time `rcept_dt <= asOfDate` gating.
+     * with strict point-in-time `rcept_dt <= asOfDate` gating and zero silent string-to-zero coercion.
      */
     fun parseApiReceiptJson(json: String, asOfDate: LocalDate): OpenDartPitParseResult {
         val root = DarkCanonicalJson.mapper.readTree(json)
@@ -203,7 +253,7 @@ object OpenDartPitAdapter {
             return OpenDartPitParseResult(emptyList(), 0, null)
         }
 
-        val grouped = linkedMapOf<Triple<String, Int, LocalDate>, MutableOpenDartFiling>()
+        val grouped = linkedMapOf<FilingKey, MutableOpenDartFiling>()
         var excludedFuture = 0
 
         for (item in listNode) {
@@ -219,25 +269,32 @@ object OpenDartPitAdapter {
             val corpName = DarkCanonicalJson.normalizeNfc(item.path("corp_name").asText(corpCode).trim())
             val fiscalYear = item.path("bsns_year").asText("").trim().toIntOrNull()
                 ?: throw DarkPackError("ERR_OPENDART_INVALID_YEAR", "OpenDART JSON item missing valid bsns_year")
+            val fsDiv = normalizeFsDiv(item.path("fs_div").asText(""))
             val rceptNo = DarkCanonicalJson.normalizeNfc(item.path("rcept_no").asText("").trim())
-            val key = Triple(corpCode, fiscalYear, rceptDt)
+            val key = FilingKey(corpCode, fiscalYear, fsDiv, rceptDt)
             val bucket = grouped.getOrPut(key) {
-                MutableOpenDartFiling(corpCode, corpName, fiscalYear, rceptNo, rceptDt)
+                MutableOpenDartFiling(corpCode, corpName, fiscalYear, fsDiv, rceptNo, rceptDt)
             }
 
             if (item.has("account_nm")) {
                 val acct = DarkCanonicalJson.normalizeNfc(item.path("account_nm").asText(""))
-                val amt = parseExactIntegerMinor(item.path("thstrm_amount").asText(null), "thstrm_amount")
+                val amt = parseJsonExactIntegerMinor(item.path("thstrm_amount"), "thstrm_amount")
                 assignAccountAmount(bucket, acct, amt)
             }
-            if (item.has("operating_profit_minor") && !item.path("operating_profit_minor").isNull) {
-                bucket.operatingProfit = item.path("operating_profit_minor").asLong()
+            if (item.has("operating_profit_minor")) {
+                parseJsonExactIntegerMinor(item.path("operating_profit_minor"), "operating_profit_minor")?.let {
+                    bucket.operatingProfit = it
+                }
             }
-            if (item.has("paid_in_capital_minor") && !item.path("paid_in_capital_minor").isNull) {
-                bucket.paidInCapital = item.path("paid_in_capital_minor").asLong()
+            if (item.has("paid_in_capital_minor")) {
+                parseJsonExactIntegerMinor(item.path("paid_in_capital_minor"), "paid_in_capital_minor")?.let {
+                    bucket.paidInCapital = it
+                }
             }
-            if (item.has("total_equity_minor") && !item.path("total_equity_minor").isNull) {
-                bucket.totalEquity = item.path("total_equity_minor").asLong()
+            if (item.has("total_equity_minor")) {
+                parseJsonExactIntegerMinor(item.path("total_equity_minor"), "total_equity_minor")?.let {
+                    bucket.totalEquity = it
+                }
             }
             val op = parseAuditOpinion(item.path("audit_opinion").asText(""))
             if (op != OpenDartAuditOpinion.UNKNOWN) bucket.opinion = op
@@ -249,7 +306,7 @@ object OpenDartPitAdapter {
         }
 
         val admitted = grouped.values.map { it.toFact("OPENDART_API_JSON") }
-            .sortedWith(compareBy<OpenDartFilingFact> { it.corpCode }.thenBy { it.fiscalYear }.thenBy { it.rceptDt })
+            .sortedWith(compareBy<OpenDartFilingFact> { it.corpCode }.thenBy { it.fiscalYear }.thenBy { it.rceptDt }.thenBy { it.fsDiv })
 
         return OpenDartPitParseResult(
             admittedFacts = admitted,
@@ -262,6 +319,7 @@ object OpenDartPitAdapter {
         val corpCode: String,
         val corpName: String,
         val fiscalYear: Int,
+        val fsDiv: String,
         val rceptNo: String,
         val rceptDt: LocalDate,
         var operatingProfit: Long? = null,
@@ -274,6 +332,7 @@ object OpenDartPitAdapter {
             corpCode = corpCode,
             corpName = corpName,
             fiscalYear = fiscalYear,
+            fsDiv = fsDiv,
             rceptNo = rceptNo,
             rceptDt = rceptDt,
             operatingProfitMinor = operatingProfit,
@@ -281,6 +340,7 @@ object OpenDartPitAdapter {
             totalEquityMinor = totalEquity,
             auditOpinion = opinion,
             hasGoingConcernUncertainty = goingConcern ||
+                opinion == OpenDartAuditOpinion.NON_UNQUALIFIED ||
                 opinion == OpenDartAuditOpinion.ADVERSE ||
                 opinion == OpenDartAuditOpinion.DISCLAIMER,
             sourceFormat = sourceFormat,
@@ -293,9 +353,12 @@ object OpenDartPitAdapter {
         amount: Long?,
     ) {
         if (amount == null) return
-        val acct = acctNameRaw.replace(" ", "").lowercase()
+        val acct = acctNameRaw.replace(Regex("""\s+"""), "").lowercase()
+        if (acct.contains("계속영업") || acct.contains("중단영업") || acct.contains("법인세")) {
+            return
+        }
         when {
-            acct.contains("영업이익") || acct == "operating_profit" -> bucket.operatingProfit = amount
+            acct in OPERATING_PROFIT_EXACT_LABELS -> bucket.operatingProfit = amount
             acct == "자본금" || acct == "납입자본금" || acct == "paid_in_capital" -> bucket.paidInCapital = amount
             acct == "자본총계" || acct == "총자본" || acct == "total_equity" -> bucket.totalEquity = amount
         }

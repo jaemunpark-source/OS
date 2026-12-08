@@ -122,30 +122,7 @@ class PriceLinkageEngine(
             eligibleInputCount = eligibleLineCount,
         )
 
-        val unsignedPayload = linkedMapOf(
-            "draft_packet_id" to draftPacketId.toString(),
-            "entity_id" to spec.entityId.value,
-            "contract_code" to spec.contractCode,
-            "counterparty_party_id" to spec.counterpartyPartyId,
-            "law_stamp" to lawStamp.toCanonicalMap(),
-            "eligibility" to eligibility.toCanonicalMap(),
-            "trigger_direction" to overallDirection.name,
-            "delivered_qty" to spec.deliveredQty,
-            "base_unit_price_minor" to spec.baseUnitPriceMinor,
-            "unit_delta_minor" to totalUnitDelta,
-            "adjusted_unit_price_minor" to adjustedUnitPrice,
-            "base_line_total_minor" to baseLineTotal,
-            "total_adjustment_minor" to totalAdjustment,
-            "adjusted_line_total_minor" to adjustedLineTotal,
-            "currency_code" to spec.currencyCode,
-            "draft_only" to true,
-            "auto_send_allowed" to false,
-            "core_ledger_write_performed" to false,
-            "line_results" to lineResults.map { it.toCanonicalMap() },
-        )
-        val canonicalSha = DarkCanonicalJson.sha256Tagged(DarkCanonicalJson.serialize(unsignedPayload))
-
-        return PriceLinkageDraftPacket(
+        val draftWithoutSha = PriceLinkageDraftPacket(
             draftPacketId = draftPacketId,
             entityId = spec.entityId,
             contractCode = spec.contractCode,
@@ -163,8 +140,10 @@ class PriceLinkageEngine(
             adjustedLineTotalMinor = adjustedLineTotal,
             currencyCode = spec.currencyCode,
             lineResults = lineResults,
-            canonicalPacketSha256 = canonicalSha,
+            canonicalPacketSha256 = "",
         )
+        val canonicalSha = DarkCanonicalJson.sha256Tagged(DarkCanonicalJson.serialize(draftWithoutSha.toCanonicalMap()))
+        return draftWithoutSha.copy(canonicalPacketSha256 = canonicalSha)
     }
 
     /**
@@ -187,6 +166,13 @@ class PriceLinkageEngine(
     fun persistDraftPacket(ephemeralWriterPool: HikariDataSource, packet: PriceLinkageDraftPacket) {
         DarkLeafRuntimeGuard.assertRunnable(runtimePolicy, packet.lawStamp)
         val payloadJson = DarkCanonicalJson.serialize(packet.toCanonicalMap())
+        val expectedSha = DarkCanonicalJson.sha256Tagged(payloadJson)
+        if (packet.canonicalPacketSha256 != expectedSha) {
+            throw DarkPackError(
+                "ERR_CANONICAL_HASH_MISMATCH",
+                "Persisted draft packet hash mismatch: packet=${packet.canonicalPacketSha256} vs canonical=$expectedSha",
+            )
+        }
         val sql = """
             INSERT INTO dark_packs.price_linkage_draft_packet (
                 draft_packet_id, entity_id, contract_code, counterparty_party_id,
@@ -262,10 +248,15 @@ class PriceLinkageEngine(
         val deltaIndex = currAligned.subtract(baseAligned)
         val rawChangeBps = ExactIntegerMath.ratioToBpsHalfUp(deltaIndex, baseAligned)
 
+        // Act No. 21340 Addenda: mandatory energy-cost linkage applies to contracts entered into or renewed
+        // on or after 2026-12-03, evaluated on asOfDate >= 2026-12-03.
+        val energyPreEffective = line.category == MajorInputCategory.MAJOR_ENERGY && (
+            lawStamp.asOfDate.isBefore(ACT_21340_ENERGY_EFFECTIVE_DATE) ||
+                spec.effectiveContractSigningDate.isBefore(ACT_21340_ENERGY_EFFECTIVE_DATE)
+            )
         val lineIneligibility = when {
             contractLevelIneligibility != null -> contractLevelIneligibility
-            line.category == MajorInputCategory.MAJOR_ENERGY && lawStamp.asOfDate.isBefore(ACT_21340_ENERGY_EFFECTIVE_DATE) ->
-                "PRE_EFFECTIVE_ACT_21340_ENERGY_EXPANSION"
+            energyPreEffective -> "PRE_EFFECTIVE_ACT_21340_ENERGY_EXPANSION"
             !meetsTenPctExact -> "INELIGIBLE_COST_SHARE_BELOW_10PCT"
             else -> null
         }

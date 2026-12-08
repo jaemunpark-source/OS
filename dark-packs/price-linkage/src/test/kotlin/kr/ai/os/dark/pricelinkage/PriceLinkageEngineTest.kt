@@ -426,33 +426,78 @@ class PriceLinkageEngineTest {
             lawEffectiveThroughDate = LocalDate.of(2026, 12, 31),
             sourceAuthority = "FTC_C4_01+LAWMCP",
         )
-        val energySpec = baseContract(
-            contractCode = "PKT-13A-ENERGY-PRE-DEC3",
-            lines = listOf(
-                PriceLinkageInputLine(
-                    inputCode = "ENG-ELEC",
-                    inputNameKo = "산업용 전력",
-                    category = MajorInputCategory.MAJOR_ENERGY,
-                    energyKind = EnergyInputKind.KEPCO_TOU_ELECTRICITY,
-                    contractInputCostMinor = 30_000_000L,
-                    baseInputCostPerUnitMinor = 3_000L,
-                    baseIndex = ScaledDecimal.parseExact("100.00"),
-                    comparisonIndex = ScaledDecimal.parseExact("112.00"),
-                    indexProvenance = IndexSourceProvenance(LinkageIndexSource.KEPCO_TOU_TARIFF, "KEPCO_2026_12_02", preDate),
-                    triggerBps = 500,
-                ),
-            ),
+        val energyLine = PriceLinkageInputLine(
+            inputCode = "ENG-ELEC",
+            inputNameKo = "산업용 전력",
+            category = MajorInputCategory.MAJOR_ENERGY,
+            energyKind = EnergyInputKind.KEPCO_TOU_ELECTRICITY,
+            contractInputCostMinor = 30_000_000L,
+            baseInputCostPerUnitMinor = 3_000L,
+            baseIndex = ScaledDecimal.parseExact("100.00"),
+            comparisonIndex = ScaledDecimal.parseExact("112.00"),
+            indexProvenance = IndexSourceProvenance(LinkageIndexSource.KEPCO_TOU_TARIFF, "KEPCO_2026_12_02", preDate),
+            triggerBps = 500,
         )
-        val pktPreEnergy = shadowEngine.evaluateDraftPacket(energySpec, preStamp)
-        assertFalse(pktPreEnergy.eligibility.eligible, "Energy linkage MUST NOT apply before Dec 3, 2026")
-        assertEquals(pktPreEnergy.eligibility.reasonCode, "PRE_EFFECTIVE_ACT_21340_ENERGY_EXPANSION")
-        assertEquals(pktPreEnergy.unitDeltaMinor, 0L)
+        val rawMaterialLine = PriceLinkageInputLine(
+            inputCode = "RAW-CU-LME",
+            inputNameKo = "전기동(LME)",
+            category = MajorInputCategory.MAJOR_RAW_MATERIAL,
+            contractInputCostMinor = 30_000_000L,
+            baseInputCostPerUnitMinor = 3_000L,
+            baseIndex = ScaledDecimal.parseExact("100.00"),
+            comparisonIndex = ScaledDecimal.parseExact("112.00"),
+            indexProvenance = IndexSourceProvenance(LinkageIndexSource.LME_OFFICIAL_COMMODITY, "FTC_C4_01:LME_CU", preDate),
+            triggerBps = 500,
+        )
 
-        // Same energy contract on Dec 3, 2026 -> ELIGIBLE under Act_21340_2026_12_03!
+        // 1. Pre-Dec 3, 2026: MAJOR_RAW_MATERIAL IS eligible (enacted Oct 4, 2023)
+        val preRawSpec = baseContract(
+            contractCode = "PKT-13A-RAW-PRE-DEC3",
+            startDate = LocalDate.of(2026, 11, 1),
+            endDate = LocalDate.of(2027, 5, 1),
+            lines = listOf(rawMaterialLine),
+        )
+        val pktPreRaw = shadowEngine.evaluateDraftPacket(preRawSpec, preStamp)
+        assertTrue(pktPreRaw.eligibility.eligible, "Raw-material linkage MUST remain eligible before Dec 3, 2026")
+        assertEquals(360L, pktPreRaw.unitDeltaMinor)
+
+        // 2. Pre-Dec 3, 2026: MAJOR_ENERGY is NOT eligible
+        val preEnergySpec = baseContract(
+            contractCode = "PKT-13B-ENERGY-PRE-DEC3",
+            startDate = LocalDate.of(2026, 11, 1),
+            endDate = LocalDate.of(2027, 5, 1),
+            lines = listOf(energyLine),
+        )
+        val pktPreEnergy = shadowEngine.evaluateDraftPacket(preEnergySpec, preStamp)
+        assertFalse(pktPreEnergy.eligibility.eligible, "Energy linkage MUST NOT apply before Dec 3, 2026")
+        assertEquals("PRE_EFFECTIVE_ACT_21340_ENERGY_EXPANSION", pktPreEnergy.eligibility.reasonCode)
+        assertEquals(0L, pktPreEnergy.unitDeltaMinor)
+
+        // 3. Post-Dec 3, 2026 evaluation on an UNRENEWED contract signed before Dec 3, 2026 -> INELIGIBLE (Act 21340 Addenda)
+        val pktRetroBlocked = shadowEngine.evaluateDraftPacket(preEnergySpec, activeLawStamp)
+        assertFalse(pktRetroBlocked.eligibility.eligible, "Unrenewed pre-Dec 3 contract MUST NOT retroactively force energy linkage")
+        assertEquals("PRE_EFFECTIVE_ACT_21340_ENERGY_EXPANSION", pktRetroBlocked.eligibility.reasonCode)
+
+        // 4. Contract signed pre-Dec 3 but RENEWED on Dec 4, 2026 -> ELIGIBLE under Act 21340!
+        val renewedEnergySpec = preEnergySpec.copy(
+            contractCode = "PKT-13C-ENERGY-RENEWED-DEC4",
+            contractRenewedOn = LocalDate.of(2026, 12, 4),
+        )
+        val pktRenewed = shadowEngine.evaluateDraftPacket(renewedEnergySpec, activeLawStamp)
+        assertTrue(pktRenewed.eligibility.eligible, "Contract renewed on/after Dec 3, 2026 MUST be eligible for energy linkage")
+        assertEquals(360L, pktRenewed.unitDeltaMinor)
+
+        // 5. New contract signed on Dec 3, 2026 evaluated on Dec 3, 2026 -> ELIGIBLE!
         val dec3Stamp = PriceLinkageEngine.defaultAct21340LawStamp(LocalDate.of(2026, 12, 3))
-        val pktDec3Energy = shadowEngine.evaluateDraftPacket(energySpec, dec3Stamp)
+        val dec3EnergySpec = baseContract(
+            contractCode = "PKT-13D-ENERGY-SIGNED-DEC3",
+            startDate = LocalDate.of(2026, 12, 3),
+            endDate = LocalDate.of(2027, 6, 3),
+            lines = listOf(energyLine),
+        )
+        val pktDec3Energy = shadowEngine.evaluateDraftPacket(dec3EnergySpec, dec3Stamp)
         assertTrue(pktDec3Energy.eligibility.eligible, "Energy linkage MUST activate on 2026-12-03")
-        assertEquals(pktDec3Energy.unitDeltaMinor, 360L)
+        assertEquals(360L, pktDec3Energy.unitDeltaMinor)
     }
 
     @Test
@@ -489,12 +534,18 @@ class PriceLinkageEngineTest {
         )
         val pkt = shadowEngine.evaluateDraftPacket(spec, activeLawStamp)
         assertTrue(pkt.eligibility.eligible)
-        assertEquals(pkt.eligibility.eligibleInputCount, 2)
+        assertEquals(2, pkt.eligibility.eligibleInputCount)
         // Net unit delta = +288 + (-110) = +178 KRW/unit; total = +1,780,000 KRW
-        assertEquals(pkt.unitDeltaMinor, 178L)
-        assertEquals(pkt.adjustedUnitPriceMinor, 20_178L)
-        assertEquals(pkt.totalAdjustmentMinor, 1_780_000L)
-        assertEquals(pkt.adjustedLineTotalMinor, 201_780_000L)
+        assertEquals(178L, pkt.unitDeltaMinor)
+        assertEquals(20_178L, pkt.adjustedUnitPriceMinor)
+        assertEquals(1_780_000L, pkt.totalAdjustmentMinor)
+        assertEquals(201_780_000L, pkt.adjustedLineTotalMinor)
+
+        // Verify canonical SHA-256 matches serialized packet.toCanonicalMap()
+        val expectedSha = kr.ai.os.dark.wall.DarkCanonicalJson.sha256Tagged(
+            kr.ai.os.dark.wall.DarkCanonicalJson.serialize(pkt.toCanonicalMap()),
+        )
+        assertEquals(expectedSha, pkt.canonicalPacketSha256)
 
         // Live PG18 check: read contract via l0_dark_readonly and persist draft via l0_dark_ephemeral_writer
         val cfg = DarkPgConfig()
@@ -502,13 +553,27 @@ class PriceLinkageEngineTest {
         DarkWallPgTestSandbox.seedSyntheticCoreFixtures(cfg, entityId.value)
         DarkWallDatabase.createPool(cfg, cfg.darkReadonlyRole, cfg.darkReadonlyPassword, "pl-ro", maxPoolSize = 2).use { roPool ->
             val contracts = DarkWallDatabase.queryContractsReadOnly(roPool, entityId)
-            assertEquals(contracts.size, 1)
-            assertEquals(contracts.single().contractCode, "SYNTH-CTR-2026-001")
+            assertEquals(1, contracts.size)
+            assertEquals("SYNTH-CTR-2026-001", contracts.single().contractCode)
         }
         DarkWallDatabase.createPool(cfg, cfg.darkEphemeralWriterRole, cfg.darkEphemeralWriterPassword, "pl-wr", maxPoolSize = 2).use { wrPool ->
             shadowEngine.persistDraftPacket(wrPool, pkt)
             val (plCount, _) = DarkWallDatabase.countEphemeralRows(wrPool)
-            assertEquals(plCount, 1L)
+            assertEquals(1L, plCount)
+            wrPool.connection.use { conn ->
+                conn.prepareStatement("SELECT packet_payload_json::text, packet_sha256 FROM dark_packs.price_linkage_draft_packet WHERE draft_packet_id = ?").use { ps ->
+                    ps.setObject(1, pkt.draftPacketId)
+                    ps.executeQuery().use { rs ->
+                        assertTrue(rs.next())
+                        val dbJsonNode = kr.ai.os.dark.wall.DarkCanonicalJson.mapper.readTree(rs.getString(1))
+                        val dbMap = kr.ai.os.dark.wall.DarkCanonicalJson.mapper.convertValue(dbJsonNode, Map::class.java)
+                        val recomputed = kr.ai.os.dark.wall.DarkCanonicalJson.sha256Tagged(
+                            kr.ai.os.dark.wall.DarkCanonicalJson.serialize(dbMap),
+                        )
+                        assertEquals(rs.getString(2), recomputed, "Persisted packet_payload_json SHA-256 MUST equal packet_sha256")
+                    }
+                }
+            }
         }
     }
 

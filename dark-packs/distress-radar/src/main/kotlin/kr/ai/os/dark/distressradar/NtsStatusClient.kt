@@ -203,6 +203,11 @@ class HttpNtsStatusClient(
         }
     }
 
+    companion object {
+        // Official NTS 15081808 (data.go.kr) maximum items per HTTP request.
+        const val MAX_BATCH_SIZE = 100
+    }
+
     private val httpClient: HttpClient = HttpClient.newBuilder()
         .connectTimeout(timeout)
         .sslParameters(SSLParameters().apply { protocols = arrayOf("TLSv1.3") })
@@ -216,104 +221,118 @@ class HttpNtsStatusClient(
             }
             digits
         }
-        val bodyJson = DarkCanonicalJson.serialize(mapOf("b_no" to cleaned))
+        if (cleaned.isEmpty()) return emptyList()
+        val results = mutableListOf<NtsBusinessStatusRecord>()
         val encodedKey = URLEncoder.encode(serviceKey, StandardCharsets.UTF_8)
         val endpoint = "/api/nts-businessman/v1/status"
-        val req = HttpRequest.newBuilder()
-            .uri(URI.create("${baseUrl.trimEnd('/')}$endpoint?serviceKey=$encodedKey"))
-            .timeout(timeout)
-            .header("Content-Type", "application/json; charset=UTF-8")
-            .header("Accept", "application/json")
-            .POST(HttpRequest.BodyPublishers.ofString(bodyJson, StandardCharsets.UTF_8))
-            .build()
+        for (chunk in cleaned.chunked(MAX_BATCH_SIZE)) {
+            val bodyJson = DarkCanonicalJson.serialize(mapOf("b_no" to chunk))
+            val req = HttpRequest.newBuilder()
+                .uri(URI.create("${baseUrl.trimEnd('/')}$endpoint?serviceKey=$encodedKey"))
+                .timeout(timeout)
+                .header("Content-Type", "application/json; charset=UTF-8")
+                .header("Accept", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(bodyJson, StandardCharsets.UTF_8))
+                .build()
 
-        val resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
-        auditLogs.add(
-            NtsAuditLogEntry(
-                endpointPath = endpoint,
-                mode = mode,
-                httpStatus = resp.statusCode(),
-                batchSize = cleaned.size,
-                maskedBizRegNos = cleaned.map { NtsValidateRequest.maskBizRegNo(it) },
-                checkedOn = asOfDate,
-            ),
-        )
-        if (resp.statusCode() !in 200..299) {
-            throw DarkPackError("ERR_NTS_HTTP_STATUS", "NTS /status returned HTTP ${resp.statusCode()}")
-        }
-        val root = DarkCanonicalJson.mapper.readTree(resp.body())
-        val dataNode = root.path("data")
-        if (!dataNode.isArray) {
-            throw DarkPackError("ERR_NTS_INVALID_RESPONSE", "NTS /status response missing data[] array")
-        }
-        return dataNode.map { item ->
-            val endDt = item.path("end_dt").asText("").trim().ifEmpty { null }
-            NtsBusinessStatusRecord(
-                bizRegNo = item.path("b_no").asText("").trim(),
-                statusCode = NtsBusinessStatusCode.fromApiCode(item.path("b_stt_cd").asText("")),
-                statusLabelKo = DarkCanonicalJson.normalizeNfc(item.path("b_stt").asText("")),
-                taxTypeCode = item.path("tax_type_cd").asText("").trim(),
-                closedDateYyyyMmDd = endDt,
-                checkedOn = asOfDate,
+            val resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+            auditLogs.add(
+                NtsAuditLogEntry(
+                    endpointPath = endpoint,
+                    mode = mode,
+                    httpStatus = resp.statusCode(),
+                    batchSize = chunk.size,
+                    maskedBizRegNos = chunk.map { NtsValidateRequest.maskBizRegNo(it) },
+                    checkedOn = asOfDate,
+                ),
             )
+            if (resp.statusCode() !in 200..299) {
+                throw DarkPackError("ERR_NTS_HTTP_STATUS", "NTS /status returned HTTP ${resp.statusCode()}")
+            }
+            val root = DarkCanonicalJson.mapper.readTree(resp.body())
+            val dataNode = root.path("data")
+            if (!dataNode.isArray) {
+                throw DarkPackError("ERR_NTS_INVALID_RESPONSE", "NTS /status response missing data[] array")
+            }
+            for (item in dataNode) {
+                val endDt = item.path("end_dt").asText("").trim().ifEmpty { null }
+                results.add(
+                    NtsBusinessStatusRecord(
+                        bizRegNo = item.path("b_no").asText("").trim(),
+                        statusCode = NtsBusinessStatusCode.fromApiCode(item.path("b_stt_cd").asText("")),
+                        statusLabelKo = DarkCanonicalJson.normalizeNfc(item.path("b_stt").asText("")),
+                        taxTypeCode = item.path("tax_type_cd").asText("").trim(),
+                        closedDateYyyyMmDd = endDt,
+                        checkedOn = asOfDate,
+                    ),
+                )
+            }
         }
+        return results
     }
 
     override fun validateBusinessRegistration(
         requests: List<NtsValidateRequest>,
         asOfDate: LocalDate,
     ): List<NtsValidationRecord> {
-        val payload = mapOf(
-            "businesses" to requests.map { r ->
-                linkedMapOf(
-                    "b_no" to r.bNo,
-                    "start_dt" to r.startDt,
-                    "p_nm" to r.pNm,
-                )
-            },
-        )
-        val bodyJson = DarkCanonicalJson.serialize(payload)
+        if (requests.isEmpty()) return emptyList()
+        val results = mutableListOf<NtsValidationRecord>()
         val encodedKey = URLEncoder.encode(serviceKey, StandardCharsets.UTF_8)
         val endpoint = "/api/nts-businessman/v1/validate"
-        val req = HttpRequest.newBuilder()
-            .uri(URI.create("${baseUrl.trimEnd('/')}$endpoint?serviceKey=$encodedKey"))
-            .timeout(timeout)
-            .header("Content-Type", "application/json; charset=UTF-8")
-            .header("Accept", "application/json")
-            .POST(HttpRequest.BodyPublishers.ofString(bodyJson, StandardCharsets.UTF_8))
-            .build()
-
-        val resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
-        // Privacy fence: record ONLY masked b_no + metadata; NEVER log p_nm.
-        auditLogs.add(
-            NtsAuditLogEntry(
-                endpointPath = endpoint,
-                mode = mode,
-                httpStatus = resp.statusCode(),
-                batchSize = requests.size,
-                maskedBizRegNos = requests.map { NtsValidateRequest.maskBizRegNo(it.bNo) },
-                checkedOn = asOfDate,
-            ),
-        )
-        if (resp.statusCode() !in 200..299) {
-            throw DarkPackError("ERR_NTS_HTTP_STATUS", "NTS /validate returned HTTP ${resp.statusCode()}")
-        }
-        val root = DarkCanonicalJson.mapper.readTree(resp.body())
-        val dataNode = root.path("data")
-        if (!dataNode.isArray) {
-            throw DarkPackError("ERR_NTS_INVALID_RESPONSE", "NTS /validate response missing data[] array")
-        }
-        return dataNode.map { item ->
-            val validCode = item.path("valid").asText("").trim()
-            val statusCode = NtsBusinessStatusCode.fromApiCode(item.path("status").path("b_stt_cd").asText(""))
-            NtsValidationRecord(
-                bizRegNo = item.path("b_no").asText("").trim(),
-                valid = validCode == "01",
-                validCode = validCode,
-                statusCode = statusCode,
-                checkedOn = asOfDate,
+        for (chunk in requests.chunked(MAX_BATCH_SIZE)) {
+            val payload = mapOf(
+                "businesses" to chunk.map { r ->
+                    linkedMapOf(
+                        "b_no" to r.bNo,
+                        "start_dt" to r.startDt,
+                        "p_nm" to r.pNm,
+                    )
+                },
             )
+            val bodyJson = DarkCanonicalJson.serialize(payload)
+            val req = HttpRequest.newBuilder()
+                .uri(URI.create("${baseUrl.trimEnd('/')}$endpoint?serviceKey=$encodedKey"))
+                .timeout(timeout)
+                .header("Content-Type", "application/json; charset=UTF-8")
+                .header("Accept", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(bodyJson, StandardCharsets.UTF_8))
+                .build()
+
+            val resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+            // Privacy fence: record ONLY masked b_no + metadata; NEVER log p_nm.
+            auditLogs.add(
+                NtsAuditLogEntry(
+                    endpointPath = endpoint,
+                    mode = mode,
+                    httpStatus = resp.statusCode(),
+                    batchSize = chunk.size,
+                    maskedBizRegNos = chunk.map { NtsValidateRequest.maskBizRegNo(it.bNo) },
+                    checkedOn = asOfDate,
+                ),
+            )
+            if (resp.statusCode() !in 200..299) {
+                throw DarkPackError("ERR_NTS_HTTP_STATUS", "NTS /validate returned HTTP ${resp.statusCode()}")
+            }
+            val root = DarkCanonicalJson.mapper.readTree(resp.body())
+            val dataNode = root.path("data")
+            if (!dataNode.isArray) {
+                throw DarkPackError("ERR_NTS_INVALID_RESPONSE", "NTS /validate response missing data[] array")
+            }
+            for (item in dataNode) {
+                val validCode = item.path("valid").asText("").trim()
+                val statusCode = NtsBusinessStatusCode.fromApiCode(item.path("status").path("b_stt_cd").asText(""))
+                results.add(
+                    NtsValidationRecord(
+                        bizRegNo = item.path("b_no").asText("").trim(),
+                        valid = validCode == "01",
+                        validCode = validCode,
+                        statusCode = statusCode,
+                        checkedOn = asOfDate,
+                    ),
+                )
+            }
         }
+        return results
     }
 
     override fun auditLogSnapshot(): List<NtsAuditLogEntry> = auditLogs.toList()

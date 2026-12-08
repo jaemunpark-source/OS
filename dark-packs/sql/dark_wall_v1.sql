@@ -3,7 +3,7 @@
 --
 -- Security Architecture:
 --   1. `l0_dark_readonly`: least-privilege read-only role with SELECT ONLY on versioned views `dark_ro.v1_*`.
---      ZERO access to `pii_vault.*`, `t3.*`; ZERO write/TEMP privileges on `public.*`, `l1_acct.*`,
+--      ZERO access to `pii_vault.*`, `t3.*`; ZERO write/TEMP/function privileges on `public.*`, `l1_acct.*`,
 --      `approval_desk.*`, `core_memory.*`, `brain.*`, `gateway.*`, `onboarding.*`, `audit_ro.*`.
 --   2. `dark_packs` schema: isolated non-authoritative ephemeral draft outputs written ONLY by
 --      `l0_dark_ephemeral_writer` (NEVER written by `l0_core_writer`; `l0_dark_ephemeral_writer` has ZERO
@@ -37,7 +37,13 @@ BEGIN
 END
 $$;
 
+-- Idempotently re-assert least-privilege role flags even if roles pre-existed.
+ALTER ROLE l0_dark_readonly
+    WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
 ALTER ROLE l0_dark_readonly SET default_transaction_read_only = on;
+
+ALTER ROLE l0_dark_ephemeral_writer
+    WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
 
 CREATE SCHEMA IF NOT EXISTS dark_ro;
 CREATE SCHEMA IF NOT EXISTS dark_packs;
@@ -89,7 +95,8 @@ WHERE rh.status <> 'REVOKED'
   AND e.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND NOT (rh.effective_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
   AND NOT (e.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
-  AND NOT (COALESCE(rh.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED']);
+  AND NOT (COALESCE(rh.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED'])
+  AND NOT (COALESCE(e.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED']);
 
 -- Excludes pii_contact_tokens and bank_master_ref (zero Class-0 PII or banking keys exposed).
 CREATE OR REPLACE VIEW dark_ro.v1_counterparties
@@ -104,7 +111,7 @@ SELECT
     cp.external_reg_ids_json ->> 'corp_reg_no' AS corp_reg_no,
     cp.external_reg_ids_json ->> 'dart_corp_code' AS dart_corp_code,
     cp.attributes_json ->> 'counterparty_tier' AS counterparty_tier,
-    COALESCE((cp.attributes_json ->> 'is_sme')::BOOLEAN, FALSE) AS is_sme,
+    COALESCE(NULLIF(cp.attributes_json ->> 'is_sme', '')::BOOLEAN, FALSE) AS is_sme,
     cp.valid_from_seq
 FROM public.t1_counterparty cp
 WHERE cp.valid_to_seq IS NULL;
@@ -176,7 +183,7 @@ CREATE TABLE IF NOT EXISTS dark_packs.price_linkage_draft_packet (
     packet_payload_json JSONB NOT NULL,
     packet_sha256 TEXT NOT NULL,
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT chk_pl_law_not_stale CHECK (as_of_date <= law_effective_through_date),
+    CONSTRAINT chk_pl_law_window CHECK (as_of_date BETWEEN law_effective_from_date AND law_effective_through_date),
     CONSTRAINT chk_pl_unit_conservation CHECK (adjusted_unit_price_minor = base_unit_price_minor + unit_delta_minor)
 );
 CREATE INDEX IF NOT EXISTS idx_dark_pl_entity_date
@@ -200,13 +207,14 @@ CREATE TABLE IF NOT EXISTS dark_packs.distress_radar_factual_alert (
     evidence_sources_json JSONB NOT NULL,
     alert_sha256 TEXT NOT NULL,
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT chk_dr_law_not_stale CHECK (as_of_date <= law_effective_through_date),
+    CONSTRAINT chk_dr_law_window CHECK (as_of_date BETWEEN law_effective_from_date AND law_effective_through_date),
     CONSTRAINT chk_dr_pit_no_future_lookahead CHECK (max_rcept_dt IS NULL OR max_rcept_dt <= as_of_date),
+    -- Recursive Credit Information Act §§2, 6 fence covering both top-level and nested JSONB objects/arrays.
     CONSTRAINT chk_dr_credit_info_act_no_scores CHECK (
-        NOT (factual_flags_json ?| ARRAY[
-            'credit_score', 'credit_rating', 'credit_grade', 'grade', 'rating',
-            'default_probability', 'pd_bps', 'risk_score', 'pooled_score'
-        ])
+        NOT jsonb_path_exists(
+            factual_flags_json,
+            '$.** ? (@.type() == "object") .keyvalue() ? (@.key like_regex "(^|_)(credit_score|credit_rating|credit_grade|grade|rating|default_probability|probability_of_default|pd_bps|risk_score|risk_grade|composite_score|pooled_score|cross_tenant|bureau_score)($|_)" flag "i")'
+        )
     )
 );
 CREATE INDEX IF NOT EXISTS idx_dark_dr_entity_date
@@ -216,11 +224,12 @@ CREATE INDEX IF NOT EXISTS idx_dark_dr_entity_date
 -- PHYSICAL PRIVILEGE WALLS (STRICT LEAST-PRIVILEGE + ANTI-DOS LOCKDOWN)
 -- ============================================================================
 
-REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-REVOKE ALL ON SCHEMA t3, pii_vault, dark_ro, dark_packs FROM PUBLIC;
+-- Strip PUBLIC defaults across core schemas & functions (matching core-layer0/cpa-verifier lockdown)
+-- so NOINHERIT dark roles cannot inherit PUBLIC schema/function execution on `public.*`.
+REVOKE ALL ON SCHEMA public, t3, pii_vault, dark_ro, dark_packs FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA public, t3, pii_vault, dark_ro, dark_packs FROM PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public, t3, pii_vault, dark_ro, dark_packs FROM PUBLIC;
-REVOKE ALL ON ALL FUNCTIONS IN SCHEMA t3, pii_vault, dark_ro, dark_packs FROM PUBLIC;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public, t3, pii_vault, dark_ro, dark_packs FROM PUBLIC;
 
 REVOKE ALL ON SCHEMA public, t3, pii_vault, dark_ro, dark_packs FROM l0_dark_readonly;
 REVOKE ALL ON ALL TABLES IN SCHEMA public, t3, pii_vault, dark_ro, dark_packs FROM l0_dark_readonly;
@@ -249,18 +258,35 @@ DECLARE
     v_role TEXT;
     v_fn RECORD;
 BEGIN
-    -- Strip all access for both dark roles on all live module schemas if installed.
+    -- Preserve explicit core-layer0 grants for l0_core_writer and l0_pack_reader after revoking PUBLIC on public.
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_core_writer') THEN
+        GRANT USAGE ON SCHEMA public, t3, pii_vault TO l0_core_writer;
+        IF to_regprocedure('public.fn_period_partitions_provisioned(text)') IS NOT NULL THEN
+            GRANT EXECUTE ON FUNCTION public.fn_period_partitions_provisioned(TEXT) TO l0_core_writer;
+        END IF;
+        IF to_regprocedure('public.fn_forbid_mutation()') IS NOT NULL THEN
+            GRANT EXECUTE ON FUNCTION public.fn_forbid_mutation() TO l0_core_writer;
+        END IF;
+        IF to_regprocedure('public.fn_t1_temporal_guard()') IS NOT NULL THEN
+            GRANT EXECUTE ON FUNCTION public.fn_t1_temporal_guard() TO l0_core_writer;
+        END IF;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_pack_reader') THEN
+        GRANT USAGE ON SCHEMA public TO l0_pack_reader;
+    END IF;
+
+    -- Strip all access for PUBLIC and both dark roles on all live module schemas if installed.
     FOR v_schema IN
         SELECT nspname FROM pg_namespace
         WHERE nspname IN ('l1_acct', 'approval_desk', 'core_memory', 'brain', 'gateway', 'onboarding', 'audit_ro')
     LOOP
-        EXECUTE format('REVOKE ALL ON SCHEMA %I FROM l0_dark_readonly, l0_dark_ephemeral_writer', v_schema);
-        EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM l0_dark_readonly, l0_dark_ephemeral_writer', v_schema);
-        EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM l0_dark_readonly, l0_dark_ephemeral_writer', v_schema);
-        EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA %I FROM l0_dark_readonly, l0_dark_ephemeral_writer', v_schema);
+        EXECUTE format('REVOKE ALL ON SCHEMA %I FROM PUBLIC, l0_dark_readonly, l0_dark_ephemeral_writer', v_schema);
+        EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM PUBLIC, l0_dark_readonly, l0_dark_ephemeral_writer', v_schema);
+        EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM PUBLIC, l0_dark_readonly, l0_dark_ephemeral_writer', v_schema);
+        EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA %I FROM PUBLIC, l0_dark_readonly, l0_dark_ephemeral_writer', v_schema);
     END LOOP;
 
-    -- Ensure core/live roles NEVER write (or access) isolated dark_packs schema.
+    -- Ensure core/live roles NEVER write (or access) isolated dark_packs / dark_ro schemas.
     FOR v_role IN
         SELECT rolname FROM pg_roles
         WHERE rolname IN ('l0_core_writer', 'l0_pack_reader', 'l0_auditor_readonly')
@@ -270,9 +296,15 @@ BEGIN
         EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA dark_packs, dark_ro FROM %I', v_role);
     END LOOP;
 
-    -- Block TEMP table/function creation for l0_dark_readonly & l0_dark_ephemeral_writer.
+    -- Block TEMP table/function creation for PUBLIC and dark roles (preserving core roles if present).
     EXECUTE format('REVOKE TEMP ON DATABASE %I FROM PUBLIC', v_db);
     EXECUTE format('REVOKE TEMP ON DATABASE %I FROM l0_dark_readonly, l0_dark_ephemeral_writer', v_db);
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_core_writer') THEN
+        EXECUTE format('GRANT TEMP ON DATABASE %I TO l0_core_writer', v_db);
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_pack_reader') THEN
+        EXECUTE format('GRANT TEMP ON DATABASE %I TO l0_pack_reader', v_db);
+    END IF;
 
     -- Block advisory-lock DoS from PUBLIC and dark roles while preserving l0_core_writer xact locks.
     FOR v_fn IN
