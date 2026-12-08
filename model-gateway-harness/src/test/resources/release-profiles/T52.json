@@ -1,0 +1,16 @@
+{
+  "test_id": "T52",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":model-gateway-harness",
+      "classname": "kr.ai.os.gateway.ModelGatewayHarnessIntegrationTest",
+      "method": "test03 r8a blocks all Chinese open weights wrapped derivatives Upstage synthetic-only models and validates HarnessProfile swap"
+    },
+    {
+      "target_module": ":model-gateway-harness",
+      "classname": "kr.ai.os.gateway.ModelGatewayHarnessIntegrationTest",
+      "method": "test04 r8a bans provider-managed thread state compaction endpoints and preserves in-harness prompt cache prefix"
+    }
+  ]
+}

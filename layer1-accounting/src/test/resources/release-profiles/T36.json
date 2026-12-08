@@ -1,0 +1,16 @@
+{
+  "test_id": "T36",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":layer1-accounting",
+      "classname": "kr.ai.os.accounting.Layer1AccountingIntegrationTest",
+      "method": "test06Spec11CustodyFirewallCrashLeaseUnsignedBankExportAndR2dPreVatUnwind"
+    },
+    {
+      "target_module": ":vertical-slice",
+      "classname": "kr.ai.os.slice.VerticalSliceIntegrationTest",
+      "method": "test04SigkillMidCommitCrashRecoveryAndOutboxLeaseReclaim"
+    }
+  ]
+}

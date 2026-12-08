@@ -1,0 +1,16 @@
+{
+  "test_id": "T51",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":model-gateway-harness",
+      "classname": "kr.ai.os.gateway.ModelGatewayHarnessIntegrationTest",
+      "method": "test02 r8a enforces 100pct Seoul residency cross-region ARN block ZDR and EPHEMERAL cache headers"
+    },
+    {
+      "target_module": ":model-gateway-harness",
+      "classname": "kr.ai.os.gateway.ModelGatewayHarnessIntegrationTest",
+      "method": "test05 r8a enforces WR-01 quarterly pinning F-10 1-day emergency recall and deterministic Lane 5A lock"
+    }
+  ]
+}

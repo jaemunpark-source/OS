@@ -1,0 +1,16 @@
+{
+  "test_id": "T39",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":approval-desk",
+      "classname": "kr.ai.os.approval.ApprovalDeskIntegrationTest",
+      "method": "test04_card1HighRiskF12Card5OAndZeroSurveillanceCs053"
+    },
+    {
+      "target_module": ":approval-desk",
+      "classname": "kr.ai.os.approval.ApprovalDeskIntegrationTest",
+      "method": "test10_comm398RecusalAndFb13StaffAiSessionPinningAndSplitting"
+    }
+  ]
+}

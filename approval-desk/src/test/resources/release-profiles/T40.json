@@ -1,0 +1,11 @@
+{
+  "test_id": "T40",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":approval-desk",
+      "classname": "kr.ai.os.approval.ApprovalDeskIntegrationTest",
+      "method": "test09_a04Split15PermanentLockC3GraduationAndAllAutoFallbackTriggers"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "test_id": "T28",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":layer1-accounting",
+      "classname": "kr.ai.os.accounting.Layer1AccountingIntegrationTest",
+      "method": "test02CoreKoreanGlApArCashNettingWolhapAct21340AndVat9Grounds"
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "test_id": "T08",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":adapter-kr-docs",
+      "classname": "kr.ai.os.ingest.AdapterKrDocsTest",
+      "method": "test01 ooxml surgical round trip preserves formulas caches merges and trailing-space sheet names"
+    },
+    {
+      "target_module": ":adapter-kr-docs",
+      "classname": "kr.ai.os.ingest.HostileKrDocsParserTest",
+      "method": "test01 zip slip canonical containment blocks traversal across ooxml hwpx and rels targets"
+    }
+  ]
+}
