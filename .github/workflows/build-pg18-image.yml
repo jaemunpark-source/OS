@@ -1,0 +1,72 @@
+name: Build PG18 Extensions Image
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'docker/pg18-extensions/Dockerfile'
+      - '.github/workflows/build-pg18-image.yml'
+  schedule:
+    - cron: '0 18 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        if: github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build, smoke-test over TCP, and push Dockerfile-hashed PG18 image
+        run: |
+          set -euo pipefail
+          cleanup() {
+            if docker ps -a --format '{{.Names}}' | grep -qx 'smoke-pg18'; then
+              docker rm -f smoke-pg18 >/dev/null
+            fi
+          }
+          trap cleanup EXIT
+          DOCKER_SHA="$(sha256sum docker/pg18-extensions/Dockerfile | cut -c1-12)"
+          IMAGE_BASE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')/os-pg18-extensions"
+          IMAGE_HASHED="${IMAGE_BASE}:18-${DOCKER_SHA}"
+          docker build -t "${IMAGE_HASHED}" docker/pg18-extensions
+          docker run -d --name smoke-pg18 \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=os_layer0_test \
+            -p 127.0.0.1:5432:5432 \
+            "${IMAGE_HASHED}"
+          for i in $(seq 1 30); do
+            if docker exec smoke-pg18 pg_isready -h 127.0.0.1 -p 5432 -U postgres -d os_layer0_test >/dev/null 2>&1; then
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              docker logs smoke-pg18
+              exit 1
+            fi
+            sleep 1
+          done
+          docker exec -e PGPASSWORD=postgres smoke-pg18 psql -h 127.0.0.1 -p 5432 -v ON_ERROR_STOP=1 -U postgres -d os_layer0_test -c "
+            CREATE EXTENSION IF NOT EXISTS vector;
+            CREATE EXTENSION IF NOT EXISTS pg_bigm;
+            SELECT '[1,2,3]'::vector(3) <-> '[1,2,4]'::vector(3), show_bigm('회계전표');
+          "
+          cleanup
+          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            docker push "${IMAGE_HASHED}"
+            echo "PUBLISHED_IMAGE=${IMAGE_HASHED}"
+          else
+            echo "SKIP_PUSH_NON_MAIN ref=${GITHUB_REF} built=${IMAGE_HASHED}"
+          fi
