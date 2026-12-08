@@ -3,11 +3,15 @@ package kr.ai.os.ingest
 import kr.ai.os.core.CanonicalJson
 import org.apache.poi.openxml4j.util.ZipSecureFile
 import org.apache.poi.ss.usermodel.CellType
+import org.apache.poi.ss.usermodel.FormulaError
+import org.apache.poi.ss.util.NumberToTextConverter
+import org.apache.poi.xssf.usermodel.XSSFCell
 import org.apache.poi.xssf.usermodel.XSSFWorkbook
 import java.io.File
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
+import java.util.TreeMap
 
 data class DualParseCrossCheckReport(
     val docId: String,
@@ -31,8 +35,33 @@ data class DualParseCrossCheckReport(
 object DualParserCrossChecker {
     private val ZIP_SECURE_LOCK = Any()
 
+    private fun extractPoiNormalizedCellValue(cell: XSSFCell): String {
+        val raw = when (cell.cellType) {
+            CellType.STRING -> CanonicalJson.normalizeNfc(cell.stringCellValue)
+            CellType.NUMERIC -> OoxmlSurgicalParser.normalizeXlsxNumericText(NumberToTextConverter.toText(cell.numericCellValue))
+            CellType.BOOLEAN -> cell.booleanCellValue.toString()
+            CellType.ERROR -> FormulaError.forInt(cell.errorCellValue).string
+            CellType.FORMULA -> {
+                if (!cell.ctCell.isSetV()) {
+                    ""
+                } else {
+                    when (cell.cachedFormulaResultType) {
+                        CellType.NUMERIC -> OoxmlSurgicalParser.normalizeXlsxNumericText(NumberToTextConverter.toText(cell.numericCellValue))
+                        CellType.STRING -> CanonicalJson.normalizeNfc(cell.stringCellValue)
+                        CellType.BOOLEAN -> cell.booleanCellValue.toString()
+                        CellType.ERROR -> FormulaError.forInt(cell.errorCellValue).string
+                        else -> ""
+                    }
+                }
+            }
+            CellType.BLANK, CellType._NONE -> ""
+        }
+        return raw.trim()
+    }
+
     /**
-     * Cross-checks `.xlsx` structural invariants between `OoxmlSurgicalParser` and Apache POI `XSSFWorkbook`.
+     * Cross-checks `.xlsx` structural and cell-value/cached-value invariants between
+     * `OoxmlSurgicalParser` and Apache POI `XSSFWorkbook`.
      * Pre-flights ZIP entries via `ArchiveXmlSecurityGuard` before POI opens the archive and
      * restores `ZipSecureFile` global static settings cleanly under a monitor lock.
      */
@@ -45,6 +74,8 @@ object DualParserCrossChecker {
         val mismatches = mutableListOf<String>()
 
         val poiSheets = mutableListOf<String>()
+        val poiNonEmptyBySheet = linkedMapOf<String, Int>()
+        val poiDigestBySheet = linkedMapOf<String, String>()
         var poiFormulas = 0
         var poiMerged = 0
         synchronized(ZIP_SECURE_LOCK) {
@@ -57,15 +88,30 @@ object DualParserCrossChecker {
                     XSSFWorkbook(fis).use { wb ->
                         for (i in 0 until wb.numberOfSheets) {
                             val sheet = wb.getSheetAt(i)
-                            poiSheets.add(CanonicalJson.normalizeNfc(sheet.sheetName))
+                            val sheetName = CanonicalJson.normalizeNfc(sheet.sheetName)
+                            poiSheets.add(sheetName)
                             poiMerged += sheet.numMergedRegions
+                            val sheetValues = TreeMap<String, String>()
                             for (row in sheet) {
                                 for (cell in row) {
-                                    if (cell.cellType == CellType.FORMULA) {
+                                    val xCell = cell as XSSFCell
+                                    if (xCell.cellType == CellType.FORMULA) {
                                         poiFormulas++
+                                    }
+                                    val coord = xCell.address.formatAsString().uppercase()
+                                    val normVal = try {
+                                        extractPoiNormalizedCellValue(xCell)
+                                    } catch (ex: Exception) {
+                                        mismatches.add("POI_CELL_READ_ERROR[$sheetName:$coord]: ${ex.javaClass.simpleName}")
+                                        ""
+                                    }
+                                    if (normVal.isNotEmpty()) {
+                                        sheetValues[coord] = normVal
                                     }
                                 }
                             }
+                            poiNonEmptyBySheet[sheetName] = sheetValues.size
+                            poiDigestBySheet[sheetName] = OoxmlSurgicalParser.sha256CellMapDigest(sheetValues)
                         }
                     }
                 }
@@ -88,6 +134,22 @@ object DualParserCrossChecker {
         if (surgical.badXmlEntries.isNotEmpty()) {
             mismatches.add("BAD_XML_ENTRIES: ${surgical.badXmlEntries}")
         }
+        var matchedDigests = 0
+        val allSheetNames = (surgicalNormalizedSheets + poiSheets).distinct()
+        for (sName in allSheetNames) {
+            val sCnt = surgical.nonEmptyCellCountBySheet[sName] ?: 0
+            val pCnt = poiNonEmptyBySheet[sName] ?: 0
+            if (sCnt != pCnt) {
+                mismatches.add("CELL_COUNT_MISMATCH[$sName]: surgical=$sCnt vs poi=$pCnt")
+            }
+            val sDig = surgical.cellValueDigestBySheet[sName].orEmpty()
+            val pDig = poiDigestBySheet[sName].orEmpty()
+            if (sDig != pDig) {
+                mismatches.add("CELL_VALUE_DIGEST_MISMATCH[$sName]: surgical=$sDig vs poi=$pDig")
+            } else {
+                matchedDigests++
+            }
+        }
 
         return DualParseCrossCheckReport(
             docId = docId,
@@ -101,14 +163,20 @@ object DualParserCrossChecker {
                 "merged_ranges" to surgical.mergedRangeCount,
                 "poi_formulas" to poiFormulas,
                 "poi_merged" to poiMerged,
+                "non_empty_cells_surgical" to surgical.nonEmptyCellCountBySheet.values.sum(),
+                "non_empty_cells_poi" to poiNonEmptyBySheet.values.sum(),
+                "cell_value_digests_matched" to matchedDigests,
             ),
             mismatches = mismatches,
         )
     }
 
+    private fun isComparableHwpxToken(tok: String): Boolean =
+        tok.length >= 2 || (tok.length == 1 && tok[0] in '0'..'9')
+
     /**
-     * Cross-checks `.hwpx` section counts, body text presence, and OCF integrity between
-     * direct hardened OWPML DOM XML and `kr.dogfoot.hwpxlib`.
+     * Cross-checks `.hwpx` section counts, symmetric body-text & numeric token parity, and OCF
+     * integrity between direct hardened OWPML DOM XML and `kr.dogfoot.hwpxlib`.
      */
     fun verifyHwpxDualParse(
         file: File,
@@ -136,11 +204,37 @@ object DualParserCrossChecker {
         if (directCompact.isNotEmpty() && libCompact.isEmpty()) {
             mismatches.add("BODY_TEXT_MISSING_IN_HWPXLIB: directLen=${directCompact.length} vs libLen=0")
         }
-        val directTokens = directBodyText.split(Regex("\\s+")).filter { it.length >= 2 }
+        if (libCompact.isNotEmpty() && directCompact.isEmpty()) {
+            mismatches.add("BODY_TEXT_MISSING_IN_DIRECT_XML: libLen=${libCompact.length} vs directLen=0")
+        }
+        val directTokens = directBodyText.split(Regex("\\s+")).filter(::isComparableHwpxToken)
+        val libTokens = hwpxlibText.split(Regex("\\s+")).filter(::isComparableHwpxToken)
+        val directTokenSet = directTokens.toSet()
+        val libTokenSet = libTokens.toSet()
+
+        val mismatchCountBeforeTokens = mismatches.size
         for (tok in directTokens) {
-            if (!hwpxlibText.contains(tok)) {
+            val missing = if (tok.length == 1) {
+                tok !in libTokenSet && directCompact != libCompact
+            } else {
+                !hwpxlibText.contains(tok) && !libCompact.contains(tok)
+            }
+            if (missing) {
                 mismatches.add("BODY_TOKEN_MISSING_IN_HWPXLIB:'$tok'")
             }
+        }
+        for (tok in libTokens) {
+            val missing = if (tok.length == 1) {
+                tok !in directTokenSet && directCompact != libCompact
+            } else {
+                !directBodyText.contains(tok) && !directCompact.contains(tok)
+            }
+            if (missing) {
+                mismatches.add("BODY_TOKEN_MISSING_IN_DIRECT_XML:'$tok'")
+            }
+        }
+        if (directCompact != libCompact && mismatches.size == mismatchCountBeforeTokens) {
+            mismatches.add("BODY_COMPACT_TEXT_MISMATCH: directLen=${directCompact.length} vs libLen=${libCompact.length}")
         }
 
         return DualParseCrossCheckReport(
@@ -298,12 +392,17 @@ object DualParserCrossChecker {
     }
 
     private fun independentParseKoreanLong(raw: String): Long {
-        var s = CanonicalJson.normalizeNfc(raw).trim()
-            .replace("KRW", "", ignoreCase = true)
-            .replace("원", "")
-            .replace("₩", "")
-            .replace(",", "")
-            .trim()
+        fun trimEdgeCurrency(input: String): String {
+            var cur = input.trim()
+            while (cur.startsWith("KRW", ignoreCase = true) || cur.startsWith("₩")) {
+                cur = (if (cur.startsWith("KRW", ignoreCase = true)) cur.substring(3) else cur.substring(1)).trim()
+            }
+            while (cur.endsWith("KRW", ignoreCase = true) || cur.endsWith("원") || cur.endsWith("₩")) {
+                cur = (if (cur.endsWith("KRW", ignoreCase = true)) cur.substring(0, cur.length - 3) else cur.substring(0, cur.length - 1)).trim()
+            }
+            return cur
+        }
+        var s = trimEdgeCurrency(CanonicalJson.normalizeNfc(raw))
         var neg = false
         if (s.startsWith("(") && s.endsWith(")")) {
             neg = true
@@ -316,8 +415,15 @@ object DualParserCrossChecker {
         } else if (s.startsWith("+")) {
             s = s.substring(1).trim()
         }
-        require(s.isNotEmpty() && s.all { it in '0'..'9' }) { "Independent amount validator rejected '$raw'" }
-        val v = s.toLong()
+        s = trimEdgeCurrency(s)
+        val digits = if (s.contains(',')) {
+            require(Regex("""^\d{1,3}(?:,\d{3})+$""").matches(s)) { "Independent amount validator rejected '$raw'" }
+            s.replace(",", "")
+        } else {
+            require(s.isNotEmpty() && s.all { it in '0'..'9' }) { "Independent amount validator rejected '$raw'" }
+            s
+        }
+        val v = digits.toLong()
         return if (neg) Math.negateExact(v) else v
     }
 

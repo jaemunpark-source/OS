@@ -1,6 +1,8 @@
 package kr.ai.os.ingest
 
 import kr.ai.os.core.Layer0Error
+import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
+import org.apache.commons.compress.archivers.zip.ZipFile as CommonsZipFile
 import org.w3c.dom.Document
 import org.w3c.dom.Node
 import org.xml.sax.SAXParseException
@@ -15,7 +17,6 @@ import java.nio.file.Path
 import java.util.zip.Inflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
-import java.util.zip.ZipInputStream
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilder
 import javax.xml.parsers.DocumentBuilderFactory
@@ -73,6 +74,7 @@ class ArchiveBudget(val limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DE
 object ArchiveXmlSecurityGuard {
     private val SANDBOX_ROOT: Path = Path.of("/os-ingest-sandbox").toAbsolutePath().normalize()
     private val WINDOWS_DRIVE_RX = Regex("^[A-Za-z]:.*")
+    private val FORBIDDEN_PERCENT_ENCODED_RX = Regex("""%(?:2e|2f|5c|00|0a|0d|25)""", RegexOption.IGNORE_CASE)
     private val DOCTYPE_OR_ENTITY_RX = Regex("""<!\s*(?:DOCTYPE|ENTITY)\b""", RegexOption.IGNORE_CASE)
     private val ALLOWED_EXTERNAL_SCHEMES = listOf("https://", "http://", "mailto:")
     private val INVISIBLE_TRIM_CHARS = setOf('\uFEFF', '\u200B', '\u200C', '\u200D', '\u2060', '\u000B', '\u000C')
@@ -106,8 +108,50 @@ object ArchiveXmlSecurityGuard {
         return cleaned
     }
 
+    private fun isUnixSymlinkEntry(entry: ZipArchiveEntry): Boolean =
+        entry.isUnixSymlink ||
+            (entry.unixMode and 0xF000) == 0xA000 ||
+            (((entry.externalAttributes ushr 16) and 0xF000L) == 0xA000L)
+
+    private fun decodePercentOnce(input: String): String {
+        if (!input.contains('%')) return input
+        val sb = StringBuilder(input.length)
+        var i = 0
+        while (i < input.length) {
+            if (input[i] == '%' && i + 2 < input.length) {
+                val hi = Character.digit(input[i + 1], 16)
+                val lo = Character.digit(input[i + 2], 16)
+                if (hi >= 0 && lo >= 0) {
+                    sb.append(((hi shl 4) or lo).toChar())
+                    i += 3
+                    continue
+                }
+            }
+            sb.append(input[i])
+            i++
+        }
+        return sb.toString()
+    }
+
+    private fun decodePercentIteratively(input: String): String {
+        var cur = input
+        for (round in 0 until 3) {
+            val next = decodePercentOnce(cur)
+            if (next == cur) break
+            cur = next
+        }
+        return cur
+    }
+
+    private fun canonicalZipEntryKey(rawName: String): String {
+        val trimmed = rawName.replace('\\', '/').trimEnd('/')
+        val resolved = SANDBOX_ROOT.resolve(trimmed).normalize()
+        return SANDBOX_ROOT.relativize(resolved).toString().replace('\\', '/')
+    }
+
     /**
-     * Validates a ZIP entry path using both lexical hygiene and canonical [Path] containment.
+     * Validates a ZIP entry path using lexical hygiene (rejecting backslashes, `.`/`..`/empty
+     * segments, null bytes, and percent-encoded traversal/separators) and canonical [Path] containment.
      */
     fun validateZipEntryPath(rawName: String): String {
         if (rawName.isEmpty()) {
@@ -116,19 +160,32 @@ object ArchiveXmlSecurityGuard {
         if (rawName.indexOf('\u0000') >= 0) {
             throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Null byte in ZIP entry path rejected")
         }
-        if (rawName.startsWith("/") || rawName.startsWith("\\") || WINDOWS_DRIVE_RX.matches(rawName)) {
+        if (rawName.indexOf('\\') >= 0) {
+            throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Backslash in ZIP entry path rejected: '$rawName'")
+        }
+        if (FORBIDDEN_PERCENT_ENCODED_RX.containsMatchIn(rawName)) {
+            throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Percent-encoded traversal or separator rejected in ZIP entry: '$rawName'")
+        }
+        if (rawName.startsWith("/") || WINDOWS_DRIVE_RX.matches(rawName)) {
             throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Absolute or drive-qualified ZIP entry rejected: '$rawName'")
         }
-        val slashNormalized = rawName.replace('\\', '/')
-        val segments = slashNormalized.split('/')
-        for (seg in segments) {
-            if (seg == "..") {
-                throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Parent-directory traversal rejected in ZIP entry: '$rawName'")
-            }
-        }
-        val trimmedDir = slashNormalized.trimEnd('/')
+        val trimmedDir = rawName.trimEnd('/')
         if (trimmedDir.isEmpty()) {
             throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Root-only ZIP entry path rejected: '$rawName'")
+        }
+        for (seg in trimmedDir.split('/')) {
+            if (seg.isEmpty() || seg == "." || seg == "..") {
+                throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Non-canonical or traversal segment '$seg' rejected in ZIP entry: '$rawName'")
+            }
+        }
+        val decoded = decodePercentIteratively(trimmedDir)
+        if (decoded.indexOf('\u0000') >= 0 || decoded.indexOf('\\') >= 0 || decoded.startsWith("/") || WINDOWS_DRIVE_RX.matches(decoded)) {
+            throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Encoded traversal or unsafe path rejected in ZIP entry: '$rawName'")
+        }
+        for (seg in decoded.split('/')) {
+            if (seg.isEmpty() || seg == "." || seg == "..") {
+                throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Encoded non-canonical segment rejected in ZIP entry: '$rawName'")
+            }
         }
         val resolved = try {
             SANDBOX_ROOT.resolve(trimmedDir).normalize()
@@ -147,7 +204,7 @@ object ArchiveXmlSecurityGuard {
     fun resolveContainedEntry(baseDir: File, entryName: String): File {
         validateZipEntryPath(entryName)
         val canonicalBase = baseDir.canonicalFile
-        val candidate = File(canonicalBase, entryName.replace('\\', '/')).canonicalFile
+        val candidate = File(canonicalBase, entryName).canonicalFile
         val basePath = canonicalBase.toPath()
         val candidatePath = candidate.toPath()
         if (!candidatePath.startsWith(basePath) || candidatePath == basePath) {
@@ -160,8 +217,9 @@ object ArchiveXmlSecurityGuard {
     }
 
     /**
-     * Resolves an OOXML relationship `Target` relative to [baseDirInsideArchive] (e.g., `xl/` or `xl/worksheets/`)
-     * and proves canonical containment strictly inside the archive root.
+     * Resolves an OOXML/OCF internal relationship `Target`/`href` relative to [baseDirInsideArchive]
+     * (e.g., `xl/` or `xl/worksheets/`) and proves canonical containment strictly inside the archive root,
+     * rejecting backslashes and percent-encoded traversal/separators (`%2e`, `%2f`, `%5c`, `%00`, `%25`).
      */
     fun resolveContainedArchiveRelativeTarget(baseDirInsideArchive: String, rawTarget: String): String {
         if (rawTarget.isBlank() || rawTarget.any { it == '\u0000' || it == '\r' || it == '\n' }) {
@@ -171,21 +229,41 @@ object ArchiveXmlSecurityGuard {
         if (trimmed != rawTarget) {
             throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Leading/trailing whitespace or invisible char in internal target rejected: '$rawTarget'")
         }
-        val normalizedTarget = rawTarget.replace('\\', '/')
-        if (normalizedTarget.contains(':') || normalizedTarget.startsWith("//") || WINDOWS_DRIVE_RX.matches(normalizedTarget)) {
+        if (rawTarget.indexOf('\\') >= 0) {
+            throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Backslash in internal relationship target rejected: '$rawTarget'")
+        }
+        if (FORBIDDEN_PERCENT_ENCODED_RX.containsMatchIn(rawTarget)) {
+            throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Percent-encoded traversal or separator in internal target rejected: '$rawTarget'")
+        }
+        val decodedTarget = decodePercentIteratively(rawTarget)
+        if (decodedTarget.any { it == '\u0000' || it == '\r' || it == '\n' || it == '\\' } ||
+            decodedTarget.contains(':') ||
+            decodedTarget.startsWith("//") ||
+            WINDOWS_DRIVE_RX.matches(decodedTarget)
+        ) {
             throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "External, scheme, UNC, or drive-qualified internal target rejected: '$rawTarget'")
         }
-        val basePath = if (normalizedTarget.startsWith("/")) {
+        if (rawTarget.contains(':') || rawTarget.startsWith("//") || WINDOWS_DRIVE_RX.matches(rawTarget)) {
+            throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "External, scheme, UNC, or drive-qualified internal target rejected: '$rawTarget'")
+        }
+        val basePath = if (rawTarget.startsWith("/")) {
             SANDBOX_ROOT
         } else {
             SANDBOX_ROOT.resolve(baseDirInsideArchive.trim('/')).normalize()
         }
         val resolved = try {
-            basePath.resolve(normalizedTarget.trimStart('/')).normalize()
+            basePath.resolve(rawTarget.trimStart('/')).normalize()
         } catch (ex: Exception) {
             throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Malformed relationship target '$rawTarget': ${ex.message}")
         }
-        if (!resolved.startsWith(SANDBOX_ROOT) || resolved == SANDBOX_ROOT) {
+        val decodedResolved = try {
+            basePath.resolve(decodedTarget.trimStart('/')).normalize()
+        } catch (ex: Exception) {
+            throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Malformed decoded relationship target '$rawTarget': ${ex.message}")
+        }
+        if (!resolved.startsWith(SANDBOX_ROOT) || resolved == SANDBOX_ROOT ||
+            !decodedResolved.startsWith(SANDBOX_ROOT) || decodedResolved == SANDBOX_ROOT
+        ) {
             throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Relationship target escapes archive root: '$rawTarget'")
         }
         return SANDBOX_ROOT.relativize(resolved).toString().replace('\\', '/')
@@ -308,6 +386,8 @@ object ArchiveXmlSecurityGuard {
 
     /**
      * Bounded raw or standard zlib inflater defending against HWP/archive stream decompression bombs.
+     * Fails closed on preset dictionaries (`needsDictionary`) or truncated/unfinished DEFLATE streams
+     * unless [allowTruncatedLegacyStream] is explicitly opted in for damaged legacy streams.
      */
     fun inflateBounded(
         compressed: ByteArray,
@@ -315,6 +395,7 @@ object ArchiveXmlSecurityGuard {
         context: String,
         limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
         budget: ArchiveBudget? = null,
+        allowTruncatedLegacyStream: Boolean = false,
     ): ByteArray {
         val inflater = Inflater(nowrap)
         try {
@@ -326,7 +407,19 @@ object ArchiveXmlSecurityGuard {
             while (!inflater.finished()) {
                 val n = inflater.inflate(buf)
                 if (n == 0) {
-                    if (inflater.needsInput() || inflater.needsDictionary()) break
+                    if (inflater.needsDictionary()) {
+                        throw Layer0Error(
+                            "ERR_ARCHIVE_DECOMPRESS_FAILED",
+                            "Inflated stream '$context' requires unsupported preset zlib dictionary",
+                        )
+                    }
+                    if (inflater.needsInput()) {
+                        if (allowTruncatedLegacyStream) break
+                        throw Layer0Error(
+                            "ERR_ARCHIVE_DECOMPRESS_FAILED",
+                            "Truncated DEFLATE stream '$context': reached EOF before end-of-block",
+                        )
+                    }
                 } else {
                     total += n.toLong()
                     if (total > limits.maxEntryUncompressedBytes) {
@@ -345,6 +438,12 @@ object ArchiveXmlSecurityGuard {
                     baos.write(buf, 0, n)
                 }
             }
+            if (!inflater.finished() && !allowTruncatedLegacyStream) {
+                throw Layer0Error(
+                    "ERR_ARCHIVE_DECOMPRESS_FAILED",
+                    "Incomplete DEFLATE stream '$context': inflater did not finish cleanly",
+                )
+            }
             return baos.toByteArray()
         } catch (ex: Layer0Error) {
             throw ex
@@ -357,8 +456,8 @@ object ArchiveXmlSecurityGuard {
 
     /**
      * Pre-flight archive firewall invoked before handing any ZIP/OOXML/HWPX container to
-     * downstream libraries (`hwpxlib`, Apache POI XSSF) so Zip-Slip, zip bombs, and XXE XML
-     * entries fail closed before third-party readers ever touch the bytes.
+     * downstream libraries (`hwpxlib`, Apache POI XSSF) so Unix symlinks, Zip-Slip, duplicate
+     * normalized entries, zip bombs, and XXE XML entries fail closed before third-party readers touch the bytes.
      */
     fun validateZipArchive(file: File, limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT): ArchiveBudget {
         if (file.length() > limits.maxTotalUncompressedBytes) {
@@ -368,18 +467,37 @@ object ArchiveXmlSecurityGuard {
             )
         }
         val budget = ArchiveBudget(limits)
-        val seenNames = HashSet<String>()
-        ZipFile(file).use { zf ->
-            val entries = zf.entries()
+        val seenCanonicalNames = HashSet<String>()
+        CommonsZipFile.builder().setFile(file).get().use { zf ->
+            val entries = zf.entries
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()
                 budget.recordEntry(entry.name)
+                if (isUnixSymlinkEntry(entry)) {
+                    throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Unix symlink ZIP entry rejected: '${entry.name}'")
+                }
                 validateZipEntryPath(entry.name)
-                if (!seenNames.add(entry.name)) {
+                val canonicalKey = canonicalZipEntryKey(entry.name)
+                if (!seenCanonicalNames.add(canonicalKey)) {
                     throw Layer0Error("ERR_ARCHIVE_DUPLICATE_ENTRY", "Duplicate ZIP entry rejected: '${entry.name}'")
                 }
                 if (entry.isDirectory) continue
-                val bytes = readBoundedZipEntryBytes(zf, entry, budget)
+                if (entry.size > limits.maxEntryUncompressedBytes) {
+                    throw Layer0Error(
+                        "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+                        "Declared entry size=${entry.size} exceeds maxEntryUncompressedBytes=${limits.maxEntryUncompressedBytes} for '${entry.name}'",
+                    )
+                }
+                val bytes = zf.getInputStream(entry).use { input ->
+                    readBoundedStreamBytes(
+                        input = input,
+                        maxBytes = limits.maxEntryUncompressedBytes,
+                        context = entry.name,
+                        budget = budget,
+                        compressedSizeHint = entry.compressedSize,
+                        limits = limits,
+                    )
+                }
                 val lower = entry.name.lowercase()
                 if (lower.endsWith(".xml") || lower.endsWith(".rels") || lower.endsWith(".hpf") ||
                     lower.endsWith(".rdf") || lower.endsWith(".vml") || lower.endsWith(".svg") ||
@@ -393,8 +511,8 @@ object ArchiveXmlSecurityGuard {
     }
 
     /**
-     * Reads all entries from a [ZipInputStream] (e.g., in-memory fuzzed archives) with full
-     * Zip-Slip, entry-count, duplicate-entry, and decompression-bomb enforcement.
+     * Reads all entries from an in-memory ZIP byte array via Commons Compress [CommonsZipFile] with full
+     * Unix-symlink, Zip-Slip, entry-count, canonical duplicate-entry, and decompression-bomb enforcement.
      */
     fun readBoundedZipStream(
         zipBytes: ByteArray,
@@ -404,28 +522,39 @@ object ArchiveXmlSecurityGuard {
             throw Layer0Error("ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED", "ZIP input size=${zipBytes.size} exceeds cap")
         }
         val budget = ArchiveBudget(limits)
+        val seenCanonicalNames = HashSet<String>()
         val out = linkedMapOf<String, ByteArray>()
-        ZipInputStream(ByteArrayInputStream(zipBytes)).use { zin ->
-            var entry = zin.nextEntry
-            while (entry != null) {
+        CommonsZipFile.builder().setByteArray(zipBytes).get().use { zf ->
+            val entries = zf.entries
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
                 budget.recordEntry(entry.name)
+                if (isUnixSymlinkEntry(entry)) {
+                    throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Unix symlink ZIP entry rejected: '${entry.name}'")
+                }
                 validateZipEntryPath(entry.name)
-                if (out.containsKey(entry.name)) {
+                val canonicalKey = canonicalZipEntryKey(entry.name)
+                if (!seenCanonicalNames.add(canonicalKey)) {
                     throw Layer0Error("ERR_ARCHIVE_DUPLICATE_ENTRY", "Duplicate ZIP entry rejected: '${entry.name}'")
                 }
-                if (!entry.isDirectory) {
-                    val data = readBoundedStreamBytes(
-                        input = zin,
+                if (entry.isDirectory) continue
+                if (entry.size > limits.maxEntryUncompressedBytes) {
+                    throw Layer0Error(
+                        "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+                        "Declared entry size=${entry.size} exceeds maxEntryUncompressedBytes=${limits.maxEntryUncompressedBytes} for '${entry.name}'",
+                    )
+                }
+                val data = zf.getInputStream(entry).use { input ->
+                    readBoundedStreamBytes(
+                        input = input,
                         maxBytes = limits.maxEntryUncompressedBytes,
                         context = entry.name,
                         budget = budget,
                         compressedSizeHint = entry.compressedSize,
                         limits = limits,
                     )
-                    out[entry.name] = data
                 }
-                zin.closeEntry()
-                entry = zin.nextEntry
+                out[entry.name] = data
             }
         }
         return out

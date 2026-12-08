@@ -8,6 +8,8 @@ import org.w3c.dom.Node
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.TreeMap
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -28,6 +30,8 @@ data class OoxmlInspection(
     val xmlEntriesChecked: Int,
     val badXmlEntries: List<String>,
     val containsTextSample: String,
+    val nonEmptyCellCountBySheet: Map<String, Int> = emptyMap(),
+    val cellValueDigestBySheet: Map<String, String> = emptyMap(),
 )
 
 data class OoxmlRoundTripReport(
@@ -55,6 +59,51 @@ data class OoxmlRoundTripReport(
 object OoxmlSurgicalParser {
     private const val SPREADSHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     private const val REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    private val DECIMAL_TEXT_RX = Regex("""^([+-]?)(\d+)(?:\.(\d+))?$""")
+
+    /**
+     * Pure integer/string numeric canonicalizer (zero floating-point types) aligning raw OOXML
+     * `<v>` decimal strings (`100.00`, `14.80`, `-0.0`) with POI `NumberToTextConverter` output.
+     */
+    internal fun normalizeXlsxNumericText(raw: String): String {
+        val s = CanonicalJson.normalizeNfc(raw).trim()
+        val m = DECIMAL_TEXT_RX.matchEntire(s) ?: return s
+        val sign = if (m.groupValues[1] == "-") "-" else ""
+        val intPart = m.groupValues[2].trimStart('0').ifEmpty { "0" }
+        val fracPart = m.groupValues[3].trimEnd('0')
+        val combined = if (fracPart.isEmpty()) intPart else "$intPart.$fracPart"
+        return if (combined == "0") "0" else "$sign$combined"
+    }
+
+    internal fun sha256CellMapDigest(cellsByCoord: Map<String, String>): String {
+        val sorted = TreeMap(cellsByCoord)
+        val canonical = sorted.entries.joinToString("\n") { (k, v) -> "$k=$v" }
+        val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(StandardCharsets.UTF_8))
+        return digest.joinToString("") { b -> "%02x".format(b.toInt() and 0xFF) }
+    }
+
+    private fun extractInlineStringText(isEl: Element): String {
+        val sb = StringBuilder()
+        var ch = isEl.firstChild
+        while (ch != null) {
+            if (ch.nodeType == Node.ELEMENT_NODE) {
+                when (ch.localName) {
+                    "t" -> sb.append(ch.textContent.orEmpty())
+                    "r" -> {
+                        var rch = ch.firstChild
+                        while (rch != null) {
+                            if (rch.nodeType == Node.ELEMENT_NODE && rch.localName == "t") {
+                                sb.append(rch.textContent.orEmpty())
+                            }
+                            rch = rch.nextSibling
+                        }
+                    }
+                }
+            }
+            ch = ch.nextSibling
+        }
+        return CanonicalJson.normalizeNfc(sb.toString())
+    }
 
     private fun parseXml(
         bytes: ByteArray,
@@ -175,6 +224,8 @@ object OoxmlSurgicalParser {
             val sheets = resolveWorkbookSheets(zf, parseBudget)
             val sheetNames = sheets.map { it.first }
             val formulasBySheet = linkedMapOf<String, Map<String, String>>()
+            val nonEmptyCellCountBySheet = linkedMapOf<String, Int>()
+            val cellValueDigestBySheet = linkedMapOf<String, String>()
             var totalFormulas = 0
             var cachedValues = 0
             var totalMerged = 0
@@ -182,6 +233,7 @@ object OoxmlSurgicalParser {
             val textSample = StringBuilder()
 
             for ((sheetName, sheetPath) in sheets) {
+                val normSheetName = CanonicalJson.normalizeNfc(sheetName)
                 val entry = zf.getEntry(sheetPath) ?: continue
                 val doc = parseXml(
                     ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, entry, parseBudget),
@@ -189,6 +241,7 @@ object OoxmlSurgicalParser {
                     limits,
                 )
                 val sheetFormulas = linkedMapOf<String, String>()
+                val sheetCellValues = TreeMap<String, String>()
                 val cells = doc.getElementsByTagNameNS("*", "c")
                 for (i in 0 until cells.length) {
                     val c = cells.item(i) as Element
@@ -217,20 +270,31 @@ object OoxmlSurgicalParser {
                         if (fText.uppercase().contains("NUMBERSTRING")) hasNumberString = true
                         if (vEl != null && !vEl.textContent.isNullOrBlank()) cachedValues++
                     }
-                    if (textSample.length < 600) {
-                        val txt = when {
-                            type == "s" && vEl != null -> vEl.textContent?.toIntOrNull()?.let { sharedStrings.getOrNull(it) }
-                            type == "inlineStr" && isEl != null -> isEl.textContent
-                            vEl != null -> vEl.textContent
-                            else -> null
+                    val normalizedVal = when {
+                        type == "s" && vEl != null -> vEl.textContent?.trim()?.toIntOrNull()?.let { sharedStrings.getOrNull(it) }.orEmpty()
+                        type == "inlineStr" && isEl != null -> extractInlineStringText(isEl)
+                        type == "str" && vEl != null -> CanonicalJson.normalizeNfc(vEl.textContent.orEmpty())
+                        type == "b" && vEl != null -> when (vEl.textContent?.trim()) {
+                            "1", "true", "TRUE" -> "true"
+                            "0", "false", "FALSE" -> "false"
+                            else -> CanonicalJson.normalizeNfc(vEl.textContent.orEmpty())
                         }
-                        if (!txt.isNullOrBlank()) {
-                            if (textSample.isNotEmpty()) textSample.append(" | ")
-                            textSample.append(CanonicalJson.normalizeNfc(txt.trim()))
-                        }
+                        type == "e" && vEl != null -> CanonicalJson.normalizeNfc(vEl.textContent.orEmpty())
+                        vEl != null -> normalizeXlsxNumericText(vEl.textContent.orEmpty())
+                        else -> ""
+                    }.trim()
+                    if (normalizedVal.isNotEmpty()) {
+                        val coordKey = coord.ifBlank { "IDX_$i" }.uppercase()
+                        sheetCellValues[coordKey] = normalizedVal
+                    }
+                    if (textSample.length < 600 && normalizedVal.isNotEmpty()) {
+                        if (textSample.isNotEmpty()) textSample.append(" | ")
+                        textSample.append(normalizedVal)
                     }
                 }
                 formulasBySheet[sheetName] = sheetFormulas
+                nonEmptyCellCountBySheet[normSheetName] = sheetCellValues.size
+                cellValueDigestBySheet[normSheetName] = sha256CellMapDigest(sheetCellValues)
                 totalMerged += doc.getElementsByTagNameNS("*", "mergeCell").length
             }
 
@@ -249,6 +313,8 @@ object OoxmlSurgicalParser {
                 xmlEntriesChecked = xmlChecked,
                 badXmlEntries = badXml,
                 containsTextSample = textSample.toString().take(400),
+                nonEmptyCellCountBySheet = nonEmptyCellCountBySheet,
+                cellValueDigestBySheet = cellValueDigestBySheet,
             )
         }
     }

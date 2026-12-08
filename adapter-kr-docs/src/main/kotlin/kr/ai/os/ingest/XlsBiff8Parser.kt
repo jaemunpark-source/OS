@@ -123,6 +123,12 @@ object XlsBiff8Parser {
             }
             offset += length
         }
+        if (offset != n) {
+            throw Layer0Error(
+                "ERR_XLS_MALFORMED_BIFF8",
+                "Trailing incomplete BIFF8 bytes at EOF: offset=$offset streamLen=$n (${n - offset} trailing bytes)",
+            )
+        }
         return Biff8RawScanSummary(
             recordCount = recordCount,
             bofCount = bofCount,

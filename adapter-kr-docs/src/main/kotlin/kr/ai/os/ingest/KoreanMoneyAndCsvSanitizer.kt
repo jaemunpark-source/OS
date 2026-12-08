@@ -17,14 +17,42 @@ data class CsvSanitizedCell(
 object KoreanAmountParser {
     private val NEGATIVE_PREFIX_CHARS = setOf('△', '▲', '▽', '▼', '-', '\u2212', '\uFF0D')
     private val STRIPPABLE_WS = setOf(' ', '\t', '\u00A0', '\u3000', '\uFEFF')
+    private val GROUPED_ASCII_INT_RX = Regex("""^\d{1,3}(?:,\d{3})+$""")
 
     private fun isAsciiDigit(ch: Char): Boolean = ch in '0'..'9'
+
+    private fun stripLeadingCurrency(s: String): String {
+        var cur = s.trim { it in STRIPPABLE_WS }
+        while (true) {
+            val next = when {
+                cur.startsWith("KRW", ignoreCase = true) -> cur.substring(3)
+                cur.startsWith("₩") || cur.startsWith("\uFFE6") -> cur.substring(1)
+                else -> break
+            }.trim { it in STRIPPABLE_WS }
+            cur = next
+        }
+        return cur
+    }
+
+    private fun stripTrailingCurrency(s: String): String {
+        var cur = s.trim { it in STRIPPABLE_WS }
+        while (true) {
+            val next = when {
+                cur.endsWith("KRW", ignoreCase = true) -> cur.substring(0, cur.length - 3)
+                cur.endsWith("원") || cur.endsWith("₩") || cur.endsWith("\uFFE6") -> cur.substring(0, cur.length - 1)
+                else -> break
+            }.trim { it in STRIPPABLE_WS }
+            cur = next
+        }
+        return cur
+    }
 
     /**
      * Parses Korean accounting currency strings into exact integer minor units (`Long`).
      * Supports `△1,234,000`, `▲500,000`, `(1,234,000)`, `-1,234,000`, `₩1,234,000원`, and `+500,000`.
-     * Enforces strict ASCII digits (`0..9`) to prevent fullwidth/Unicode digit corruption,
-     * rejects non-zero decimals (`ERR_FLOAT_FORBIDDEN`), trailing dots, and ambiguous double signs.
+     * Strips `KRW`/`원`/`₩` strictly at leading/trailing positions, validates `\d{1,3}(,\d{3})+` grouping
+     * whenever commas appear, enforces strict ASCII digits (`0..9`), and rejects non-zero decimals
+     * (`ERR_FLOAT_FORBIDDEN`), trailing dots, and ambiguous double signs.
      */
     fun parseKoreanAmountMinor(raw: String): Long {
         val norm = CanonicalJson.normalizeNfc(raw).trim { it in STRIPPABLE_WS || it == '\r' || it == '\n' }
@@ -32,12 +60,7 @@ object KoreanAmountParser {
             throw Layer0Error("ERR_INVALID_KOREAN_AMOUNT", "Blank Korean amount string")
         }
 
-        var working = norm
-            .replace("KRW", "", ignoreCase = true)
-            .replace("원", "")
-            .replace("₩", "")
-            .replace("\uFFE6", "")
-            .trim { it in STRIPPABLE_WS }
+        var working = stripTrailingCurrency(stripLeadingCurrency(norm))
 
         var negative = false
         var signMarkers = 0
@@ -60,6 +83,7 @@ object KoreanAmountParser {
         if (signMarkers > 1) {
             throw Layer0Error("ERR_INVALID_KOREAN_AMOUNT", "Ambiguous multiple sign markers in amount: '$raw'")
         }
+        working = stripTrailingCurrency(stripLeadingCurrency(working))
         if (working.isEmpty()) {
             throw Layer0Error("ERR_INVALID_KOREAN_AMOUNT", "No digits in Korean amount: '$raw'")
         }
@@ -67,38 +91,40 @@ object KoreanAmountParser {
             throw Layer0Error("ERR_INVALID_KOREAN_AMOUNT", "Nested/double sign marker forbidden in amount: '$raw'")
         }
 
-        working = working
-            .replace("₩", "")
-            .replace("\uFFE6", "")
-            .replace(",", "")
-            .replace("_", "")
-            .trim { it in STRIPPABLE_WS }
-
+        val intPartRaw: String
+        var fracPart: String? = null
         if (working.contains('.')) {
             val parts = working.split('.')
-            if (parts.size != 2 ||
-                parts[0].isEmpty() ||
-                parts[1].isEmpty() ||
-                !parts[0].all(::isAsciiDigit) ||
-                !parts[1].all(::isAsciiDigit)
-            ) {
+            if (parts.size != 2 || parts[0].isEmpty() || parts[1].isEmpty() || !parts[1].all(::isAsciiDigit)) {
                 throw Layer0Error("ERR_INVALID_KOREAN_AMOUNT", "Malformed decimal Korean amount: '$raw'")
             }
-            if (parts[1].any { it != '0' }) {
-                throw Layer0Error(
-                    "ERR_FLOAT_FORBIDDEN",
-                    "Fractional KRW minor amount forbidden for integer ledger: '$raw'",
-                )
-            }
-            working = parts[0]
+            intPartRaw = parts[0]
+            fracPart = parts[1]
+        } else {
+            intPartRaw = working
         }
 
-        if (working.isEmpty() || !working.all(::isAsciiDigit)) {
-            throw Layer0Error("ERR_INVALID_KOREAN_AMOUNT", "Non-ASCII-digit characters in Korean amount: '$raw'")
+        val digitsOnly = if (intPartRaw.contains(',')) {
+            if (!GROUPED_ASCII_INT_RX.matches(intPartRaw)) {
+                throw Layer0Error("ERR_INVALID_KOREAN_AMOUNT", "Malformed comma grouping in Korean amount: '$raw'")
+            }
+            intPartRaw.replace(",", "")
+        } else {
+            if (intPartRaw.isEmpty() || !intPartRaw.all(::isAsciiDigit)) {
+                throw Layer0Error("ERR_INVALID_KOREAN_AMOUNT", "Non-ASCII-digit characters in Korean amount: '$raw'")
+            }
+            intPartRaw
+        }
+
+        if (fracPart != null && fracPart.any { it != '0' }) {
+            throw Layer0Error(
+                "ERR_FLOAT_FORBIDDEN",
+                "Fractional KRW minor amount forbidden for integer ledger: '$raw'",
+            )
         }
 
         var magnitude = 0L
-        for (ch in working) {
+        for (ch in digitsOnly) {
             val digit = (ch - '0').toLong()
             magnitude = try {
                 Math.addExact(Math.multiplyExact(magnitude, 10L), digit)
@@ -123,14 +149,13 @@ object KoreanAmountParser {
      */
     fun parseExactScaledDecimal(raw: String, targetScale: Short = 2): ScaledDecimal {
         require(targetScale in 0..18) { "targetScale must be 0..18" }
-        val norm = CanonicalJson.normalizeNfc(raw)
-            .replace("%", "")
-            .replace(",", "")
-            .trim { it in STRIPPABLE_WS || it == '\r' || it == '\n' }
-        if (norm.isEmpty()) {
+        var working = CanonicalJson.normalizeNfc(raw).trim { it in STRIPPABLE_WS || it == '\r' || it == '\n' }
+        if (working.endsWith("%")) {
+            working = working.substring(0, working.length - 1).trim { it in STRIPPABLE_WS }
+        }
+        if (working.isEmpty()) {
             throw Layer0Error("ERR_INVALID_SCALED_DECIMAL", "Blank scaled decimal string")
         }
-        var working = norm
         var negative = false
         if (working[0] in NEGATIVE_PREFIX_CHARS) {
             negative = true
@@ -139,8 +164,19 @@ object KoreanAmountParser {
             working = working.substring(1).trim { it in STRIPPABLE_WS }
         }
         val parts = working.split('.')
-        if (parts.size > 2 || parts[0].isEmpty() || !parts[0].all(::isAsciiDigit)) {
+        if (parts.size > 2 || parts[0].isEmpty()) {
             throw Layer0Error("ERR_INVALID_SCALED_DECIMAL", "Invalid scaled decimal '$raw'")
+        }
+        val intDigits = if (parts[0].contains(',')) {
+            if (!GROUPED_ASCII_INT_RX.matches(parts[0])) {
+                throw Layer0Error("ERR_INVALID_SCALED_DECIMAL", "Malformed comma grouping in scaled decimal '$raw'")
+            }
+            parts[0].replace(",", "")
+        } else {
+            if (!parts[0].all(::isAsciiDigit)) {
+                throw Layer0Error("ERR_INVALID_SCALED_DECIMAL", "Invalid scaled decimal '$raw'")
+            }
+            parts[0]
         }
         if (parts.size == 2 && parts[1].isEmpty()) {
             throw Layer0Error("ERR_INVALID_SCALED_DECIMAL", "Trailing decimal point forbidden in '$raw'")
@@ -159,7 +195,7 @@ object KoreanAmountParser {
             }
         }
         val paddedFrac = fracRaw.take(targetScale.toInt()).padEnd(targetScale.toInt(), '0')
-        val combinedDigits = parts[0] + paddedFrac
+        val combinedDigits = intDigits + paddedFrac
         var value = 0L
         for (ch in combinedDigits) {
             value = try {
@@ -180,53 +216,64 @@ object KoreanAmountParser {
  */
 object CsvSecuritySanitizer {
     private val FORMULA_TRIGGERS = setOf('=', '+', '-', '@')
-    private val CONTROL_TRIGGERS = setOf('\t', '\r', '\n')
-    private val SPACE_PREFIX_CHARS = setOf(' ', '\u00A0', '\u3000', '\uFEFF', '\u000B', '\u000C', '\u200B')
+    private val EMBEDDED_DELIMITERS = setOf('\t', '\r', '\n', '\u2028', '\u2029')
+    private val INVISIBLE_UNICODE_CHARS = setOf('\uFEFF', '\u200B', '\u200C', '\u200D', '\u2060', '\u2028', '\u2029')
+    private val SPACE_OR_INVISIBLE_PREFIX_CHARS = setOf(' ', '\u00A0', '\u3000') + INVISIBLE_UNICODE_CHARS
+
+    private fun isC0Control(ch: Char): Boolean = ch < ' '
 
     /**
-     * Inspects [raw] for direct, obfuscated, or multi-line spreadsheet formula injection triggers.
+     * Inspects [raw] for direct, C0-control/invisible-Unicode obfuscated, or embedded-delimiter
+     * (`\r`, `\n`, `\t`, `\u2028`, `\u2029`) spreadsheet formula injection triggers.
      */
     fun detectFormulaTrigger(raw: String): String? {
         if (raw.isEmpty()) return null
         val norm = CanonicalJson.normalizeNfc(raw)
 
-        // Multi-line formula smuggling MUST be checked even when the cell starts with an apostrophe.
+        // Embedded-delimiter smuggling MUST be checked even when the cell starts with an apostrophe.
         for (idx in 0 until norm.length - 1) {
-            if (norm[idx] == '\r' || norm[idx] == '\n') {
+            if (norm[idx] in EMBEDDED_DELIMITERS) {
                 var j = idx + 1
-                while (j < norm.length && (norm[j] == '"' || norm[j] in SPACE_PREFIX_CHARS)) j++
+                while (j < norm.length &&
+                    (norm[j] == '"' || norm[j] in SPACE_OR_INVISIBLE_PREFIX_CHARS || (isC0Control(norm[j]) && norm[j] != '\t'))
+                ) {
+                    j++
+                }
                 if (j < norm.length && (norm[j] in FORMULA_TRIGGERS || norm[j] == '\t')) {
                     return "MULTILINE_FORMULA_SMUGGLING"
                 }
             }
         }
         if (norm.startsWith("'")) {
-            if (norm.any { it in CONTROL_TRIGGERS }) return "CONTROL_IN_QUOTED_CELL"
+            if (norm.any { isC0Control(it) || it == '\u2028' || it == '\u2029' }) return "CONTROL_IN_QUOTED_CELL"
             return null
         }
 
         val first = norm[0]
         if (first in FORMULA_TRIGGERS) return "DIRECT_PREFIX_$first"
-        if (first in CONTROL_TRIGGERS) return "CONTROL_PREFIX_0x${first.code.toString(16)}"
+        if (isC0Control(first)) return "CONTROL_PREFIX_0x${first.code.toString(16)}"
 
         var i = 0
         var sawQuoteOrSpace = false
-        while (i < norm.length && (norm[i] == '"' || norm[i] in SPACE_PREFIX_CHARS)) {
+        while (i < norm.length && (norm[i] == '"' || isC0Control(norm[i]) || norm[i] in SPACE_OR_INVISIBLE_PREFIX_CHARS)) {
             sawQuoteOrSpace = true
             i++
         }
         if (sawQuoteOrSpace && i < norm.length) {
             val next = norm[i]
             if (next in FORMULA_TRIGGERS) return "ESCAPED_LEADING_TRIGGER_$next"
-            if (next in CONTROL_TRIGGERS) return "ESCAPED_LEADING_CONTROL_0x${next.code.toString(16)}"
+            if (isC0Control(next) || next == '\u2028' || next == '\u2029') {
+                return "ESCAPED_LEADING_CONTROL_0x${next.code.toString(16)}"
+            }
         }
         return null
     }
 
     /**
-     * Neutralizes formula injection in an untrusted text cell by flattening control characters
-     * (`\r`, `\n`, `\t`) and prefixing a literal apostrophe (`'`) when not already prefixed.
-     * Idempotent: already-clean cells starting with `'` without control chars pass through unchanged.
+     * Neutralizes formula injection in an untrusted text cell by flattening delimiter controls
+     * (`\r`, `\n`, `\t`, `\u2028`, `\u2029`), stripping remaining C0 control chars and leading
+     * invisible Unicode characters, and prefixing a literal apostrophe (`'`) when not already prefixed.
+     * Idempotent: already-clean cells starting with `'` without controls pass through unchanged.
      */
     fun neutralizeCell(raw: String, maxChars: Int = ArchiveSecurityLimits.DEFAULT.maxCellChars): CsvSanitizedCell {
         val norm = CanonicalJson.normalizeNfc(raw)
@@ -238,12 +285,24 @@ object CsvSecuritySanitizer {
             wasNeutralized = false,
             triggerKind = null,
         )
-        val flattened = norm
-            .replace("\r\n", " ")
-            .replace('\r', ' ')
-            .replace('\n', ' ')
-            .replace('\t', ' ')
-            .trimStart('\uFEFF', '\u200B')
+        val sb = StringBuilder(norm.length)
+        var idx = 0
+        while (idx < norm.length) {
+            val ch = norm[idx]
+            if (ch == '\r' && idx + 1 < norm.length && norm[idx + 1] == '\n') {
+                sb.append(' ')
+                idx += 2
+            } else if (ch in EMBEDDED_DELIMITERS) {
+                sb.append(' ')
+                idx++
+            } else if (isC0Control(ch)) {
+                idx++
+            } else {
+                sb.append(ch)
+                idx++
+            }
+        }
+        val flattened = sb.toString().trimStart { it in INVISIBLE_UNICODE_CHARS }
         val result = if (flattened.startsWith("'")) flattened else "'$flattened"
         return CsvSanitizedCell(
             sanitized = result,
@@ -258,7 +317,7 @@ object CsvSecuritySanitizer {
      */
     fun formatSafeCsvCell(raw: String): String {
         val safe = neutralizeCell(raw).sanitized
-        val needsQuoting = safe.any { it == ',' || it == '"' || it == '\n' || it == '\r' }
+        val needsQuoting = safe.any { it == ',' || it == '"' || it == '\n' || it == '\r' || it == '\u2028' || it == '\u2029' }
         return if (needsQuoting) {
             "\"${safe.replace("\"", "\"\"")}\""
         } else {

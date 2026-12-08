@@ -410,4 +410,100 @@ class PublicFeedsLoaderTest {
             }.code,
         )
     }
+
+    @Test
+    fun `test07 blind audit d01 and d06 regressions scrub all spaced paren multi-name phone rrn vectors end-to-end while preserving corporate action nouns`() {
+        val payload = """
+            {
+              "odExpense": {
+                "list_total_count": 2,
+                "row": [
+                  {
+                    "ORG_NM": "서울특별시",
+                    "DEPT_NM": "재무국 세무과",
+                    "EXEC_DT": "2026-11-01 12:00",
+                    "TITLE": "이 산 외 3명, 남궁 민수 과장, 남 궁 민 수 외 다수, 홍길동(팀장), 김철수(재무과장), 과장(이도현), 팀장(최동욱, 정수진), 김민수, 강태우 과장, 윤재호 등",
+                    "EXEC_PURPOSE": "홍길동 주무관 업무협의 및 재무과장 간담회, 세무과장 시책추진, 팀장 정산 (박 영 희, 남 궁 민 수, 010 1234 5678, 02 2133 0101, 02)2133-0101, 02) 2133-0101, 07012345678, 880101 - 1234567, 880101-1●●●●●●, 880101-1xxxxxx, 880101-1XXXXXX)",
+                    "EXEC_AMOUNT": "350,000",
+                    "ATTENDEE_CNT": "8",
+                    "WRITER": "박영희",
+                    "TARGET_NM": "남궁민수",
+                    "TELNO": "02) 2133-0101"
+                  },
+                  {
+                    "ORG_NM": "서울특별시",
+                    "DEPT_NM": "기획조정실",
+                    "EXEC_DT": "2026-11-02 18:00",
+                    "TITLE": "이 산 등 참석자 협의 김 철수 팀장",
+                    "EXEC_PURPOSE": "재무과장 업무협의 오찬 정산 (0701234567)",
+                    "EXEC_AMOUNT": "150,000",
+                    "ATTENDEE_CNT": "3",
+                    "WRITER": "이산",
+                    "TARGET_NM": "김철수",
+                    "TELNO": "010 1234 5678"
+                  }
+                ]
+              }
+            }
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+        val loaded = PublicFeedLoaders.loadC101SeoulOdExpense(payload, mode = "sample")
+        assertEquals(2, loaded.value.size)
+
+        val r0 = loaded.value[0]
+        val r1 = loaded.value[1]
+        val combined0 = "${r0.sanitizedTitle} | ${r0.sanitizedExecPurpose}"
+        val combined1 = "${r1.sanitizedTitle} | ${r1.sanitizedExecPurpose}"
+
+        val forbiddenRow0 = listOf(
+            "이 산", "남궁 민수", "남 궁 민 수", "남궁민수", "홍길동", "김철수", "이도현",
+            "최동욱", "정수진", "김민수", "강태우", "윤재호", "박 영 희", "박영희",
+            "010 1234 5678", "02 2133 0101", "02)2133-0101", "02) 2133-0101", "07012345678",
+            "880101 - 1234567", "880101-1●●●●●●", "880101-1xxxxxx", "880101-1XXXXXX",
+        )
+        for (leak in forbiddenRow0) {
+            assertFalse(combined0.contains(leak), "D-01 leak '$leak' survived in row0: $combined0")
+        }
+        for (leak in listOf("이 산", "이산", "김 철수", "김철수", "0701234567")) {
+            assertFalse(combined1.contains(leak), "D-01 leak '$leak' survived in row1: $combined1")
+        }
+
+        // D-06: benign corporate action nouns after titles MUST survive intact (never corrupted to [REDACTED_OFFICIAL]).
+        assertTrue(r0.sanitizedExecPurpose.contains("업무협의"), "D-06 corrupted '업무협의': ${r0.sanitizedExecPurpose}")
+        assertTrue(r0.sanitizedExecPurpose.contains("간담회"), "D-06 corrupted '간담회': ${r0.sanitizedExecPurpose}")
+        assertTrue(r0.sanitizedExecPurpose.contains("시책추진"), "D-06 corrupted '시책추진': ${r0.sanitizedExecPurpose}")
+        assertTrue(r0.sanitizedExecPurpose.contains("정산"), "D-06 corrupted '정산': ${r0.sanitizedExecPurpose}")
+        assertTrue(r1.sanitizedExecPurpose.contains("업무협의"), "D-06 corrupted '업무협의' in row1: ${r1.sanitizedExecPurpose}")
+
+        // D-01: assertZeroPiiLeak MUST enforce ALL official-name regexes & flexible-space dropped names.
+        val leakProbes = listOf(
+            "홍길동(팀장)",
+            "김철수(재무과장)",
+            "과장(김철수)",
+            "팀장(홍길동, 박영희)",
+            "김철수, 박영희 과장",
+            "과장 김철수",
+            "김가온주무관",
+            "남궁 민수 외 다수",
+            "이 산 등",
+        )
+        for (probe in leakProbes) {
+            assertEquals(
+                "ERR_PII_NAME_LEAK",
+                assertFailsWith<Layer0Error>("Expected assertZeroPiiLeak to reject '$probe'") {
+                    PublicFeedPiiSanitizer.assertZeroPiiLeak(mapOf("TITLE" to probe))
+                }.code,
+            )
+        }
+        assertEquals(
+            "ERR_PII_NAME_LEAK",
+            assertFailsWith<Layer0Error>("Expected assertZeroPiiLeak to reject spaced variant of explicit dropped name") {
+                PublicFeedPiiSanitizer.assertZeroPiiLeak(mapOf("TITLE" to "박 영 희 업무협의"), setOf("박영희"))
+            }.code,
+        )
+        // Benign corporate action nouns after titles must pass assertZeroPiiLeak cleanly.
+        PublicFeedPiiSanitizer.assertZeroPiiLeak(
+            mapOf("EXEC_PURPOSE" to "[REDACTED_OFFICIAL] 주무관 업무협의 재무과장 간담회 세무과장 시책추진 팀장 정산"),
+        )
+    }
 }

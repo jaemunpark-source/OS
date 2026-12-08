@@ -69,65 +69,172 @@ object PublicFeedPiiSanitizer {
             "실무관|비서관|보좌관|시의원|도의원|구의원|의원|대표이사|대표|이사|부장|차장|대리|" +
             "담당관|담당자|직원|청장|동장|읍장|면장"
 
+    private val CORE_TITLE_EXACT_RX = Regex("""^(?:$CORE_TITLES)$""")
+
+    private val COMPOUND_SURNAME_SET = setOf(
+        "남궁", "황보", "제갈", "사공", "선우", "서문", "독고", "동방",
+        "어금", "망절", "강전", "장곡", "소봉", "황목", "등정", "무본", "남택",
+    )
+    private val COMPOUND_SURNAMES = COMPOUND_SURNAME_SET.joinToString("|")
+    private val SPACED_COMPOUND_SURNAMES =
+        "남[ \\t]{1,2}궁|황[ \\t]{1,2}보|제[ \\t]{1,2}갈|사[ \\t]{1,2}공|선[ \\t]{1,2}우|서[ \\t]{1,2}문|독[ \\t]{1,2}고|동[ \\t]{1,2}방"
+
+    // Excludes single-char conjunctions/group markers so spaced names never consume trailing `및`/`등`/`외`/`씨`/`님`.
+    private val SPACED_SYL = "[가-힣&&[^및등외씨님]]"
     private val PARTICLE_OR_END = """(?=$|[\s,.)\]/·(외등및]|(?:의|과|와|은|는|이|가|을|를|께|에게|님|씨)(?=$|[\s,.)\]/·(]))"""
 
-    // Matches spaced Hangul name (`김 가 온`) or compact 2-4 char name (`김가온`)
-    private val NAME_ATOM = """(?:[가-힣]\s+[가-힣]\s+[가-힣]|[가-힣]{2,4})"""
-    private val NON_TITLE_CONTINUATION_ATOM = """(?!(?:[가-힣]{0,4})?(?:$CORE_TITLES)(?:$|[가-힣\s,.)\]/·]))$NAME_ATOM"""
+    // Strictly bounded O(N) spaced Hangul names covering 2-, 3-, and 4-char names (incl. 2-char surnames).
+    private val SPACED_NAME_ATOM =
+        """(?:""" +
+            """$SPACED_SYL[ \t]{1,2}$SPACED_SYL[ \t]{1,2}$SPACED_SYL[ \t]{1,2}$SPACED_SYL(?![가-힣])|""" +
+            """(?:$COMPOUND_SURNAMES)[ \t]{1,2}$SPACED_SYL[ \t]{1,2}$SPACED_SYL(?![가-힣])|""" +
+            """(?:$SPACED_COMPOUND_SURNAMES)[ \t]{1,2}[가-힣]{2}|""" +
+            """(?:$COMPOUND_SURNAMES)[ \t]{1,2}[가-힣]{2}|""" +
+            """$SPACED_SYL[ \t]{1,2}$SPACED_SYL[ \t]{1,2}$SPACED_SYL(?![가-힣])|""" +
+            """(?:$COMPOUND_SURNAMES)[ \t]{1,2}$SPACED_SYL(?![가-힣])|""" +
+            """$SPACED_SYL[ \t]{1,2}[가-힣]{2}|""" +
+            """$SPACED_SYL[ \t]{1,2}$SPACED_SYL(?![가-힣])""" +
+            """)"""
 
-    // 1. Labeled lists: `참석자: 김가온, 박서준`, `참석자(김가온, 박서준)`, `참석: 김가온`, `대상: 김가온`, `담당: 이도현`
+    private val NAME_ATOM = """(?:$SPACED_NAME_ATOM|[가-힣]{2,4})"""
+    private val NON_TITLE_CONTINUATION_ATOM = """(?!(?:[가-힣]{0,4})?(?:$CORE_TITLES)(?:$|[가-힣\s,.)\]/·(]))$NAME_ATOM"""
+    private val NAME_LIST_EXPR = """$NON_TITLE_CONTINUATION_ATOM(?:[ \t]{0,2}[,·/][ \t]{0,2}$NON_TITLE_CONTINUATION_ATOM)*"""
+    private val OPTIONAL_PAREN_GROUP_SUFFIX = """(?:[ \t]{0,2}(?:외[ \t]{0,2}(?:\d+[ \t]{0,2}[명인]|다수)|등(?:[ \t]{0,2}\d+[ \t]{0,2}[명인])?))?"""
+
+    // Labeled attendee/contact lists: `참석자: 김가온, 박서준`, `참석자(김가온, 박서준)`
     private val LABELED_PERSON_COLON_RX = Regex(
-        """(참석자|참석|대상자|대상|작성자|담당자|담당|주재|주관|배석)\s*[:：]\s*($NAME_ATOM(?:\s*[,·/]\s*$NON_TITLE_CONTINUATION_ATOM)*)""",
+        """(참석자|참석|대상자|대상|작성자|담당자|담당|주재|주관|배석)[ \t]{0,2}[:：][ \t]{0,2}($NAME_LIST_EXPR)""",
     )
     private val LABELED_PERSON_PAREN_RX = Regex(
-        """(참석자|참석|대상자|대상|작성자|담당자|담당)\s*\(\s*($NAME_ATOM(?:\s*[,·/]\s*$NON_TITLE_CONTINUATION_ATOM)*)\s*\)""",
+        """(참석자|참석|대상자|대상|작성자|담당자|담당)[ \t]{0,2}\([ \t]{0,2}($NAME_LIST_EXPR)($OPTIONAL_PAREN_GROUP_SUFFIX)[ \t]{0,2}\)""",
     )
 
-    // 2. Title before single or comma/dot-separated multiple names (optional space: `과장 김가온, 박서준`, `과장김가온`, `세무과장 김가온의`)
+    // Parenthesized title/name forms: `홍길동(팀장)`, `김철수(재무과장)`, `과장(김철수)`, `팀장(홍길동, 박영희)`
+    private val NAMES_PAREN_TITLE_RX = Regex(
+        """(?<![가-힣])($NAME_LIST_EXPR)[ \t]{0,2}\([ \t]{0,2}((?:[가-힣]{1,4})?(?:$CORE_TITLES)(?:님|씨)?)[ \t]{0,2}\)""",
+    )
+    private val TITLE_PAREN_NAMES_RX = Regex(
+        """((?:[가-힣]{1,4})?(?:$CORE_TITLES))[ \t]{0,2}\([ \t]{0,2}($NAME_LIST_EXPR)($OPTIONAL_PAREN_GROUP_SUFFIX)[ \t]{0,2}\)""",
+    )
+
+    // Title before single or comma/dot/slash multiple names (`과장 김가온, 박서준`, `과장김가온`, `세무과장 김가온의`)
     private val TITLE_BEFORE_NAMES_RX = Regex(
-        """((?:[가-힣]{1,4})?(?:$CORE_TITLES))(\s*)($NON_TITLE_CONTINUATION_ATOM(?:\s*[,·/]\s*$NON_TITLE_CONTINUATION_ATOM)*)$PARTICLE_OR_END""",
+        """((?:[가-힣]{1,4})?(?:$CORE_TITLES))([ \t]{0,2})($NAME_LIST_EXPR)$PARTICLE_OR_END""",
     )
 
-    // 3. Name before (optional dept prefix +) title + optional honorific `님`/`씨` (`홍길동 팀장님`, `김가온 세무과장`, `[홍길동 과장]`, `홍길동 과장의`)
+    // Single or comma/dot/slash multi-name list before (optional dept prefix +) title (`김철수, 박영희 과장`, `홍길동 팀장님`)
     private val NAME_BEFORE_TITLE_RX = Regex(
-        """(?<=^|[\s,(\[/·:])($NAME_ATOM)\s+((?:[가-힣]{1,4})?(?:$CORE_TITLES)(?:님|씨)?)$PARTICLE_OR_END""",
+        """(?<![가-힣])($NAME_LIST_EXPR)[ \t]{1,2}((?:[가-힣]{1,4})?(?:$CORE_TITLES)(?:님|씨)?)$PARTICLE_OR_END""",
     )
     private val NAME_GLUED_BEFORE_TITLE_RX = Regex(
-        """(?<=^|[\s,(\[/·:])([가-힣]{2,4})($CORE_TITLES)(?:님|씨)?$PARTICLE_OR_END""",
+        """(?<![가-힣])([가-힣]{2,4})($CORE_TITLES)(?:님|씨)?$PARTICLE_OR_END""",
     )
 
-    // 4. Name with group/honorific suffix (`김가온 외 5명`, `박서준 등 3인`, `이도현 씨`, `정수진 님`)
+    // Name (compact or spaced 2..4 chars) with group/honorific suffix (`이 산 외 3명`, `남 궁 민 수 외 다수`, `윤재호 등`)
     private val NAME_WITH_GROUP_SUFFIX_RX = Regex(
-        """(?<=^|[\s,(\[/·:])([가-힣]{2,4})\s*(?:씨|님|외\s*\d+\s*[명인]|등\s*\d+\s*[명인])""",
+        """(?<![가-힣])($NAME_ATOM)(?:[ \t]{0,2}(?:씨(?=$|[\s,.)\]/·(])|님(?=$|[\s,.)\]/·(])|외[ \t]{0,2}(?:\d+[ \t]{0,2}[명인]|다수)|등[ \t]{0,2}\d+[ \t]{0,2}[명인])|[ \t]{1,2}등(?=$|[\s,.)\]/·(]))""",
     )
 
-    // Comprehensive Korean phone regex with bounded [ \t]{0,4} separators (strictly O(N), zero ReDoS):
-    // +82, (02) 2133-0101, TEL02-..., HP010-..., spaced dashes, masked ****/XXXX, compact 010xxxxxxxx, 내선
+    private val PHONE_MID = """(?:\d{3,4}|\*{3,4}|[Xx]{3,4}|●{3,4})"""
+    private val PHONE_LAST = """(?:\d{4}|\*{4}|[Xx]{4}|●{4})"""
+    private val KR_AREA_OR_CARRIER = """0(?:2|1[016789]|70|80|50\d?|[3-6][1-5])"""
+
+    // Comprehensive Korean phone regex with strictly bounded separators (O(N), zero ReDoS):
+    // +82, (02) 2133-0101, 02)2133-0101, 02) 2133-0101, 010 1234 5678, 02 2133 0101, dash/dot, compact 01x/070, 내선
     private val PHONE_RX = Regex(
-        """(?:\+82[ \t]{0,4}(?:[-.][ \t]{0,4})?(?:0)?\d{1,2}[ \t]{0,4}(?:[-.][ \t]{0,4})?(?:\d{3,4}|\*{3,4}|[Xx]{3,4})[ \t]{0,4}(?:[-.][ \t]{0,4})?(?:\d{4}|\*{4}|[Xx]{4})|""" +
-            """\(0\d{1,2}\)[ \t]{0,4}(?:\d{3,4}|\*{3,4}|[Xx]{3,4})[ \t]{0,4}(?:[-.][ \t]{0,4})?(?:\d{4}|\*{4}|[Xx]{4})|""" +
-            """(?:(?<![0-9])0\d{1,2}[ \t]{0,4}[-.][ \t]{0,4}(?:\d{3,4}|\*{3,4}|[Xx]{3,4})[ \t]{0,4}[-.][ \t]{0,4}(?:\d{4}|\*{4}|[Xx]{4}))|""" +
-            """(?<![0-9])01[016789]\d{7,8}(?![0-9])|""" +
+        """(?:\+82[ \t]{0,4}(?:[-.][ \t]{0,4})?(?:0)?\d{1,2}[ \t]{0,4}(?:[-.][ \t]{0,4})?$PHONE_MID[ \t]{0,4}(?:[-.][ \t]{0,4})?$PHONE_LAST|""" +
+            """(?:\(0\d{1,2}\)|(?<![0-9])0\d{1,2}\))[ \t]{0,4}$PHONE_MID[ \t]{0,4}(?:[-.][ \t]{0,4})?$PHONE_LAST|""" +
+            """(?<![0-9])0\d{1,2}[ \t]{0,4}[-.][ \t]{0,4}$PHONE_MID[ \t]{0,4}(?:[-.][ \t]{0,4}|[ \t]{1,2})$PHONE_LAST(?![0-9])|""" +
+            """(?<![0-9])$KR_AREA_OR_CARRIER[ \t]{1,2}$PHONE_MID[ \t]{1,2}$PHONE_LAST(?![0-9])|""" +
+            """(?<![0-9])(?:01[016789]|070)\d{7,8}(?![0-9])|""" +
             """내선[ \t]{0,4}(?:[:：][ \t]{0,4})?\d{3,4})""",
     )
 
-    // Raw or masked Korean RRN/FRN (`880101-1234567`, `880101-1******`) without broken trailing `\b` after `*`
-    private val RRN_OR_FRN_RX = Regex("""(?<!\d)\d{6}-[1-8](?:\d{6}|\*{6})(?![\d*])""")
+    // Raw or masked Korean RRN/FRN (`880101-1234567`, `880101 - 1234567`, `880101-1******`, `880101-1●●●●●●`, `880101-1xxxxxx`)
+    private val RRN_OR_FRN_RX = Regex(
+        """(?<!\d)\d{6}[ \t]{0,2}-[ \t]{0,2}(?:[1-8](?:\d{6}|[\*●Xx]{6}|\d[\*●Xx]{5}|\d{2}[\*●Xx]{4}|\d{3}[\*●Xx]{3})|[\*●Xx]{7})(?![\d\*●Xx])""",
+    )
     // Bounded-label RFC 5321 email pattern (strictly O(N), zero quadratic backtracking on long runs without '@')
     private val EMAIL_RX = Regex("""(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,16}[A-Za-z]{2,24}(?![A-Za-z0-9-])""")
     private val TITLE_STRIP_RX = Regex("""(?:$CORE_TITLES)""")
-    private val GROUP_SUFFIX_STRIP_RX = Regex("""(?:외\s*\d+\s*[명인]|등\s*\d+\s*[명인]|님|씨)""")
-    private val SPACED_KOREAN_NAME_RX = Regex("""[가-힣][ \t]+[가-힣][ \t]+[가-힣]""")
-    private val KOREAN_NAME_TOKEN_RX = Regex("""[가-힣]{2,4}""")
-
-    private val NON_NAME_STOPWORDS = setOf(
-        "서울", "시청", "구청", "도청", "간담", "간담회", "회의", "추진", "협의", "격려", "지원",
-        "예산", "회계", "세무", "재무", "정책", "행정", "기관", "유관", "부서", "직원", "기획",
-        "관계", "업무", "식사", "다과", "오찬", "만찬", "현장", "방문", "점검", "홍보", "총무",
-        "경제", "복지", "안전", "교통", "환경", "문화", "체육", "교육", "법무", "감사", "민원",
-        "취소", "환입", "정산", "지급", "집행", "시책", "유관기관", "지방세", "중소기업", "공공기관",
-        "경영", "경영지원", "재무회계", "세정", "경제정책", "기획조정",
+    private val GROUP_SUFFIX_STRIP_RX = Regex(
+        """(?:외[ \t]{0,2}(?:\d+[ \t]{0,2}[명인]|다수)|등[ \t]{0,2}\d+[ \t]{0,2}[명인]|[ \t]{1,2}등(?=$|[\s,.)\]/·(])|님|씨)""",
     )
+    private val SPACED_KOREAN_NAME_RX = Regex(SPACED_NAME_ATOM)
+    private val KOREAN_NAME_TOKEN_RX = Regex("""[가-힣]{2,4}""")
+    private val LIST_SPLIT_RX = Regex("""[ \t]{0,2}[,·/][ \t]{0,2}""")
+    private val INLINE_WS_RX = Regex("""[ \t]+""")
+
+    // Non-surname Korean determiners that precede 2-char nouns (`각 부서`, `본 사업`, `총 예산`)
+    private val NON_SURNAME_DETERMINERS = setOf("각", "본", "총", "매", "타", "신", "구")
+
+    // Administrative/corporate 2-char roots that never form personal names (excludes valid given names like `지원`)
+    private val ADMIN_NOUN_ROOTS = setOf(
+        "서울", "시청", "구청", "도청", "군청", "간담", "회의", "추진", "협의", "격려",
+        "예산", "회계", "세무", "재무", "정책", "행정", "기관", "유관", "부서", "직원", "기획",
+        "관계", "관련", "업무", "식사", "다과", "오찬", "만찬", "조찬", "현장", "방문", "점검",
+        "홍보", "총무", "경제", "복지", "안전", "교통", "환경", "문화", "체육", "교육", "법무",
+        "감사", "민원", "취소", "환입", "정산", "지급", "집행", "지출", "시책", "경영", "세정",
+        "조정", "정정", "운영", "관리", "검토", "보고", "협력", "상담", "출장", "포상", "표창",
+        "개최", "참석", "진행", "결제", "구매", "구입", "반납", "회식", "식대", "논의", "토론",
+        "면담", "초청", "접대", "의전", "대외", "외부", "내부", "민간", "공공", "행사", "사업",
+        "지방", "중소", "기업", "자료", "내역", "품의", "계약", "발주", "입찰", "납품", "검수",
+        "심사", "조사", "평가", "승인", "결재", "기안", "안내", "공고", "협조", "요청", "신청",
+        "접수", "처리", "조치", "대응", "대책", "계획", "방안", "전략", "과제", "성과", "실적",
+        "현황", "통계", "분석", "연구", "용역", "자문", "연수", "훈련", "견학", "시찰", "위문",
+        "축하", "조의", "경조", "화환", "청사", "시설", "물품", "자산", "결산", "보안", "전산",
+    )
+
+    private val ADMIN_3CHAR_SUFFIXES = setOf(
+        '회', '단', '식', '비', '금', '료', '건', '실', '국', '과', '부', '처', '청', '팀', '원', '소', '자', '진',
+    )
+
+    private val NON_NAME_STOPWORDS = ADMIN_NOUN_ROOTS + setOf(
+        "지원", "간담회", "협의회", "보고회", "설명회", "위원회", "심의회", "자문회", "공청회", "토론회",
+        "업무협의", "시책추진", "업무추진", "예산조정", "예산정산", "현장점검", "현장방문", "직원격려",
+        "부서운영", "대외협력", "민원상담", "취소환입", "정정환입", "오찬간담", "만찬간담", "식사간담",
+        "행사지원", "사업추진", "자료검토", "업무보고", "정책협의", "유관기관", "관계기관", "관련부서",
+        "담당부서", "유관부서", "지방세", "중소기업", "공공기관", "경영지원", "재무회계", "경제정책",
+        "기획조정", "관계자", "추진단", "실무진", "참석자", "대상자", "작성자", "담당자", "워크숍",
+        "세미나", "기념식", "추진비", "지급품의", "집행내역", "사용목적", "부분취소", "오기정정",
+    )
+
+    private fun isPlausibleKoreanName(rawAtom: String): Boolean {
+        val trimmed = rawAtom.trim()
+        if (trimmed.isEmpty()) return false
+        val parts = trimmed.split(INLINE_WS_RX).filter { it.isNotEmpty() }
+        val compact = parts.joinToString("")
+        if (compact.length !in 2..4) return false
+        if (!compact.all { it in '가'..'힣' }) return false
+        if (compact in NON_NAME_STOPWORDS || CORE_TITLE_EXACT_RX.matches(compact)) return false
+        if (parts.size == 2 && parts[0].length == 1 && parts[1].length == 2) {
+            if (parts[0] in NON_SURNAME_DETERMINERS ||
+                parts[1] in ADMIN_NOUN_ROOTS ||
+                CORE_TITLE_EXACT_RX.matches(parts[1])
+            ) {
+                return false
+            }
+        }
+        if (compact.length == 3 &&
+            compact.substring(0, 2) in ADMIN_NOUN_ROOTS &&
+            compact[2] in ADMIN_3CHAR_SUFFIXES
+        ) {
+            return false
+        }
+        if (compact.length == 4 && compact.substring(0, 2) !in COMPOUND_SURNAME_SET) {
+            if (compact.substring(0, 2) in ADMIN_NOUN_ROOTS || compact.substring(2, 4) in ADMIN_NOUN_ROOTS) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun buildFlexibleNameRegex(name: String): Regex? {
+        val compact = name.replace(INLINE_WS_RX, "")
+        if (compact.length < 2 || !compact.all { it in '가'..'힣' }) return null
+        val pattern = compact.map { Regex.escape(it.toString()) }.joinToString("""[ \t]{0,2}""")
+        return Regex(pattern)
+    }
 
     private fun isDroppedKey(normKey: String): Boolean {
         val upper = normKey.uppercase()
@@ -154,15 +261,15 @@ object PublicFeedPiiSanitizer {
         val out = linkedSetOf<String>()
         for (m in SPACED_KOREAN_NAME_RX.findAll(cleaned)) {
             val spaced = m.value
-            val compact = spaced.replace(Regex("[ \t]+"), "")
-            if (compact !in NON_NAME_STOPWORDS && !Regex("^($CORE_TITLES)$").matches(compact)) {
+            val compact = spaced.replace(INLINE_WS_RX, "")
+            if (isPlausibleKoreanName(spaced)) {
                 out.add(spaced)
                 out.add(compact)
             }
         }
         for (m in KOREAN_NAME_TOKEN_RX.findAll(cleaned)) {
             val tok = m.value
-            if (tok !in NON_NAME_STOPWORDS && !Regex("^($CORE_TITLES)$").matches(tok)) {
+            if (isPlausibleKoreanName(tok)) {
                 out.add(tok)
             }
         }
@@ -185,30 +292,34 @@ object PublicFeedPiiSanitizer {
     }
 
     private fun isPlausibleNameList(segment: String): Boolean {
-        val atoms = segment.split(Regex("""\s*[,·/]\s*""")).map { it.replace(" ", "") }.filter { it.isNotEmpty() }
+        val atoms = segment.split(LIST_SPLIT_RX).map { it.trim() }.filter { it.isNotEmpty() }
         if (atoms.isEmpty()) return false
-        return atoms.any { atom -> atom.length in 2..4 && atom !in NON_NAME_STOPWORDS && !Regex("^($CORE_TITLES)$").matches(atom) }
+        return atoms.any { isPlausibleKoreanName(it) }
     }
 
-    /**
-     * Strips phone numbers, RRNs/FRNs (raw & masked), emails, explicit dropped-column names,
-     * and Korean officials' names from free-text fields (`TITLE`, `EXEC_PURPOSE`, `DEPT_NM`, etc.),
-     * and neutralizes CSV formula injection triggers.
-     */
-    fun sanitizeFreeText(
-        rawText: String,
-        explicitNamesToScrub: Set<String> = emptySet(),
-        maxCellChars: Int = kr.ai.os.ingest.ArchiveSecurityLimits.DEFAULT.maxCellChars,
-    ): Pair<String, Int> {
-        if (rawText.length > maxCellChars) {
-            throw Layer0Error("ERR_CSV_CELL_TOO_LARGE", "Public feed text cell length=${rawText.length} exceeds maxCellChars=$maxCellChars")
+    private fun redactNameListSegment(segment: String, onRedacted: () -> Unit): String {
+        val atoms = segment.split(LIST_SPLIT_RX)
+        val redactedAtoms = atoms.map { atom ->
+            if (isPlausibleKoreanName(atom)) {
+                onRedacted()
+                "[REDACTED_OFFICIAL]"
+            } else {
+                atom
+            }
         }
-        var text = CanonicalJson.normalizeNfc(rawText).trim()
+        return redactedAtoms.joinToString(", ")
+    }
+
+    private fun runPiiScrubPasses(
+        input: String,
+        flexibleExplicitPatterns: List<Pair<String, Regex?>>,
+    ): Pair<String, Int> {
+        var text = input
         var redactions = 0
 
         // Bounded fixed-point loop prevents single-pass sanitizer splices (e.g., "내선 123402-2133-0101")
         // from uncovering a second phone/RRN/name token after an adjacent match is redacted.
-        for (pass in 0 until 4) {
+        for (pass in 0 until 6) {
             val beforePass = text
             text = RRN_OR_FRN_RX.replace(text) {
                 redactions++
@@ -228,31 +339,46 @@ object PublicFeedPiiSanitizer {
                 if (!isPlausibleNameList(m.groupValues[2])) {
                     m.value
                 } else {
-                    redactions++
-                    "${m.groupValues[1]}: [REDACTED_OFFICIAL]"
+                    val replaced = redactNameListSegment(m.groupValues[2]) { redactions++ }
+                    "${m.groupValues[1]}: $replaced"
                 }
             }
             text = LABELED_PERSON_PAREN_RX.replace(text) { m ->
                 if (!isPlausibleNameList(m.groupValues[2])) {
                     m.value
                 } else {
-                    redactions++
-                    "${m.groupValues[1]}([REDACTED_OFFICIAL])"
+                    val replaced = redactNameListSegment(m.groupValues[2]) { redactions++ }
+                    "${m.groupValues[1]}($replaced${m.groupValues[3]})"
+                }
+            }
+            text = NAMES_PAREN_TITLE_RX.replace(text) { m ->
+                if (!isPlausibleNameList(m.groupValues[1])) {
+                    m.value
+                } else {
+                    val replaced = redactNameListSegment(m.groupValues[1]) { redactions++ }
+                    "$replaced(${m.groupValues[2]})"
+                }
+            }
+            text = TITLE_PAREN_NAMES_RX.replace(text) { m ->
+                if (!isPlausibleNameList(m.groupValues[2])) {
+                    m.value
+                } else {
+                    val replaced = redactNameListSegment(m.groupValues[2]) { redactions++ }
+                    "${m.groupValues[1]}($replaced${m.groupValues[3]})"
                 }
             }
             // Apply name-before-title BEFORE title-before-names so "김가온 세무과장" redacts 김가온, not 세무.
             text = NAME_BEFORE_TITLE_RX.replace(text) { m ->
-                val candidateCompact = m.groupValues[1].replace(" ", "")
-                if (candidateCompact in NON_NAME_STOPWORDS || Regex("^($CORE_TITLES)$").matches(candidateCompact)) {
+                if (!isPlausibleNameList(m.groupValues[1])) {
                     m.value
                 } else {
-                    redactions++
-                    "[REDACTED_OFFICIAL] ${m.groupValues[2]}"
+                    val replaced = redactNameListSegment(m.groupValues[1]) { redactions++ }
+                    "$replaced ${m.groupValues[2]}"
                 }
             }
             text = NAME_GLUED_BEFORE_TITLE_RX.replace(text) { m ->
                 val candidate = m.groupValues[1]
-                if (candidate in NON_NAME_STOPWORDS || Regex("^($CORE_TITLES)$").matches(candidate)) {
+                if (!isPlausibleKoreanName(candidate)) {
                     m.value
                 } else {
                     redactions++
@@ -265,40 +391,67 @@ object PublicFeedPiiSanitizer {
                 if (!isPlausibleNameList(namesPart)) {
                     m.value
                 } else {
-                    val atoms = namesPart.split(Regex("""\s*[,·/]\s*"""))
-                    val redactedAtoms = atoms.map { atom ->
-                        val compact = atom.replace(" ", "")
-                        if (compact in NON_NAME_STOPWORDS || Regex("^($CORE_TITLES)$").matches(compact)) {
-                            atom
-                        } else {
-                            redactions++
-                            "[REDACTED_OFFICIAL]"
-                        }
-                    }
-                    "$titlePart ${redactedAtoms.joinToString(", ")}"
+                    val replaced = redactNameListSegment(namesPart) { redactions++ }
+                    "$titlePart $replaced"
                 }
             }
             text = NAME_WITH_GROUP_SUFFIX_RX.replace(text) { m ->
                 val candidate = m.groupValues[1]
-                if (candidate in NON_NAME_STOPWORDS || Regex("^($CORE_TITLES)$").matches(candidate)) {
+                if (!isPlausibleKoreanName(candidate)) {
                     m.value
                 } else {
                     redactions++
                     m.value.replaceFirst(candidate, "[REDACTED_OFFICIAL]")
                 }
             }
-            for (name in explicitNamesToScrub.sortedByDescending { it.length }) {
-                if (name.length >= 2 && text.contains(name)) {
+            for ((rawName, flexRx) in flexibleExplicitPatterns) {
+                if (flexRx != null) {
+                    text = flexRx.replace(text) {
+                        redactions++
+                        "[REDACTED_OFFICIAL]"
+                    }
+                } else if (rawName.length >= 2 && text.contains(rawName)) {
                     redactions++
-                    text = text.replace(name, "[REDACTED_OFFICIAL]")
+                    text = text.replace(rawName, "[REDACTED_OFFICIAL]")
                 }
             }
             if (text == beforePass) break
         }
-        // Neutralize CSV formula injection ONCE after PII placeholder expansion so cells at maxCellChars
+        return text to redactions
+    }
+
+    /**
+     * Strips phone numbers, RRNs/FRNs (raw & masked), emails, explicit dropped-column names
+     * (compact + flexible-space variants), and Korean officials' names from free-text fields
+     * (`TITLE`, `EXEC_PURPOSE`, `DEPT_NM`, etc.), and neutralizes CSV formula injection triggers.
+     */
+    fun sanitizeFreeText(
+        rawText: String,
+        explicitNamesToScrub: Set<String> = emptySet(),
+        maxCellChars: Int = kr.ai.os.ingest.ArchiveSecurityLimits.DEFAULT.maxCellChars,
+    ): Pair<String, Int> {
+        if (rawText.length > maxCellChars) {
+            throw Layer0Error("ERR_CSV_CELL_TOO_LARGE", "Public feed text cell length=${rawText.length} exceeds maxCellChars=$maxCellChars")
+        }
+        val normalized = CanonicalJson.normalizeNfc(rawText).trim()
+        val flexPatterns = explicitNamesToScrub
+            .map { CanonicalJson.normalizeNfc(it).trim() }
+            .filter { it.length >= 2 }
+            .distinctBy { it.replace(INLINE_WS_RX, "") }
+            .sortedByDescending { it.replace(INLINE_WS_RX, "").length }
+            .map { name -> name to buildFlexibleNameRegex(name) }
+
+        val (scrubbed, r1) = runPiiScrubPasses(normalized, flexPatterns)
+        // Neutralize CSV formula injection after PII placeholder expansion so cells at maxCellChars
         // never fail on synthetic placeholder/apostrophe length expansion.
-        val safeCell = CsvSecuritySanitizer.neutralizeCell(text, maxOf(maxCellChars, text.length))
-        return safeCell.sanitized to redactions
+        val safeCell = CsvSecuritySanitizer.neutralizeCell(scrubbed, maxOf(maxCellChars, scrubbed.length))
+        if (!safeCell.wasNeutralized) {
+            return safeCell.sanitized to r1
+        }
+        // Re-run scrub if control-char flattening in neutralizeCell exposed an adjacent PII pattern.
+        val (reScrubbed, r2) = runPiiScrubPasses(safeCell.sanitized, flexPatterns)
+        val finalCell = CsvSecuritySanitizer.neutralizeCell(reScrubbed, maxOf(maxCellChars, reScrubbed.length))
+        return finalCell.sanitized to (r1 + r2)
     }
 
     /**
@@ -319,12 +472,19 @@ object PublicFeedPiiSanitizer {
 
     /**
      * Fail-closed post-sanitization verification asserting zero dropped PII columns, zero phone/RRN/email
-     * patterns, zero residual labeled attendee/official name lists, and zero surviving explicit names.
+     * patterns, zero residual official-name patterns (all forms), and zero surviving explicit names
+     * (including flexible-space variants).
      */
     fun assertZeroPiiLeak(
         sanitizedFields: Map<String, String>,
         forbiddenExplicitNames: Set<String> = emptySet(),
     ) {
+        val explicitMatchers = forbiddenExplicitNames
+            .map { CanonicalJson.normalizeNfc(it).trim() }
+            .filter { it.length >= 2 }
+            .distinctBy { it.replace(INLINE_WS_RX, "") }
+            .map { name -> name to buildFlexibleNameRegex(name) }
+
         for ((k, v) in sanitizedFields) {
             val normKey = CanonicalJson.normalizeNfc(k).trim()
             if (isDroppedKey(normKey)) {
@@ -349,8 +509,39 @@ object PublicFeedPiiSanitizer {
                     throw Layer0Error("ERR_PII_NAME_LEAK", "Parenthesized official name survived sanitization in field '$normKey'")
                 }
             }
-            for (name in forbiddenExplicitNames) {
-                if (name.length >= 2 && v.contains(name)) {
+            for (m in NAMES_PAREN_TITLE_RX.findAll(v)) {
+                if (isPlausibleNameList(m.groupValues[1])) {
+                    throw Layer0Error("ERR_PII_NAME_LEAK", "Name(Title) official pattern survived sanitization in field '$normKey'")
+                }
+            }
+            for (m in TITLE_PAREN_NAMES_RX.findAll(v)) {
+                if (isPlausibleNameList(m.groupValues[2])) {
+                    throw Layer0Error("ERR_PII_NAME_LEAK", "Title(Name) official pattern survived sanitization in field '$normKey'")
+                }
+            }
+            for (m in NAME_BEFORE_TITLE_RX.findAll(v)) {
+                if (isPlausibleNameList(m.groupValues[1])) {
+                    throw Layer0Error("ERR_PII_NAME_LEAK", "Name-before-title official pattern survived sanitization in field '$normKey'")
+                }
+            }
+            for (m in NAME_GLUED_BEFORE_TITLE_RX.findAll(v)) {
+                if (isPlausibleKoreanName(m.groupValues[1])) {
+                    throw Layer0Error("ERR_PII_NAME_LEAK", "Glued official name survived sanitization in field '$normKey'")
+                }
+            }
+            for (m in TITLE_BEFORE_NAMES_RX.findAll(v)) {
+                if (isPlausibleNameList(m.groupValues[3])) {
+                    throw Layer0Error("ERR_PII_NAME_LEAK", "Title-before-name official pattern survived sanitization in field '$normKey'")
+                }
+            }
+            for (m in NAME_WITH_GROUP_SUFFIX_RX.findAll(v)) {
+                if (isPlausibleKoreanName(m.groupValues[1])) {
+                    throw Layer0Error("ERR_PII_NAME_LEAK", "Group-suffixed official name survived sanitization in field '$normKey'")
+                }
+            }
+            for ((name, flexRx) in explicitMatchers) {
+                val leaked = if (flexRx != null) flexRx.containsMatchIn(v) else v.contains(name)
+                if (leaked) {
                     throw Layer0Error("ERR_PII_NAME_LEAK", "Dropped official name leaked in field '$normKey'")
                 }
             }

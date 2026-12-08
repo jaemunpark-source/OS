@@ -866,4 +866,267 @@ class HostileKrDocsParserTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `test11 blind audit d02 d03 d04 d05 regressions close zip symlinks url traversal csv bypasses dual parser divergence deflate biff8 and amount edge cases`() {
+        val dir = Files.createTempDirectory("os-blind-audit-reg-").toFile()
+        try {
+            // D-02 (a): Unix symlink ZIP entry MUST fail closed with ERR_ZIP_SLIP_TRAVERSAL.
+            val symlinkZip = File(dir, "symlink.xlsx")
+            org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream(symlinkZip).use { zout ->
+                val symEntry = org.apache.commons.compress.archivers.zip.ZipArchiveEntry("xl/link.xml").apply {
+                    unixMode = 0xA1FF // Unix symlink (S_IFLNK | 0777)
+                }
+                zout.putArchiveEntry(symEntry)
+                zout.write("/etc/passwd".toByteArray(StandardCharsets.UTF_8))
+                zout.closeArchiveEntry()
+            }
+            assertEquals(
+                "ERR_ZIP_SLIP_TRAVERSAL",
+                assertFailsWith<Layer0Error> { ArchiveXmlSecurityGuard.validateZipArchive(symlinkZip) }.code,
+            )
+            assertEquals(
+                "ERR_ZIP_SLIP_TRAVERSAL",
+                assertFailsWith<Layer0Error> { OoxmlSurgicalParser.inspect(symlinkZip, "SYMLINK-XLSX") }.code,
+            )
+            assertEquals(
+                "ERR_ZIP_SLIP_TRAVERSAL",
+                assertFailsWith<Layer0Error> { ArchiveXmlSecurityGuard.readBoundedZipStream(symlinkZip.readBytes()) }.code,
+            )
+
+            // D-02 (b): Percent-encoded traversal (%2e%2e, %2f, %5c, %00, %25) in .rels, .hpf, and ZIP entry paths.
+            for (badEntry in listOf(
+                "xl/%2e%2e/escape.xml",
+                "xl/%2E%2E%2Fescape.xml",
+                "xl/%252e%252e/escape.xml",
+                "xl/sheet%00.xml",
+                "xl/worksheets/./sheet1.xml",
+                "xl\\worksheets\\sheet1.xml",
+            )) {
+                assertEquals(
+                    "ERR_ZIP_SLIP_TRAVERSAL",
+                    assertFailsWith<Layer0Error>("Expected Zip-Slip refusal for '$badEntry'") {
+                        ArchiveXmlSecurityGuard.validateZipEntryPath(badEntry)
+                    }.code,
+                )
+            }
+            val ct = """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>""".toByteArray()
+            val wb = """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>""".toByteArray()
+            val pctRels = """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="%2e%2e/%2e%2e/escape.xml"/></Relationships>""".toByteArray()
+            val pctXlsx = File(dir, "pct-rels.xlsx")
+            writeZip(pctXlsx, listOf("[Content_Types].xml" to ct, "xl/workbook.xml" to wb, "xl/_rels/workbook.xml.rels" to pctRels))
+            assertEquals(
+                "ERR_ZIP_SLIP_TRAVERSAL",
+                assertFailsWith<Layer0Error> { OoxmlSurgicalParser.inspect(pctXlsx, "PCT-RELS-XLSX") }.code,
+            )
+
+            val containerXml = """<?xml version="1.0" encoding="UTF-8"?><ocf:container xmlns:ocf="urn:oasis:names:tc:opendocument:xmlns:container"><ocf:rootfiles><ocf:rootfile full-path="Contents/content.hpf" media-type="application/hwpml-package+xml"/></ocf:rootfiles></ocf:container>""".toByteArray()
+            val pctHpf = """<?xml version="1.0" encoding="UTF-8"?><opf:package xmlns:opf="http://www.idpf.org/2007/opf/"><opf:manifest><opf:item id="section0" href="%2e%2e/escape.xml" media-type="application/xml"/></opf:manifest><opf:spine><opf:itemref idref="section0"/></opf:spine></opf:package>""".toByteArray()
+            val pctHwpx = File(dir, "pct-hpf.hwpx")
+            writeZip(pctHwpx, listOf("mimetype" to "application/hwp+zip".toByteArray(), "META-INF/container.xml" to containerXml, "Contents/content.hpf" to pctHpf))
+            assertEquals(
+                "ERR_ZIP_SLIP_TRAVERSAL",
+                assertFailsWith<Layer0Error> { HwpxSurgicalParser.extractHwpxlibText(pctHwpx) }.code,
+            )
+
+            // D-02 (c): Shadowed `xl/worksheets/./sheet1.xml` alongside `xl/worksheets/sheet1.xml` fails closed.
+            val shadowedZip = File(dir, "shadowed.xlsx")
+            val benignSheet = """<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>""".toByteArray()
+            writeZip(
+                shadowedZip,
+                listOf("xl/worksheets/sheet1.xml" to benignSheet, "xl/worksheets/./sheet1.xml" to benignSheet),
+            )
+            assertEquals(
+                "ERR_ZIP_SLIP_TRAVERSAL",
+                assertFailsWith<Layer0Error> { ArchiveXmlSecurityGuard.validateZipArchive(shadowedZip) }.code,
+            )
+            assertEquals(
+                "ERR_ZIP_SLIP_TRAVERSAL",
+                assertFailsWith<Layer0Error> { ArchiveXmlSecurityGuard.readBoundedZipStream(shadowedZip.readBytes()) }.code,
+            )
+
+            // D-03: All 8+ CSV C0 control, invisible Unicode, and mid-cell \t / \u2028 / \u2029 formula bypasses.
+            val d03Payloads = listOf(
+                "\u0000=1+1",
+                "\u0001=CMD|'/C calc'!A0",
+                "\u200C=1+1",
+                "\u200D+2+2",
+                "\u2060-3+4",
+                "\u2028=1+1",
+                "\u2029@SUM(1+1)",
+                "normal\t=1+1",
+                "'quoted\t=CMD|'/C calc'!A0",
+                "normal\u2028=1+1",
+                "normal\u2029+2+2",
+            )
+            for (payload in d03Payloads) {
+                assertNotNull(CsvSecuritySanitizer.detectFormulaTrigger(payload), "D-03 missed trigger on '${payload.map { "\\u%04x".format(it.code) }}'")
+                val clean = CsvSecuritySanitizer.neutralizeCell(payload)
+                assertTrue(clean.wasNeutralized, "D-03 failed to neutralize payload")
+                assertTrue(clean.sanitized.startsWith("'"), "D-03 missing apostrophe prefix: '${clean.sanitized}'")
+                assertNull(CsvSecuritySanitizer.detectFormulaTrigger(clean.sanitized), "D-03 residual trigger after neutralization: '${clean.sanitized}'")
+            }
+
+            // D-04 (a): XLSX dual-parser catches per-sheet cell value divergence even when sheet names,
+            // formula count, merged ranges, and non-empty cell counts are identical.
+            val divXlsx = File(dir, "diverge.xlsx")
+            val divCt = """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/customStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>""".toByteArray()
+            val rootRels = """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>""".toByteArray()
+            val wbRelsCustomSst = """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="customStrings.xml"/></Relationships>""".toByteArray()
+            val surgicalSst = """<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>100000</t></si></sst>""".toByteArray()
+            val poiCustomSst = """<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>999999</t></si></sst>""".toByteArray()
+            val sstRefSheet = """<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>""".toByteArray()
+            writeZip(
+                divXlsx,
+                listOf(
+                    "[Content_Types].xml" to divCt,
+                    "_rels/.rels" to rootRels,
+                    "xl/workbook.xml" to wb,
+                    "xl/_rels/workbook.xml.rels" to wbRelsCustomSst,
+                    "xl/sharedStrings.xml" to surgicalSst,
+                    "xl/customStrings.xml" to poiCustomSst,
+                    "xl/worksheets/sheet1.xml" to sstRefSheet,
+                ),
+            )
+            val xlsxDivReport = DualParserCrossChecker.verifyXlsxDualParse(divXlsx, "XLSX-DIV-01")
+            assertFalse(xlsxDivReport.passed, "D-04 expected XLSX dual-parse to fail on cell value divergence: $xlsxDivReport")
+            assertTrue(
+                xlsxDivReport.mismatches.any { it.contains("CELL_VALUE_DIGEST_MISMATCH") },
+                "D-04 expected CELL_VALUE_DIGEST_MISMATCH, got: ${xlsxDivReport.mismatches}",
+            )
+
+            // D-04 (b): HWPX dual-parser symmetric check catches hidden hwpxlib-only text AND 1-char numeric divergence.
+            val baseHwpx = PublicFeedSampleBundles.buildMinimalHwpxWithBodyLines(File(dir, "base-sym.hwpx"), listOf("수량 5"))
+            val entriesMap = ArchiveXmlSecurityGuard.readBoundedZipStream(baseHwpx.readBytes())
+            // Variant 1: Contents/section0.xml empty, spine redirected to Contents/alt_sec.xml with hidden text.
+            val origSec0 = String(entriesMap.getValue("Contents/section0.xml"), StandardCharsets.UTF_8)
+            val emptySec0 = origSec0.replace("수량 5", "")
+            val altSec = origSec0.replace("수량 5", "숨김지급 999,000원")
+            val origHpf = String(entriesMap.getValue("Contents/content.hpf"), StandardCharsets.UTF_8)
+            val redirectHpf = origHpf.replace("Contents/section0.xml", "Contents/alt_sec.xml")
+            val hiddenHwpx = File(dir, "hidden-lib.hwpx")
+            ZipOutputStream(FileOutputStream(hiddenHwpx)).use { zout ->
+                val mimeBytes = entriesMap.getValue("mimetype")
+                val mimeEntry = ZipEntry("mimetype").apply {
+                    method = ZipEntry.STORED
+                    size = mimeBytes.size.toLong()
+                    compressedSize = mimeBytes.size.toLong()
+                    crc = java.util.zip.CRC32().apply { update(mimeBytes) }.value
+                }
+                zout.putNextEntry(mimeEntry)
+                zout.write(mimeBytes)
+                zout.closeEntry()
+                for ((n, b) in entriesMap) {
+                    if (n == "mimetype") continue
+                    val outBytes = when (n) {
+                        "Contents/section0.xml" -> emptySec0.toByteArray(StandardCharsets.UTF_8)
+                        "Contents/content.hpf" -> redirectHpf.toByteArray(StandardCharsets.UTF_8)
+                        else -> b
+                    }
+                    zout.putNextEntry(ZipEntry(n).apply { method = ZipEntry.DEFLATED })
+                    zout.write(outBytes)
+                    zout.closeEntry()
+                }
+                zout.putNextEntry(ZipEntry("Contents/alt_sec.xml").apply { method = ZipEntry.DEFLATED })
+                zout.write(altSec.toByteArray(StandardCharsets.UTF_8))
+                zout.closeEntry()
+            }
+            val hiddenReport = DualParserCrossChecker.verifyHwpxDualParse(hiddenHwpx, "HWPX-DIV-HIDDEN")
+            assertFalse(hiddenReport.passed, "D-04 expected HWPX dual-parse to fail when hwpxlib sees text directXml missed: $hiddenReport")
+            assertTrue(
+                hiddenReport.mismatches.any { it.contains("BODY_TEXT_MISSING_IN_DIRECT_XML") || it.contains("BODY_TOKEN_MISSING_IN_DIRECT_XML") },
+                "D-04 expected symmetric mismatch, got: ${hiddenReport.mismatches}",
+            )
+
+            // Variant 2: 1-char numeric token mismatch ("수량 5" in section0.xml vs "수량 9" in alt_sec.xml).
+            val altSecNum = origSec0.replace("수량 5", "수량 9")
+            val digitDivHwpx = File(dir, "digit-div.hwpx")
+            ZipOutputStream(FileOutputStream(digitDivHwpx)).use { zout ->
+                val mimeBytes = entriesMap.getValue("mimetype")
+                val mimeEntry = ZipEntry("mimetype").apply {
+                    method = ZipEntry.STORED
+                    size = mimeBytes.size.toLong()
+                    compressedSize = mimeBytes.size.toLong()
+                    crc = java.util.zip.CRC32().apply { update(mimeBytes) }.value
+                }
+                zout.putNextEntry(mimeEntry)
+                zout.write(mimeBytes)
+                zout.closeEntry()
+                for ((n, b) in entriesMap) {
+                    if (n == "mimetype") continue
+                    val outBytes = if (n == "Contents/content.hpf") redirectHpf.toByteArray(StandardCharsets.UTF_8) else b
+                    zout.putNextEntry(ZipEntry(n).apply { method = ZipEntry.DEFLATED })
+                    zout.write(outBytes)
+                    zout.closeEntry()
+                }
+                zout.putNextEntry(ZipEntry("Contents/alt_sec.xml").apply { method = ZipEntry.DEFLATED })
+                zout.write(altSecNum.toByteArray(StandardCharsets.UTF_8))
+                zout.closeEntry()
+            }
+            val digitReport = DualParserCrossChecker.verifyHwpxDualParse(digitDivHwpx, "HWPX-DIV-DIGIT")
+            assertFalse(digitReport.passed, "D-04 expected HWPX dual-parse to catch 1-char numeric divergence ('5' vs '9'): $digitReport")
+
+            // D-05 (a): Truncated DEFLATE and preset-dictionary zlib streams MUST fail closed.
+            val samplePlain = "한국형 회계 원장 압축 스트림 무결성 검증 데이터 ".repeat(40).toByteArray(StandardCharsets.UTF_8)
+            val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+            deflater.setInput(samplePlain)
+            deflater.finish()
+            val validDeflated = ByteArrayOutputStream().apply {
+                val b = ByteArray(1024)
+                while (!deflater.finished()) {
+                    val n = deflater.deflate(b)
+                    if (n > 0) write(b, 0, n)
+                }
+            }.toByteArray()
+            deflater.end()
+            val truncatedDeflate = validDeflated.copyOf(maxOf(1, validDeflated.size - 4))
+            assertEquals(
+                "ERR_ARCHIVE_DECOMPRESS_FAILED",
+                assertFailsWith<Layer0Error> {
+                    ArchiveXmlSecurityGuard.inflateBounded(truncatedDeflate, nowrap = true, context = "truncated-deflate")
+                }.code,
+            )
+            // Zlib header 0x78 0xBB sets FDICT=1 (preset dictionary required).
+            val presetDictZlib = byteArrayOf(0x78, 0xBB.toByte(), 0x00, 0x00, 0x00, 0x01, 0x03, 0x00)
+            assertEquals(
+                "ERR_ARCHIVE_DECOMPRESS_FAILED",
+                assertFailsWith<Layer0Error> {
+                    ArchiveXmlSecurityGuard.inflateBounded(presetDictZlib, nowrap = false, context = "preset-dict-zlib")
+                }.code,
+            )
+
+            // D-05 (b): Trailing 1..3 garbage bytes at EOF in BIFF8 Workbook stream MUST fail closed.
+            val trailingBiff8 = ByteBuffer.allocate(4 + 16 + 4 + 2).order(ByteOrder.LITTLE_ENDIAN)
+                .putShort(0x0809).putShort(16).put(ByteArray(16))
+                .putShort(0x000A).putShort(0)
+                .put(0xAA.toByte()).put(0xBB.toByte()) // 2 trailing bytes
+                .array()
+            assertEquals(
+                "ERR_XLS_MALFORMED_BIFF8",
+                assertFailsWith<Layer0Error> { XlsBiff8Parser.scanBiff8RecordHeaders(trailingBiff8) }.code,
+            )
+
+            // D-05 (c): Mid-number currency symbols and malformed comma grouping MUST fail closed.
+            for (badAmt in listOf(
+                "1KRW234",
+                "1원234",
+                "1₩234",
+                "1,23",
+                "1,2,345",
+                "1234,567",
+                ",1,000",
+                "1,000,",
+                "1,,000",
+            )) {
+                assertEquals(
+                    "ERR_INVALID_KOREAN_AMOUNT",
+                    assertFailsWith<Layer0Error>("D-05 expected rejection for '$badAmt'") {
+                        KoreanAmountParser.parseKoreanAmountMinor(badAmt)
+                    }.code,
+                )
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
