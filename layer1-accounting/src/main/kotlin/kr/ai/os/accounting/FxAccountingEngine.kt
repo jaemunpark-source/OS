@@ -976,7 +976,7 @@ class FxAccountingService(
             )
         }
 
-        val res = writeGate.submit(
+        val res = writeGate.submitWithTx(
             SubmitBundle(
                 bundleId = req.bundleId,
                 entityId = req.entityId,
@@ -1003,8 +1003,8 @@ class FxAccountingService(
                 legs = legs,
                 nowUtc = req.nowUtc,
             ),
-        ) { conn, _ ->
-            Layer1PeriodLockGuard.assertPeriodWritableInTx(conn, req.entityId, "STATUTORY", req.attributedPeriod, req.actor)
+        ) { tx, _ ->
+            Layer1PeriodLockGuard.assertPeriodWritableInTx(tx.moduleExecutor(), req.entityId, "STATUTORY", req.attributedPeriod, req.actor)
         }
 
         return ForeignSettlementResult(

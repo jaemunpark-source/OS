@@ -297,6 +297,38 @@ class Wave2OfflineGatewayAndBt04Bt08Test {
                 )
             }.code,
         )
+
+        // 3B. m-02: Reject rawUserInfo (@ in authority), cloud metadata IPs/hosts, FRNs [5-8], unhyphenated mobiles, and emails.
+        val forbiddenOfflineUrls = listOf(
+            "https://user:secret" + "@" + "api.anthropic.test/v1/messages",
+            "https://169.254.169.254/v1/messages",
+            "https://[fd00:ec2::254]/v1/messages",
+            "https://metadata.google.internal/v1/messages",
+        )
+        for (badUrl in forbiddenOfflineUrls) {
+            assertEquals(
+                "ERR_INVALID_ENDPOINT_URL",
+                assertFailsWith<Layer0Error>("m-02: OfflineFrontierLlmClient must reject $badUrl") {
+                    OfflineFrontierLlmClient(anthropicCfg.copy(endpointUrl = badUrl), anthropicTransport)
+                }.code,
+            )
+        }
+        val dynamicOfflineEmail = listOf("cfo.office", "client-corp.example").joinToString("@")
+        val forbiddenPiiPrompts = listOf(
+            "Foreign resident ID 910203-6123456 payroll check",
+            "Contact mobile 01098765432 invoice hold",
+            "Forward statement to $dynamicOfflineEmail",
+        )
+        for (piiPrompt in forbiddenPiiPrompts) {
+            assertEquals(
+                "ERR_CUSTOMER_DATA_IN_OFFLINE_RD_FORBIDDEN",
+                assertFailsWith<Layer0Error>("m-02: OfflineFrontierLlmClient must reject PII prompt: $piiPrompt") {
+                    anthropicClient.invokeOfflineSynthetic(
+                        OfflineFrontierRequest(staticSystemPrefix = "prefix", userPrompt = piiPrompt),
+                    )
+                }.code,
+            )
+        }
     }
 
     @Test

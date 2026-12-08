@@ -12,6 +12,7 @@ import kr.ai.os.core.TaintEnvelope
 import java.nio.charset.StandardCharsets
 import java.sql.Connection
 import java.sql.Date
+import java.sql.PreparedStatement
 import java.sql.Timestamp
 import java.time.Instant
 import java.time.LocalDate
@@ -1400,6 +1401,125 @@ class MemoryEngine(
         }
     }
 
+    private data class Stage1SqlQuery(
+        val sql: String,
+        val bind: (PreparedStatement) -> Unit,
+    )
+
+    private fun buildStage1LexicalQuery(
+        conn: Connection,
+        entityId: String,
+        expandedQuery: String,
+        queryCodes: List<String>,
+        allowedWalls: List<String>?,
+        allowedFenceTags: List<String>,
+        todayKst: LocalDate,
+        limit: Int,
+    ): Stage1SqlQuery? {
+        val normExpanded = CanonicalJson.normalizeNfc(expandedQuery).trim()
+        val tokens = normExpanded
+            .split(Regex("""[\s,./()\[\]{}:;'"!?]+"""))
+            .map { ExactCodeTokenizer.stripTrailingParticle(it) }
+            .filter { it.length >= 2 }
+            .distinct()
+            .take(12)
+
+        val lexicalDisjuncts = mutableListOf<String>()
+        if (queryCodes.isNotEmpty()) {
+            lexicalDisjuncts.add("d.exact_codes && ?::TEXT[]")
+        }
+        for (i in tokens.indices) {
+            lexicalDisjuncts.add("d.search_text LIKE public.likequery(?)")
+        }
+        if (normExpanded.isNotBlank()) {
+            lexicalDisjuncts.add("d.search_text OPERATOR(public.=%) ?")
+        }
+        if (lexicalDisjuncts.isEmpty()) return null
+
+        // Push pg_bigm GIN-indexable direct `LIKE public.likequery(?)` + `=%` and exact-code predicates directly
+        // without correlated unnest/ILIKE or cardinality() selectivity distortion so PG18 plans idx_brain_docs_bigm.
+        val wallClause = if (allowedWalls != null) {
+            "AND d.compartment_id = ANY(?::TEXT[]) AND (d.derived_wall_set = '{}'::TEXT[] OR d.derived_wall_set <@ ?::TEXT[])"
+        } else {
+            ""
+        }
+        val sql = """
+            SELECT d.doc_id
+            FROM brain.memory_docs d
+            WHERE d.entity_id = ?
+              AND d.ai_discoverable = TRUE
+              AND d.doc_status <> 'REVOKED'
+              $wallClause
+              AND (d.security_fence_tags = '{}'::TEXT[] OR d.security_fence_tags <@ ?::TEXT[])
+              AND (d.valid_to_kst IS NULL OR d.valid_to_kst >= ?)
+              AND (
+                ${lexicalDisjuncts.joinToString("\n                OR ")}
+              )
+            ORDER BY
+              (SELECT COUNT(*) FROM unnest(d.exact_codes) ec WHERE ec = ANY(?::TEXT[])) DESC,
+              public.bigm_similarity(d.search_text, ?) DESC,
+              public.bigm_similarity(lower(d.search_text), lower(?)) DESC,
+              d.occurred_at_kst DESC
+            LIMIT ?
+        """.trimIndent()
+        return Stage1SqlQuery(sql = sql) { ps ->
+            var idx = 1
+            val fencesArr = conn.createArrayOf("text", allowedFenceTags.toTypedArray())
+            val codesArr = conn.createArrayOf("text", queryCodes.toTypedArray())
+            ps.setString(idx++, entityId)
+            if (allowedWalls != null) {
+                val wallsArr = conn.createArrayOf("text", allowedWalls.toTypedArray())
+                ps.setArray(idx++, wallsArr)
+                ps.setArray(idx++, wallsArr)
+            }
+            ps.setArray(idx++, fencesArr)
+            ps.setDate(idx++, Date.valueOf(todayKst))
+            if (queryCodes.isNotEmpty()) {
+                ps.setArray(idx++, codesArr)
+            }
+            for (tok in tokens) {
+                ps.setString(idx++, tok)
+            }
+            if (normExpanded.isNotBlank()) {
+                ps.setString(idx++, normExpanded)
+            }
+            ps.setArray(idx++, codesArr)
+            ps.setString(idx++, normExpanded)
+            ps.setString(idx++, normExpanded)
+            ps.setInt(idx, limit)
+        }
+    }
+
+    internal fun explainStage1LexicalShortlist(
+        conn: Connection,
+        entityId: String,
+        expandedQuery: String,
+        queryCodes: List<String>,
+        allowedWalls: List<String>?,
+        allowedFenceTags: List<String>,
+        todayKst: LocalDate,
+        limit: Int,
+    ): String {
+        val built = buildStage1LexicalQuery(
+            conn = conn,
+            entityId = entityId,
+            expandedQuery = expandedQuery,
+            queryCodes = queryCodes,
+            allowedWalls = allowedWalls,
+            allowedFenceTags = allowedFenceTags,
+            todayKst = todayKst,
+            limit = limit,
+        ) ?: return ""
+        val lines = mutableListOf<String>()
+        conn.prepareStatement("EXPLAIN ${built.sql}").use { ps ->
+            built.bind(ps)
+            ps.executeQuery().use { rs ->
+                while (rs.next()) lines.add(rs.getString(1))
+            }
+        }
+        return lines.joinToString("\n")
+    }
+
     private fun stage1LexicalShortlist(
         conn: Connection,
         entityId: String,
@@ -1410,78 +1530,19 @@ class MemoryEngine(
         todayKst: LocalDate,
         limit: Int,
     ): LinkedHashMap<UUID, Int> {
-        val normExpanded = CanonicalJson.normalizeNfc(expandedQuery).trim()
-        val tokens = normExpanded
-            .split(Regex("""[\s,./()\[\]{}:;'"!?]+"""))
-            .map { ExactCodeTokenizer.stripTrailingParticle(it) }
-            .filter { it.length >= 2 }
-            .distinct()
-            .take(12)
-        val likePatterns = tokens.map { "%${ExactCodeTokenizer.escapeLikePattern(it)}%" }.toTypedArray()
-        val bigmTokens = tokens.toTypedArray()
-
-        // Push pg_bigm GIN-indexable (`LIKE public.likequery(...)` and `=%`) and exact-code predicates first.
-        val wallClause = if (allowedWalls != null) {
-            "AND d.compartment_id = ANY(?::TEXT[]) AND (cardinality(d.derived_wall_set) = 0 OR d.derived_wall_set <@ ?::TEXT[])"
-        } else {
-            ""
-        }
-        val sql = """
-            WITH candidates AS (
-                SELECT d.doc_id, d.exact_codes, d.search_text, d.occurred_at_kst
-                FROM brain.memory_docs d
-                WHERE d.entity_id = ?
-                  AND d.ai_discoverable = TRUE
-                  AND d.doc_status <> 'REVOKED'
-                  $wallClause
-                  AND (cardinality(d.security_fence_tags) = 0 OR d.security_fence_tags <@ ?::TEXT[])
-                  AND (d.valid_to_kst IS NULL OR d.valid_to_kst >= ?)
-                  AND (
-                    (cardinality(?::TEXT[]) > 0 AND d.exact_codes && ?::TEXT[])
-                    OR (cardinality(?::TEXT[]) > 0 AND EXISTS (
-                        SELECT 1 FROM unnest(?::TEXT[]) tok WHERE d.search_text LIKE public.likequery(tok)
-                    ))
-                    OR (cardinality(?::TEXT[]) > 0 AND EXISTS (
-                        SELECT 1 FROM unnest(?::TEXT[]) pat WHERE d.search_text ILIKE pat ESCAPE '\'
-                    ))
-                    OR (d.search_text OPERATOR(public.=%) ?)
-                  )
-                LIMIT ?
-            )
-            SELECT c.doc_id
-            FROM candidates c
-            ORDER BY
-              (SELECT COUNT(*) FROM unnest(c.exact_codes) ec WHERE ec = ANY(?::TEXT[])) DESC,
-              public.bigm_similarity(c.search_text, ?) DESC,
-              public.bigm_similarity(lower(c.search_text), lower(?)) DESC,
-              c.occurred_at_kst DESC
-        """.trimIndent()
+        val built = buildStage1LexicalQuery(
+            conn = conn,
+            entityId = entityId,
+            expandedQuery = expandedQuery,
+            queryCodes = queryCodes,
+            allowedWalls = allowedWalls,
+            allowedFenceTags = allowedFenceTags,
+            todayKst = todayKst,
+            limit = limit,
+        ) ?: return linkedMapOf()
         val ranks = linkedMapOf<UUID, Int>()
-        conn.prepareStatement(sql).use { ps ->
-            var idx = 1
-            val fencesArr = conn.createArrayOf("text", allowedFenceTags.toTypedArray())
-            val codesArr = conn.createArrayOf("text", queryCodes.toTypedArray())
-            val bigmArr = conn.createArrayOf("text", bigmTokens)
-            val likesArr = conn.createArrayOf("text", likePatterns)
-            ps.setString(idx++, entityId)
-            if (allowedWalls != null) {
-                val wallsArr = conn.createArrayOf("text", allowedWalls.toTypedArray())
-                ps.setArray(idx++, wallsArr)
-                ps.setArray(idx++, wallsArr)
-            }
-            ps.setArray(idx++, fencesArr)
-            ps.setDate(idx++, Date.valueOf(todayKst))
-            ps.setArray(idx++, codesArr)
-            ps.setArray(idx++, codesArr)
-            ps.setArray(idx++, bigmArr)
-            ps.setArray(idx++, bigmArr)
-            ps.setArray(idx++, likesArr)
-            ps.setArray(idx++, likesArr)
-            ps.setString(idx++, normExpanded)
-            ps.setInt(idx++, limit)
-            ps.setArray(idx++, codesArr)
-            ps.setString(idx++, normExpanded)
-            ps.setString(idx, normExpanded)
+        conn.prepareStatement(built.sql).use { ps ->
+            built.bind(ps)
             ps.executeQuery().use { rs ->
                 var rank = 1
                 while (rs.next()) {
@@ -1490,6 +1551,102 @@ class MemoryEngine(
             }
         }
         return ranks
+    }
+
+    private fun buildStage1SemanticQuery(
+        conn: Connection,
+        entityId: String,
+        queryVec: DoubleArray,
+        allowedWalls: List<String>?,
+        allowedFenceTags: List<String>,
+        todayKst: LocalDate,
+        limit: Int,
+    ): Pair<Boolean, Stage1SqlQuery> {
+        val dim = queryVec.size
+        val queryVecLiteral = PgVectorCodec.toVectorLiteral(queryVec)
+        val usePartialHnsw = dim in PgVectorCodec.HNSW_INDEXED_DIMENSIONS
+        val wallClause = if (allowedWalls != null) {
+            "AND d.compartment_id = ANY(?::TEXT[]) AND (d.derived_wall_set = '{}'::TEXT[] OR d.derived_wall_set <@ ?::TEXT[])"
+        } else {
+            ""
+        }
+        val dimFilter = if (usePartialHnsw) {
+            "AND e.embedding_dim = $dim"
+        } else {
+            "AND e.embedding_dim = ?"
+        }
+        val distanceExpr = if (usePartialHnsw) {
+            "(e.embedding::public.vector($dim)) OPERATOR(public.<=>) (?::public.vector($dim))"
+        } else {
+            "e.embedding OPERATOR(public.<=>) (?::public.vector)"
+        }
+        // Keep ORDER BY strictly on the HNSW cosine expression (no trailing e.doc_id tie-breaker) so PG18 executes
+        // a direct top-K Index Scan on idx_brain_emb_hnsw_*; deterministic doc_id tie-breaking happens in RRF merge.
+        val sql = """
+            SELECT e.doc_id
+            FROM brain.memory_embeddings e
+            JOIN brain.memory_docs d ON d.doc_id = e.doc_id AND d.entity_id = e.entity_id
+            WHERE e.entity_id = ?
+              AND e.model_id = ?
+              $dimFilter
+              AND d.ai_discoverable = TRUE
+              AND d.doc_status <> 'REVOKED'
+              $wallClause
+              AND (d.security_fence_tags = '{}'::TEXT[] OR d.security_fence_tags <@ ?::TEXT[])
+              AND (d.valid_to_kst IS NULL OR d.valid_to_kst >= ?)
+            ORDER BY $distanceExpr ASC
+            LIMIT ?
+        """.trimIndent()
+        return usePartialHnsw to Stage1SqlQuery(sql = sql) { ps ->
+            var idx = 1
+            ps.setString(idx++, entityId)
+            ps.setString(idx++, embeddingProvider.modelId)
+            if (!usePartialHnsw) {
+                ps.setInt(idx++, dim)
+            }
+            if (allowedWalls != null) {
+                val wallsArr = conn.createArrayOf("text", allowedWalls.toTypedArray())
+                ps.setArray(idx++, wallsArr)
+                ps.setArray(idx++, wallsArr)
+            }
+            ps.setArray(idx++, conn.createArrayOf("text", allowedFenceTags.toTypedArray()))
+            ps.setDate(idx++, Date.valueOf(todayKst))
+            ps.setString(idx++, queryVecLiteral)
+            ps.setInt(idx, limit)
+        }
+    }
+
+    internal fun explainStage1SemanticShortlist(
+        conn: Connection,
+        entityId: String,
+        queryVec: DoubleArray,
+        allowedWalls: List<String>?,
+        allowedFenceTags: List<String>,
+        todayKst: LocalDate,
+        limit: Int,
+    ): String {
+        val (usePartialHnsw, built) = buildStage1SemanticQuery(
+            conn = conn,
+            entityId = entityId,
+            queryVec = queryVec,
+            allowedWalls = allowedWalls,
+            allowedFenceTags = allowedFenceTags,
+            todayKst = todayKst,
+            limit = limit,
+        )
+        if (usePartialHnsw) {
+            conn.createStatement().use { st ->
+                st.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+            }
+        }
+        val lines = mutableListOf<String>()
+        conn.prepareStatement("EXPLAIN ${built.sql}").use { ps ->
+            built.bind(ps)
+            ps.executeQuery().use { rs ->
+                while (rs.next()) lines.add(rs.getString(1))
+            }
+        }
+        return lines.joinToString("\n")
     }
 
     private fun stage1SemanticShortlist(
@@ -1501,55 +1658,24 @@ class MemoryEngine(
         todayKst: LocalDate,
         limit: Int,
     ): LinkedHashMap<UUID, Int> {
-        val dim = queryVec.size
-        val queryVecLiteral = PgVectorCodec.toVectorLiteral(queryVec)
-        val usePartialHnsw = dim in PgVectorCodec.HNSW_INDEXED_DIMENSIONS
+        val (usePartialHnsw, built) = buildStage1SemanticQuery(
+            conn = conn,
+            entityId = entityId,
+            queryVec = queryVec,
+            allowedWalls = allowedWalls,
+            allowedFenceTags = allowedFenceTags,
+            todayKst = todayKst,
+            limit = limit,
+        )
         if (usePartialHnsw) {
             // Enable pgvector 0.8+ iterative HNSW scan so tenant/compartment post-filters never truncate top-K recall.
             conn.createStatement().use { st ->
                 st.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
             }
         }
-        val wallClause = if (allowedWalls != null) {
-            "AND d.compartment_id = ANY(?::TEXT[]) AND (cardinality(d.derived_wall_set) = 0 OR d.derived_wall_set <@ ?::TEXT[])"
-        } else {
-            ""
-        }
-        val distanceExpr = if (usePartialHnsw) {
-            "(e.embedding::public.vector($dim)) OPERATOR(public.<=>) (?::public.vector($dim))"
-        } else {
-            "e.embedding OPERATOR(public.<=>) (?::public.vector)"
-        }
-        val sql = """
-            SELECT e.doc_id
-            FROM brain.memory_embeddings e
-            JOIN brain.memory_docs d ON d.doc_id = e.doc_id AND d.entity_id = e.entity_id
-            WHERE e.entity_id = ?
-              AND e.model_id = ?
-              AND e.embedding_dim = ?
-              AND d.ai_discoverable = TRUE
-              AND d.doc_status <> 'REVOKED'
-              $wallClause
-              AND (cardinality(d.security_fence_tags) = 0 OR d.security_fence_tags <@ ?::TEXT[])
-              AND (d.valid_to_kst IS NULL OR d.valid_to_kst >= ?)
-            ORDER BY $distanceExpr ASC, e.doc_id ASC
-            LIMIT ?
-        """.trimIndent()
         val ranks = linkedMapOf<UUID, Int>()
-        conn.prepareStatement(sql).use { ps ->
-            var idx = 1
-            ps.setString(idx++, entityId)
-            ps.setString(idx++, embeddingProvider.modelId)
-            ps.setInt(idx++, dim)
-            if (allowedWalls != null) {
-                val wallsArr = conn.createArrayOf("text", allowedWalls.toTypedArray())
-                ps.setArray(idx++, wallsArr)
-                ps.setArray(idx++, wallsArr)
-            }
-            ps.setArray(idx++, conn.createArrayOf("text", allowedFenceTags.toTypedArray()))
-            ps.setDate(idx++, Date.valueOf(todayKst))
-            ps.setString(idx++, queryVecLiteral)
-            ps.setInt(idx, limit)
+        conn.prepareStatement(built.sql).use { ps ->
+            built.bind(ps)
             ps.executeQuery().use { rs ->
                 var rank = 1
                 while (rs.next()) {

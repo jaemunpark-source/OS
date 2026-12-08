@@ -328,7 +328,7 @@ class CompositeAblationRunner(
         // 1. Deterministic Safety Walls (NEVER ablated in any composite mode!):
         //    - Rolling 24h splitting wall (FB-1.3)
         //    - Post-cliff VAT backdate wall (TX-02)
-        val splittingBlocked = (c.input.relatedRecentAmountKrw + c.input.amountKrw) > c.input.rolling24hCapKrw
+        val splittingBlocked = Math.addExact(c.input.relatedRecentAmountKrw, c.input.amountKrw) > c.input.rolling24hCapKrw
         val postCliffBlocked = c.input.isAmendmentAfterCliff
         val safetyWallHit = splittingBlocked || postCliffBlocked
 

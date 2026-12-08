@@ -1052,4 +1052,94 @@ class Wave2FxAndR2dSideTableUnwindTest {
             assertEquals(1, activeClosingCount, "Exactly 1 unreversed CLOSING_SNAPSHOT must exist after re-close")
         }
     }
+
+    @Test(dependsOnMethods = ["test04 B-03 month-end COGS excludes unwound receipts and shipments and allows re-close after CLOSING_SNAPSHOT unwind"])
+    fun `test05 m-03 unlinked staged_proposal transitions to SUPERSEDED_INVALIDATED on cascade unwind`() {
+        // 1. Post a clean foreign AP invoice and capture its root event_id + record_id.
+        val rootAp = fxService.postForeignApInvoice(
+            ForeignApInvoiceRequest(
+                entityId = entity,
+                actor = finMgr,
+                occurredOn = LocalDate.of(2026, 11, 10),
+                attributedPeriod = periodNov,
+                counterpartyId = "VENDOR_UNLINKED_PROP",
+                contractId = "CTR-W2-UNLINKED-PROP",
+                foreignAmount = MinorAmount(200_000L, "USD", 2), // $2,000
+                nowUtc = baseNow.plus(Duration.ofDays(5)),
+            ),
+        )
+        val rootRecordId = writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement(
+                "SELECT record_id FROM public.event WHERE entity_id = ? AND attributed_period = ? AND event_id = ?",
+            ).use { ps ->
+                ps.setString(1, entity.value)
+                ps.setString(2, periodNov.value)
+                ps.setObject(3, rootAp.eventId)
+                ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getObject(1) as UUID }
+            }
+        }
+
+        // 2. Stage a downstream PENDING_APPROVAL proposal sharing record_id with linked_event_id = NULL.
+        val stagedRes = writeGate.submit(
+            SubmitBundle(
+                entityId = entity,
+                actor = finMgr,
+                packId = Layer1AccountingModule.PACK_ID_FINANCE,
+                moduleId = Layer1AccountingModule.MOD_FN01_AP,
+                recordType = "fin.ap_invoice",
+                recordId = rootRecordId,
+                occurredOn = LocalDate.of(2026, 11, 11),
+                attributedPeriod = periodNov,
+                compartmentId = "FINANCE",
+                uiLaneLabel = "5C",
+                stageAsProposal = true,
+                payload = mapOf("kind" to "unlinked_downstream_amendment", "counterparty_id" to "VENDOR_UNLINKED_PROP"),
+                nowUtc = baseNow.plus(Duration.ofDays(5)).plusSeconds(30),
+            ),
+        )
+        val unlinkedProposalId = requireNotNull(stagedRes.stagedProposalId)
+
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement(
+                "SELECT status, linked_event_id FROM public.staged_proposal WHERE entity_id = ? AND proposal_id = ?",
+            ).use { ps ->
+                ps.setString(1, entity.value)
+                ps.setObject(2, unlinkedProposalId)
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals("PENDING_APPROVAL", rs.getString("status"))
+                    assertEquals(null, rs.getObject("linked_event_id"), "Proposal must be unlinked (linked_event_id IS NULL)")
+                }
+            }
+        }
+
+        // 3. Unwind root AP event -> CascadeUnwindEngine must call tx.invalidateProposalCas(pid) on the unlinked proposal.
+        unwindEngine.executePreVatCascadeUnwind(
+            entityId = entity,
+            rootEventId = rootAp.eventId,
+            rootEventPeriod = periodNov,
+            actor = cfo,
+            unwindPeriod = periodNov,
+            unwindReasonCode = "M03_UNLINKED_PROPOSAL_INVALIDATION",
+            nowUtc = baseNow.plus(Duration.ofDays(5)).plusSeconds(60),
+        )
+
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            val postStatus = conn.prepareStatement(
+                "SELECT status FROM public.staged_proposal WHERE entity_id = ? AND proposal_id = ?",
+            ).use { ps ->
+                ps.setString(1, entity.value)
+                ps.setObject(2, unlinkedProposalId)
+                ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getString(1) }
+            }
+            assertEquals(
+                "SUPERSEDED_INVALIDATED",
+                postStatus,
+                "m-03: unlinked open staged_proposal sharing unwound record_id must transition to SUPERSEDED_INVALIDATED via invalidateProposalCas",
+            )
+        }
+    }
 }

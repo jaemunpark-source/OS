@@ -350,6 +350,18 @@ class OfflineFrontierLlmClient(
             """\b\d{6}-[1-8]\d{6}\b|\b\d{3}-\d{2}-\d{5}\b|\b01[016789]-?\d{3,4}-?\d{4}\b|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""",
         )
 
+        private fun isForbiddenMetadataHost(host: String): Boolean {
+            val bare = host.removePrefix("[").removeSuffix("]")
+            return bare == "169.254.169.254" ||
+                bare.startsWith("169.254.") ||
+                bare == "fd00:ec2::254" ||
+                bare.startsWith("fe80:") ||
+                bare == "metadata.google.internal" ||
+                bare.endsWith(".metadata.google.internal") ||
+                bare == "metadata.goog" ||
+                bare == "100.100.100.200"
+        }
+
         private fun validateConfig(cfg: OfflineRdClientConfig) {
             GatewayPolicyGates.assertModelProvenanceAllowed(
                 modelOrigin = cfg.modelOrigin,
@@ -363,10 +375,16 @@ class OfflineFrontierLlmClient(
             } catch (ex: Exception) {
                 throw Layer0Error("ERR_INVALID_ENDPOINT_URL", "Malformed offline R&D URL: ${ex.message}")
             }
+            if (uri.rawUserInfo != null || uri.userInfo != null || uri.rawAuthority?.contains('@') == true) {
+                throw Layer0Error("ERR_INVALID_ENDPOINT_URL", "Offline R&D URL must not contain userInfo credentials")
+            }
             val scheme = uri.scheme?.lowercase().orEmpty()
             val host = uri.host?.lowercase()?.trimEnd('.').orEmpty()
             if (host.isBlank()) {
                 throw Layer0Error("ERR_INVALID_ENDPOINT_URL", "Offline R&D URL missing host")
+            }
+            if (isForbiddenMetadataHost(host)) {
+                throw Layer0Error("ERR_INVALID_ENDPOINT_URL", "Offline R&D URL targets forbidden cloud metadata/link-local host '$host'")
             }
             val isLoopback = host == "127.0.0.1" || host == "localhost"
             if (scheme != "https" && !(cfg.allowLoopbackForTest && scheme == "http" && isLoopback)) {

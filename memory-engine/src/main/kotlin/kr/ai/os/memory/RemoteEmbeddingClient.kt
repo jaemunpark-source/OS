@@ -196,7 +196,7 @@ class RemoteEmbeddingClient(
     override fun embed(text: String): DoubleArray {
         val normText = CanonicalJson.normalizeNfc(text).trim()
         if (config.workloadScope == EmbeddingWorkloadScope.OFFLINE_SYNTHETIC_RD) {
-            RawPiiGuard.assertNoRawClass0Pii(normText, "offline_embedding.input")
+            RawPiiGuard.assertNoOfflineCustomerPii(normText, "offline_embedding.input")
         }
         val payloadMap: Map<String, Any?> = when (config.dialect) {
             EmbeddingApiDialect.OPENAI_EMBEDDINGS -> linkedMapOf(
@@ -272,6 +272,18 @@ class RemoteEmbeddingClient(
     }
 
     companion object {
+        private fun isForbiddenMetadataHost(host: String): Boolean {
+            val bare = host.removePrefix("[").removeSuffix("]")
+            return bare == "169.254.169.254" ||
+                bare.startsWith("169.254.") ||
+                bare == "fd00:ec2::254" ||
+                bare.startsWith("fe80:") ||
+                bare == "metadata.google.internal" ||
+                bare.endsWith(".metadata.google.internal") ||
+                bare == "metadata.goog" ||
+                bare == "100.100.100.200"
+        }
+
         private fun validateEndpointPolicy(cfg: RemoteEmbeddingClientConfig) {
             val uri = try {
                 URI(CanonicalJson.normalizeNfc(cfg.endpointUrl).trim())
@@ -281,8 +293,11 @@ class RemoteEmbeddingClient(
             val scheme = uri.scheme?.lowercase().orEmpty()
             val host = uri.host?.lowercase()?.trimEnd('.').orEmpty()
             val isLoopback = host == "127.0.0.1" || host == "localhost"
-            if (host.isBlank() || uri.userInfo != null) {
+            if (host.isBlank() || uri.rawUserInfo != null || uri.userInfo != null || uri.rawAuthority?.contains('@') == true) {
                 throw Layer0Error("ERR_INVALID_ENDPOINT_URL", "Embedding endpoint URL missing host or contains forbidden userInfo")
+            }
+            if (isForbiddenMetadataHost(host)) {
+                throw Layer0Error("ERR_INVALID_ENDPOINT_URL", "Embedding endpoint URL targets forbidden cloud metadata/link-local host '$host'")
             }
             if (scheme != "https" && !(cfg.allowLoopbackForTest && scheme == "http" && isLoopback)) {
                 throw Layer0Error("ERR_TLS_1_3_REQUIRED", "Embedding client requires TLS 1.3 HTTPS")

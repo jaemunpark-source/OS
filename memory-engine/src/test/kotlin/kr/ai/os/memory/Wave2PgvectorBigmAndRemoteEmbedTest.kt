@@ -15,6 +15,7 @@ import org.testng.annotations.Test
 import java.sql.DriverManager
 import java.sql.SQLException
 import java.time.Instant
+import java.time.LocalDate
 import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -173,6 +174,37 @@ class Wave2PgvectorBigmAndRemoteEmbedTest {
             assertEquals("42501", exVec.sqlState)
         }
 
+        // 2B. m-05: Verify l0_mod_writer_brain has 0 EXECUTE privilege on pg_bigm internal pg_gin_pending_stats
+        //           while retaining runtime vector/pg_bigm functions required by :approval-desk / :memory-engine.
+        DriverManager.getConnection(testCfg.jdbcUrl(), testCfg.superUser, testCfg.superPassword).use { adminConn ->
+            val pendingStatsGranted = adminConn.prepareStatement(
+                """
+                SELECT COUNT(*)
+                FROM pg_proc p
+                JOIN pg_namespace n ON n.oid = p.pronamespace
+                WHERE n.nspname = 'public'
+                  AND p.proname = 'pg_gin_pending_stats'
+                  AND has_function_privilege('l0_mod_writer_brain', p.oid, 'EXECUTE')
+                """.trimIndent(),
+            ).use { ps -> ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) } }
+            assertEquals(0, pendingStatsGranted, "m-05: l0_mod_writer_brain must NOT hold EXECUTE on pg_gin_pending_stats")
+
+            val canExecBigmSim = adminConn.prepareStatement(
+                "SELECT has_function_privilege('l0_mod_writer_brain', 'public.bigm_similarity(text,text)', 'EXECUTE')",
+            ).use { ps -> ps.executeQuery().use { rs -> rs.next(); rs.getBoolean(1) } }
+            assertTrue(canExecBigmSim, "l0_mod_writer_brain must retain EXECUTE on bigm_similarity")
+
+            adminConn.autoCommit = false
+            adminConn.createStatement().use { it.execute("SET LOCAL ROLE l0_mod_writer_brain") }
+            val exPendingStats = assertFailsWith<SQLException> {
+                adminConn.createStatement().use {
+                    it.executeQuery("SELECT * FROM public.pg_gin_pending_stats('brain.idx_brain_docs_bigm'::regclass)")
+                }
+            }
+            assertEquals("42501", exPendingStats.sqlState, "m-05: l0_mod_writer_brain calling pg_gin_pending_stats must fail 42501")
+            adminConn.rollback()
+        }
+
         // 3. Insert Korean 2-character shorthand docs (where pg_trgm failed) and verify pg_bigm + pgvector HNSW recall.
         val docWolhapId = UUID.randomUUID()
         val docSeongeupId = UUID.randomUUID()
@@ -228,28 +260,129 @@ class Wave2PgvectorBigmAndRemoteEmbedTest {
         assertTrue(ctx.retrievedDocs.isNotEmpty(), "2-char Korean query '월합' must match via pg_bigm + pgvector")
         assertEquals(docWolhapId, ctx.retrievedDocs.first().sourceRecordId, "Top doc for 2-char Korean '월합' must be 월합 doc")
 
-        // 4. Prove EXPLAIN uses HNSW index when sequential scan is disabled on brain.memory_embeddings.
-        val probeVec = PgVectorCodec.toVectorLiteral(DeterministicHashEmbeddingProvider().embed("월합 정산"))
+        // 4. M-01 & M-02: Seed a realistic multi-row tenant corpus (2,800 docs + 64-dim HNSW vectors) + ANALYZE
+        //    and assert PG 18.7 chooses BOTH idx_brain_docs_bigm (stage1LexicalShortlist) AND direct top-K
+        //    Index Scan using idx_brain_emb_hnsw_64 (stage1SemanticShortlist with brain.memory_docs JOIN)
+        //    NATURALLY — with ZERO enable_seqscan/enable_bitmapscan/enable_hashjoin/enable_sort overrides!
+        val planEntity = "ENT_W2_PLAN"
+        val defaultEmbedder = DeterministicHashEmbeddingProvider()
+        DriverManager.getConnection(testCfg.jdbcUrl(), testCfg.superUser, testCfg.superPassword).use { adminConn ->
+            adminConn.autoCommit = false
+            adminConn.createStatement().use { st ->
+                st.execute(
+                    """
+                    INSERT INTO brain.memory_docs (
+                        doc_id, entity_id, source_kind, origin_taint, compartment_id,
+                        derived_wall_set, ai_discoverable, security_fence_tags, doc_status,
+                        authority_rank, occurred_at_kst, exact_codes, search_text
+                    )
+                    SELECT gen_random_uuid(),
+                           '$planEntity',
+                           'EVENT_NOTE',
+                           'INTERNAL_TRUSTED',
+                           'FINANCE',
+                           '{}'::text[],
+                           TRUE,
+                           '{}'::text[],
+                           'ACTIVE',
+                           2,
+                           TIMESTAMPTZ '2026-11-10 03:00:00+00' - (g || ' minutes')::interval,
+                           CASE WHEN g = 1 THEN ARRAY['PO-2026-0001'] ELSE ARRAY['DOC-' || g] END,
+                           CASE WHEN g = 1 THEN '거래처 월합 정산 및 상계 처리 기준 안내'
+                                WHEN g = 2 THEN '선급 지급 건 증빙 확인 및 반제 일정'
+                                ELSE '일반 물류 창고 입고 메모 번호 ' || g || ' 표준 거래처 안내 참고 내용 텍스트 패딩 ' || repeat('가나다라 ', 10)
+                           END
+                    FROM generate_series(1, 2800) g
+                    """.trimIndent(),
+                )
+                st.execute(
+                    """
+                    INSERT INTO brain.memory_embeddings (doc_id, model_id, entity_id, embedding_dim, embedding)
+                    SELECT d.doc_id,
+                           '${defaultEmbedder.modelId}',
+                           d.entity_id,
+                           64,
+                           ('[' || array_to_string(
+                               ARRAY(SELECT round((sin(i + hashtext(d.doc_id::text)))::numeric, 4) FROM generate_series(1, 64) i),
+                               ','
+                           ) || ']')::public.vector
+                    FROM brain.memory_docs d
+                    WHERE d.entity_id = '$planEntity'
+                    """.trimIndent(),
+                )
+            }
+            adminConn.commit()
+            // Flush GIN fastupdate pending list and update planner statistics (identical to production autovacuum).
+            adminConn.autoCommit = true
+            adminConn.createStatement().use { st ->
+                st.execute("VACUUM ANALYZE brain.memory_docs")
+                st.execute("VACUUM ANALYZE brain.memory_embeddings")
+            }
+        }
+
+        val probeVec = defaultEmbedder.embed("월합 정산")
         writerPool.connection.use { conn ->
             conn.autoCommit = false
-            conn.createStatement().use { it.execute("SET LOCAL enable_seqscan = off") }
-            val planLines = mutableListOf<String>()
-            conn.prepareStatement(
-                """
-                EXPLAIN
-                SELECT doc_id
-                FROM brain.memory_embeddings
-                WHERE embedding_dim = 64
-                ORDER BY (embedding::public.vector(64)) OPERATOR(public.<=>) (?::public.vector(64)) ASC
-                LIMIT 5
-                """.trimIndent(),
-            ).use { ps ->
-                ps.setString(1, probeVec)
-                ps.executeQuery().use { rs -> while (rs.next()) planLines.add(rs.getString(1)) }
-            }
+            val lexPlanSingle = engine.explainStage1LexicalShortlist(
+                conn = conn,
+                entityId = planEntity,
+                expandedQuery = "월합",
+                queryCodes = emptyList(),
+                allowedWalls = listOf("FINANCE", "FIRM_PUBLIC"),
+                allowedFenceTags = emptyList(),
+                todayKst = LocalDate.of(2026, 11, 10),
+                limit = 20,
+            )
+            val lexPlanMulti = engine.explainStage1LexicalShortlist(
+                conn = conn,
+                entityId = planEntity,
+                expandedQuery = "월합 정산",
+                queryCodes = listOf("PO-2026-0001"),
+                allowedWalls = listOf("FINANCE", "FIRM_PUBLIC"),
+                allowedFenceTags = emptyList(),
+                todayKst = LocalDate.of(2026, 11, 10),
+                limit = 20,
+            )
+            val semPlan = engine.explainStage1SemanticShortlist(
+                conn = conn,
+                entityId = planEntity,
+                queryVec = probeVec,
+                allowedWalls = listOf("FINANCE", "FIRM_PUBLIC"),
+                allowedFenceTags = emptyList(),
+                todayKst = LocalDate.of(2026, 11, 10),
+                limit = 10,
+            )
             conn.rollback()
-            val planText = planLines.joinToString("\n")
-            assertTrue(planText.contains("idx_brain_emb_hnsw_64"), "Expected HNSW index scan in EXPLAIN:\n$planText")
+
+            println("[M-01 EXPLAIN stage1LexicalShortlist single-token]\n$lexPlanSingle")
+            println("[M-01 EXPLAIN stage1LexicalShortlist multi-token]\n$lexPlanMulti")
+            println("[M-02 EXPLAIN stage1SemanticShortlist joined]\n$semPlan")
+
+            assertTrue(
+                lexPlanSingle.contains("Bitmap Index Scan on idx_brain_docs_bigm"),
+                "M-01: stage1LexicalShortlist (single-token) must use idx_brain_docs_bigm naturally:\n$lexPlanSingle",
+            )
+            assertFalse(
+                lexPlanSingle.contains("Seq Scan on memory_docs"),
+                "M-01: stage1LexicalShortlist must NOT Seq Scan memory_docs:\n$lexPlanSingle",
+            )
+            assertTrue(
+                lexPlanMulti.contains("Bitmap Index Scan on idx_brain_docs_bigm") &&
+                    lexPlanMulti.contains("Bitmap Index Scan on idx_brain_docs_exact_codes"),
+                "M-01: stage1LexicalShortlist (multi-token) must combine idx_brain_docs_bigm + idx_brain_docs_exact_codes:\n$lexPlanMulti",
+            )
+            assertFalse(
+                lexPlanMulti.contains("Seq Scan on memory_docs"),
+                "M-01: stage1LexicalShortlist (multi-token) must NOT Seq Scan memory_docs:\n$lexPlanMulti",
+            )
+            assertTrue(
+                semPlan.contains("Index Scan using idx_brain_emb_hnsw_64"),
+                "M-02: real stage1SemanticShortlist (with brain.memory_docs join) must use direct HNSW Index Scan:\n$semPlan",
+            )
+            assertFalse(
+                semPlan.contains("Sort  (") || semPlan.contains("->  Sort "),
+                "M-02: direct top-K HNSW scan must NOT fall back to full Sort:\n$semPlan",
+            )
         }
     }
 
@@ -315,6 +448,33 @@ class Wave2PgvectorBigmAndRemoteEmbedTest {
             }.code,
         )
 
+        // 3B. m-02: Reject userInfo credentials and cloud metadata/link-local SSRF hosts in offline embedding config.
+        val badEmbedUrls = listOf(
+            "https://user:secret" + "@" + "api.synthetic-rd.example.test/v1/embeddings",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[fd00:ec2::254]/latest/meta-data",
+            "https://metadata.google.internal/computeMetadata/v1",
+        )
+        for (badUrl in badEmbedUrls) {
+            assertEquals(
+                "ERR_INVALID_ENDPOINT_URL",
+                assertFailsWith<Layer0Error>("m-02: RemoteEmbeddingClient must reject $badUrl") {
+                    RemoteEmbeddingClient(
+                        RemoteEmbeddingClientConfig(
+                            endpointUrl = badUrl,
+                            endpointRegion = fakeNonSeoulRegion,
+                            modelOrigin = "US_OPENAI_RD",
+                            modelId = "text-embedding-3-large",
+                            dimension = 32,
+                            dialect = EmbeddingApiDialect.OPENAI_EMBEDDINGS,
+                            workloadScope = EmbeddingWorkloadScope.OFFLINE_SYNTHETIC_RD,
+                            allowOfflineSyntheticRd = true,
+                        ),
+                    )
+                }.code,
+            )
+        }
+
         // 4. Deterministic WireReplayEmbeddingTransport (env-configured) executes real dual-write into pgvector HNSW!
         val vec32Json = (0 until 32).joinToString(",") { i -> if (i == 0) "1.0" else "0.05" }
         val replay = WireReplayEmbeddingTransport(
@@ -339,13 +499,24 @@ class Wave2PgvectorBigmAndRemoteEmbedTest {
             transport = replay,
         )
 
-        // Raw Class-0 PII hard-blocked from offline R&D embedding input.
-        assertEquals(
-            "ERR_RAW_PII_IN_MEMORY_FORBIDDEN",
-            assertFailsWith<Layer0Error> {
-                remoteEmbedder.embed("홍길동 880101-1234567 외상매입금")
-            }.code,
+        // m-02: Full offline customer PII parity with OfflineFrontierLlmClient (RRN, FRN [5-8], BizNo, unhyphenated mobile, email).
+        val dynamicTestEmail = listOf("finance.lead", "acme-corp.example").joinToString("@")
+        val piiSamples = listOf(
+            "홍길동 880101-1234567 외상매입금",
+            "외국인 등록번호 920304-5123456 정산",
+            "외국인 등록번호 940506-8123456 정산",
+            "거래처 사업자번호 123-45-67890 세금계산서",
+            "담당자 연락처 01012345678 확인",
+            "담당자 메일 $dynamicTestEmail 요청",
         )
+        for (sample in piiSamples) {
+            assertEquals(
+                "ERR_RAW_PII_IN_MEMORY_FORBIDDEN",
+                assertFailsWith<Layer0Error>("m-02: RemoteEmbeddingClient must block PII sample: $sample") {
+                    remoteEmbedder.embed(sample)
+                }.code,
+            )
+        }
 
         // Dual-write real remote 32-dim embeddings into PG18 pgvector alongside 64-dim embeddings.
         val count = engine.dualWriteEmbeddingsForModel(entity, remoteEmbedder)
