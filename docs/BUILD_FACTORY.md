@@ -73,3 +73,12 @@ python3 scripts/factory/nightly_breaker.py
 ```bash
 python3 scripts/factory/sync_canon_pr.py --source <path-to-scrubbed-ENG_CANON.md>
 ```
+
+---
+
+## 5. Why These Decisions Exist & When to Retire Workarounds
+
+- **Default-RED allowlist & four-layer verification (`Permanent boundary`):** Jae steers the codebase in plain English rather than reviewing Kotlin diffs manually. Every unrecognized path, build/CI file, or modification to an existing test fails closed behind manual approval, while plain-English locked acceptance specs, deterministic math/DB checks, an independent second-model reviewer, and the nightly adversarial breaker replace manual line-by-line code review.
+- **`$0` metered API billing across builders and reviewers (`Active cost constraint`):** Metered API keys are stripped from worker and reviewer environments so high-volume automation runs solely on flat-rate subscriptions (`agy`, `codex`, `claude`). **Unlock trigger:** relax only if Jae explicitly approves metered API spend for a hosted CI reviewer or cloud orchestrator.
+- **Local Mac overnight runner instead of cloud remote agents (`Temporary tooling crutch`):** `agy` CLI `1.5.25` does not yet support non-interactive `--print` execution on `--remote-agent` cloud sandboxes, and unattended runs cannot bill metered API rates. **Unlock trigger:** move the overnight queue to cloud remote agents once flat-rate unattended remote execution ships cleanly.
+- **Local user-token branch updating & optional `second-model-review` branch rule (`Temporary platform crutch`):** GitHub silently suppresses `pull_request` CI runs when `GITHUB_TOKEN` updates a branch, so local `watch`/orchestrator updates queued branches under the user's `gh` session (or an optional `PR_CONVEYOR_TOKEN`). `second-model-review` stays out of GitHub's mandatory branch-protection check list until live watcher reliability is proven, avoiding deadlocks on urgent manual merges. **Unlock trigger:** add `PR_CONVEYOR_TOKEN` (if cloud branch updates are desired) and require `second-model-review` on `main` once live watch/overnight runs are proven steady.
