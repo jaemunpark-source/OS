@@ -19,3 +19,9 @@ build/
 *.pg.log
 tmp/
 out/
+
+# Local overnight factory runtime state & isolated worktrees
+.factory-state/
+.worktrees/
+__pycache__/
+*.pyc

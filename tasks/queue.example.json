@@ -1,0 +1,21 @@
+{
+  "default_builder": "agy-local",
+  "default_max_fix_rounds": 2,
+  "default_timeout_minutes": 45,
+  "tasks": [
+    {
+      "id": "example-001-template",
+      "title": "Example single-purpose Green-Zone task (replace before live run)",
+      "card": "tasks/cards/TEMPLATE.md",
+      "branch": "feat/factory-example-001",
+      "depends_on": [],
+      "expected_zone": "GREEN",
+      "acceptance_ids": [
+        "ACC-003"
+      ],
+      "max_fix_rounds": 2,
+      "builder": "agy-local",
+      "timeout_minutes": 45
+    }
+  ]
+}
