@@ -11,6 +11,11 @@
       "target_module": ":memory-engine",
       "classname": "kr.ai.os.memory.MemoryEngineAdversarialSuiteTest",
       "method": "testSuiteD_CrossDeptConflictStubsRetiresTermsAndRegimeTagRetirement"
+    },
+    {
+      "target_module": ":memory-engine",
+      "classname": "kr.ai.os.memory.MemoryEngineAdversarialSuiteTest",
+      "method": "testSuiteE_C13WatermarkCard5tR2dRecursiveUnwindAndCs001OutputSanitizer"
     }
   ]
 }

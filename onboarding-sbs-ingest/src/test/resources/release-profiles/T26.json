@@ -5,6 +5,11 @@
     {
       "target_module": ":onboarding-sbs-ingest",
       "classname": "kr.ai.os.onboarding.OnboardingSbsIngestIntegrationTest",
+      "method": "test09PlantIngestNormalizesAll4ReadOnlyFormatsIdempotentlyIntoPg18Staging"
+    },
+    {
+      "target_module": ":onboarding-sbs-ingest",
+      "classname": "kr.ai.os.onboarding.OnboardingSbsIngestIntegrationTest",
       "method": "test13BlindQaPlantRegressionsCoverCompactExH04UnitScaleWraparoundOpcUaCogsAndSftpJson"
     }
   ]

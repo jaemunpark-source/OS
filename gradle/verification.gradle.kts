@@ -1047,6 +1047,19 @@ tasks.register("auditContractsRegistry") {
         val seenIds = mutableSetOf<String>()
         val testOwnerModules = mutableMapOf<String, Set<String>>()
         val allowedExpectedGates = setOf("REQUIRED_PASS", "DISABLED_VERIFIED")
+        fun validateReleaseContractTestEntry(t: Map<String, Any?>): List<String> {
+            val errs = mutableListOf<String>()
+            val tid = t["id"] as? String ?: ""
+            if (tid.isBlank()) errs.add("INVALID_RELEASE_TEST_ID")
+            if (t.containsKey("status")) {
+                errs.add("MUTABLE_STATUS_FORBIDDEN_IN_CONTRACT:$tid")
+            }
+            val expectedGate = t["expected_gate"] as? String ?: ""
+            if (expectedGate !in allowedExpectedGates) {
+                errs.add("INVALID_RELEASE_EXPECTED_GATE:$tid:$expectedGate")
+            }
+            return errs
+        }
         for (p in profiles) {
             val pid = p["profile_id"] as? String ?: ""
             if (pid.isBlank() || !seenProfileIds.add(pid)) {
@@ -1065,13 +1078,7 @@ tasks.register("auditContractsRegistry") {
             for (t in tests) {
                 val tid = t["id"] as? String ?: ""
                 if (tid.isBlank() || !seenIds.add(tid)) hits.add("DUPLICATE_RELEASE_TEST_ID:$tid")
-                if (t.containsKey("status")) {
-                    hits.add("MUTABLE_STATUS_FORBIDDEN_IN_CONTRACT:$tid")
-                }
-                val expectedGate = t["expected_gate"] as? String ?: ""
-                if (expectedGate !in allowedExpectedGates) {
-                    hits.add("INVALID_RELEASE_EXPECTED_GATE:$tid:$expectedGate")
-                }
+                hits.addAll(validateReleaseContractTestEntry(t))
                 testOwnerModules[tid] = ownerMods.toSet()
             }
         }
@@ -1085,24 +1092,138 @@ tasks.register("auditContractsRegistry") {
         }
 
         // 3b. Validate per-test release-profile binding files (<module>/src/test/resources/release-profiles/T*.json)
+        fun extractAnnotatedTestMethods(rawSource: String): Map<String, Set<String>> {
+            val out = mutableMapOf<String, MutableSet<String>>()
+            // Strip /* ... */ and // comments without losing track on nested Kotlin "${...}" templates
+            val cleanedLines = mutableListOf<String>()
+            var blockDepth = 0
+            for (rawLine in rawSource.lines()) {
+                val sb = StringBuilder(rawLine.length)
+                var i = 0
+                val n = rawLine.length
+                while (i < n) {
+                    if (blockDepth > 0) {
+                        if (i + 1 < n && rawLine[i] == '/' && rawLine[i + 1] == '*') {
+                            blockDepth++
+                            i += 2
+                        } else if (i + 1 < n && rawLine[i] == '*' && rawLine[i + 1] == '/') {
+                            blockDepth--
+                            i += 2
+                        } else {
+                            i++
+                        }
+                    } else if (i + 1 < n && rawLine[i] == '/' && rawLine[i + 1] == '/') {
+                        break
+                    } else if (i + 1 < n && rawLine[i] == '/' && rawLine[i + 1] == '*') {
+                        blockDepth++
+                        i += 2
+                    } else {
+                        sb.append(rawLine[i])
+                        i++
+                    }
+                }
+                cleanedLines.add(sb.toString())
+            }
+
+            val pkgRx = Regex("""^\s*package\s+([\w.]+)""")
+            val topClassRx = Regex("""^(?:(?:public|internal|private|open|final|abstract)\s+)*class\s+(\w+)\b""")
+            val testAnnRx = Regex("""^\s*@(?:org\.testng\.annotations\.|org\.junit\.jupiter\.api\.|kotlin\.test\.)?Test\b""")
+            val funRx = Regex("""\bfun\s+(?:`([^`]+)`|(\w+))\s*\(""")
+            val resetDeclRx = Regex("""^\s*(?:private|internal|public|protected|override|val|var|object|companion|class|interface|enum|data)\b""")
+
+            var pkg = ""
+            var currentFqcn: String? = null
+            var pendingTest = false
+            var annParenDepth = 0
+
+            for (line in cleanedLines) {
+                val trimmed = line.trim()
+                if (pkg.isEmpty()) {
+                    val pm = pkgRx.find(line)
+                    if (pm != null) {
+                        pkg = pm.groupValues[1]
+                        continue
+                    }
+                }
+                val cm = topClassRx.find(line)
+                if (cm != null) {
+                    val clsName = cm.groupValues[1]
+                    currentFqcn = if (pkg.isNotEmpty()) "$pkg.$clsName" else clsName
+                    pendingTest = false
+                    annParenDepth = 0
+                    continue
+                }
+                val activeCls = currentFqcn ?: continue
+                if (testAnnRx.containsMatchIn(line)) {
+                    pendingTest = true
+                    val afterAnn = line.substring(testAnnRx.find(line)!!.range.last + 1)
+                    annParenDepth = (afterAnn.count { it == '(' } - afterAnn.count { it == ')' }).coerceAtLeast(0)
+                    val sameLineFun = funRx.find(line)
+                    if (sameLineFun != null) {
+                        val mname = sameLineFun.groupValues[1].ifEmpty { sameLineFun.groupValues[2] }
+                        if (mname.isNotEmpty()) out.getOrPut(activeCls) { mutableSetOf() }.add(mname)
+                        pendingTest = false
+                        annParenDepth = 0
+                    }
+                    continue
+                }
+                if (!pendingTest) continue
+                if (annParenDepth > 0) {
+                    annParenDepth = (annParenDepth + line.count { it == '(' } - line.count { it == ')' }).coerceAtLeast(0)
+                    continue
+                }
+                val fm = funRx.find(line)
+                if (fm != null) {
+                    val mname = fm.groupValues[1].ifEmpty { fm.groupValues[2] }
+                    if (mname.isNotEmpty()) out.getOrPut(activeCls) { mutableSetOf() }.add(mname)
+                    pendingTest = false
+                    continue
+                }
+                if (trimmed.isEmpty() || trimmed.startsWith("@")) continue
+                if (resetDeclRx.containsMatchIn(line) || trimmed == "}") {
+                    pendingTest = false
+                }
+            }
+            return out
+        }
+
+        // Negative self-checks for Section 3 / 3b
+        val mutableStatusProbe = validateReleaseContractTestEntry(
+            mapOf("id" to "T99", "expected_gate" to "REQUIRED_PASS", "status" to "NOT_RUN"),
+        )
+        if ("MUTABLE_STATUS_FORBIDDEN_IN_CONTRACT:T99" !in mutableStatusProbe) {
+            throw GradleException("auditContractsRegistry release-profile mutable-status self-check failed: $mutableStatusProbe")
+        }
+        val indexerProbeSrc = """
+            package kr.ai.os.probe
+            data class HelperRow(val id: String)
+            class RealProbeSuite {
+                // @Test
+                // fun commentedGhostTest() {}
+                private fun unannotatedHelper() {}
+                @Test(dependsOnMethods = ["other"])
+                fun `real annotated backtick test`() {}
+            }
+        """.trimIndent()
+        val indexedProbe = extractAnnotatedTestMethods(indexerProbeSrc)
+        val probeMethods = indexedProbe["kr.ai.os.probe.RealProbeSuite"] ?: emptySet()
+        if ("kr.ai.os.probe.HelperRow" in indexedProbe ||
+            "commentedGhostTest" in probeMethods ||
+            "unannotatedHelper" in probeMethods ||
+            "real annotated backtick test" !in probeMethods
+        ) {
+            throw GradleException("auditContractsRegistry @Test indexer self-check failed: $indexedProbe")
+        }
+
         val moduleKotlinMethodsCache = mutableMapOf<String, Map<String, Set<String>>>()
         fun indexModuleTestMethods(modDir: String): Map<String, Set<String>> {
             return moduleKotlinMethodsCache.getOrPut(modDir) {
                 val out = mutableMapOf<String, MutableSet<String>>()
                 val testRoot = File(repoRoot, "$modDir/src/test/kotlin")
                 if (testRoot.isDirectory) {
-                    val pkgRx = Regex("""^\s*package\s+([\w.]+)""", RegexOption.MULTILINE)
-                    val clsRx = Regex("""\bclass\s+(\w+)""")
-                    val funRx = Regex("""\bfun\s+(?:`([^`]+)`|(\w+))\s*\(""")
                     testRoot.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { kf ->
-                        val txt = kf.readText()
-                        val pkg = pkgRx.find(txt)?.groupValues?.get(1) ?: ""
-                        val cls = clsRx.find(txt)?.groupValues?.get(1) ?: kf.nameWithoutExtension
-                        val fqcn = if (pkg.isNotEmpty()) "$pkg.$cls" else cls
-                        val set = out.getOrPut(fqcn) { mutableSetOf() }
-                        for (m in funRx.findAll(txt)) {
-                            val name = m.groupValues[1].ifEmpty { m.groupValues[2] }
-                            if (name.isNotEmpty()) set.add(name)
+                        for ((fqcn, mset) in extractAnnotatedTestMethods(kf.readText())) {
+                            out.getOrPut(fqcn) { mutableSetOf() }.addAll(mset)
                         }
                     }
                 }
@@ -1293,7 +1414,12 @@ tasks.register("emitReleaseProfileReport") {
             }
         }
 
-        // 2. Parse JUnit XML results across all modules (XXE-hardened)
+        // 2. Parse JUnit XML results ONLY for modules whose `:test` task executed in THIS Gradle build (blocks stale-XML false PASS)
+        val executedTestModules = settingsMods
+            .filter { mod -> project.findProject(":$mod")?.tasks?.findByName("test")?.state?.executed == true }
+            .map { ":$it" }
+            .toSet()
+
         val dbf = DocumentBuilderFactory.newInstance().apply {
             setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
             setFeature("http://xml.org/sax/features/external-general-entities", false)
@@ -1303,9 +1429,10 @@ tasks.register("emitReleaseProfileReport") {
         }
         val xmlResults = mutableMapOf<Triple<String, String, String>, String>()
         for (mod in settingsMods) {
+            val modGradle = ":$mod"
+            if (modGradle !in executedTestModules) continue
             val resDir = File(repoRoot, "$mod/build/test-results/test")
             if (!resDir.isDirectory) continue
-            val modGradle = ":$mod"
             resDir.listFiles { f -> f.isFile && f.name.startsWith("TEST-") && f.extension == "xml" }?.forEach { xf ->
                 val doc = dbf.newDocumentBuilder().parse(xf)
                 val cases = doc.getElementsByTagName("testcase")
