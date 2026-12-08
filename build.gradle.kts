@@ -133,6 +133,7 @@ tasks.register("auditNoPythonInProductModules") {
             "approval-desk",
             "model-gateway-harness",
             "onboarding-sbs-ingest",
+            "web-workbench",
         )
         val forbiddenNames = setOf("pyproject.toml", "setup.py", "pipfile", "poetry.lock")
         val forbiddenExts = setOf("py", "pyc", "pyi", "pyw", "java", "js", "ts", "tsx", "jsx", "go", "rs", "rb", "php", "c", "cpp", "cs")
@@ -279,15 +280,8 @@ tasks.register("auditSingleWriterLedger") {
             }
         }
 
-        // Explicit named transitional exemption for untouched parallel Lane (5) file ONLY.
-        // Removal condition:
-        //  - Lane (5) post-Serial-#2 rebase migrates OnboardingSbsIngestModule onto WriteGate.upsertMirrorSyncWatermarkUtc.
-        // ZERO exemptions are permitted for :layer1-accounting, :approval-desk, or any other module.
-        val transitionalParallelExemptions: Map<String, Set<String>> = mapOf(
-            "onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/OnboardingSbsIngestModule.kt" to setOf(
-                "public.mirror_sync_watermark",
-            ),
-        )
+        // ZERO transitional parallel exemptions remain after Lane (4) PR #17 & Lane (5) PR #15 WriteGateTx migrations.
+        val transitionalParallelExemptions: Map<String, Set<String>> = emptyMap()
 
         val qIdent = """(?:"?[a-zA-Z0-9_]+"?\s*\.\s*)?"?[a-zA-Z0-9_]+"?"""
         val coreTarget = """(?:"?(?:t3|pii_vault)"?\s*\.\s*"?[a-zA-Z0-9_]+"?|(?:"?public"?\s*\.\s*)?"?(?:b1_[a-zA-Z0-9_]+|ledger_[a-zA-Z0-9_]+|seal(?:ed)?_[a-zA-Z0-9_]+|event|ledger_leg|lot_genealogy|record_head|balance_current|balance_period|evidence_object|record_unique_lock)"?)"""
@@ -571,6 +565,10 @@ tasks.register("auditSingleWriterLedger") {
             Triple("approval-desk", "approval-desk/src/main/kotlin/kr/ai/os/approval/ProbeBlanketMandate.kt" to false, """st.execute("UPDATE b3a_blanket_mandate SET valid_to_seq = 2")"""),
             Triple("approval-desk", "approval-desk/src/main/kotlin/kr/ai/os/approval/ProbeOutbox.kt" to false, """st.execute("UPDATE public.outbound_dispatch_outbox SET status = 'HELD_UNWIND'")"""),
             Triple("approval-desk", "approval-desk/src/main/kotlin/kr/ai/os/approval/ProbeBrainDocs.kt" to false, """st.execute("UPDATE brain.memory_docs SET status = 'REVOKED'")"""),
+            // B-01 Lane-5 zero-exemption negative self-check probes (:onboarding-sbs-ingest & :web-workbench):
+            Triple("onboarding-sbs-ingest", "onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/ProbeWatermark.kt" to false, """st.execute("INSERT INTO public.mirror_sync_watermark (entity_id) VALUES (?)")"""),
+            Triple("onboarding-sbs-ingest", "onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/ProbeOutbox.kt" to false, """st.execute("UPDATE public.outbound_dispatch_outbox SET status = 'DISPATCHED'")"""),
+            Triple("web-workbench", "web-workbench/src/main/kotlin/kr/ai/os/workbench/ProbeCoreWrite.kt" to false, """st.execute("UPDATE public.staged_proposal SET status = 'APPROVED'")"""),
         )
         for ((probeMod, probeMeta, probeSrc) in negativeProbes) {
             val (probeRel, probeSql) = probeMeta
@@ -623,6 +621,7 @@ tasks.named("check") {
         ":approval-desk:check",
         ":model-gateway-harness:check",
         ":onboarding-sbs-ingest:check",
+        ":web-workbench:check",
         "emitReleaseProfileReport",
     )
 }

@@ -1,0 +1,11 @@
+{
+  "test_id": "T21",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":onboarding-sbs-ingest",
+      "classname": "kr.ai.os.onboarding.Bt05ShadowRefusalOffTests",
+      "method": "test04Bt01Lane5aBt03DoubleApprovalM4StaffAiAndScopeMismatchRefusedByProductionServices"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "test_id": "T44",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":web-workbench",
+      "classname": "kr.ai.os.workbench.WebWorkbenchIntegrationTest",
+      "method": "test01AllFiveClickableStagesEndToEndHeadlessHttpDomAgainstLivePg18"
+    }
+  ]
+}

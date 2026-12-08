@@ -100,7 +100,10 @@ data class Sw00ScanResult(
     val buyerSafeSummaryKo: String,
     val scorecardSha256: String,
     val scannedAtUtc: Instant,
-)
+    val discoveredProfileId: String? = null,
+) {
+    fun effectiveProfileId(): String = discoveredProfileId ?: erpProfile.name
+}
 
 object KoreanStatutoryCalendar {
     // 2025-2026 Korean public holidays (statutory + substitute holidays) for 국세기본법 §5 deadline shifts.
@@ -184,7 +187,7 @@ object Sw00FreeScanAnalyzer {
 
     private const val CORP_TAX_116_THRESHOLD_KRW = 30_000L
     private const val CARD_SPLIT_CAP_KRW = 500_000L
-    private const val BRAKE_B_COLLAPSE_FLOOR = 10
+    private const val BRAKE_B_COLLAPSE_FLOOR = 3
 
     fun evaluateBouncer(ledger: Sw00NormalizedLedger): Sw00BouncerScore {
         val byVoucher = ledger.lines.groupBy { it.voucherNo }
@@ -258,56 +261,94 @@ object Sw00FreeScanAnalyzer {
         asOfDate: LocalDate = LocalDate.of(2026, 12, 5),
         profileOverride: Sw00ErpProfile? = null,
         nowUtc: Instant = Instant.now(),
+        frozenMapper: FrozenDeterministicErpMapper? = null,
+        resolvedClusterKeys: Set<String> = emptySet(),
+        unseenSchemaFallback: ((Sw00ScrubbedArtifact) -> Sw00NormalizedLedger)? = null,
+        shadowScope: Firm1ShadowScopeConfig? = null,
+        workflowCode: String = Firm1ShadowScopeConfig.P2P_SHADOW_WORKFLOW_CODE,
     ): Sw00ScanResult {
+        if (shadowScope != null) {
+            Bt05ShadowScopeGate.assertSourceFileWithinShadowScope(
+                scope = shadowScope,
+                entityId = artifact.certificate.entityId,
+                fileName = artifact.fileName,
+                contentBytes = artifact.scrubbedBytes,
+                workflowCode = workflowCode,
+            )
+        }
         if (audienceRoles.isEmpty() || !audienceRoles.all { it == Sw00AudienceRole.CFO || it == Sw00AudienceRole.ACCOUNTING_MANAGER }) {
             throw OnboardingError(
                 "ERR_SW00_PRIVATE_AUDIENCE_VIOLATION",
                 "WR-01 restricts SW00 scan audience strictly to CFO and ACCOUNTING_MANAGER",
             )
         }
-        val ledger = Sw00ErpNormalizer.normalizeScrubbedArtifact(artifact, profileOverride)
+        val ledger = if (frozenMapper != null) {
+            Bt17UnseenSchemaMapper.applyFrozenMapper(artifact, frozenMapper)
+        } else {
+            Sw00ErpNormalizer.normalizeScrubbedArtifact(
+                artifact = artifact,
+                profileOverride = profileOverride,
+                unseenSchemaFallback = unseenSchemaFallback,
+            )
+        }
+        if (shadowScope != null) {
+            Bt05ShadowScopeGate.assertJournalLinesWithinShadowScope(shadowScope, ledger.lines)
+        }
         val bouncer = evaluateBouncer(ledger)
-        val findings = mutableListOf<Sw00DiagnosticFinding>()
+        val rawFindings = mutableListOf<Sw00DiagnosticFinding>()
         val byVoucher = ledger.lines.groupBy { it.voucherNo }
 
         // --- Workflow 4: Duplicate AP payments (same counterparty + same amount within <=7d OR duplicate taxInvoiceRef) ---
-        detectWorkflow04DuplicatePayments(byVoucher, findings)
+        detectWorkflow04DuplicatePayments(byVoucher, rawFindings)
 
         // --- Workflow 5: Overbill / VAT math variance (supply * 10% != vat beyond ₩10 rounding, or supply+vat != total) ---
-        detectWorkflow05OverbillVatMath(byVoucher, findings)
+        detectWorkflow05OverbillVatMath(byVoucher, rawFindings)
 
         // --- Workflow 6: 부가세법 §34(1) + 국세기본법 §5 holiday-adjusted 10th-cliff late e-tax trap ---
-        detectWorkflow06Vat10thCliff(byVoucher, findings)
+        detectWorkflow06Vat10thCliff(byVoucher, rawFindings)
 
         // --- Workflow 13: 부가세법 시행령 §70(1) amended e-tax dating traps ---
-        detectWorkflow13AmendedEtaxDating(byVoucher, findings)
+        detectWorkflow13AmendedEtaxDating(byVoucher, rawFindings)
 
         // --- Workflow 14: Overdue AR aging (>0 days past dueDate with unpaid receivable) ---
-        detectWorkflow14OverdueAr(ledger.lines, asOfDate, findings)
+        detectWorkflow14OverdueAr(ledger.lines, asOfDate, rawFindings)
 
         // --- Workflow 15: Early AP payout (>=7 days before dueDate without discount) ---
-        detectWorkflow15EarlyApPayout(ledger.lines, findings)
+        detectWorkflow15EarlyApPayout(ledger.lines, rawFindings)
 
         // --- Workflow 16: Cash/Bank tie-out vs external bank statement (strictly Tier 4 Statement Bridge) ---
-        val bankReconVarianceKrw = detectWorkflow16BankRecon(ledger.lines, bankStatements, findings)
+        val bankReconVarianceKrw = detectWorkflow16BankRecon(ledger.lines, bankStatements, rawFindings)
 
         // --- Workflow 22: 법인세법 §116 >₩30,000 missing qualifying evidence (2% statutory penalty exposure) ---
-        detectWorkflow22MissingEvidence(ledger.lines, findings)
+        detectWorkflow22MissingEvidence(ledger.lines, rawFindings)
 
         // --- Workflow 29: 하도급법 §13 60-day payment cap breach ---
-        detectWorkflow29Subcontract60d(ledger.lines, asOfDate, findings)
+        detectWorkflow29Subcontract60d(ledger.lines, asOfDate, rawFindings)
 
         // --- Workflow 32: Corporate card traps (weekend/holiday, late-night, golf/bar, same-day split billing) ---
-        detectWorkflow32CorpCardAnomalies(ledger.lines, findings)
+        detectWorkflow32CorpCardAnomalies(ledger.lines, rawFindings)
 
         // --- Workflow 36: 의제매입세액 (4/104 integer floor) + 상법 §398 unapproved related-party check ---
-        detectWorkflow36DeemedVatAndComm398(ledger.lines, findings)
+        detectWorkflow36DeemedVatAndComm398(ledger.lines, rawFindings)
 
         // --- Workflow 37: Exact ₩0 Trial Balance, Account-Level P&L (EBIT) & Working-Capital Bridge ---
-        val bridge = computeWorkflow37FinancialBridge(ledger.lines, byVoucher, bankReconVarianceKrw, findings)
+        val rawBridge = computeWorkflow37FinancialBridge(ledger.lines, byVoucher, bankReconVarianceKrw, rawFindings)
 
-        // Apply Brake B to collapse >10 routine non-misconduct convention alerts (missing cost center on SG&A) into 1 card.
-        val brakeBClusters = applyBrakeBAndRoutineConventions(ledger.lines, findings)
+        // Wire Seam 2 ConventionClusterDeduplicator into production SW00 analyzer (Brake B routine convention collapse).
+        collectRoutineConventionFindings(ledger.lines, rawFindings)
+        val dedupeReport = ConventionClusterDeduplicator.deduplicateFindings(
+            rawFindings = rawFindings,
+            resolvedClusterKeys = resolvedClusterKeys,
+            recurringClusterFloor = BRAKE_B_COLLAPSE_FLOOR,
+        )
+        val findings = dedupeReport.activeDefectFlagsAfterDedupe
+        val brakeBClusters = dedupeReport.clustersDetected.map { c ->
+            BrakeBClusterCard(
+                clusterKey = c.clusterKey,
+                collapsedCount = c.collapsedRowCount,
+                sampleDocIds = c.sampleDocIds.take(3),
+            )
+        }
 
         // Strictly unblended 4-tier sums with zero cross-tier or intra-tier double-counting across Tiers 1/2/3.
         val tier1ByDoc = linkedMapOf<String, Long>()
@@ -340,13 +381,23 @@ object Sw00FreeScanAnalyzer {
                 }
             }
         }
-        val tier1Sum = tier1ByDoc.values.sum()
-        val tier2Sum = tier2ByDoc.values.sum()
-        val tier3Sum = tier3ByDoc.values.sum()
+        val rawTier1Sum = tier1ByDoc.values.sum()
+        val rawTier2Sum = tier2ByDoc.values.sum()
+        val rawTier3Sum = tier3ByDoc.values.sum()
+
+        // M-08: On BouncerTier.RED, zero headline Tier 1-3 ROI & EBIT totals while keeping TB drift & Tier 4 bridge.
+        val isRed = bouncer.tier == BouncerTier.RED
+        val tier1Sum = if (isRed) 0L else rawTier1Sum
+        val tier2Sum = if (isRed) 0L else rawTier2Sum
+        val tier3Sum = if (isRed) 0L else rawTier3Sum
+        val bridge = if (isRed) rawBridge.copy(ebitKrw = 0L) else rawBridge
+
+        val resolvedDiscoveredProfileId = ledger.discoveredProfileId ?: artifact.certificate.discoveredProfileId
+        val effectiveProfileName = resolvedDiscoveredProfileId ?: ledger.erpProfile.name
 
         val summaryKo = renderBuyerSafeSummary(
             entityId = artifact.certificate.entityId,
-            erpProfile = ledger.erpProfile,
+            effectiveProfileName = effectiveProfileName,
             bouncer = bouncer,
             bridge = bridge,
             tier1Won = tier1Sum,
@@ -362,7 +413,7 @@ object Sw00FreeScanAnalyzer {
                 linkedMapOf(
                     "scan_id" to artifact.certificate.scanId.toString(),
                     "entity_id" to artifact.certificate.entityId.value,
-                    "erp_profile" to ledger.erpProfile.name,
+                    "erp_profile" to effectiveProfileName,
                     "zero_pii_cert_sha256" to artifact.certificate.certificateSha256,
                     "bouncer_tier" to bouncer.tier.name,
                     "joinable_rate_bps" to bouncer.joinableRateBps,
@@ -399,6 +450,7 @@ object Sw00FreeScanAnalyzer {
             buyerSafeSummaryKo = summaryKo,
             scorecardSha256 = scorecardSha,
             scannedAtUtc = nowUtc,
+            discoveredProfileId = resolvedDiscoveredProfileId,
         )
     }
 
@@ -409,8 +461,8 @@ object Sw00FreeScanAnalyzer {
         data class ApPayout(val voucherNo: String, val date: LocalDate, val cp: String, val amount: Long, val taxRef: String)
         val payouts = mutableListOf<ApPayout>()
         for ((vNo, lines) in byVoucher) {
-            val apClearingLines = lines.filter { it.accountCode == "25100" && it.debitKrw > 0L }
-            val cashOutLines = lines.filter { it.accountCode == "10300" && it.creditKrw > 0L }
+            val apClearingLines = lines.filter { KoreanAccountClassifier.isAccountsPayable(it) && it.debitKrw > 0L }
+            val cashOutLines = lines.filter { KoreanAccountClassifier.isBankDepositAccount(it) && it.creditKrw > 0L }
             if (apClearingLines.isNotEmpty() && cashOutLines.isNotEmpty()) {
                 val cp = apClearingLines.first().counterpartyCode
                 val amt = apClearingLines.sumOf { it.debitKrw }
@@ -474,7 +526,7 @@ object Sw00FreeScanAnalyzer {
             val expectedTotal = supply + vat
             val totalDiff = if (voucherTotal > 0L && expectedTotal > 0L) abs(voucherTotal - expectedTotal) else 0L
 
-            if (vatDiff > 10L || (lines.any { it.accountCode == "13500" || it.accountCode == "25500" } && totalDiff > 10L)) {
+            if (vatDiff > 10L || (lines.any { KoreanAccountClassifier.isVatAccount(it) } && totalDiff > 10L)) {
                 val variance = maxOf(vatDiff, totalDiff)
                 findings.add(
                     Sw00DiagnosticFinding(
@@ -509,7 +561,7 @@ object Sw00FreeScanAnalyzer {
             val deadline = KoreanStatutoryCalendar.etax10thCliffDeadline(taxLine.supplyDate!!)
             if (taxLine.postingDate.isAfter(deadline)) {
                 val lateDays = ChronoUnit.DAYS.between(deadline, taxLine.postingDate).toInt()
-                val supply = taxLine.supplyAmountKrw ?: lines.filter { it.accountCode != "13500" && it.debitKrw > 0L }.sumOf { it.debitKrw }
+                val supply = taxLine.supplyAmountKrw ?: lines.filter { !KoreanAccountClassifier.isVatAccount(it) && it.debitKrw > 0L }.sumOf { it.debitKrw }
                 // Late issuance penalty exposure (1% supply amount statutory floor reported in Tier 3, never Tier 1).
                 val penaltyExposure = abs(supply) / 100L
                 findings.add(
@@ -583,7 +635,7 @@ object Sw00FreeScanAnalyzer {
         findings: MutableList<Sw00DiagnosticFinding>,
     ) {
         for (line in lines) {
-            val isArDebit = (line.accountCode == "10800" || line.accountName.contains("외상매출금")) && line.debitKrw > 0L
+            val isArDebit = KoreanAccountClassifier.isAccountsReceivable(line) && line.debitKrw > 0L
             if (!isArDebit || line.dueDate == null || line.paidDate != null) continue
             if (asOfDate.isAfter(line.dueDate)) {
                 val overdueDays = ChronoUnit.DAYS.between(line.dueDate, asOfDate).toInt()
@@ -611,7 +663,7 @@ object Sw00FreeScanAnalyzer {
         findings: MutableList<Sw00DiagnosticFinding>,
     ) {
         for (line in lines) {
-            val isApClearing = (line.accountCode == "25100" || line.accountName.contains("외상매입금")) && line.debitKrw > 0L
+            val isApClearing = KoreanAccountClassifier.isAccountsPayable(line) && line.debitKrw > 0L
             if (!isApClearing || line.dueDate == null || line.paidDate == null) continue
             val earlyDays = ChronoUnit.DAYS.between(line.paidDate, line.dueDate).toInt()
             if (earlyDays >= 7) {
@@ -640,7 +692,7 @@ object Sw00FreeScanAnalyzer {
         findings: MutableList<Sw00DiagnosticFinding>,
     ): Long {
         if (bankStatements.isEmpty()) return 0L
-        val allGlBankLines = lines.filter { it.accountCode == "10300" || it.accountName.contains("보통예금") }
+        val allGlBankLines = lines.filter { KoreanAccountClassifier.isBankDepositAccount(it) }
         val glBankByRef = allGlBankLines.filter { it.bankTxRef.isNotBlank() }.groupBy { it.bankTxRef }
         val unreferencedGlBankLines = allGlBankLines.filter { it.bankTxRef.isBlank() }
         val stmtByRef = bankStatements.groupBy { it.bankTxRef }
@@ -724,7 +776,7 @@ object Sw00FreeScanAnalyzer {
         findings: MutableList<Sw00DiagnosticFinding>,
     ) {
         for (line in lines) {
-            val isExpense = (line.accountCode.startsWith("8") || line.accountCode.startsWith("5")) &&
+            val isExpense = KoreanAccountClassifier.isExpenseAccount(line) &&
                 line.debitKrw > CORP_TAX_116_THRESHOLD_KRW &&
                 !line.accountName.contains("감가상각") &&
                 !line.accountName.contains("급여") &&
@@ -921,14 +973,15 @@ object Sw00FreeScanAnalyzer {
             totalCr += line.creditKrw
             val net = line.debitKrw - line.creditKrw
             accountNets[line.accountCode] = (accountNets[line.accountCode] ?: 0L) + net
-            when {
-                line.accountCode.startsWith("4") -> revenue += (line.creditKrw - line.debitKrw)
-                line.accountCode.startsWith("5") -> cogs += (line.debitKrw - line.creditKrw)
-                line.accountCode.startsWith("8") -> sga += (line.debitKrw - line.creditKrw)
-                line.accountCode == "10800" -> arNet += net
-                line.accountCode == "14600" || line.accountCode == "15300" -> invNet += net
-                line.accountCode == "25100" -> apNet += (line.creditKrw - line.debitKrw)
-                line.accountCode == "10100" || line.accountCode == "10300" -> cashNet += net
+            when (KoreanAccountClassifier.classify(line.accountCode, line.accountName)) {
+                CanonicalKoreanAccountClass.REVENUE -> revenue += (line.creditKrw - line.debitKrw)
+                CanonicalKoreanAccountClass.COGS -> cogs += (line.debitKrw - line.creditKrw)
+                CanonicalKoreanAccountClass.SGA_EXPENSE -> sga += (line.debitKrw - line.creditKrw)
+                CanonicalKoreanAccountClass.ACCOUNTS_RECEIVABLE -> arNet += net
+                CanonicalKoreanAccountClass.INVENTORY -> invNet += net
+                CanonicalKoreanAccountClass.ACCOUNTS_PAYABLE -> apNet += (line.creditKrw - line.debitKrw)
+                CanonicalKoreanAccountClass.CASH_AND_BANK -> cashNet += net
+                else -> Unit
             }
         }
 
@@ -972,15 +1025,14 @@ object Sw00FreeScanAnalyzer {
         )
     }
 
-    private fun applyBrakeBAndRoutineConventions(
+    private fun collectRoutineConventionFindings(
         lines: List<NormalizedJournalLine>,
         findings: MutableList<Sw00DiagnosticFinding>,
-    ): List<BrakeBClusterCard> {
+    ) {
         val missingCostCenterLines = lines.filter {
-            it.accountCode.startsWith("8") && it.debitKrw > 0L && it.costCenter.isBlank() && !it.isLumpedSummary
+            KoreanAccountClassifier.isSgaExpense(it) && it.debitKrw > 0L && it.costCenter.isBlank() && !it.isLumpedSummary
         }
-        val clusters = mutableListOf<BrakeBClusterCard>()
-        if (missingCostCenterLines.size > BRAKE_B_COLLAPSE_FLOOR) {
+        if (missingCostCenterLines.size >= BRAKE_B_COLLAPSE_FLOOR) {
             val clusterKey = "CONV_MISSING_COST_CENTER"
             for (line in missingCostCenterLines) {
                 findings.add(
@@ -991,26 +1043,18 @@ object Sw00FreeScanAnalyzer {
                         sourceDocId = line.voucherNo,
                         amountKrw = 0L,
                         isMisconductOrStatutory = false,
-                        collapsedByBrakeB = true,
+                        collapsedByBrakeB = false,
                         brakeBClusterKey = clusterKey,
                         detail = mapOf("account_code" to line.accountCode),
                     ),
                 )
             }
-            clusters.add(
-                BrakeBClusterCard(
-                    clusterKey = clusterKey,
-                    collapsedCount = missingCostCenterLines.size,
-                    sampleDocIds = missingCostCenterLines.take(3).map { it.voucherNo },
-                ),
-            )
         }
-        return clusters
     }
 
     private fun renderBuyerSafeSummary(
         entityId: EntityId,
-        erpProfile: Sw00ErpProfile,
+        effectiveProfileName: String,
         bouncer: Sw00BouncerScore,
         bridge: Sw00FinancialBridge,
         tier1Won: Long,
@@ -1026,7 +1070,10 @@ object Sw00FreeScanAnalyzer {
         }
         return buildString {
             appendLine("[비공개 재무 진단 요약 — CFO 및 회계팀장 전용]")
-            appendLine("대상 법인: ${entityId.value} | ERP 형식: ${erpProfile.name} | 데이터 정합성 등급: $gradeKo")
+            appendLine("대상 법인: ${entityId.value} | ERP 형식: $effectiveProfileName | 데이터 정합성 등급: $gradeKo")
+            if (bouncer.tier == BouncerTier.RED) {
+                appendLine("보류 안내: 원장 정합성 미달(도입 보류)로 영업이익 및 1~3단계 금액 집계는 ₩0으로 보류 처리되었으며 시산표·재무제표 차이만 표시합니다.")
+            }
             appendLine("개인정보 보호: 로컬 비식별화 완료(주민·외국인등록번호/전화/계좌 유출 0건, 홈페이지 개인정보 처리방침 변경 불필요)")
             appendLine("시산표 대차 검증: 차변 합계 ₩${bridge.totalDebitKrw} / 대변 합계 ₩${bridge.totalCreditKrw} / 차액 ₩${bridge.trialBalanceDriftKrw}")
             appendLine("손익·운전자본 요약: 영업이익 ₩${bridge.ebitKrw} | 순운전자본 ₩${bridge.workingCapitalNetKrw} | 보통예금 ₩${bridge.cashNetKrw}")
@@ -1048,7 +1095,10 @@ object Sw00FreeScanAnalyzer {
     }
 }
 
-class Sw00FreeScanService(private val writerPool: HikariDataSource) {
+class Sw00FreeScanService(
+    private val writerPool: HikariDataSource,
+    private val shadowScope: Firm1ShadowScopeConfig? = null,
+) {
     /**
      * Executes Room-1 air-lock check, runs all 12 Day-1 Finance workflows + Joinability Bouncer,
      * and persists the zero-PII certificate, scan run, and findings atomically to PostgreSQL 18.
@@ -1060,7 +1110,42 @@ class Sw00FreeScanService(private val writerPool: HikariDataSource) {
         asOfDate: LocalDate = LocalDate.of(2026, 12, 5),
         profileOverride: Sw00ErpProfile? = null,
         nowUtc: Instant = Instant.now(),
+        frozenMapper: FrozenDeterministicErpMapper? = null,
+        resolvedClusterKeys: Set<String>? = null,
+        workflowCode: String = Firm1ShadowScopeConfig.P2P_SHADOW_WORKFLOW_CODE,
+        requestLane5aLiveAutoPost: Boolean = false,
+        requestStaffAi: Boolean = false,
+        requestDailyDoubleApproval: Boolean = false,
     ): Sw00ScanResult {
+        if (shadowScope != null) {
+            Bt05ShadowScopeGate.assertLane5aSimulatedOnly(shadowScope, requestLane5aLiveAutoPost)
+            Bt05ShadowScopeGate.assertStaffAiOff(shadowScope, requestStaffAi)
+            Bt05ShadowScopeGate.assertNoDailyDoubleApproval(shadowScope, requestDailyDoubleApproval)
+            Bt05ShadowScopeGate.assertSourceFileWithinShadowScope(
+                scope = shadowScope,
+                entityId = artifact.certificate.entityId,
+                fileName = artifact.fileName,
+                contentBytes = artifact.scrubbedBytes,
+                workflowCode = workflowCode,
+            )
+        }
+
+        // First validate & parse in-memory (including BT-05 journal-line scope gate) BEFORE opening any DB tx!
+        val effectiveResolvedKeys = if (resolvedClusterKeys != null) {
+            resolvedClusterKeys
+        } else {
+            // Check journal lines against shadowScope before touching DB so refusals open 0 DB transactions.
+            if (shadowScope != null) {
+                val preLedger = if (frozenMapper != null) {
+                    Bt17UnseenSchemaMapper.applyFrozenMapper(artifact, frozenMapper)
+                } else {
+                    Sw00ErpNormalizer.normalizeScrubbedArtifact(artifact, profileOverride)
+                }
+                Bt05ShadowScopeGate.assertJournalLinesWithinShadowScope(shadowScope, preLedger.lines)
+            }
+            ConventionClusterService(writerPool).loadResolvedClusterKeys(artifact.certificate.entityId)
+        }
+
         val result = Sw00FreeScanAnalyzer.analyze(
             artifact = artifact,
             audienceRoles = audienceRoles,
@@ -1068,12 +1153,18 @@ class Sw00FreeScanService(private val writerPool: HikariDataSource) {
             asOfDate = asOfDate,
             profileOverride = profileOverride,
             nowUtc = nowUtc,
+            frozenMapper = frozenMapper,
+            resolvedClusterKeys = effectiveResolvedKeys,
+            shadowScope = shadowScope,
+            workflowCode = workflowCode,
         )
 
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, result.entityId)
                 val c = result.zeroPiiCertificate
+                val persistedProfileId = result.effectiveProfileId()
                 conn.prepareStatement(
                     """
                     INSERT INTO onboarding.sw00_zero_pii_certificate (
@@ -1087,7 +1178,7 @@ class Sw00FreeScanService(private val writerPool: HikariDataSource) {
                     ps.setString(2, c.entityId.value)
                     ps.setObject(3, c.scanId)
                     ps.setString(4, c.inputFormat.name)
-                    ps.setString(5, c.erpProfile.name)
+                    ps.setString(5, c.discoveredProfileId ?: persistedProfileId)
                     ps.setString(6, c.inputSha256)
                     ps.setString(7, c.scrubbedOutputSha256)
                     ps.setString(8, CanonicalJson.serialize(c.redactionCountsByKind))
@@ -1119,7 +1210,7 @@ class Sw00FreeScanService(private val writerPool: HikariDataSource) {
                 ).use { ps ->
                     ps.setObject(1, result.scanId)
                     ps.setString(2, result.entityId.value)
-                    ps.setString(3, result.erpProfile.name)
+                    ps.setString(3, persistedProfileId)
                     ps.setObject(4, c.certId)
                     ps.setArray(5, conn.createArrayOf("text", result.audienceRoles.map { it.name }.sorted().toTypedArray()))
                     ps.setString(6, b.tier.name)

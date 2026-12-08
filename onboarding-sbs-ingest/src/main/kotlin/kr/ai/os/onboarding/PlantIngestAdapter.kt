@@ -7,9 +7,11 @@ import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.SourceChannel
+import kr.ai.os.core.WriteGate
 import java.nio.charset.StandardCharsets
 import java.sql.Date
 import java.sql.Timestamp
+import java.text.Normalizer
 import java.time.Instant
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -62,6 +64,17 @@ data class NormalizedPlantCogsLotRow(
     val sourceLineNo: Int,
 )
 
+data class Tx03aPlantStagingBatchRef(
+    val stagingBatchRef: String,
+    val ingestUuid: UUID,
+    val entityId: EntityId,
+    val batchId: String,
+    val attributedPeriods: List<PeriodId>,
+    val rowCount: Int,
+    val totalCogsKrw: Long,
+    val payloadSha256: String,
+)
+
 data class PlantIngestResult(
     val ingestUuid: UUID,
     val entityId: EntityId,
@@ -74,6 +87,7 @@ data class PlantIngestResult(
     val rows: List<NormalizedPlantCogsLotRow>,
     val totalCogsKrw: Long,
     val watermarkStampedUtc: Instant,
+    val tx03aStagingBatchRef: Tx03aPlantStagingBatchRef? = null,
 )
 
 object PlantExH04WriteControlFirewall {
@@ -93,12 +107,16 @@ object PlantExH04WriteControlFirewall {
     private val FORBIDDEN_WRITE_COMPACT_MARKERS = listOf(
         "writerequest", "callmethodrequest", "writenode", "writevalue",
         "writeregister", "writecoil", "writeholdingregister", "setpoint",
+        "writesingleregister", "writesinglecoil", "writemultipleregisters", "writemultiplecoils",
+        "callmethod", "methodcall",
         "plcwrite", "meswriteback", "machinecommand", "actuator",
         "startmachine", "stopmachine", "emergencystop", "overridespeed",
         "controlcmd", "controlcommand", "recipepush", "valveopen",
         "conveyorspeed", "targetrpm", "opcuawrite", "writebacktarget",
         "modbuswrite", "sftpput", "sftpwrite", "sftpupload",
         "plccommand", "plccmd", "mescommand", "writeback",
+        "설비제어", "제어명령", "쓰기명령", "긴급정지", "운전정지",
+        "밸브개방", "레시피전송", "설정값변경",
     )
 
     private val CONTROL_FIELD_KEYS_COMPACT = setOf(
@@ -110,19 +128,99 @@ object PlantExH04WriteControlFirewall {
         "actuator", "control", "controlcmd", "plc", "recipe", "targetrpm", "speedoverride",
     )
 
-    private val COMPACT_SEP_REGEX = Regex("""[_\-\s]+""")
+    private val COMPACT_SEP_REGEX = Regex("""[\p{P}\p{S}\p{Z}\s]+""")
+    private val BARE_SEP_NORM_REGEX = Regex("""[‐‑‒–—./:·;|,=+!?_\\-]+""")
+    private val FORMAT_OR_COMBINING_REGEX = Regex("""[\p{Cf}\p{Mn}\u180E\u3164\uFFA0\u115F\u1160]+""")
+    private val CAMEL_BOUNDARY_1 = Regex("""(?<=[a-z])(?=[A-Z])""")
+    private val CAMEL_BOUNDARY_2 = Regex("""(?<=[A-Z])(?=[A-Z][a-z])""")
+    private val BARE_WRITE_VERB_WORD_REGEX = Regex("""(?<![A-Z0-9])(WRITE|COMMAND|CONTROL|EXECUTE|MUTATE)(?![A-Z0-9])""")
+
+    private fun hexVal(ch: Char): Int = when (ch) {
+        in '0'..'9' -> ch - '0'
+        in 'a'..'f' -> ch - 'a' + 10
+        in 'A'..'F' -> ch - 'A' + 10
+        else -> -1
+    }
+
+    internal fun decodePercentEscapesUpTo3Rounds(input: String): String {
+        var cur = input
+        repeat(3) {
+            if (!cur.contains('%')) return cur
+            val out = StringBuilder(cur.length)
+            var i = 0
+            var changed = false
+            while (i < cur.length) {
+                if (cur[i] == '%' && i + 2 < cur.length && hexVal(cur[i + 1]) >= 0 && hexVal(cur[i + 2]) >= 0) {
+                    val bytes = java.io.ByteArrayOutputStream()
+                    while (i + 2 < cur.length && cur[i] == '%' && hexVal(cur[i + 1]) >= 0 && hexVal(cur[i + 2]) >= 0) {
+                        val b = (hexVal(cur[i + 1]) shl 4) or hexVal(cur[i + 2])
+                        bytes.write(b)
+                        i += 3
+                        changed = true
+                    }
+                    out.append(String(bytes.toByteArray(), StandardCharsets.UTF_8))
+                } else {
+                    out.append(cur[i])
+                    i++
+                }
+            }
+            if (!changed) return cur
+            val next = out.toString()
+            if (next == cur) return cur
+            cur = next
+        }
+        return cur
+    }
+
+    private fun rawAndPercentDecoded(input: String): List<String> {
+        val decoded = decodePercentEscapesUpTo3Rounds(input)
+        return if (decoded == input) listOf(input) else listOf(input, decoded)
+    }
+
+    internal fun foldAndNormalize(input: String): String {
+        val nfkc = Normalizer.normalize(input, Normalizer.Form.NFKC)
+        val nfdStripped = Normalizer.normalize(nfkc, Normalizer.Form.NFD).replace(FORMAT_OR_COMBINING_REGEX, "")
+        return CanonicalJson.normalizeNfc(nfdStripped)
+    }
 
     internal fun normalizeCompact(input: String): String =
-        CanonicalJson.normalizeNfc(input).lowercase().replace(COMPACT_SEP_REGEX, "")
+        foldAndNormalize(input).lowercase().replace(COMPACT_SEP_REGEX, "")
+
+    internal fun findBareWriteVerb(input: String): String? {
+        for (variant in rawAndPercentDecoded(input)) {
+            val folded = foldAndNormalize(variant).replace(BARE_SEP_NORM_REGEX, " ")
+            val split = folded
+                .replace(CAMEL_BOUNDARY_1, " ")
+                .replace(CAMEL_BOUNDARY_2, " ")
+                .uppercase()
+            BARE_WRITE_VERB_WORD_REGEX.find(split)?.groupValues?.get(1)?.let { return it }
+        }
+        return null
+    }
+
+    private fun findForbiddenCompactMarker(input: String): String? {
+        for (variant in rawAndPercentDecoded(input)) {
+            val compact = normalizeCompact(variant)
+            for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
+                if (compact.contains(marker)) return marker
+            }
+        }
+        return null
+    }
 
     fun enforceReadOnlyEnvelope(request: PlantIngestRequest): String {
-        val verbUpper = CanonicalJson.normalizeNfc(request.transportVerb).trim().uppercase()
-        val verbCompact = normalizeCompact(request.transportVerb)
-        if (verbUpper in FORBIDDEN_WRITE_VERBS || FORBIDDEN_WRITE_COMPACT_MARKERS.any { verbCompact.contains(it) }) {
-            throw OnboardingError(
-                "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                "EX-H04 hard-blocked non-read-only plant transport verb '$verbUpper' on format ${request.inputFormat}",
-            )
+        val verbUpper = foldAndNormalize(request.transportVerb).trim().uppercase()
+        for (verbVariant in rawAndPercentDecoded(request.transportVerb)) {
+            val vu = foldAndNormalize(verbVariant).trim().uppercase()
+            if (vu in FORBIDDEN_WRITE_VERBS ||
+                findForbiddenCompactMarker(verbVariant) != null ||
+                findBareWriteVerb(verbVariant) != null
+            ) {
+                throw OnboardingError(
+                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                    "EX-H04 hard-blocked non-read-only plant transport verb '$vu' on format ${request.inputFormat}",
+                )
+            }
         }
         val allowedVerbs = ALLOWED_READ_ONLY_VERBS_BY_FORMAT.getValue(request.inputFormat)
         if (verbUpper !in allowedVerbs) {
@@ -132,13 +230,18 @@ object PlantExH04WriteControlFirewall {
             )
         }
 
-        val uriNorm = CanonicalJson.normalizeNfc(request.sourceUri).trim()
-        if (uriNorm.contains("..") || uriNorm.contains("\\")) {
-            throw OnboardingError("ERR_PLANT_UNSAFE_SOURCE_URI", "Unsafe path traversal in plant sourceUri: '$uriNorm'")
-        }
-        val uriCompact = normalizeCompact(uriNorm)
-        for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
-            if (uriCompact.contains(marker)) {
+        for (uriVariant in rawAndPercentDecoded(request.sourceUri)) {
+            val uriNorm = foldAndNormalize(uriVariant).trim()
+            if (uriNorm.contains("..") || uriNorm.contains("\\")) {
+                throw OnboardingError("ERR_PLANT_UNSAFE_SOURCE_URI", "Unsafe path traversal in plant sourceUri: '$uriNorm'")
+            }
+            findBareWriteVerb(uriNorm)?.let { verb ->
+                throw OnboardingError(
+                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                    "EX-H04 hard-blocked bare write-control verb '$verb' in sourceUri",
+                )
+            }
+            findForbiddenCompactMarker(uriNorm)?.let { marker ->
                 throw OnboardingError(
                     "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
                     "EX-H04 hard-blocked machine write-control / PLC / MES writeback marker '$marker' in sourceUri",
@@ -146,17 +249,42 @@ object PlantExH04WriteControlFirewall {
             }
         }
         for ((k, v) in request.requestMetadata) {
-            val kCompact = normalizeCompact(k)
-            val vCompact = normalizeCompact(v)
-            val vUpper = CanonicalJson.normalizeNfc(v).trim().uppercase()
-            if (vUpper in FORBIDDEN_WRITE_VERBS) {
-                throw OnboardingError(
-                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                    "EX-H04 hard-blocked write-control verb '$k=$vUpper' in request metadata",
-                )
+            for (kv in rawAndPercentDecoded(k)) {
+                val kUpper = foldAndNormalize(kv).trim().uppercase()
+                if (kUpper in FORBIDDEN_WRITE_VERBS) {
+                    throw OnboardingError(
+                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                        "EX-H04 hard-blocked write-control verb '$kUpper' in request metadata key",
+                    )
+                }
+                findBareWriteVerb(kv)?.let { verb ->
+                    throw OnboardingError(
+                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                        "EX-H04 hard-blocked bare write-control verb '$verb' in request metadata key '$k'",
+                    )
+                }
+                findForbiddenCompactMarker(kv)?.let { marker ->
+                    throw OnboardingError(
+                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                        "EX-H04 hard-blocked machine write-control / PLC / MES writeback marker '$marker' in request metadata",
+                    )
+                }
             }
-            for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
-                if (kCompact.contains(marker) || vCompact.contains(marker)) {
+            for (vv in rawAndPercentDecoded(v)) {
+                val vUpper = foldAndNormalize(vv).trim().uppercase()
+                if (vUpper in FORBIDDEN_WRITE_VERBS) {
+                    throw OnboardingError(
+                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                        "EX-H04 hard-blocked write-control verb '$k=$vUpper' in request metadata",
+                    )
+                }
+                findBareWriteVerb(vv)?.let { verb ->
+                    throw OnboardingError(
+                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                        "EX-H04 hard-blocked bare write-control verb '$verb' in request metadata value '$k'",
+                    )
+                }
+                findForbiddenCompactMarker(vv)?.let { marker ->
                     throw OnboardingError(
                         "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
                         "EX-H04 hard-blocked machine write-control / PLC / MES writeback marker '$marker' in request metadata",
@@ -180,22 +308,30 @@ object PlantExH04WriteControlFirewall {
                 while (fields.hasNext()) {
                     val (k, v) = fields.next()
                     val kCompact = normalizeCompact(k)
-                    for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
-                        if (kCompact.contains(marker)) {
-                            throw OnboardingError(
-                                "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                                "EX-H04 hard-blocked write-control key '$k' at $path",
-                            )
-                        }
+                    findBareWriteVerb(k)?.let { verb ->
+                        throw OnboardingError(
+                            "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                            "EX-H04 hard-blocked bare write-control verb '$verb' in JSON key '$k' at $path",
+                        )
                     }
-                    if (kCompact in CONTROL_FIELD_KEYS_COMPACT && v.isTextual) {
-                        val vl = CanonicalJson.normalizeNfc(v.asText()).trim().uppercase()
-                        val vlCompact = normalizeCompact(v.asText())
-                        if (vl in FORBIDDEN_WRITE_VERBS || FORBIDDEN_WRITE_COMPACT_MARKERS.any { vlCompact.contains(it) }) {
-                            throw OnboardingError(
-                                "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                                "EX-H04 hard-blocked write-control operation '$k=$vl' at $path",
-                            )
+                    findForbiddenCompactMarker(k)?.let { marker ->
+                        throw OnboardingError(
+                            "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                            "EX-H04 hard-blocked write-control key '$k' (marker '$marker') at $path",
+                        )
+                    }
+                    if (rawAndPercentDecoded(k).any { normalizeCompact(it) in CONTROL_FIELD_KEYS_COMPACT } && v.isTextual) {
+                        for (valVariant in rawAndPercentDecoded(v.asText())) {
+                            val vl = foldAndNormalize(valVariant).trim().uppercase()
+                            if (vl in FORBIDDEN_WRITE_VERBS ||
+                                findForbiddenCompactMarker(valVariant) != null ||
+                                findBareWriteVerb(valVariant) != null
+                            ) {
+                                throw OnboardingError(
+                                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                                    "EX-H04 hard-blocked write-control operation '$k=$vl' at $path",
+                                )
+                            }
                         }
                     }
                     assertNoWriteControlInJson(v, "$path.$k")
@@ -207,38 +343,63 @@ object PlantExH04WriteControlFirewall {
                 }
             }
             node.isTextual -> {
-                val tCompact = normalizeCompact(node.asText())
-                for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
-                    if (tCompact.contains(marker)) {
-                        throw OnboardingError(
-                            "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                            "EX-H04 hard-blocked write-control payload token '$marker' at $path",
-                        )
-                    }
+                val textVal = node.asText()
+                findBareWriteVerb(textVal)?.let { verb ->
+                    throw OnboardingError(
+                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                        "EX-H04 hard-blocked bare write-control verb '$verb' in JSON scalar at $path",
+                    )
+                }
+                findForbiddenCompactMarker(textVal)?.let { marker ->
+                    throw OnboardingError(
+                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                        "EX-H04 hard-blocked write-control payload token '$marker' at $path",
+                    )
                 }
             }
         }
     }
 
     fun assertNoWriteControlInFlatText(text: String) {
-        val textCompact = normalizeCompact(text)
-        for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
-            if (textCompact.contains(marker)) {
-                throw OnboardingError(
-                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                    "EX-H04 hard-blocked write-control command token '$marker' inside flat plant file",
-                )
-            }
+        findForbiddenCompactMarker(text)?.let { marker ->
+            throw OnboardingError(
+                "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                "EX-H04 hard-blocked write-control command token '$marker' inside flat plant file",
+            )
         }
     }
 
     fun assertNoWriteControlCsvHeaders(headers: List<String>) {
         for (h in headers) {
-            val hc = normalizeCompact(h)
-            if (hc in FORBIDDEN_CSV_WRITE_HEADERS_COMPACT || FORBIDDEN_WRITE_COMPACT_MARKERS.any { hc.contains(it) }) {
+            for (hv in rawAndPercentDecoded(h)) {
+                val hc = normalizeCompact(hv)
+                if (hc in FORBIDDEN_CSV_WRITE_HEADERS_COMPACT ||
+                    findForbiddenCompactMarker(hv) != null ||
+                    findBareWriteVerb(hv) != null
+                ) {
+                    throw OnboardingError(
+                        "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                        "EX-H04 hard-blocked write-control CSV header column '$h'",
+                    )
+                }
+            }
+        }
+    }
+
+    fun assertNoWriteControlCsvCells(cols: List<String>, lineNo: Int) {
+        for (c in cols) {
+            val trimmed = foldAndNormalize(c).trim()
+            if (trimmed.isEmpty()) continue
+            findBareWriteVerb(c)?.let { verb ->
                 throw OnboardingError(
                     "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
-                    "EX-H04 hard-blocked write-control CSV header column '$h'",
+                    "EX-H04 hard-blocked bare write-control verb '$verb' in CSV cell at line #$lineNo",
+                )
+            }
+            findForbiddenCompactMarker(c)?.let { marker ->
+                throw OnboardingError(
+                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                    "EX-H04 hard-blocked write-control marker '$marker' in CSV cell at line #$lineNo",
                 )
             }
         }
@@ -290,12 +451,12 @@ object PlantPayloadNormalizer {
     private fun parsePlantCsv(batchId: String, bytes: ByteArray): List<NormalizedPlantCogsLotRow> {
         val (text, _, _) = Sw00LocalPiiScrubber.decodeFlatTextStrict(bytes)
         PlantExH04WriteControlFirewall.assertNoWriteControlInFlatText(text)
-        val rawLines = text.split("\r\n", "\n").filter { it.isNotBlank() }
-        if (rawLines.size < 2) {
+        val records = Sw00LocalPiiScrubber.parseDelimitedRecords(text, ',')
+            .filter { (_, cols) -> cols.any { it.isNotBlank() } }
+        if (records.size < 2) {
             throw OnboardingError("ERR_PLANT_EMPTY_PAYLOAD", "Plant CSV requires header and >=1 data row")
         }
-        val headers = Sw00LocalPiiScrubber.parseDelimitedLine(rawLines[0], ',')
-            .map { CanonicalJson.normalizeNfc(it).trim().lowercase() }
+        val headers = records[0].second.map { CanonicalJson.normalizeNfc(it).trim().lowercase() }
         PlantExH04WriteControlFirewall.assertNoWriteControlCsvHeaders(headers)
         val idxByName = headers.withIndex().associate { (i, h) -> h to i }
 
@@ -308,10 +469,10 @@ object PlantPayloadNormalizer {
             return ""
         }
 
-        val out = ArrayList<NormalizedPlantCogsLotRow>(rawLines.size - 1)
-        for (i in 1 until rawLines.size) {
-            val cols = Sw00LocalPiiScrubber.parseDelimitedLine(rawLines[i], ',')
-            val lineNo = i + 1
+        val out = ArrayList<NormalizedPlantCogsLotRow>(records.size - 1)
+        for (i in 1 until records.size) {
+            val (lineNo, cols) = records[i]
+            PlantExH04WriteControlFirewall.assertNoWriteControlCsvCells(cols, lineNo)
             val workOrder = cell(cols, "work_order_no", "work_order", "wo_no").ifBlank {
                 throw OnboardingError("ERR_PLANT_MISSING_FIELD", "Missing work_order_no at CSV line $lineNo")
             }
@@ -355,7 +516,11 @@ object PlantPayloadNormalizer {
                 "overhead_cost_krw@line:$lineNo",
             )
             val statedTotalRaw = cell(cols, "total_cogs_krw")
-            val computedTotal = matCost + laborCost + ovhCost
+            val computedTotal = addExactKrw(
+                addExactKrw(matCost, laborCost, "csv.cogs.mat+labor@line:$lineNo"),
+                ovhCost,
+                "csv.cogs.total@line:$lineNo",
+            )
             if (statedTotalRaw.isNotBlank()) {
                 val stated = Sw00ErpNormalizer.parseStrictIntegerKrw(statedTotalRaw, "total_cogs_krw@line:$lineNo")
                 if (stated != computedTotal) {
@@ -423,7 +588,11 @@ object PlantPayloadNormalizer {
             val matCost = extractOptionalLong(rec, "material_cost_krw", lineNo)
             val laborCost = extractOptionalLong(rec, "labor_cost_krw", lineNo)
             val ovhCost = extractOptionalLong(rec, "overhead_cost_krw", lineNo)
-            val computedTotal = matCost + laborCost + ovhCost
+            val computedTotal = addExactKrw(
+                addExactKrw(matCost, laborCost, "rest.cogs.mat+labor#$lineNo"),
+                ovhCost,
+                "rest.cogs.total#$lineNo",
+            )
             if (rec.has("total_cogs_krw") && !rec["total_cogs_krw"].isNull) {
                 val stated = extractOptionalLong(rec, "total_cogs_krw", lineNo)
                 if (stated != computedTotal) {
@@ -512,7 +681,11 @@ object PlantPayloadNormalizer {
             val matCost = Sw00ErpNormalizer.parseStrictIntegerKrw(values["material_cost_krw"] ?: "0", "opcua.material_cost#$lineNo")
             val laborCost = Sw00ErpNormalizer.parseStrictIntegerKrw(values["labor_cost_krw"] ?: "0", "opcua.labor_cost#$lineNo")
             val ovhCost = Sw00ErpNormalizer.parseStrictIntegerKrw(values["overhead_cost_krw"] ?: "0", "opcua.overhead_cost#$lineNo")
-            val totalCogs = matCost + laborCost + ovhCost
+            val totalCogs = addExactKrw(
+                addExactKrw(matCost, laborCost, "opcua.cogs.mat+labor#$lineNo"),
+                ovhCost,
+                "opcua.cogs.total#$lineNo",
+            )
             val statedTotalRaw = values["total_cogs_krw"]
             if (!statedTotalRaw.isNullOrBlank()) {
                 val statedTotal = Sw00ErpNormalizer.parseStrictIntegerKrw(statedTotalRaw, "opcua.total_cogs_krw#$lineNo")
@@ -652,39 +825,70 @@ object PlantPayloadNormalizer {
         if (qtyMinor < 0L || scrapQty < 0L || matCost < 0L || laborCost < 0L || ovhCost < 0L) {
             throw OnboardingError("ERR_PLANT_NEGATIVE_VALUE", "Negative quantity or cost forbidden at line #$lineNo")
         }
+        if (qtyMinor == 0L) {
+            throw OnboardingError("ERR_PLANT_INVALID_QTY", "qty_minor must be > 0 at line #$lineNo")
+        }
+        if (scrapQty > qtyMinor) {
+            throw OnboardingError(
+                "ERR_PLANT_SCRAP_EXCEEDS_QTY",
+                "scrap_qty_minor=$scrapQty exceeds qty_minor=$qtyMinor at line #$lineNo",
+            )
+        }
         if (unitScale !in 0..18) {
             throw OnboardingError("ERR_INVALID_UNIT_SCALE", "unit_scale must be 0..18 at line #$lineNo, got $unitScale")
         }
     }
 }
 
-class PlantIngestService(private val writerPool: HikariDataSource) {
+class PlantIngestService(
+    private val writerPool: HikariDataSource,
+    private val watermarkPort: MirrorWatermarkPort = WriteGateMirrorWatermarkPort,
+    private val shadowScope: Firm1ShadowScopeConfig? = null,
+    private val requireExplicitOpenPeriodRow: Boolean = false,
+    private val writeGate: WriteGate = WriteGate(writerPool),
+) {
     /**
      * Read-only IN07B plant ingest across CSV, SFTP_BATCH, REST_JSON, and OPC_UA_JSON.
-     * Enforces EX-H04 write-control hard block, atomic idempotent `(entity_id, batch_id)` deduplication,
-     * and monotonic UTC `mirror_sync_watermark('IN07B_PLANT_COGS')` stamping.
+     * Enforces BT-05 shadow scope (when wired), EX-H04 write-control hard block, WR-01 OPEN period check,
+     * atomic idempotent `(entity_id, batch_id)` deduplication with read-only TX-03a staging batch linkage,
+     * and monotonic UTC `mirror_sync_watermark('IN07B_PLANT_COGS')` stamping via `MirrorWatermarkPort`.
      */
-    fun ingestReadOnlyBatch(request: PlantIngestRequest): PlantIngestResult {
+    fun ingestReadOnlyBatch(
+        request: PlantIngestRequest,
+        workflowCode: String = "TX03B_PLANT_STANDARD_COSTING",
+    ): PlantIngestResult {
+        shadowScope?.let { scope ->
+            Bt05ShadowScopeGate.assertEntityAndWorkflowInScope(scope, listOf(request.entityId), workflowCode)
+        }
         val (transportMode, rows) = PlantPayloadNormalizer.normalize(request)
         val payloadSha = CanonicalJson.sha256Tagged(request.payloadBytes)
-        val totalCogs = rows.sumOf { it.totalCogsKrw }
+        val totalCogs = rows.fold(0L) { acc, r ->
+            addExactKrw(acc, r.totalCogsKrw, "plant.batch.totalCogsKrw")
+        }
         val sourceChannel = SourceChannel.EXTERNAL_SYSTEM_SNAPSHOT_READ
+        val distinctPeriods = rows.map { it.attributedPeriod }.distinct().sortedBy { it.value }
+        val tx03aBatchRefId = "TX03A:${request.entityId.value}:${request.batchId}:${payloadSha.removePrefix("sha256:").take(16)}"
 
-        writerPool.connection.use { conn ->
-            conn.autoCommit = false
-            try {
-                val candidateUuid = UUID.randomUUID()
-                val insertedUuid = conn.prepareStatement(
-                    """
+        return writeGate.withEntityChainTx(
+            entityId = request.entityId,
+            requestedNowUtc = null,
+        ) { tx ->
+            assertPeriodsOpenInTx(tx, request.entityId, distinctPeriods)
+            val exec = tx.moduleExecutor()
+
+            val candidateUuid = UUID.randomUUID()
+            val insertedUuid = exec.queryModuleOwnedWriteReturning(
+                allowedSchema = OnboardingDatabaseBootstrap.SCHEMA_NAME,
+                sql = """
                     INSERT INTO onboarding.plant_ingest_batch (
                         ingest_uuid, entity_id, batch_id, input_format, transport_mode,
                         source_channel, origin_taint, source_uri, payload_sha256,
-                        row_count, total_cogs_krw, ingested_at_utc
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                        row_count, total_cogs_krw, tx03a_staging_batch_ref, ingested_at_utc
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT (entity_id, batch_id) DO NOTHING
                     RETURNING ingest_uuid
-                    """.trimIndent(),
-                ).use { ps ->
+                """.trimIndent(),
+                binder = { ps ->
                     ps.setObject(1, candidateUuid)
                     ps.setString(2, request.entityId.value)
                     ps.setString(3, request.batchId)
@@ -696,84 +900,102 @@ class PlantIngestService(private val writerPool: HikariDataSource) {
                     ps.setString(9, payloadSha)
                     ps.setInt(10, rows.size)
                     ps.setLong(11, totalCogs)
-                    ps.setTimestamp(12, Timestamp.from(request.ingestedAtUtc))
-                    ps.executeQuery().use { rs -> if (rs.next()) rs.getObject(1) as UUID else null }
-                }
+                    ps.setString(12, tx03aBatchRefId)
+                    ps.setTimestamp(13, Timestamp.from(request.ingestedAtUtc))
+                },
+                mapper = { rs -> if (rs.next()) rs.getObject(1) as UUID else null },
+            )
 
-                if (insertedUuid == null) {
-                    val existing = conn.prepareStatement(
-                        """
-                        SELECT ingest_uuid, payload_sha256, ingested_at_utc
+            if (insertedUuid == null) {
+                val existing = tx.queryReadOnly(
+                    sql = """
+                        SELECT ingest_uuid, payload_sha256, ingested_at_utc, tx03a_staging_batch_ref
                         FROM onboarding.plant_ingest_batch
                         WHERE entity_id = ? AND batch_id = ?
-                        """.trimIndent(),
-                    ).use { ps ->
+                    """.trimIndent(),
+                    binder = { ps ->
                         ps.setString(1, request.entityId.value)
                         ps.setString(2, request.batchId)
-                        ps.executeQuery().use { rs ->
-                            if (rs.next()) {
-                                Triple(
-                                    rs.getObject("ingest_uuid") as UUID,
-                                    rs.getString("payload_sha256"),
-                                    rs.getTimestamp("ingested_at_utc").toInstant(),
-                                )
-                            } else {
-                                null
-                            }
+                    },
+                    mapper = { rs ->
+                        if (rs.next()) {
+                            arrayOf(
+                                rs.getObject("ingest_uuid") as UUID,
+                                rs.getString("payload_sha256"),
+                                rs.getTimestamp("ingested_at_utc").toInstant(),
+                                rs.getString("tx03a_staging_batch_ref"),
+                            )
+                        } else {
+                            null
                         }
-                    } ?: throw OnboardingError(
-                        "ERR_PLANT_BATCH_CONFLICT",
-                        "Concurrent batch '${request.batchId}' vanished after conflict",
-                    )
+                    },
+                ) ?: throw OnboardingError(
+                    "ERR_PLANT_BATCH_CONFLICT",
+                    "Concurrent batch '${request.batchId}' vanished after conflict",
+                )
 
-                    val (existingUuid, existingSha, existingTs) = existing
-                    if (existingSha != payloadSha) {
-                        throw OnboardingError(
-                            "ERR_PLANT_BATCH_CONFLICT",
-                            "Batch '${request.batchId}' already staged with different payload SHA-256",
-                        )
-                    }
-                    val currentWatermark = conn.prepareStatement(
-                        """
+                val existingUuid = existing[0] as UUID
+                val existingSha = existing[1] as String
+                val existingTs = existing[2] as Instant
+                val existingTx03aRef = (existing[3] as? String)?.ifBlank { null } ?: tx03aBatchRefId
+                if (existingSha != payloadSha) {
+                    throw OnboardingError(
+                        "ERR_PLANT_BATCH_CONFLICT",
+                        "Batch '${request.batchId}' already staged with different payload SHA-256",
+                    )
+                }
+                val currentWatermark = tx.queryReadOnly(
+                    sql = """
                         SELECT synced_through_ts
                         FROM public.mirror_sync_watermark
                         WHERE entity_id = ? AND subledger_domain = ?
-                        """.trimIndent(),
-                    ).use { ps ->
+                    """.trimIndent(),
+                    binder = { ps ->
                         ps.setString(1, request.entityId.value)
                         ps.setString(2, OnboardingSbsIngestModule.SUBLEDGER_IN07B_PLANT_COGS)
-                        ps.executeQuery().use { rs ->
-                            if (rs.next()) rs.getTimestamp(1).toInstant() else existingTs
-                        }
-                    }
-                    conn.commit()
-                    return PlantIngestResult(
+                    },
+                    mapper = { rs -> if (rs.next()) rs.getTimestamp(1).toInstant() else existingTs },
+                )
+                return@withEntityChainTx PlantIngestResult(
+                    ingestUuid = existingUuid,
+                    entityId = request.entityId,
+                    batchId = request.batchId,
+                    inputFormat = request.inputFormat,
+                    transportMode = transportMode,
+                    sourceChannel = sourceChannel,
+                    status = PlantIngestStatus.IDEMPOTENT_REPLAY,
+                    payloadSha256 = payloadSha,
+                    rows = rows,
+                    totalCogsKrw = totalCogs,
+                    watermarkStampedUtc = currentWatermark,
+                    tx03aStagingBatchRef = Tx03aPlantStagingBatchRef(
+                        stagingBatchRef = existingTx03aRef,
                         ingestUuid = existingUuid,
                         entityId = request.entityId,
                         batchId = request.batchId,
-                        inputFormat = request.inputFormat,
-                        transportMode = transportMode,
-                        sourceChannel = sourceChannel,
-                        status = PlantIngestStatus.IDEMPOTENT_REPLAY,
-                        payloadSha256 = payloadSha,
-                        rows = rows,
+                        attributedPeriods = distinctPeriods,
+                        rowCount = rows.size,
                         totalCogsKrw = totalCogs,
-                        watermarkStampedUtc = currentWatermark,
-                    )
-                }
+                        payloadSha256 = payloadSha,
+                    ),
+                )
+            }
 
-                val insRow = """
-                    INSERT INTO onboarding.plant_cogs_lot_staging (
-                        staging_id, ingest_uuid, entity_id, batch_id, work_order_no,
-                        plant_code, line_code, occurred_on, attributed_period,
-                        item_id, lot_id, parent_lot_id, movement_kind,
-                        qty_minor, unit_code, unit_scale, scrap_qty_minor,
-                        material_cost_krw, labor_cost_krw, overhead_cost_krw,
-                        total_cogs_krw, source_line_no, created_at_utc
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """.trimIndent()
-                conn.prepareStatement(insRow).use { ps ->
-                    for (r in rows) {
+            val insRow = """
+                INSERT INTO onboarding.plant_cogs_lot_staging (
+                    staging_id, ingest_uuid, entity_id, batch_id, work_order_no,
+                    plant_code, line_code, occurred_on, attributed_period,
+                    item_id, lot_id, parent_lot_id, movement_kind,
+                    qty_minor, unit_code, unit_scale, scrap_qty_minor,
+                    material_cost_krw, labor_cost_krw, overhead_cost_krw,
+                    total_cogs_krw, source_line_no, created_at_utc
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """.trimIndent()
+            for (r in rows) {
+                exec.executeModuleOwnedWrite(
+                    allowedSchema = OnboardingDatabaseBootstrap.SCHEMA_NAME,
+                    sql = insRow,
+                    binder = { ps ->
                         ps.setObject(1, r.stagingId)
                         ps.setObject(2, insertedUuid)
                         ps.setString(3, request.entityId.value)
@@ -797,35 +1019,95 @@ class PlantIngestService(private val writerPool: HikariDataSource) {
                         ps.setLong(21, r.totalCogsKrw)
                         ps.setInt(22, r.sourceLineNo)
                         ps.setTimestamp(23, Timestamp.from(request.ingestedAtUtc))
-                        ps.addBatch()
-                    }
-                    ps.executeBatch()
-                }
-
-                val stampedUtc = OnboardingDatabaseBootstrap.upsertMirrorSyncWatermarkUtc(
-                    conn = conn,
-                    entityId = request.entityId.value,
-                    subledgerDomain = OnboardingSbsIngestModule.SUBLEDGER_IN07B_PLANT_COGS,
-                    syncedThroughUtc = request.ingestedAtUtc,
+                    },
                 )
+            }
 
-                conn.commit()
-                return PlantIngestResult(
+            val stampedUtc = watermarkPort.upsertMirrorSyncWatermarkUtc(
+                tx = tx,
+                subledgerDomain = OnboardingSbsIngestModule.SUBLEDGER_IN07B_PLANT_COGS,
+                syncedThroughUtc = request.ingestedAtUtc,
+            )
+
+            PlantIngestResult(
+                ingestUuid = insertedUuid,
+                entityId = request.entityId,
+                batchId = request.batchId,
+                inputFormat = request.inputFormat,
+                transportMode = transportMode,
+                sourceChannel = sourceChannel,
+                status = PlantIngestStatus.STAGED,
+                payloadSha256 = payloadSha,
+                rows = rows,
+                totalCogsKrw = totalCogs,
+                watermarkStampedUtc = stampedUtc,
+                tx03aStagingBatchRef = Tx03aPlantStagingBatchRef(
+                    stagingBatchRef = tx03aBatchRefId,
                     ingestUuid = insertedUuid,
                     entityId = request.entityId,
                     batchId = request.batchId,
-                    inputFormat = request.inputFormat,
-                    transportMode = transportMode,
-                    sourceChannel = sourceChannel,
-                    status = PlantIngestStatus.STAGED,
-                    payloadSha256 = payloadSha,
-                    rows = rows,
+                    attributedPeriods = distinctPeriods,
+                    rowCount = rows.size,
                     totalCogsKrw = totalCogs,
-                    watermarkStampedUtc = stampedUtc,
+                    payloadSha256 = payloadSha,
+                ),
+            )
+        }
+    }
+
+    private fun assertPeriodsOpenInTx(
+        tx: WriteGate.WriteGateTx,
+        entityId: EntityId,
+        periods: List<PeriodId>,
+    ) {
+        val entityHasExplicitCalendar = tx.queryReadOnly(
+            sql = """
+                SELECT 1 FROM public.period
+                WHERE entity_id = ? AND book_id = 'STATUTORY' AND valid_to_seq IS NULL
+                LIMIT 1
+            """.trimIndent(),
+            binder = { ps -> ps.setString(1, entityId.value) },
+            mapper = { rs -> rs.next() },
+        )
+
+        for (period in periods) {
+            val provisioned = tx.queryReadOnly(
+                sql = "SELECT public.fn_period_partitions_provisioned(?)",
+                binder = { ps -> ps.setString(1, period.value) },
+                mapper = { rs -> rs.next() && rs.getBoolean(1) },
+            )
+            if (!provisioned) {
+                throw OnboardingError(
+                    "ERR_WR01_PERIOD_NOT_PROVISIONED",
+                    "WR-01 rejected plant staging into unprovisioned period '${period.value}' for entity '${entityId.value}'",
                 )
-            } catch (e: Throwable) {
-                runCatching { conn.rollback() }
-                throw e
+            }
+
+            val periodState = tx.queryReadOnly(
+                sql = """
+                    SELECT state FROM public.period
+                    WHERE entity_id = ? AND book_id = 'STATUTORY' AND period_id = ? AND valid_to_seq IS NULL
+                    ORDER BY valid_from_seq DESC LIMIT 1
+                """.trimIndent(),
+                binder = { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.setString(2, period.value)
+                },
+                mapper = { rs -> if (rs.next()) rs.getString(1) else null },
+            )
+
+            if (periodState != null) {
+                if (periodState != "OPEN") {
+                    throw OnboardingError(
+                        "ERR_WR01_PERIOD_NOT_OPEN",
+                        "WR-01 rejected plant staging into non-OPEN period '${period.value}' (state=$periodState) for entity '${entityId.value}'",
+                    )
+                }
+            } else if (requireExplicitOpenPeriodRow || entityHasExplicitCalendar) {
+                throw OnboardingError(
+                    "ERR_WR01_PERIOD_NOT_OPEN",
+                    "WR-01 rejected plant staging into unlisted period '${period.value}' for entity '${entityId.value}' (no OPEN row in public.period)",
+                )
             }
         }
     }
