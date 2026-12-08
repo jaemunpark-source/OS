@@ -70,14 +70,16 @@ enum class DocumentIntakeFormat(val isPixelOrPdf: Boolean) {
         }
 
         fun detectPixelOrPdfMagic(bytes: ByteArray): DocumentIntakeFormat? {
-            if (bytes.size >= 5 &&
-                bytes[0] == '%'.code.toByte() &&
-                bytes[1] == 'P'.code.toByte() &&
-                bytes[2] == 'D'.code.toByte() &&
-                bytes[3] == 'F'.code.toByte() &&
-                bytes[4] == '-'.code.toByte()
-            ) {
-                return PDF
+            val pdfWindowLen = minOf(bytes.size, 1024)
+            for (i in 0..(pdfWindowLen - 5)) {
+                if (bytes[i] == '%'.code.toByte() &&
+                    bytes[i + 1] == 'P'.code.toByte() &&
+                    bytes[i + 2] == 'D'.code.toByte() &&
+                    bytes[i + 3] == 'F'.code.toByte() &&
+                    bytes[i + 4] == '-'.code.toByte()
+                ) {
+                    return PDF
+                }
             }
             if (bytes.size >= 8 &&
                 bytes[0] == 0x89.toByte() &&
@@ -110,8 +112,27 @@ enum class DocumentIntakeFormat(val isPixelOrPdf: Boolean) {
             ) {
                 return WEBP
             }
-            if (bytes.size >= 2 && bytes[0] == 'B'.code.toByte() && bytes[1] == 'M'.code.toByte()) {
-                return BMP
+            // Validate 14-byte BITMAPFILEHEADER (magic 'BM', reserved bytes 6..9 == 0, valid size & pixel offset)
+            // so legitimate flat CSV headers like "BM_CODE,..." never collide with BMP magic.
+            if (bytes.size >= 14 &&
+                bytes[0] == 'B'.code.toByte() &&
+                bytes[1] == 'M'.code.toByte() &&
+                bytes[6] == 0.toByte() &&
+                bytes[7] == 0.toByte() &&
+                bytes[8] == 0.toByte() &&
+                bytes[9] == 0.toByte()
+            ) {
+                val declaredSize = (bytes[2].toInt() and 0xFF) or
+                    ((bytes[3].toInt() and 0xFF) shl 8) or
+                    ((bytes[4].toInt() and 0xFF) shl 16) or
+                    ((bytes[5].toInt() and 0xFF) shl 24)
+                val dataOffset = (bytes[10].toInt() and 0xFF) or
+                    ((bytes[11].toInt() and 0xFF) shl 8) or
+                    ((bytes[12].toInt() and 0xFF) shl 16) or
+                    ((bytes[13].toInt() and 0xFF) shl 24)
+                if (declaredSize >= 14 && dataOffset in 14..10_000_000) {
+                    return BMP
+                }
             }
             if (bytes.size >= 12 &&
                 bytes[4] == 'f'.code.toByte() && bytes[5] == 't'.code.toByte() && bytes[6] == 'y'.code.toByte() && bytes[7] == 'p'.code.toByte() &&

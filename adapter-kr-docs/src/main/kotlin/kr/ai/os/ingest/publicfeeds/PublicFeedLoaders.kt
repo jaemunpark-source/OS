@@ -153,9 +153,10 @@ object PublicFeedLoaders {
     const val B4_07_CORPUS_COUNT: Int = 42_327
     const val S2_08_VERIFIED_CORPUS_ROWS: Int = 8_193
 
-    private val WORKER_PII_FORBIDDEN_HEADERS = setOf(
-        "근로자명", "성명", "이름", "주민등록번호", "주민번호", "RRN", "FRN",
-        "연락처", "전화번호", "TELNO", "휴대폰", "급여계좌", "계좌번호", "이메일", "EMAIL",
+    private val WORKER_PII_FORBIDDEN_SUBSTRINGS = listOf(
+        "근로자", "직원명", "성명", "이름", "주민", "RRN", "FRN",
+        "연락처", "전화", "TEL", "PHONE", "MOBILE", "휴대폰",
+        "계좌", "이메일", "EMAIL", "WORKER", "EMPLOYEE",
     )
 
     private fun decodeTextStrict(bytes: ByteArray, charset: Charset): String {
@@ -167,6 +168,21 @@ object PublicFeedLoaders {
 
     private fun jsonText(node: JsonNode, field: String): String =
         CanonicalJson.normalizeNfc(node.path(field).asText("")).trim()
+
+    private fun parseBoundedJson(
+        bytes: ByteArray,
+        contextName: String,
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
+    ): JsonNode {
+        if (bytes.size.toLong() > limits.maxTotalUncompressedBytes) {
+            throw Layer0Error(
+                "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+                "JSON payload '$contextName' size=${bytes.size} exceeds cap=${limits.maxTotalUncompressedBytes}",
+            )
+        }
+        Bt02OcrIntakeGateway.assertFlatExportAllowed(contextName, bytes)
+        return CanonicalJson.mapper.readTree(bytes)
+    }
 
     /**
      * 1. `B4-03`: OPEN LAW MCP (`law.go.kr/lawmcp`) statutes XML/JSON + attached `.hwpx` forms.
@@ -218,7 +234,7 @@ object PublicFeedLoaders {
         hwpFilesByRuleId: Map<String, File>,
         limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
     ): TaintedPayload<AlioCorpusBatch> {
-        val root = CanonicalJson.mapper.readTree(metadataJsonBytes)
+        val root = parseBoundedJson(metadataJsonBytes, "b407-alio.json", limits)
         val totalCorpus = root.path("corpus_total_rules").asInt(B4_07_CORPUS_COUNT)
         val items = root.path("rules")
         val loaded = mutableListOf<AlioAgencyRuleRecord>()
@@ -261,6 +277,7 @@ object PublicFeedLoaders {
         odExpenseJsonBytes: ByteArray,
         mode: String = "sample",
         seoulApiKey: String? = null,
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
     ): TaintedPayload<List<SanitizedExpenseRow>> {
         if (mode != "sample" && seoulApiKey.isNullOrBlank()) {
             throw Layer0Error(
@@ -268,7 +285,7 @@ object PublicFeedLoaders {
                 "Seoul OA-22156 full dump mode requires free OA-22156 key (use mode='sample' for zero-key)",
             )
         }
-        val root = CanonicalJson.mapper.readTree(odExpenseJsonBytes)
+        val root = parseBoundedJson(odExpenseJsonBytes, "c101-odExpense.json", limits)
         val rowsNode = root.path("odExpense").path("row")
         if (!rowsNode.isArray) {
             throw Layer0Error("ERR_C101_INVALID_SCHEMA", "Expected odExpense.row array in Seoul OA-22156 payload")
@@ -286,9 +303,9 @@ object PublicFeedLoaders {
             val rawPurpose = rawMap["EXEC_PURPOSE"] ?: rawMap["USE_PURPOSE"] ?: ""
             val (cleanTitle, r1) = PublicFeedPiiSanitizer.sanitizeFreeText(rawTitle, explicitNames)
             val (cleanPurpose, r2) = PublicFeedPiiSanitizer.sanitizeFreeText(rawPurpose, explicitNames)
-            val agency = CsvSecuritySanitizer.neutralizeCell(rawMap["ORG_NM"] ?: "서울특별시").sanitized
-            val dept = CsvSecuritySanitizer.neutralizeCell(rawMap["DEPT_NM"] ?: "").sanitized
-            val execDate = CanonicalJson.normalizeNfc(rawMap["EXEC_DT"] ?: "").trim()
+            val (agency, r3) = PublicFeedPiiSanitizer.sanitizeFreeText(rawMap["ORG_NM"] ?: "서울특별시", explicitNames)
+            val (dept, r4) = PublicFeedPiiSanitizer.sanitizeFreeText(rawMap["DEPT_NM"] ?: "", explicitNames)
+            val (execDate, r5) = PublicFeedPiiSanitizer.sanitizeFreeText(rawMap["EXEC_DT"] ?: "", explicitNames)
             val amountKrw = KoreanAmountParser.parseKoreanAmountMinor(rawMap["EXEC_AMOUNT"] ?: "0")
             val attendees = rawMap["ATTENDEE_CNT"]?.trim()?.toIntOrNull()
 
@@ -313,7 +330,7 @@ object PublicFeedLoaders {
                     amountKrw = amountKrw,
                     attendeeCount = attendees,
                     droppedFieldKeys = droppedKeys,
-                    redactedPatternCount = r1 + r2,
+                    redactedPatternCount = r1 + r2 + r3 + r4 + r5,
                 ),
             )
         }
@@ -366,6 +383,7 @@ object PublicFeedLoaders {
         if (csvBytes.size.toLong() > limits.maxCsvBytes) {
             throw Layer0Error("ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED", "Expense CSV exceeds maxCsvBytes")
         }
+        Bt02OcrIntakeGateway.assertFlatExportAllowed("${sourceId.code}_$datasetId.csv", csvBytes)
         val decoded = decodeTextStrict(csvBytes, charset)
         val rows = CsvSecuritySanitizer.parseCsvRecordsStrict(decoded, limits)
         if (rows.size < 2) {
@@ -384,7 +402,7 @@ object PublicFeedLoaders {
             val (droppedKeys, explicitNames) = PublicFeedPiiSanitizer.extractDroppedKeysAndNameTokens(rawMap)
             val agencyRaw = rawMap["기관명"] ?: rawMap["ORG_NM"] ?: "공공기관"
             val deptRaw = rawMap["부서명"] ?: rawMap["DEPT_NM"] ?: ""
-            val execDate = CanonicalJson.normalizeNfc(rawMap["집행일시"] ?: rawMap["집행일자"] ?: rawMap["EXEC_DT"] ?: "").trim()
+            val rawExecDate = rawMap["집행일시"] ?: rawMap["집행일자"] ?: rawMap["EXEC_DT"] ?: ""
             val rawTitle = rawMap["제목"] ?: rawMap["집행제목"] ?: rawMap["TITLE"] ?: ""
             val rawPurpose = rawMap["집행목적"] ?: rawMap["사용목적"] ?: rawMap["EXEC_PURPOSE"] ?: ""
             val rawAmount = rawMap["집행금액"] ?: rawMap["EXEC_AMOUNT"] ?: "0"
@@ -392,8 +410,9 @@ object PublicFeedLoaders {
 
             val (cleanTitle, r1) = PublicFeedPiiSanitizer.sanitizeFreeText(rawTitle, explicitNames)
             val (cleanPurpose, r2) = PublicFeedPiiSanitizer.sanitizeFreeText(rawPurpose, explicitNames)
-            val cleanAgency = CsvSecuritySanitizer.neutralizeCell(agencyRaw).sanitized
-            val cleanDept = CsvSecuritySanitizer.neutralizeCell(deptRaw).sanitized
+            val (cleanAgency, r3) = PublicFeedPiiSanitizer.sanitizeFreeText(agencyRaw, explicitNames)
+            val (cleanDept, r4) = PublicFeedPiiSanitizer.sanitizeFreeText(deptRaw, explicitNames)
+            val (execDate, r5) = PublicFeedPiiSanitizer.sanitizeFreeText(rawExecDate, explicitNames)
             val amountKrw = KoreanAmountParser.parseKoreanAmountMinor(rawAmount)
 
             val postCheckMap = linkedMapOf(
@@ -417,7 +436,7 @@ object PublicFeedLoaders {
                     amountKrw = amountKrw,
                     attendeeCount = attendees,
                     droppedFieldKeys = droppedKeys,
-                    redactedPatternCount = r1 + r2,
+                    redactedPatternCount = r1 + r2 + r3 + r4 + r5,
                 ),
             )
         }
@@ -434,8 +453,9 @@ object PublicFeedLoaders {
      */
     fun loadC202SupremeCourtPrecedents(
         precedentsJsonBytes: ByteArray,
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
     ): TaintedPayload<PrecedentLoadResult> {
-        val root = CanonicalJson.mapper.readTree(precedentsJsonBytes)
+        val root = parseBoundedJson(precedentsJsonBytes, "c202-precedents.json", limits)
         val arr = root.path("precedents")
         if (!arr.isArray) {
             throw Layer0Error("ERR_C202_INVALID_SCHEMA", "Expected 'precedents' array")
@@ -548,6 +568,9 @@ object PublicFeedLoaders {
         if (!fileName.lowercase().endsWith(".csv")) {
             throw Layer0Error("ERR_C503_CSV_ONLY", "C5-03 accepts CSVs ONLY; rejected '$fileName'")
         }
+        if (csvBytes.size.toLong() > limits.maxCsvBytes) {
+            throw Layer0Error("ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED", "C5-03 CSV exceeds maxCsvBytes=${limits.maxCsvBytes}")
+        }
         Bt02OcrIntakeGateway.assertFlatExportAllowed(fileName, csvBytes)
         val decoded = decodeTextStrict(csvBytes, charset)
         val rows = CsvSecuritySanitizer.parseCsvRecordsStrict(decoded, limits)
@@ -580,8 +603,9 @@ object PublicFeedLoaders {
      */
     fun loadC603PermissiveOsiSchemaRepos(
         manifestJsonBytes: ByteArray,
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
     ): TaintedPayload<List<PermissiveOsiRepoSpec>> {
-        val root = CanonicalJson.mapper.readTree(manifestJsonBytes)
+        val root = parseBoundedJson(manifestJsonBytes, "c603-osi-repos.json", limits)
         val arr = root.path("repositories")
         if (!arr.isArray) {
             throw Layer0Error("ERR_C603_INVALID_SCHEMA", "Expected 'repositories' array in C6-03 manifest")
@@ -668,11 +692,64 @@ object PublicFeedLoaders {
         val budget = ArchiveBudget(limits)
         val out = mutableListOf<NtsExpenseRatioRow>()
         ZipFile(xlsxFile).use { zf ->
-            val sheetEntry = zf.getEntry("xl/worksheets/sheet1.xml")
-                ?: throw Layer0Error("ERR_S301_MISSING_SHEET", "Missing xl/worksheets/sheet1.xml")
+            val sharedStrings = mutableListOf<String>()
+            val sstEntry = zf.getEntry("xl/sharedStrings.xml")
+            if (sstEntry != null) {
+                val sstDoc = ArchiveXmlSecurityGuard.parseXmlStrict(
+                    ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, sstEntry, budget),
+                    "xl/sharedStrings.xml",
+                    limits,
+                )
+                val siNodes = sstDoc.getElementsByTagNameNS("*", "si")
+                for (i in 0 until siNodes.length) {
+                    val si = siNodes.item(i) as org.w3c.dom.Element
+                    val tNodes = si.getElementsByTagNameNS("*", "t")
+                    val sb = StringBuilder()
+                    for (j in 0 until tNodes.length) sb.append(tNodes.item(j).textContent.orEmpty())
+                    sharedStrings.add(CanonicalJson.normalizeNfc(sb.toString()).trim())
+                }
+            }
+
+            // Resolve first worksheet path via workbook.xml.rels (falling back to xl/worksheets/sheet1.xml).
+            var firstSheetPath = "xl/worksheets/sheet1.xml"
+            val relsEntry = zf.getEntry("xl/_rels/workbook.xml.rels")
+            val wbEntry = zf.getEntry("xl/workbook.xml")
+            if (relsEntry != null && wbEntry != null) {
+                val relsDoc = ArchiveXmlSecurityGuard.parseXmlStrict(
+                    ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, relsEntry, budget),
+                    "xl/_rels/workbook.xml.rels",
+                    limits,
+                )
+                val wbDoc = ArchiveXmlSecurityGuard.parseXmlStrict(
+                    ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, wbEntry, budget),
+                    "xl/workbook.xml",
+                    limits,
+                )
+                val relMap = linkedMapOf<String, String>()
+                val rNodes = relsDoc.getElementsByTagNameNS("*", "Relationship")
+                for (i in 0 until rNodes.length) {
+                    val el = rNodes.item(i) as org.w3c.dom.Element
+                    val rawTarget = el.getAttribute("Target")
+                    if (el.getAttribute("TargetMode").trim().equals("External", ignoreCase = true)) {
+                        ArchiveXmlSecurityGuard.validateExternalRelationshipTarget(rawTarget)
+                        continue
+                    }
+                    relMap[el.getAttribute("Id")] = ArchiveXmlSecurityGuard.resolveContainedArchiveRelativeTarget("xl", rawTarget)
+                }
+                val sheets = wbDoc.getElementsByTagNameNS("*", "sheet")
+                if (sheets.length > 0) {
+                    val first = sheets.item(0) as org.w3c.dom.Element
+                    val rId = first.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id")
+                        .ifEmpty { first.getAttribute("r:id") }
+                    relMap[rId]?.let { firstSheetPath = it }
+                }
+            }
+
+            val sheetEntry = zf.getEntry(firstSheetPath)
+                ?: throw Layer0Error("ERR_S301_MISSING_SHEET", "Missing worksheet '$firstSheetPath'")
             val doc = ArchiveXmlSecurityGuard.parseXmlStrict(
                 ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, sheetEntry, budget),
-                "xl/worksheets/sheet1.xml",
+                firstSheetPath,
                 limits,
             )
             val rows = doc.getElementsByTagNameNS("*", "row")
@@ -681,7 +758,15 @@ object PublicFeedLoaders {
                 val cNodes = rEl.getElementsByTagNameNS("*", "c")
                 val vals = mutableListOf<String>()
                 for (cIdx in 0 until cNodes.length) {
-                    vals.add(CanonicalJson.normalizeNfc(cNodes.item(cIdx).textContent.orEmpty()).trim())
+                    val cEl = cNodes.item(cIdx) as org.w3c.dom.Element
+                    val cType = cEl.getAttribute("t")
+                    val rawVal = if (cType == "s") {
+                        val sIdx = cEl.textContent.orEmpty().trim().toIntOrNull()
+                        if (sIdx != null) sharedStrings.getOrElse(sIdx) { "" } else ""
+                    } else {
+                        CanonicalJson.normalizeNfc(cEl.textContent.orEmpty()).trim()
+                    }
+                    vals.add(rawVal)
                 }
                 if (vals.size >= 5) {
                     out.add(
@@ -711,7 +796,7 @@ object PublicFeedLoaders {
         val out = mutableListOf<NtsExpenseRatioRow>()
         for (line in bodyText.lines()) {
             val parts = line.split('|').map { it.trim() }
-            if (parts.size == 5 && parts[0].all { it.isDigit() } && parts[0].length == 4) {
+            if (parts.size == 5 && parts[0].all { it in '0'..'9' } && parts[0].length == 4) {
                 out.add(
                     NtsExpenseRatioRow(
                         datasetId = datasetId,
@@ -736,13 +821,18 @@ object PublicFeedLoaders {
         charset: Charset = StandardCharsets.UTF_8,
         limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
     ): TaintedPayload<List<MoelMinimumWageRecord>> {
+        if (csvBytes.size.toLong() > limits.maxCsvBytes) {
+            throw Layer0Error("ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED", "S3-03 CSV exceeds maxCsvBytes=${limits.maxCsvBytes}")
+        }
+        Bt02OcrIntakeGateway.assertFlatExportAllowed("s303_$S3_03_DATASET_ID.csv", csvBytes)
         val decoded = decodeTextStrict(csvBytes, charset)
         val rows = CsvSecuritySanitizer.parseCsvRecordsStrict(decoded, limits)
         require(rows.size >= 2) { "S3-03 CSV must contain header and rate rows" }
 
         val headers = rows[0].map { CanonicalJson.normalizeNfc(it).trim() }
         for (h in headers) {
-            if (h in WORKER_PII_FORBIDDEN_HEADERS || h.uppercase() in WORKER_PII_FORBIDDEN_HEADERS) {
+            val upper = h.uppercase()
+            if (WORKER_PII_FORBIDDEN_SUBSTRINGS.any { tok -> h.contains(tok) || upper.contains(tok) }) {
                 throw Layer0Error("ERR_S303_WORKER_PII_FORBIDDEN", "MOEL S3-03 rates-only feed forbids worker PII column '$h'")
             }
         }
@@ -759,14 +849,16 @@ object PublicFeedLoaders {
             require(cols.size == 5) { "S3-03 row #$i expected 5 cols, got ${cols.size}" }
             val rowMap = headers.indices.associate { idx -> headers[idx] to cols[idx] }
             PublicFeedPiiSanitizer.assertZeroPiiLeak(rowMap)
+            val effFrom = java.time.LocalDate.parse(CanonicalJson.normalizeNfc(cols[3]).trim()).toString()
+            val effTo = java.time.LocalDate.parse(CanonicalJson.normalizeNfc(cols[4]).trim()).toString()
             out.add(
                 MoelMinimumWageRecord(
                     datasetId = S3_03_DATASET_ID,
                     effectiveYear = cols[0].trim().toInt(),
                     hourlyWageKrw = KoreanAmountParser.parseKoreanAmountMinor(cols[1]),
                     monthly209hWageKrw = KoreanAmountParser.parseKoreanAmountMinor(cols[2]),
-                    effectiveFrom = CanonicalJson.normalizeNfc(cols[3]).trim(),
-                    effectiveTo = CanonicalJson.normalizeNfc(cols[4]).trim(),
+                    effectiveFrom = effFrom,
+                    effectiveTo = effTo,
                     noticeHwpxVerified = hwpxVerified,
                 ),
             )
@@ -785,11 +877,12 @@ object PublicFeedLoaders {
     fun loadS305MsitElectronicDocsRetention(
         rulesJsonBytes: ByteArray,
         candidateAttachmentNames: List<Pair<String, Boolean>> = emptyList(),
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
     ): TaintedPayload<List<MsitRetentionRule>> {
         for ((attName, hasKogl1Badge) in candidateAttachmentNames) {
             BlockedFeedSourceGuard.assertNotUnbadgedKisaPdf(attName, hasKogl1Badge)
         }
-        val root = CanonicalJson.mapper.readTree(rulesJsonBytes)
+        val root = parseBoundedJson(rulesJsonBytes, "s305-msit-retention.json", limits)
         val arr = root.path("retention_rules")
         if (!arr.isArray) {
             throw Layer0Error("ERR_S305_INVALID_SCHEMA", "Expected 'retention_rules' array in S3-05 payload")
@@ -832,7 +925,7 @@ object PublicFeedLoaders {
         admRuleHierarchyXmlBytes: ByteArray,
         limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
     ): TaintedPayload<OrdinanceHierarchyBundle> {
-        val ordRoot = CanonicalJson.mapper.readTree(ordinanceJsonBytes)
+        val ordRoot = parseBoundedJson(ordinanceJsonBytes, "s310-ordinances.json", limits)
         val ordArr = ordRoot.path("ordinances")
         if (!ordArr.isArray) {
             throw Layer0Error("ERR_S310_INVALID_SCHEMA", "Expected 'ordinances' array")

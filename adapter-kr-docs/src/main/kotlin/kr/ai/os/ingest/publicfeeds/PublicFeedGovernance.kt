@@ -54,14 +54,14 @@ data class PublicFeedDescriptor(
  * behind a minted `data.go.kr` key.
  */
 object BlockedFeedSourceGuard {
-    private val BLOCKED_SOURCE_TOKENS = setOf(
-        "SMBS",
-        "KRX",
-        "FSS",
-        "SMINFO",
-        "BAI",
-        "SMES.GO.KR/PIS",
-        "NOASSERTION",
+    private val BLOCKED_SOURCE_PATTERNS: List<Pair<String, Regex>> = listOf(
+        "SMBS" to Regex("""(?<![A-Z0-9])SMBS(?![A-Z0-9])"""),
+        "KRX" to Regex("""(?<![A-Z0-9])KRX(?![A-Z0-9])"""),
+        "FSS" to Regex("""(?<![A-Z0-9])FSS(?![A-Z0-9])"""),
+        "SMINFO" to Regex("""(?<![A-Z0-9])SMINFO(?![A-Z0-9])"""),
+        "BAI" to Regex("""(?<![A-Z0-9])BAI(?![A-Z0-9])"""),
+        "SMES.GO.KR/PIS" to Regex("""SMES\.GO\.KR/PIS"""),
+        "NOASSERTION" to Regex("""(?<![A-Z0-9])NOASSERTION(?![A-Z0-9])"""),
     )
 
     private val BLOCKED_OSI_LICENSES = setOf(
@@ -78,11 +78,11 @@ object BlockedFeedSourceGuard {
 
     fun assertCommercialSafeSource(sourceIdentifier: String, provenanceUri: String = "") {
         val combined = "${sourceIdentifier.uppercase()} ${provenanceUri.uppercase()}"
-        for (blocked in BLOCKED_SOURCE_TOKENS) {
-            if (combined.contains(blocked)) {
+        for ((label, rx) in BLOCKED_SOURCE_PATTERNS) {
+            if (rx.containsMatchIn(combined)) {
                 throw Layer0Error(
                     "ERR_FEED_LICENSE_BLOCKED",
-                    "Commercial-unsafe source '$blocked' permanently blocked from public corpus loader ($sourceIdentifier)",
+                    "Commercial-unsafe source '$label' permanently blocked from public corpus loader ($sourceIdentifier)",
                 )
             }
         }
@@ -100,8 +100,10 @@ object BlockedFeedSourceGuard {
     }
 
     fun assertNotUnbadgedKisaPdf(fileName: String, hasExplicitKoglType1Badge: Boolean) {
-        val lower = fileName.lowercase()
-        if (lower.contains("kisa") && lower.endsWith(".pdf") && !hasExplicitKoglType1Badge) {
+        val norm = CanonicalJson.normalizeNfc(fileName)
+        val lower = norm.lowercase()
+        val isKisa = lower.contains("kisa") || norm.contains("한국인터넷진흥원")
+        if (isKisa && lower.endsWith(".pdf") && !hasExplicitKoglType1Badge) {
             throw Layer0Error(
                 "ERR_FEED_LICENSE_BLOCKED",
                 "S3-05 excludes unbadged KISA PDFs from commercial bundle: '$fileName'",

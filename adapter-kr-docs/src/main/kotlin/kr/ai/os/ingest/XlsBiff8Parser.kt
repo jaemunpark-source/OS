@@ -27,6 +27,7 @@ data class Biff8RawScanSummary(
     val formulaRecordCount: Int,
     val mergedRangeCount: Int,
     val hasFilePassEncryption: Boolean,
+    val hasXlmMacroSheet: Boolean = false,
 )
 
 data class XlsBiff8Inspection(
@@ -46,9 +47,10 @@ data class XlsBiff8Inspection(
 
 /**
  * Deterministic in-process legacy binary `.xls` (BIFF8 OLE2) parser.
- * Combines pre-flight OLE2 caps, raw BIFF8 record scanning (`FILEPASS`, `BOUNDSHEET`, `FORMULA`, `MERGEDCELLS`),
- * VBA macro refusal, Apache POI HSSFWorkbook extraction, CSV formula neutralization, and exact `Long`
- * Korean `△`/`▲` negative parsing with ZERO floating-point tokens in Kotlin source.
+ * Combines pre-flight OLE2 caps, raw BIFF8 record scanning (`FILEPASS`, `BOUNDSHEET` incl. Excel 4.0
+ * XLM macro sheet detection, `FORMULA`, `MERGEDCELLS`), VBA/XLM macro refusal, Apache POI HSSFWorkbook
+ * extraction, CSV formula neutralization on ALL text/formula-result cells, and exact `Long` Korean
+ * `△`/`▲` negative parsing with ZERO floating-point tokens in Kotlin source.
  */
 object XlsBiff8Parser {
     private const val BIFF8_BOF = 0x0809
@@ -56,10 +58,14 @@ object XlsBiff8Parser {
     private const val BIFF8_BOUNDSHEET = 0x0085
     private const val BIFF8_FORMULA = 0x0006
     private const val BIFF8_MERGEDCELLS = 0x00E5
+    private const val BIFF8_SHEET_TYPE_XLM_MACRO = 0x01
+    private const val BIFF8_SHEET_TYPE_VB_MODULE = 0x06
 
     /**
      * Independent low-level BIFF8 record header walker over the raw OLE2 `Workbook` stream.
-     * Used both for pre-flight encryption rejection (`FILEPASS 0x002F`) and dual-parser cross-checks.
+     * Detects `FILEPASS` encryption (`0x002F`), Excel 4.0 XLM macro sheets (`BOUNDSHEET` dt=`0x01`)
+     * and BIFF8 Visual Basic module sheets (`dt=0x06`), sheet names, formula count, and merged ranges
+     * independently of HSSFWorkbook.
      */
     fun scanBiff8RecordHeaders(workbookStreamBytes: ByteArray): Biff8RawScanSummary {
         val buf = ByteBuffer.wrap(workbookStreamBytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -71,12 +77,13 @@ object XlsBiff8Parser {
         var formulaCount = 0
         var mergedCount = 0
         var hasFilePass = false
+        var hasXlmMacro = false
 
         while (offset + 4 <= n) {
             val opcode = buf.getShort(offset).toInt() and 0xFFFF
             val length = buf.getShort(offset + 2).toInt() and 0xFFFF
             offset += 4
-            if (offset + length > n) {
+            if (length > n - offset) {
                 throw Layer0Error(
                     "ERR_XLS_MALFORMED_BIFF8",
                     "Truncated BIFF8 record opcode=0x${opcode.toString(16)} len=$length at offset=$offset (streamLen=$n)",
@@ -94,6 +101,10 @@ object XlsBiff8Parser {
                 }
                 BIFF8_BOUNDSHEET -> {
                     if (length >= 8) {
+                        val sheetTypeByte = workbookStreamBytes[offset + 5].toInt() and 0xFF
+                        if (sheetTypeByte == BIFF8_SHEET_TYPE_XLM_MACRO || sheetTypeByte == BIFF8_SHEET_TYPE_VB_MODULE) {
+                            hasXlmMacro = true
+                        }
                         val charLen = workbookStreamBytes[offset + 6].toInt() and 0xFF
                         val flags = workbookStreamBytes[offset + 7].toInt() and 0xFF
                         val isUtf16 = (flags and 0x01) != 0
@@ -119,6 +130,7 @@ object XlsBiff8Parser {
             formulaRecordCount = formulaCount,
             mergedRangeCount = mergedCount,
             hasFilePassEncryption = hasFilePass,
+            hasXlmMacroSheet = hasXlmMacro,
         )
     }
 
@@ -198,7 +210,7 @@ object XlsBiff8Parser {
         }
 
         val rawScan: Biff8RawScanSummary
-        val hasMacros: Boolean
+        val hasVbaMacros: Boolean
         fs.use { poifs ->
             val root = poifs.root
             val macroFlag = booleanArrayOf(false)
@@ -209,9 +221,9 @@ object XlsBiff8Parser {
             } catch (ex: Exception) {
                 throw Layer0Error("ERR_XLS_CORRUPT_OLE2_STREAM", "Corrupted OLE2 directory in '$docId': ${ex.message}")
             }
-            hasMacros = macroFlag[0]
-            if (hasMacros && rejectMacros) {
-                throw Layer0Error("ERR_XLS_MACROS_FORBIDDEN", "VBA/Excel macros rejected fail-closed in '$docId'")
+            hasVbaMacros = macroFlag[0]
+            if (hasVbaMacros && rejectMacros) {
+                throw Layer0Error("ERR_XLS_MACROS_FORBIDDEN", "VBA macros rejected fail-closed in '$docId'")
             }
             val wbEntryName = when {
                 root.hasEntryCaseInsensitive("Workbook") -> "Workbook"
@@ -242,77 +254,106 @@ object XlsBiff8Parser {
             if (rawScan.hasFilePassEncryption) {
                 throw Layer0Error("ERR_XLS_ENCRYPTED_UNSUPPORTED", "Encrypted BIFF8 .xls (FILEPASS) rejected fail-closed")
             }
+            if (rawScan.hasXlmMacroSheet && rejectMacros) {
+                throw Layer0Error("ERR_XLS_MACROS_FORBIDDEN", "Excel 4.0 XLM macro sheet rejected fail-closed in '$docId'")
+            }
         }
 
+        val hasMacros = hasVbaMacros || rawScan.hasXlmMacroSheet
         val workbook = try {
             HSSFWorkbook(ByteArrayInputStream(rawBytes))
         } catch (ex: Exception) {
             throw Layer0Error("ERR_XLS_PARSE_FAILED", "HSSFWorkbook parse failed for '$docId': ${ex.message}")
         }
 
-        workbook.use { wb ->
-            val formatter = DataFormatter(Locale.US)
-            val sheetNames = mutableListOf<String>()
-            val sanitizedRowsBySheet = linkedMapOf<String, List<List<String>>>()
-            val extractedAmounts = mutableListOf<Long>()
-            var totalRows = 0
-            var totalFormulas = 0
-            var totalMerged = 0
-            var neutralizedCount = 0
-
-            for (sIdx in 0 until wb.numberOfSheets) {
-                val sheet = wb.getSheetAt(sIdx)
-                val name = CanonicalJson.normalizeNfc(sheet.sheetName)
-                sheetNames.add(name)
-                totalMerged += sheet.numMergedRegions
-                val sheetRows = mutableListOf<List<String>>()
-                for (row in sheet) {
-                    totalRows++
-                    if (totalRows > limits.maxCsvRows) {
-                        throw Layer0Error("ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED", "XLS row count exceeded maxCsvRows=${limits.maxCsvRows}")
-                    }
-                    val lastCol = minOf(row.lastCellNum.toInt().coerceAtLeast(0), limits.maxCsvColumns)
-                    val rowCells = ArrayList<String>(lastCol)
-                    for (cIdx in 0 until lastCol) {
-                        val cell = row.getCell(cIdx)
-                        if (cell == null) {
-                            rowCells.add("")
-                            continue
-                        }
-                        if (cell.cellType == CellType.FORMULA) {
-                            totalFormulas++
-                        }
-                        val rawText = formatCellToExactString(cell, formatter)
-                        val maybeAmount = tryParseStandaloneKoreanAmount(rawText)
-                        if (maybeAmount != null) {
-                            extractedAmounts.add(maybeAmount)
-                        }
-                        if (cell.cellType == CellType.STRING) {
-                            val sanitized = CsvSecuritySanitizer.neutralizeCell(rawText, limits.maxCellChars)
-                            if (sanitized.wasNeutralized) neutralizedCount++
-                            rowCells.add(sanitized.sanitized)
-                        } else {
-                            rowCells.add(rawText)
-                        }
-                    }
-                    sheetRows.add(rowCells)
+        return try {
+            workbook.use { wb ->
+                if (wb.numberOfSheets > limits.maxOle2Entries) {
+                    throw Layer0Error(
+                        "ERR_ARCHIVE_ENTRY_COUNT_EXCEEDED",
+                        "XLS sheet count=${wb.numberOfSheets} exceeded maxOle2Entries=${limits.maxOle2Entries}",
+                    )
                 }
-                sanitizedRowsBySheet[name] = sheetRows
-            }
+                val formatter = DataFormatter(Locale.US)
+                val sheetNames = mutableListOf<String>()
+                val sanitizedRowsBySheet = linkedMapOf<String, List<List<String>>>()
+                val extractedAmounts = mutableListOf<Long>()
+                var totalRows = 0
+                var totalFormulas = 0
+                var totalMerged = 0
+                var neutralizedCount = 0
 
-            return XlsBiff8Inspection(
-                docId = docId,
-                sheetNames = sheetNames,
-                sheetCount = sheetNames.size,
-                rowCountTotal = totalRows,
-                formulaCount = totalFormulas,
-                mergedRangeCount = totalMerged,
-                trailingSpaceSheetNames = sheetNames.filter { it != it.trim() },
-                hasMacros = hasMacros,
-                formulaInjectionNeutralizedCount = neutralizedCount,
-                extractedKoreanAmountsKrw = extractedAmounts,
-                sanitizedRowsBySheet = sanitizedRowsBySheet,
-                rawBiff8Scan = rawScan,
+                for (sIdx in 0 until wb.numberOfSheets) {
+                    val sheet = wb.getSheetAt(sIdx)
+                    val name = CanonicalJson.normalizeNfc(sheet.sheetName)
+                    sheetNames.add(name)
+                    totalMerged += sheet.numMergedRegions
+                    val sheetRows = mutableListOf<List<String>>()
+                    for (row in sheet) {
+                        totalRows++
+                        if (totalRows > limits.maxCsvRows) {
+                            throw Layer0Error("ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED", "XLS row count exceeded maxCsvRows=${limits.maxCsvRows}")
+                        }
+                        val lastCol = row.lastCellNum.toInt().coerceAtLeast(0)
+                        if (lastCol > limits.maxCsvColumns) {
+                            throw Layer0Error(
+                                "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+                                "XLS column count=$lastCol exceeded maxCsvColumns=${limits.maxCsvColumns}",
+                            )
+                        }
+                        val rowCells = ArrayList<String>(lastCol)
+                        for (cIdx in 0 until lastCol) {
+                            val cell = row.getCell(cIdx)
+                            if (cell == null) {
+                                rowCells.add("")
+                                continue
+                            }
+                            if (cell.cellType == CellType.FORMULA) {
+                                totalFormulas++
+                            }
+                            val rawText = formatCellToExactString(cell, formatter)
+                            val maybeAmount = tryParseStandaloneKoreanAmount(rawText)
+                            if (maybeAmount != null) {
+                                extractedAmounts.add(maybeAmount)
+                            }
+                            val isPureNumericOrBool = cell.cellType == CellType.NUMERIC ||
+                                cell.cellType == CellType.BOOLEAN ||
+                                (cell.cellType == CellType.FORMULA &&
+                                    (cell.cachedFormulaResultType == CellType.NUMERIC || cell.cachedFormulaResultType == CellType.BOOLEAN))
+                            if (isPureNumericOrBool) {
+                                rowCells.add(rawText)
+                            } else {
+                                val sanitized = CsvSecuritySanitizer.neutralizeCell(rawText, limits.maxCellChars)
+                                if (sanitized.wasNeutralized) neutralizedCount++
+                                rowCells.add(sanitized.sanitized)
+                            }
+                        }
+                        sheetRows.add(rowCells)
+                    }
+                    sanitizedRowsBySheet[name] = sheetRows
+                }
+
+                XlsBiff8Inspection(
+                    docId = docId,
+                    sheetNames = sheetNames,
+                    sheetCount = sheetNames.size,
+                    rowCountTotal = totalRows,
+                    formulaCount = totalFormulas,
+                    mergedRangeCount = totalMerged,
+                    trailingSpaceSheetNames = sheetNames.filter { it != it.trim() },
+                    hasMacros = hasMacros,
+                    formulaInjectionNeutralizedCount = neutralizedCount,
+                    extractedKoreanAmountsKrw = extractedAmounts,
+                    sanitizedRowsBySheet = sanitizedRowsBySheet,
+                    rawBiff8Scan = rawScan,
+                )
+            }
+        } catch (ex: Layer0Error) {
+            throw ex
+        } catch (ex: Exception) {
+            throw Layer0Error(
+                "ERR_XLS_PARSE_FAILED",
+                "Corrupted BIFF8 workbook structure in '$docId': ${ex.javaClass.simpleName}: ${ex.message}",
             )
         }
     }
@@ -330,7 +371,7 @@ object XlsBiff8Parser {
     /**
      * Deterministic builder creating a real BIFF8 `.xls` workbook with Korean Hangul,
      * trailing-space sheet names, `△`/`▲` negative cells, formulas, merged ranges, and optional
-     * hostile CSV-formula strings or macro/encryption probes.
+     * hostile CSV-formula strings or cached formula string results.
      */
     fun buildSyntheticBiff8Xls(
         outFile: File,
@@ -338,6 +379,8 @@ object XlsBiff8Parser {
         rows: List<List<String>>,
         includeFormula: Boolean = true,
         includeMerge: Boolean = true,
+        formulaExpression: String = "LEN(A1)",
+        cachedFormulaStringValue: String? = null,
     ): File {
         outFile.parentFile?.mkdirs()
         HSSFWorkbook().use { wb ->
@@ -345,19 +388,17 @@ object XlsBiff8Parser {
             for ((rIdx, rVals) in rows.withIndex()) {
                 val row = sheet.createRow(rIdx)
                 for ((cIdx, v) in rVals.withIndex()) {
-                    val cell = row.createCell(cIdx)
-                    val asLong = v.toLongOrNull()
-                    if (asLong != null && !v.startsWith("0") || v == "0") {
-                        cell.setCellValue(asLong?.toString() ?: v)
-                    } else {
-                        cell.setCellValue(v)
-                    }
+                    row.createCell(cIdx).setCellValue(v)
                 }
             }
             if (includeFormula) {
                 val fRow = sheet.createRow(rows.size + 1)
                 fRow.createCell(0).setCellValue("합계검증")
-                fRow.createCell(1).cellFormula = "LEN(A1)"
+                val fCell = fRow.createCell(1)
+                fCell.cellFormula = formulaExpression
+                if (cachedFormulaStringValue != null) {
+                    fCell.setCellValue(cachedFormulaStringValue)
+                }
             }
             if (includeMerge) {
                 sheet.addMergedRegion(CellRangeAddress(rows.size + 2, rows.size + 2, 0, 2))

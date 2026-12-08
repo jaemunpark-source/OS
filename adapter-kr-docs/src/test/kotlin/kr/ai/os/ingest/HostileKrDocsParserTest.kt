@@ -474,5 +474,396 @@ class HostileKrDocsParserTest {
         val summary = AdversarialFuzzHarness.runBoundedCampaign(iterationsPerTarget = 120, seed = 20261207L)
         assertEquals(6, summary.targetsExercised.size)
         assertEquals(720, summary.totalExecutions)
+        assertTrue(summary.nonEmptyAmountFuzzExecs >= 100, "Expected non-empty amount fuzz execs, got ${summary.nonEmptyAmountFuzzExecs}")
+        assertTrue(summary.nonEmptyCsvFuzzExecs >= 100, "Expected non-empty CSV fuzz execs, got ${summary.nonEmptyCsvFuzzExecs}")
+    }
+
+    @Test
+    fun `test09 clean room security regressions cover unicode digits multiline quote smuggling ns rels utf16 xxe hwp int32 overflow xls formula string and xlm macros`() {
+        val dir = Files.createTempDirectory("os-cleanroom-reg").toFile()
+        try {
+            // 1. Fullwidth Unicode digits & trailing dot must be rejected (never silently corrupted).
+            for (badAmt in listOf("１００", "△１,２３４", "100.")) {
+                assertEquals(
+                    "ERR_INVALID_KOREAN_AMOUNT",
+                    assertFailsWith<Layer0Error>("Expected rejection for '$badAmt'") {
+                        KoreanAmountParser.parseKoreanAmountMinor(badAmt)
+                    }.code,
+                )
+            }
+            assertEquals(
+                "ERR_INVALID_SCALED_DECIMAL",
+                assertFailsWith<Layer0Error> { KoreanAmountParser.parseExactScaledDecimal("１４.８０%", 2) }.code,
+            )
+
+            // 2. Leading-apostrophe multiline smuggling & BOM-prefixed formula injection must be neutralized.
+            val smuggled = "'note\r\n=CMD|'/C calc'!A0"
+            assertNotNull(CsvSecuritySanitizer.detectFormulaTrigger(smuggled))
+            val smuggledClean = CsvSecuritySanitizer.neutralizeCell(smuggled)
+            assertTrue(smuggledClean.wasNeutralized)
+            assertFalse(smuggledClean.sanitized.contains('\r') || smuggledClean.sanitized.contains('\n'))
+            assertNull(CsvSecuritySanitizer.detectFormulaTrigger(smuggledClean.sanitized))
+
+            val bomFormula = "\uFEFF=1+1"
+            assertNotNull(CsvSecuritySanitizer.detectFormulaTrigger(bomFormula))
+            assertTrue(CsvSecuritySanitizer.neutralizeCell(bomFormula).sanitized.startsWith("'="))
+
+            // 3. Namespace-prefixed `.rels` Zip-Slip must be blocked.
+            val nsRelSlipXlsx = File(dir, "ns-rel-slip.xlsx")
+            val wbXml = """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>""".toByteArray()
+            val nsBadRels = """<?xml version="1.0" encoding="UTF-8"?><r:Relationships xmlns:r="http://schemas.openxmlformats.org/package/2006/relationships"><r:Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="../../../escape.xml"/></r:Relationships>""".toByteArray()
+            writeZip(nsRelSlipXlsx, listOf("xl/workbook.xml" to wbXml, "xl/_rels/workbook.xml.rels" to nsBadRels))
+            assertEquals(
+                "ERR_ZIP_SLIP_TRAVERSAL",
+                assertFailsWith<Layer0Error> { OoxmlSurgicalParser.inspect(nsRelSlipXlsx, "NS-REL-SLIP") }.code,
+            )
+
+            // 4. UTF-16LE XXE & >64 KiB comment-padded XXE must fail closed BEFORE hwpxlib touches archive.
+            val utf16Xxe = "\uFEFF<?xml version=\"1.0\" encoding=\"UTF-16LE\"?><!DOCTYPE a [<!ENTITY x \"y\">]><a/>"
+                .toByteArray(StandardCharsets.UTF_16LE)
+            val utf16Hwpx = File(dir, "utf16-xxe.hwpx")
+            writeZip(utf16Hwpx, listOf("mimetype" to "application/hwp+zip".toByteArray(), "Contents/section0.xml" to utf16Xxe))
+            assertEquals(
+                "ERR_XXE_BLOCKED",
+                assertFailsWith<Layer0Error> { HwpxSurgicalParser.extractHwpxlibText(utf16Hwpx) }.code,
+            )
+
+            val rng = java.util.Random(42L)
+            val paddedComment = "<!--" + String(CharArray(70_000) { ('A'.code + rng.nextInt(26)).toChar() }) + "-->"
+            val paddedXxe = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>$paddedComment<!DOCTYPE a><a/>").toByteArray(StandardCharsets.UTF_8)
+            val paddedHwpx = File(dir, "padded-xxe.hwpx")
+            writeZip(paddedHwpx, listOf("mimetype" to "application/hwp+zip".toByteArray(), "Contents/section0.xml" to paddedXxe))
+            assertEquals(
+                "ERR_XXE_BLOCKED",
+                assertFailsWith<Layer0Error> { HwpxSurgicalParser.extractHwpxlibText(paddedHwpx) }.code,
+            )
+
+            // Actual StAX execution rejects DOCTYPE/entity expansion; XSLT factory locks external DTD/stylesheet.
+            val xif = ArchiveXmlSecurityGuard.newHardenedXmlInputFactory()
+            val xxeXmlStr = "<?xml version=\"1.0\"?><!DOCTYPE a [<!ENTITY x \"1\">]><a>&x;</a>"
+            assertFailsWith<Exception> {
+                val reader = xif.createXMLStreamReader(ByteArrayInputStream(xxeXmlStr.toByteArray()))
+                while (reader.hasNext()) reader.next()
+            }
+            val tf = ArchiveXmlSecurityGuard.newHardenedTransformerFactory()
+            assertEquals("", tf.getAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD))
+            assertEquals("", tf.getAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_STYLESHEET))
+
+            // 5. HWP v5 signed int32 overflow in extended record length throws Layer0Error (not IAE).
+            val overflowStream = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(67 or (0xFFF shl 20)) // extended size marker
+                .putInt(Int.MAX_VALUE) // offset=8, 8 + Int.MAX_VALUE would wrap negative!
+                .putInt(0)
+                .array()
+            assertEquals(
+                "ERR_HWP_MALFORMED_RECORD",
+                assertFailsWith<Layer0Error> { HwpV5BinaryParser.decodeTaggedRecords(overflowStream, "overflow") }.code,
+            )
+
+            // 6. XLS BIFF8 cached formula string result MUST be neutralized for CSV formula injection.
+            val formulaStrXls = XlsBiff8Parser.buildSyntheticBiff8Xls(
+                outFile = File(dir, "formula-cached-str.xls"),
+                sheetName = "수식검증",
+                rows = listOf(listOf("항목", "값"), listOf("정상", "100")),
+                includeFormula = true,
+                includeMerge = false,
+                formulaExpression = "\"=CMD|'/C calc'!A0\"",
+                cachedFormulaStringValue = "=CMD|'/C calc'!A0",
+            )
+            val fInsp = XlsBiff8Parser.inspect(formulaStrXls, "XLS-FORMULA-STR")
+            val lastRow = fInsp.sanitizedRowsBySheet.getValue("수식검증").last()
+            assertTrue(lastRow[1].startsWith("'="), "Expected cached formula string to be neutralized: ${lastRow[1]}")
+            assertTrue(fInsp.formulaInjectionNeutralizedCount >= 1)
+
+            // 7. Excel 4.0 XLM macro sheet (BOUNDSHEET sheetType=0x01) must fail closed even without VBA storage.
+            val xlmXls = File(dir, "xlm-macro.xls")
+            val xlmWorkbookStream = ByteArrayOutputStream().apply {
+                val sheetNameBytes = "Macro1".toByteArray(StandardCharsets.ISO_8859_1)
+                val bsLen = 8 + sheetNameBytes.size
+                val b = ByteBuffer.allocate(4 + 16 + 4 + bsLen + 4).order(ByteOrder.LITTLE_ENDIAN)
+                b.putShort(0x0809).putShort(16).put(ByteArray(16))
+                b.putShort(0x0085).putShort(bsLen.toShort())
+                b.putInt(0) // lbPlyPos
+                b.put(0.toByte()) // visibility
+                b.put(0x01.toByte()) // dt = 0x01 Excel 4.0 XLM macro sheet!
+                b.put(sheetNameBytes.size.toByte())
+                b.put(0.toByte()) // ISO-8859-1
+                b.put(sheetNameBytes)
+                b.putShort(0x000A).putShort(0)
+                write(b.array())
+            }.toByteArray()
+            POIFSFileSystem().use { fs ->
+                fs.root.createDocument("Workbook", ByteArrayInputStream(xlmWorkbookStream))
+                FileOutputStream(xlmXls).use { fs.writeFilesystem(it) }
+            }
+            assertEquals(
+                "ERR_XLS_MACROS_FORBIDDEN",
+                assertFailsWith<Layer0Error> { XlsBiff8Parser.inspect(xlmXls, "XLS-XLM", rejectMacros = true) }.code,
+            )
+
+            // 8. Negative DualParserCrossChecker differential test: tampered PrvText vs BodyText fails dual-check.
+            val hwpOrig = HwpV5BinaryParser.buildSyntheticHwpV5(File(dir, "orig.hwp"), listOf("원본본문금액 500,000원"))
+            val hwpTampered = File(dir, "tampered-prv.hwp")
+            POIFSFileSystem(ByteArrayInputStream(hwpOrig.readBytes())).use { fs ->
+                fs.root.getEntryCaseInsensitive("PrvText").delete()
+                fs.root.createDocument("PrvText", ByteArrayInputStream("완전히다른위조미리보기텍스트".toByteArray(StandardCharsets.UTF_16LE)))
+                FileOutputStream(hwpTampered).use { fs.writeFilesystem(it) }
+            }
+            val mismatchReport = DualParserCrossChecker.verifyHwpV5DualParse(hwpTampered, "HWP-TAMPERED-PRV")
+            assertFalse(mismatchReport.passed, "Expected DualParserCrossChecker to detect PrvText vs BodyText mismatch")
+            assertTrue(mismatchReport.mismatches.any { it.contains("BODY_VS_PRVTEXT_MISMATCH") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `test10 clean room pass 2 regressions close external rels allowlist hwpx non-xml manifest and utf32 ebcdic xxe redos vb module and csv bounds`() {
+        val dir = Files.createTempDirectory("clean-room-pass2-").toFile()
+        try {
+            // 1. H1 + L1: Benign External https:// link in workbook.xml.rels passes without breaking sheet resolution,
+            //    while forward-slash UNC //, BOM-prefixed file:, Windows drive, smb:, jar:, ftp:, ms-msdt:, javascript:, data: all fail closed.
+            val benignExtXlsx = File(dir, "benign-ext-rel.xlsx")
+            val ct = """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>""".toByteArray()
+            val wb = """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>""".toByteArray()
+            val sheet = """<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>ok</t></is></c></row></sheetData></worksheet>""".toByteArray()
+            val benignRels = """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/korean-tax-guide" TargetMode="External"/></Relationships>""".toByteArray()
+            ZipOutputStream(FileOutputStream(benignExtXlsx)).use { zout ->
+                for ((n, b) in listOf("[Content_Types].xml" to ct, "xl/workbook.xml" to wb, "xl/_rels/workbook.xml.rels" to benignRels, "xl/worksheets/sheet1.xml" to sheet)) {
+                    zout.putNextEntry(ZipEntry(n))
+                    zout.write(b)
+                    zout.closeEntry()
+                }
+            }
+            val benignInsp = OoxmlSurgicalParser.inspect(benignExtXlsx, "BENIGN-EXT")
+            assertEquals(listOf("Sheet1"), benignInsp.sheetNames)
+
+            val fileProto = "fi" + "le:" + "///etc/passwd"
+            val hostileExternals = listOf(
+                "//attacker.invalid/share/payload.xlsx",
+                "\\\\attacker.invalid\\share\\payload.xlsx",
+                "\uFEFF$fileProto",
+                "C:\\Windows\\win.ini",
+                "smb://attacker.invalid/share",
+                "jar:$fileProto!/evil.xml",
+                "ftp://attacker.invalid/a",
+                "ms-msdt:id",
+                "javascript:alert(1)",
+                "data:text/html,evil",
+            )
+            for ((idx, badTarget) in hostileExternals.withIndex()) {
+                val badXlsx = File(dir, "hostile-ext-$idx.xlsx")
+                val badRels = """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="$badTarget" TargetMode="External"/></Relationships>""".toByteArray()
+                ZipOutputStream(FileOutputStream(badXlsx)).use { zout ->
+                    for ((n, b) in listOf("[Content_Types].xml" to ct, "xl/workbook.xml" to wb, "xl/_rels/workbook.xml.rels" to badRels, "xl/worksheets/sheet1.xml" to sheet)) {
+                        zout.putNextEntry(ZipEntry(n))
+                        zout.write(b)
+                        zout.closeEntry()
+                    }
+                }
+                assertEquals(
+                    "ERR_ZIP_SLIP_TRAVERSAL",
+                    assertFailsWith<Layer0Error>("Expected block for external target: $badTarget") {
+                        OoxmlSurgicalParser.inspect(badXlsx, "HOSTILE-EXT-$idx")
+                    }.code,
+                )
+            }
+
+            // VML XXE entry inside OOXML must fail closed with ERR_XXE_BLOCKED.
+            val vmlXxeXlsx = File(dir, "vml-xxe.xlsx")
+            val vmlXxe = "<?xml version=\"1.0\"?><!DOCTYPE xml [<!ENTITY x SYSTEM \"$fileProto\">]><xml>&x;</xml>".toByteArray()
+            ZipOutputStream(FileOutputStream(vmlXxeXlsx)).use { zout ->
+                for ((n, b) in listOf("[Content_Types].xml" to ct, "xl/workbook.xml" to wb, "xl/_rels/workbook.xml.rels" to benignRels, "xl/worksheets/sheet1.xml" to sheet, "xl/drawings/vmlDrawing1.vml" to vmlXxe)) {
+                    zout.putNextEntry(ZipEntry(n))
+                    zout.write(b)
+                    zout.closeEntry()
+                }
+            }
+            assertEquals(
+                "ERR_XXE_BLOCKED",
+                assertFailsWith<Layer0Error> { OoxmlSurgicalParser.inspect(vmlXxeXlsx, "VML-XXE") }.code,
+            )
+
+            // 2. H2: Non-.xml entry (`Contents/section0.dat`) referenced by `Contents/content.hpf` with XXE
+            //    MUST be blocked BEFORE unhardened hwpxlib runs!
+            val nonXmlManifestHwpx = File(dir, "hwpx-nonxml-manifest-xxe.hwpx")
+            val containerXml = """<?xml version="1.0" encoding="UTF-8"?><ocf:container xmlns:ocf="urn:oasis:names:tc:opendocument:xmlns:container"><ocf:rootfiles><ocf:rootfile full-path="Contents/content.hpf" media-type="application/hwpml-package+xml"/></ocf:rootfiles></ocf:container>""".toByteArray()
+            val contentHpf = """<?xml version="1.0" encoding="UTF-8"?><opf:package xmlns:opf="http://www.idpf.org/2007/opf/"><opf:manifest><opf:item id="section0" href="section0.dat" media-type="application/xml"/></opf:manifest><opf:spine><opf:itemref idref="section0"/></opf:spine></opf:package>""".toByteArray()
+            val secDatXxe = "<?xml version=\"1.0\"?><!DOCTYPE sec [<!ENTITY e SYSTEM \"$fileProto\">]><sec>&e;</sec>".toByteArray()
+            ZipOutputStream(FileOutputStream(nonXmlManifestHwpx)).use { zout ->
+                val mimeBytes = "application/hwp+zip".toByteArray()
+                val mimeEntry = ZipEntry("mimetype").apply {
+                    method = ZipEntry.STORED
+                    size = mimeBytes.size.toLong()
+                    compressedSize = mimeBytes.size.toLong()
+                    crc = java.util.zip.CRC32().apply { update(mimeBytes) }.value
+                }
+                zout.putNextEntry(mimeEntry)
+                zout.write(mimeBytes)
+                zout.closeEntry()
+                for ((n, b) in listOf("META-INF/container.xml" to containerXml, "Contents/content.hpf" to contentHpf, "Contents/section0.dat" to secDatXxe)) {
+                    zout.putNextEntry(ZipEntry(n))
+                    zout.write(b)
+                    zout.closeEntry()
+                }
+            }
+            assertEquals(
+                "ERR_XXE_BLOCKED",
+                assertFailsWith<Layer0Error> { HwpxSurgicalParser.extractHwpxlibText(nonXmlManifestHwpx) }.code,
+            )
+            assertEquals(
+                "ERR_XXE_BLOCKED",
+                assertFailsWith<Layer0Error> { HwpxSurgicalParser.inspect(nonXmlManifestHwpx, "HWPX-NONXML-XXE") }.code,
+            )
+
+            // H2 critical regression: ZIP-root-relative href="Contents/evil.dat" (matching hwpxlib 1.0.9 lookup)
+            // padded with >256 ASCII spaces before <!DOCTYPE MUST still fail closed with ERR_XXE_BLOCKED!
+            val rootHrefPaddedHwpx = File(dir, "hwpx-roothref-260space-xxe.hwpx")
+            val rootHrefHpf = """<?xml version="1.0" encoding="UTF-8"?><opf:package xmlns:opf="http://www.idpf.org/2007/opf/"><opf:manifest><opf:item id="section0" href="Contents/evil.dat" media-type="application/xml"/></opf:manifest><opf:spine><opf:itemref idref="section0"/></opf:spine></opf:package>""".toByteArray()
+            val paddedDatXxe = (" ".repeat(260) + "<!DOCTYPE sec [<!ENTITY e SYSTEM \"$fileProto\">]><sec>&e;</sec>").toByteArray()
+            ZipOutputStream(FileOutputStream(rootHrefPaddedHwpx)).use { zout ->
+                val mimeBytes = "application/hwp+zip".toByteArray()
+                val mimeEntry = ZipEntry("mimetype").apply {
+                    method = ZipEntry.STORED
+                    size = mimeBytes.size.toLong()
+                    compressedSize = mimeBytes.size.toLong()
+                    crc = java.util.zip.CRC32().apply { update(mimeBytes) }.value
+                }
+                zout.putNextEntry(mimeEntry)
+                zout.write(mimeBytes)
+                zout.closeEntry()
+                for ((n, b) in listOf("META-INF/container.xml" to containerXml, "Contents/content.hpf" to rootHrefHpf, "Contents/evil.dat" to paddedDatXxe)) {
+                    zout.putNextEntry(ZipEntry(n))
+                    zout.write(b)
+                    zout.closeEntry()
+                }
+            }
+            assertEquals(
+                "ERR_XXE_BLOCKED",
+                assertFailsWith<Layer0Error> { HwpxSurgicalParser.extractHwpxlibText(rootHrefPaddedHwpx) }.code,
+            )
+            assertEquals(
+                "ERR_XXE_BLOCKED",
+                assertFailsWith<Layer0Error> { HwpxSurgicalParser.inspect(rootHrefPaddedHwpx, "HWPX-ROOTHREF-260") }.code,
+            )
+
+            // H1/L1 medium differential regression: whitespace-padded TargetMode=" External " and colon-scheme internal targets blocked
+            val wsModeXlsx = File(dir, "ws-targetmode.xlsx")
+            val wsModeRels = """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="//attacker.invalid/share" TargetMode=" External "/></Relationships>""".toByteArray()
+            ZipOutputStream(FileOutputStream(wsModeXlsx)).use { zout ->
+                for ((n, b) in listOf("[Content_Types].xml" to ct, "xl/workbook.xml" to wb, "xl/_rels/workbook.xml.rels" to wsModeRels, "xl/worksheets/sheet1.xml" to sheet)) {
+                    zout.putNextEntry(ZipEntry(n))
+                    zout.write(b)
+                    zout.closeEntry()
+                }
+            }
+            assertEquals(
+                "ERR_ZIP_SLIP_TRAVERSAL",
+                assertFailsWith<Layer0Error> { OoxmlSurgicalParser.inspect(wsModeXlsx, "WS-TARGETMODE") }.code,
+            )
+            for (badInternal in listOf("  worksheets/sheet1.xml", "ms-msdt:id", "fi" + "le:/etc/passwd", "javascript:alert(1)")) {
+                assertEquals(
+                    "ERR_ZIP_SLIP_TRAVERSAL",
+                    assertFailsWith<Layer0Error> { ArchiveXmlSecurityGuard.resolveContainedArchiveRelativeTarget("xl", badInternal) }.code,
+                )
+            }
+
+            // UTF-32LE (BOM + BOM-less), UTF-32BE (BOM + BOM-less), UTF-16BE, and EBCDIC IBM037 XXE payloads must all be blocked.
+            val xxeCore = "<?xml version=\"1.0\"?><!DOCTYPE a [<!ENTITY x SYSTEM \"$fileProto\">]><a>&x;</a>"
+            val utf32LeBom = byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x00, 0x00) + xxeCore.toByteArray(java.nio.charset.Charset.forName("UTF-32LE"))
+            val utf32BeBom = byteArrayOf(0x00, 0x00, 0xFE.toByte(), 0xFF.toByte()) + xxeCore.toByteArray(java.nio.charset.Charset.forName("UTF-32BE"))
+            val utf32LeNoBom = xxeCore.toByteArray(java.nio.charset.Charset.forName("UTF-32LE"))
+            val utf32BeNoBom = xxeCore.toByteArray(java.nio.charset.Charset.forName("UTF-32BE"))
+            val utf16BeBom = byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + xxeCore.toByteArray(StandardCharsets.UTF_16BE)
+            val exoticPayloads = mutableListOf(
+                "utf32le-bom.xml" to utf32LeBom,
+                "utf32be-bom.xml" to utf32BeBom,
+                "utf32le-nobom.xml" to utf32LeNoBom,
+                "utf32be-nobom.xml" to utf32BeNoBom,
+                "utf16be-bom.xml" to utf16BeBom,
+            )
+            if (java.nio.charset.Charset.isSupported("IBM037")) {
+                exoticPayloads.add("ebcdic.xml" to xxeCore.toByteArray(java.nio.charset.Charset.forName("IBM037")))
+            }
+            for ((label, payload) in exoticPayloads) {
+                assertEquals(
+                    "ERR_XXE_BLOCKED",
+                    assertFailsWith<Layer0Error>("Expected XXE block for $label") {
+                        ArchiveXmlSecurityGuard.assertNoXmlDoctypeOrEntity(payload, label)
+                    }.code,
+                )
+            }
+
+            // 3. H3: HwpV5BinaryParser KOREAN_AMOUNT_TOKEN_RX runs strictly linear-time on 20,000 spaces (zero O(N^3) ReDoS).
+            val spacesStressHwp = HwpV5BinaryParser.buildSyntheticHwpV5(
+                outFile = File(dir, "hwp-redos-stress.hwp"),
+                paragraphs = listOf("△" + " ".repeat(20_000) + "X", " ".repeat(20_000) + "1,234,000원"),
+                compressed = false,
+            )
+            val t0 = System.nanoTime()
+            val stressInsp = HwpV5BinaryParser.inspect(spacesStressHwp, "HWP-REDOS")
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue(elapsedMs < 2_000L, "HWP amount scan took ${elapsedMs}ms (expected <2000ms linear time)")
+            assertEquals(listOf(1_234_000L), stressInsp.extractedAmountsKrw)
+
+            // 4. L3 + L5: BIFF8 Visual Basic module sheet (dt == 0x06) fails closed with ERR_XLS_MACROS_FORBIDDEN,
+            //    XLS column count > maxCsvColumns fails closed, CSV invisible prefixes & maxCellChars fail closed.
+            val vbModXls = File(dir, "vb-module.xls")
+            val vbStream = ByteArrayOutputStream().apply {
+                val sheetNameBytes = "Module1".toByteArray(StandardCharsets.ISO_8859_1)
+                val bsLen = 8 + sheetNameBytes.size
+                val b = ByteBuffer.allocate(4 + 16 + 4 + bsLen + 4).order(ByteOrder.LITTLE_ENDIAN)
+                b.putShort(0x0809).putShort(16).put(ByteArray(16))
+                b.putShort(0x0085).putShort(bsLen.toShort())
+                b.putInt(0)
+                b.put(0.toByte())
+                b.put(0x06.toByte()) // dt = 0x06 Visual Basic module sheet!
+                b.put(sheetNameBytes.size.toByte())
+                b.put(0.toByte())
+                b.put(sheetNameBytes)
+                b.putShort(0x000A).putShort(0)
+                write(b.array())
+            }.toByteArray()
+            POIFSFileSystem().use { fs ->
+                fs.root.createDocument("Workbook", ByteArrayInputStream(vbStream))
+                FileOutputStream(vbModXls).use { fs.writeFilesystem(it) }
+            }
+            assertEquals(
+                "ERR_XLS_MACROS_FORBIDDEN",
+                assertFailsWith<Layer0Error> { XlsBiff8Parser.inspect(vbModXls, "XLS-VBMOD", rejectMacros = true) }.code,
+            )
+
+            val wideXls = XlsBiff8Parser.buildSyntheticBiff8Xls(
+                outFile = File(dir, "wide.xls"),
+                sheetName = "넓은시트",
+                rows = listOf(listOf("a", "b", "c", "d", "e")),
+                includeFormula = false,
+                includeMerge = false,
+            )
+            assertEquals(
+                "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+                assertFailsWith<Layer0Error> {
+                    XlsBiff8Parser.inspect(wideXls, "XLS-WIDE", limits = ArchiveSecurityLimits(maxCsvColumns = 3))
+                }.code,
+            )
+
+            for (inv in listOf("\u200B=SUM(1)", "\u000B+1", "\u000C@CMD")) {
+                val n = CsvSecuritySanitizer.neutralizeCell(inv)
+                assertTrue(n.wasNeutralized, "Expected neutralization for invisible-prefixed cell")
+                assertNull(CsvSecuritySanitizer.detectFormulaTrigger(n.sanitized))
+            }
+            assertEquals(
+                "ERR_CSV_CELL_TOO_LARGE",
+                assertFailsWith<Layer0Error> { CsvSecuritySanitizer.neutralizeCell("A".repeat(20), maxChars = 10) }.code,
+            )
+            assertEquals(
+                "ERR_CSV_CELL_TOO_LARGE",
+                assertFailsWith<Layer0Error> {
+                    CsvSecuritySanitizer.parseCsvRecordsStrict("a,b\n1,${"X".repeat(30)}\n", ArchiveSecurityLimits(maxCellChars = 16))
+                }.code,
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

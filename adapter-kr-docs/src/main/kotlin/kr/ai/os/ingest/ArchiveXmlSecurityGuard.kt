@@ -9,6 +9,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.nio.file.Path
 import java.util.zip.Inflater
@@ -65,14 +66,45 @@ class ArchiveBudget(val limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DE
 /**
  * Shared hardened primitives for ZIP/OOXML/HWPX/XML/OLE2 security boundaries:
  * - Canonical path containment against Zip-Slip (`../`, backslashes, absolute roots, null bytes)
- * - Strict XXE & DTD refusal across DOM, SAX, StAX, and XSLT Transformer factories
+ * - Strict external `.rels` scheme allowlist (`https://`, `http://`, `mailto:` only; blocks UNC `//`, `\\`, `file:`, `smb:`, etc.)
+ * - Strict XXE & DTD refusal across DOM, SAX, StAX, and XSLT Transformer factories (UTF-8/UTF-16/UTF-32/EBCDIC)
  * - Bounded streaming decompression & zlib inflation defending against zip bombs and heap OOM
  */
 object ArchiveXmlSecurityGuard {
     private val SANDBOX_ROOT: Path = Path.of("/os-ingest-sandbox").toAbsolutePath().normalize()
     private val WINDOWS_DRIVE_RX = Regex("^[A-Za-z]:.*")
     private val DOCTYPE_OR_ENTITY_RX = Regex("""<!\s*(?:DOCTYPE|ENTITY)\b""", RegexOption.IGNORE_CASE)
+    private val ALLOWED_EXTERNAL_SCHEMES = listOf("https://", "http://", "mailto:")
+    private val INVISIBLE_TRIM_CHARS = setOf('\uFEFF', '\u200B', '\u200C', '\u200D', '\u2060', '\u000B', '\u000C')
+    private val UTF_32BE: Charset = Charset.forName("UTF-32BE")
+    private val UTF_32LE: Charset = Charset.forName("UTF-32LE")
+    private val EBCDIC_IBM037: Charset? = if (Charset.isSupported("IBM037")) Charset.forName("IBM037") else null
     private const val STREAM_CHUNK_SIZE = 8192
+
+    /**
+     * Strict allowlist for OOXML `TargetMode="External"` relationship targets.
+     * Strips leading/trailing ASCII control + Unicode invisible characters, then permits ONLY
+     * `https://`, `http://`, or `mailto:`. Blocks forward-slash UNC (`//...`), backslash UNC
+     * (`\\...`), Windows drive paths (`C:\...`), `file:`, `smb:`, `jar:`, `ftp:`, `dav:`,
+     * `ldap:`, `ms-msdt:`, `mhtml:`, `javascript:`, `data:`, and all non-allowlisted schemes.
+     */
+    fun validateExternalRelationshipTarget(rawTarget: String): String {
+        val cleaned = rawTarget.trim { it <= ' ' || it in INVISIBLE_TRIM_CHARS }
+        if (cleaned.isEmpty()) {
+            throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Empty external relationship target blocked")
+        }
+        if (cleaned.any { it == '\u0000' || it == '\r' || it == '\n' }) {
+            throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Control character in external relationship target blocked")
+        }
+        val lower = cleaned.lowercase()
+        if (ALLOWED_EXTERNAL_SCHEMES.none { lower.startsWith(it) }) {
+            throw Layer0Error(
+                "ERR_ZIP_SLIP_TRAVERSAL",
+                "Non-allowlisted external relationship target blocked: '$cleaned'",
+            )
+        }
+        return cleaned
+    }
 
     /**
      * Validates a ZIP entry path using both lexical hygiene and canonical [Path] containment.
@@ -132,12 +164,16 @@ object ArchiveXmlSecurityGuard {
      * and proves canonical containment strictly inside the archive root.
      */
     fun resolveContainedArchiveRelativeTarget(baseDirInsideArchive: String, rawTarget: String): String {
-        if (rawTarget.isBlank() || rawTarget.indexOf('\u0000') >= 0) {
-            throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Blank or null-byte relationship target rejected")
+        if (rawTarget.isBlank() || rawTarget.any { it == '\u0000' || it == '\r' || it == '\n' }) {
+            throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Blank or control-char relationship target rejected")
+        }
+        val trimmed = rawTarget.trim { it <= ' ' || it in INVISIBLE_TRIM_CHARS }
+        if (trimmed != rawTarget) {
+            throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Leading/trailing whitespace or invisible char in internal target rejected: '$rawTarget'")
         }
         val normalizedTarget = rawTarget.replace('\\', '/')
-        if (normalizedTarget.contains("://") || WINDOWS_DRIVE_RX.matches(normalizedTarget)) {
-            throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "External or drive-qualified relationship target rejected: '$rawTarget'")
+        if (normalizedTarget.contains(':') || normalizedTarget.startsWith("//") || WINDOWS_DRIVE_RX.matches(normalizedTarget)) {
+            throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "External, scheme, UNC, or drive-qualified internal target rejected: '$rawTarget'")
         }
         val basePath = if (normalizedTarget.startsWith("/")) {
             SANDBOX_ROOT
@@ -145,7 +181,7 @@ object ArchiveXmlSecurityGuard {
             SANDBOX_ROOT.resolve(baseDirInsideArchive.trim('/')).normalize()
         }
         val resolved = try {
-            basePath.resolve(normalizedTarget.removePrefix("/")).normalize()
+            basePath.resolve(normalizedTarget.trimStart('/')).normalize()
         } catch (ex: Exception) {
             throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Malformed relationship target '$rawTarget': ${ex.message}")
         }
@@ -345,7 +381,10 @@ object ArchiveXmlSecurityGuard {
                 if (entry.isDirectory) continue
                 val bytes = readBoundedZipEntryBytes(zf, entry, budget)
                 val lower = entry.name.lowercase()
-                if (lower.endsWith(".xml") || lower.endsWith(".rels") || lower.endsWith(".hpf") || lower.endsWith(".rdf")) {
+                if (lower.endsWith(".xml") || lower.endsWith(".rels") || lower.endsWith(".hpf") ||
+                    lower.endsWith(".rdf") || lower.endsWith(".vml") || lower.endsWith(".svg") ||
+                    looksLikeXmlPayload(bytes)
+                ) {
                     assertNoXmlDoctypeOrEntity(bytes, entry.name)
                 }
             }
@@ -451,13 +490,180 @@ object ArchiveXmlSecurityGuard {
         return tf
     }
 
+    private fun isAsciiWs(b: Int): Boolean = b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
+    private fun isEbcdicWs(b: Int): Boolean = b == 0x40 || b == 0x05 || b == 0x15 || b == 0x25 || b == 0x0D
+
+    internal fun detectXmlCharset(bytes: ByteArray): Charset {
+        // 1. Check 4-byte BOMs BEFORE 2-byte UTF-16 BOMs so UTF-32LE (FF FE 00 00) is never misclassified.
+        if (bytes.size >= 4) {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            val b2 = bytes[2].toInt() and 0xFF
+            val b3 = bytes[3].toInt() and 0xFF
+            if (b0 == 0x00 && b1 == 0x00 && b2 == 0xFE && b3 == 0xFF) return UTF_32BE
+            if (b0 == 0xFF && b1 == 0xFE && b2 == 0x00 && b3 == 0x00) return UTF_32LE
+        }
+        if (bytes.size >= 3 &&
+            (bytes[0].toInt() and 0xFF) == 0xEF &&
+            (bytes[1].toInt() and 0xFF) == 0xBB &&
+            (bytes[2].toInt() and 0xFF) == 0xBF
+        ) {
+            return StandardCharsets.UTF_8
+        }
+        if (bytes.size >= 2) {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            if (b0 == 0xFE && b1 == 0xFF) return StandardCharsets.UTF_16BE
+            if (b0 == 0xFF && b1 == 0xFE) return StandardCharsets.UTF_16LE
+        }
+
+        // 2. BOM-less heuristics allowing arbitrary leading XML Misc whitespace before `<`
+        // UTF-32BE: (00 00 00 ws)* 00 00 00 3C
+        run {
+            var i = 0
+            while (i + 4 <= bytes.size &&
+                bytes[i] == 0.toByte() && bytes[i + 1] == 0.toByte() && bytes[i + 2] == 0.toByte() &&
+                isAsciiWs(bytes[i + 3].toInt() and 0xFF)
+            ) {
+                i += 4
+            }
+            if (i + 4 <= bytes.size &&
+                bytes[i] == 0.toByte() && bytes[i + 1] == 0.toByte() && bytes[i + 2] == 0.toByte() &&
+                (bytes[i + 3].toInt() and 0xFF) == 0x3C
+            ) {
+                return UTF_32BE
+            }
+        }
+        // UTF-32LE: (ws 00 00 00)* 3C 00 00 00
+        run {
+            var i = 0
+            while (i + 4 <= bytes.size &&
+                isAsciiWs(bytes[i].toInt() and 0xFF) &&
+                bytes[i + 1] == 0.toByte() && bytes[i + 2] == 0.toByte() && bytes[i + 3] == 0.toByte()
+            ) {
+                i += 4
+            }
+            if (i + 4 <= bytes.size &&
+                (bytes[i].toInt() and 0xFF) == 0x3C &&
+                bytes[i + 1] == 0.toByte() && bytes[i + 2] == 0.toByte() && bytes[i + 3] == 0.toByte()
+            ) {
+                return UTF_32LE
+            }
+        }
+        // UTF-16BE: (00 ws)* 00 3C
+        run {
+            var i = 0
+            while (i + 2 <= bytes.size && bytes[i] == 0.toByte() && isAsciiWs(bytes[i + 1].toInt() and 0xFF)) {
+                i += 2
+            }
+            if (i + 2 <= bytes.size && bytes[i] == 0.toByte() && (bytes[i + 1].toInt() and 0xFF) == 0x3C) {
+                return StandardCharsets.UTF_16BE
+            }
+        }
+        // UTF-16LE: (ws 00)* 3C 00
+        run {
+            var i = 0
+            while (i + 2 <= bytes.size && isAsciiWs(bytes[i].toInt() and 0xFF) && bytes[i + 1] == 0.toByte()) {
+                i += 2
+            }
+            if (i + 2 <= bytes.size && (bytes[i].toInt() and 0xFF) == 0x3C && bytes[i + 1] == 0.toByte()) {
+                return StandardCharsets.UTF_16LE
+            }
+        }
+        // EBCDIC IBM037: (ws)* (4C 6F A7 94 | 4C 5A)
+        if (EBCDIC_IBM037 != null) {
+            var i = 0
+            while (i < bytes.size && isEbcdicWs(bytes[i].toInt() and 0xFF)) i++
+            if (i + 2 <= bytes.size && (bytes[i].toInt() and 0xFF) == 0x4C) {
+                val b1 = bytes[i + 1].toInt() and 0xFF
+                if (b1 == 0x5A) return EBCDIC_IBM037
+                if (i + 4 <= bytes.size && b1 == 0x6F &&
+                    (bytes[i + 2].toInt() and 0xFF) == 0xA7 &&
+                    (bytes[i + 3].toInt() and 0xFF) == 0x94
+                ) {
+                    return EBCDIC_IBM037
+                }
+            }
+        }
+        return StandardCharsets.UTF_8
+    }
+
+    /**
+     * Scans past arbitrary leading whitespace/BOM across the ENTIRE bounded entry (no 256-byte cap)
+     * in the detected XML charset to detect XML payloads even when renamed to `.dat`/`.bin` and padded
+     * with hundreds of leading spaces before `<!DOCTYPE` or `<root>`.
+     */
+    internal fun looksLikeXmlPayload(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return false
+        val cs = detectXmlCharset(bytes)
+        when (cs) {
+            UTF_32BE -> {
+                var i = if (bytes.size >= 4 && bytes[0] == 0.toByte() && bytes[1] == 0.toByte() &&
+                    (bytes[2].toInt() and 0xFF) == 0xFE && (bytes[3].toInt() and 0xFF) == 0xFF
+                ) 4 else 0
+                while (i + 4 <= bytes.size && bytes[i] == 0.toByte() && bytes[i + 1] == 0.toByte() &&
+                    bytes[i + 2] == 0.toByte() && isAsciiWs(bytes[i + 3].toInt() and 0xFF)
+                ) i += 4
+                return i + 4 <= bytes.size && bytes[i] == 0.toByte() && bytes[i + 1] == 0.toByte() &&
+                    bytes[i + 2] == 0.toByte() && (bytes[i + 3].toInt() and 0xFF) == 0x3C
+            }
+            UTF_32LE -> {
+                var i = if (bytes.size >= 4 && (bytes[0].toInt() and 0xFF) == 0xFF &&
+                    (bytes[1].toInt() and 0xFF) == 0xFE && bytes[2] == 0.toByte() && bytes[3] == 0.toByte()
+                ) 4 else 0
+                while (i + 4 <= bytes.size && isAsciiWs(bytes[i].toInt() and 0xFF) &&
+                    bytes[i + 1] == 0.toByte() && bytes[i + 2] == 0.toByte() && bytes[i + 3] == 0.toByte()
+                ) i += 4
+                return i + 4 <= bytes.size && (bytes[i].toInt() and 0xFF) == 0x3C &&
+                    bytes[i + 1] == 0.toByte() && bytes[i + 2] == 0.toByte() && bytes[i + 3] == 0.toByte()
+            }
+            StandardCharsets.UTF_16BE -> {
+                var i = if (bytes.size >= 2 && (bytes[0].toInt() and 0xFF) == 0xFE && (bytes[1].toInt() and 0xFF) == 0xFF) 2 else 0
+                while (i + 2 <= bytes.size && bytes[i] == 0.toByte() && isAsciiWs(bytes[i + 1].toInt() and 0xFF)) i += 2
+                return i + 2 <= bytes.size && bytes[i] == 0.toByte() && (bytes[i + 1].toInt() and 0xFF) == 0x3C
+            }
+            StandardCharsets.UTF_16LE -> {
+                var i = if (bytes.size >= 2 && (bytes[0].toInt() and 0xFF) == 0xFF && (bytes[1].toInt() and 0xFF) == 0xFE) 2 else 0
+                while (i + 2 <= bytes.size && isAsciiWs(bytes[i].toInt() and 0xFF) && bytes[i + 1] == 0.toByte()) i += 2
+                return i + 2 <= bytes.size && (bytes[i].toInt() and 0xFF) == 0x3C && bytes[i + 1] == 0.toByte()
+            }
+            EBCDIC_IBM037 -> {
+                var i = 0
+                while (i < bytes.size && isEbcdicWs(bytes[i].toInt() and 0xFF)) i++
+                return i < bytes.size && (bytes[i].toInt() and 0xFF) == 0x4C
+            }
+            else -> {
+                var i = if (bytes.size >= 3 && (bytes[0].toInt() and 0xFF) == 0xEF &&
+                    (bytes[1].toInt() and 0xFF) == 0xBB && (bytes[2].toInt() and 0xFF) == 0xBF
+                ) 3 else 0
+                while (i < bytes.size && isAsciiWs(bytes[i].toInt() and 0xFF)) i++
+                return i < bytes.size && (bytes[i].toInt() and 0xFF) == 0x3C
+            }
+        }
+    }
+
+    /**
+     * Scans the ENTIRE bounded XML payload (not just a 64 KiB prefix) in its detected encoding
+     * (UTF-8 / UTF-16LE / UTF-16BE / UTF-32LE / UTF-32BE / EBCDIC IBM037) to defeat comment-padded
+     * and exotic-charset XXE smuggling.
+     */
     fun assertNoXmlDoctypeOrEntity(bytes: ByteArray, entryName: String) {
-        val probe = String(bytes, 0, minOf(bytes.size, 65_536), StandardCharsets.UTF_8)
-        if (DOCTYPE_OR_ENTITY_RX.containsMatchIn(probe)) {
+        val detectedCharset = detectXmlCharset(bytes)
+        val fullDecoded = String(bytes, detectedCharset)
+        if (DOCTYPE_OR_ENTITY_RX.containsMatchIn(fullDecoded)) {
             throw Layer0Error(
                 "ERR_XXE_BLOCKED",
                 "DOCTYPE/ENTITY declaration forbidden in XML entry '$entryName'",
             )
+        }
+        if (detectedCharset != StandardCharsets.UTF_8) {
+            val utf8Fallback = String(bytes, StandardCharsets.UTF_8)
+            if (DOCTYPE_OR_ENTITY_RX.containsMatchIn(utf8Fallback)) {
+                throw Layer0Error(
+                    "ERR_XXE_BLOCKED",
+                    "DOCTYPE/ENTITY declaration forbidden in XML entry '$entryName'",
+                )
+            }
         }
     }
 

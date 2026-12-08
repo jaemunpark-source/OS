@@ -208,8 +208,10 @@ object HwpxFuzzTarget {
                 return
             } catch (_: SAXException) {
                 return
-            } catch (_: Exception) {
-                // hwpxlib may throw checked/runtime parse errors on truncated OWPML XML after our pre-flight.
+            } catch (ex: Exception) {
+                // Only allow third-party kr.dogfoot.hwpxlib parse failures; never mask bugs in kr.ai.os.ingest.
+                val fromHwpxlib = ex.stackTrace.firstOrNull()?.className?.startsWith("kr.dogfoot.hwpxlib.") == true
+                if (!fromHwpxlib) throw ex
                 return
             }
         } finally {
@@ -277,13 +279,22 @@ object XlsBiff8FuzzTarget {
 }
 
 /**
- * Standard Jazzer fuzz target #5: CP949 truncation, CSV formula sanitizer, and Korean `△`/`▲` amount parser.
+ * Standard Jazzer fuzz target #5: CP949 truncation, CSV formula sanitizer, Korean `△`/`▲` amount parser,
+ * and strict CP949 CSV record parser. Uses length-prefixed slices so every sub-target executes non-empty fuzz inputs.
  */
 object Cp949AndAmountFuzzTarget {
+    internal val nonEmptyAmountExecutions = java.util.concurrent.atomic.AtomicInteger(0)
+    internal val nonEmptyCsvExecutions = java.util.concurrent.atomic.AtomicInteger(0)
+
     @JvmStatic
     fun fuzzerTestOneInput(data: FuzzedDataProvider) {
-        val s1 = data.consumeString(128)
-        val s2 = data.consumeString(128)
+        val remaining = data.remainingBytes()
+        if (remaining < 3) return
+        val len1 = data.consumeInt(1, maxOf(1, minOf(48, remaining / 3)))
+        val s1 = data.consumeString(len1)
+        val remAfter1 = data.remainingBytes()
+        val len2 = if (remAfter1 >= 2) data.consumeInt(1, maxOf(1, minOf(32, remAfter1 / 2))) else remAfter1
+        val s2 = data.consumeString(len2)
         val rawCsv = data.consumeRemainingAsBytes()
 
         // Invariant 1: 20-byte CP949 truncation never exceeds 20 bytes and never introduces mojibake.
@@ -299,14 +310,18 @@ object Cp949AndAmountFuzzTarget {
         check(residual == null) { "Formula trigger '$residual' survived neutralization for input='$s1'" }
 
         // Invariant 3: Korean amount parser either yields exact Long or throws Layer0Error (never NFE/AE).
-        try {
-            KoreanAmountParser.parseKoreanAmountMinor(s2)
-        } catch (_: Layer0Error) {
-            // Expected fail-closed rejection on malformed fuzz string.
+        if (s2.isNotEmpty()) {
+            nonEmptyAmountExecutions.incrementAndGet()
+            try {
+                KoreanAmountParser.parseKoreanAmountMinor(s2)
+            } catch (_: Layer0Error) {
+                // Expected fail-closed rejection on malformed fuzz string.
+            }
         }
 
         // Invariant 4: CP949 strict CSV parser never crashes uncontrollably on raw bytes.
         if (rawCsv.isNotEmpty()) {
+            nonEmptyCsvExecutions.incrementAndGet()
             try {
                 Cp949ApParser.parseDirtyCsvBytesStrict(
                     rawCsv,
@@ -326,27 +341,28 @@ object Cp949AndAmountFuzzTarget {
 }
 
 /**
- * Standard Jazzer fuzz target #6: Public feed PII sanitizer zero-leak invariant.
+ * Standard Jazzer fuzz target #6: Public feed PII sanitizer zero-leak invariant across Hangul/phone/RRN inputs.
  */
 object PublicFeedSanitizerFuzzTarget {
     @JvmStatic
     fun fuzzerTestOneInput(data: FuzzedDataProvider) {
         val writer = "김가온"
         val target = "박서준"
-        val tel = "010-1234-5678"
-        val suffix = data.consumeString(100)
+        val tel = "(02) 2133-0101"
+        val suffix = data.consumeString(120)
         val rawMap = linkedMapOf(
-            "WRITER" to writer,
-            "TARGET_NM" to target,
+            "WRITER" to "${writer}주무관",
+            "TARGET_NM" to "${target}외 3명",
+            "대상인원성명" to "이도현",
             "TELNO" to tel,
-            "TITLE" to "과장 $writer $suffix ($tel)",
-            "EXEC_PURPOSE" to "$target 주무관 외 3명 간담회 $suffix",
+            "TITLE" to "세무과장 ${writer}의 협의 ($tel, 880101-1******) $suffix",
+            "EXEC_PURPOSE" to "$target 팀장님 및 참석자(이도현) 간담회 TEL010-1234-5678 $suffix",
         )
         val (sanitized, dropped) = PublicFeedPiiSanitizer.sanitizeRecordMap(rawMap)
-        check("WRITER" in dropped && "TARGET_NM" in dropped && "TELNO" in dropped) {
+        check("WRITER" in dropped && "TARGET_NM" in dropped && "TELNO" in dropped && "대상인원성명" in dropped) {
             "Mandatory columns must always be dropped: $dropped"
         }
-        PublicFeedPiiSanitizer.assertZeroPiiLeak(sanitized, setOf(writer, target))
+        PublicFeedPiiSanitizer.assertZeroPiiLeak(sanitized, setOf(writer, target, "이도현"))
     }
 }
 
@@ -354,6 +370,8 @@ data class FuzzCampaignSummary(
     val seed: Long,
     val totalExecutions: Int,
     val targetsExercised: List<String>,
+    val nonEmptyAmountFuzzExecs: Int,
+    val nonEmptyCsvFuzzExecs: Int,
 )
 
 /**
@@ -369,6 +387,20 @@ object AdversarialFuzzHarness {
             zout.closeEntry()
         }
         return baos.toByteArray()
+    }
+
+    private fun packTripleSeed(s1: String, s2: String, csv: String): ByteArray {
+        val b1 = s1.toByteArray(StandardCharsets.UTF_8)
+        val b2 = s2.toByteArray(StandardCharsets.UTF_8)
+        val b3 = csv.toByteArray(Cp949ApParser.CP949)
+        val out = ByteArrayOutputStream()
+        // Provide length-header bytes so consumeInt selects realistic slice sizes for s1 & s2 while leaving rawCsv non-empty.
+        out.write(byteArrayOf(b1.size.coerceAtMost(48).toByte(), 0, 0, 0))
+        out.write(b1)
+        out.write(byteArrayOf(b2.size.coerceAtMost(32).toByte(), 0, 0, 0))
+        out.write(b2)
+        out.write(b3)
+        return out.toByteArray()
     }
 
     private fun mutate(seed: ByteArray, rng: Random): ByteArray {
@@ -395,6 +427,8 @@ object AdversarialFuzzHarness {
     fun runBoundedCampaign(iterationsPerTarget: Int = 120, seed: Long = 20261207L): FuzzCampaignSummary {
         val rng = Random(seed)
         val tmpDir = Files.createTempDirectory("os-fuzz-seeds").toFile()
+        val amtBefore = Cp949AndAmountFuzzTarget.nonEmptyAmountExecutions.get()
+        val csvBefore = Cp949AndAmountFuzzTarget.nonEmptyCsvExecutions.get()
         try {
             val seedHwpFile = HwpV5BinaryParser.buildSyntheticHwpV5(
                 File(tmpDir, "seed.hwp"),
@@ -414,12 +448,18 @@ object AdversarialFuzzHarness {
                 makeSeedZip("Contents/section0.xml", "<hs:sec/>".toByteArray()),
                 makeSeedZip("xl/worksheets/sheet1.xml", ByteArray(4096) { 'A'.code.toByte() }),
             )
+            val sampleCsv = "전표번호,거래일자,거래처명,사업자유형,공급가액,부가세,적요,비고\r\nAP-1,2026-11-01,\"=CMD|'/C calc'!A0\",CORP,\"△1,234,000\",\"△123,400\",\"적요\",\"비고\""
             val csvAndAmountSeeds = listOf(
-                "=CMD|'/C calc'!A0\u0000△1,234,000".toByteArray(StandardCharsets.UTF_8),
-                "\"=HYPERLINK(\"http://x\")\"\u0000▲500,000원".toByteArray(StandardCharsets.UTF_8),
-                "\t+1+1\r\n=2+2\u0000(999,999)".toByteArray(StandardCharsets.UTF_8),
-                "㈜가온정밀_똠방공구_샾용접_뷁운송\u0000-12345.67".toByteArray(StandardCharsets.UTF_8),
-                "@SUM(A1:A9)\u0000△-1000".toByteArray(StandardCharsets.UTF_8),
+                packTripleSeed("=CMD|'/C calc'!A0", "△1,234,000", sampleCsv),
+                packTripleSeed("'note\r\n=1+1", "▲500,000원", sampleCsv),
+                packTripleSeed("\uFEFF=HYPERLINK(\"http://x\")", "１００", sampleCsv),
+                packTripleSeed("㈜가온정밀_똠방공구_샾용접_뷁운송", "-12345.67", sampleCsv),
+                packTripleSeed("@SUM(A1:A9)", "△-1000", sampleCsv),
+            )
+            val piiSeeds = listOf(
+                "과장 박민수, 최영호 간담회 +82-10-2222-3333".toByteArray(StandardCharsets.UTF_8),
+                "HP010-1234-**** 880101-1****** [홍길동 과장]".toByteArray(StandardCharsets.UTF_8),
+                "과장김가온 참관 내선 1234 02 - 2133 - 0101".toByteArray(StandardCharsets.UTF_8),
             )
 
             var totalExecs = 0
@@ -445,8 +485,9 @@ object AdversarialFuzzHarness {
                 Cp949AndAmountFuzzTarget.fuzzerTestOneInput(DeterministicFuzzedDataProvider(cMut))
                 totalExecs++
 
-                val pBytes = ByteArray(16 + rng.nextInt(48)) { rng.nextInt(128).toByte() }
-                PublicFeedSanitizerFuzzTarget.fuzzerTestOneInput(DeterministicFuzzedDataProvider(pBytes))
+                val pSeed = piiSeeds[i % piiSeeds.size]
+                val pMut = if (i < piiSeeds.size) pSeed else mutate(pSeed, rng)
+                PublicFeedSanitizerFuzzTarget.fuzzerTestOneInput(DeterministicFuzzedDataProvider(pMut))
                 totalExecs++
             }
 
@@ -461,6 +502,8 @@ object AdversarialFuzzHarness {
                     "Cp949AndAmountFuzzTarget",
                     "PublicFeedSanitizerFuzzTarget",
                 ),
+                nonEmptyAmountFuzzExecs = Cp949AndAmountFuzzTarget.nonEmptyAmountExecutions.get() - amtBefore,
+                nonEmptyCsvFuzzExecs = Cp949AndAmountFuzzTarget.nonEmptyCsvExecutions.get() - csvBefore,
             )
         } finally {
             tmpDir.deleteRecursively()

@@ -244,4 +244,170 @@ class PublicFeedsLoaderTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `test05 clean room pii sanitizer and feed regressions close masked rrn particles compound titles phones kisa korean name and s301 shared strings`() {
+        val dir = Files.createTempDirectory("os-public-feeds-cleanroom").toFile()
+        try {
+            // 1. Adversarial PII sanitizer vectors (particles, compound titles, glued/spaced/multi-name, masked RRN, phone variants)
+            val hostileRow = linkedMapOf(
+                "WRITER" to "김가온주무관",
+                "TARGET_NM" to "박서준외 5명",
+                "대상인원성명" to "윤재호",
+                "TELNO" to "(02) 2133-0101",
+                "TITLE" to "과장 김가온의 협의, 김가온 세무과장, 과장박서준, 과장 이도현, 최동욱, 정수진 및 [홍길동 과장] 홍길동 팀장님",
+                "EXEC_PURPOSE" to "참석자(윤재호, 강민수) 과장 김 가 온 (02) 2133-0101 TEL02-3333-4444 HP010-1234-**** +82-10-5555-6666 02 - 2133 - 0101 010-XXXX-9999 내선 123402-9876-5432 880101-1******",
+            )
+            val (sanitized, dropped) = PublicFeedPiiSanitizer.sanitizeRecordMap(hostileRow)
+            assertTrue(setOf("WRITER", "TARGET_NM", "대상인원성명", "TELNO").all { it in dropped })
+            PublicFeedPiiSanitizer.assertZeroPiiLeak(sanitized, setOf("김가온", "박서준", "윤재호"))
+
+            val combined = "${sanitized["TITLE"]} | ${sanitized["EXEC_PURPOSE"]}"
+            val forbiddenLeaks = listOf(
+                "김가온", "박서준", "윤재호", "이도현", "최동욱", "정수진", "홍길동", "강민수", "김 가 온",
+                "2133-0101", "3333-4444", "1234-****", "5555-6666", "XXXX-9999", "9876-5432", "880101-1******",
+            )
+            for (leak in forbiddenLeaks) {
+                assertFalse(combined.contains(leak), "PII leak '$leak' survived in: $combined")
+            }
+
+            // 2. S3-05 blocks Korean-named unbadged KISA PDF
+            assertEquals(
+                "ERR_FEED_LICENSE_BLOCKED",
+                assertFailsWith<Layer0Error> {
+                    PublicFeedLoaders.loadS305MsitElectronicDocsRetention(
+                        PublicFeedSampleBundles.sampleS305RetentionJson(),
+                        candidateAttachmentNames = listOf("한국인터넷진흥원_전자문서안내서.pdf" to false),
+                    )
+                }.code,
+            )
+
+            // 3. BlockedFeedSourceGuard blocks BAI token without false-positiving on benign substrings like 'dubai'
+            BlockedFeedSourceGuard.assertCommercialSafeSource("customs_dubai_tariff_info")
+            assertEquals(
+                "ERR_FEED_LICENSE_BLOCKED",
+                assertFailsWith<Layer0Error> { BlockedFeedSourceGuard.assertCommercialSafeSource("BAI_AUDIT") }.code,
+            )
+
+            // 4. S3-01 XLSX using sharedStrings.xml (t="s") resolves industry code & name cleanly
+            val sstXlsx = File(dir, "nts_15050748_sst.xlsx")
+            val ct = """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>""".toByteArray()
+            val wb = """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="경비율" sheetId="1" r:id="rId1"/></sheets></workbook>""".toByteArray()
+            val wbRels = """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>""".toByteArray()
+            val sst = """<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>722000</t></si><si><t>소프트웨어공급업</t></si><si><t>19.40</t></si><si><t>64.10</t></si></sst>""".toByteArray()
+            val sheet = """<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>연도</t></is></c></row><row r="2"><c r="A2"><v>2025</v></c><c r="B2" t="s"><v>0</v></c><c r="C2" t="s"><v>1</v></c><c r="D2" t="s"><v>2</v></c><c r="E2" t="s"><v>3</v></c></row></sheetData></worksheet>""".toByteArray()
+            java.util.zip.ZipOutputStream(java.io.FileOutputStream(sstXlsx)).use { zout ->
+                for ((n, b) in listOf(
+                    "[Content_Types].xml" to ct,
+                    "xl/workbook.xml" to wb,
+                    "xl/_rels/workbook.xml.rels" to wbRels,
+                    "xl/sharedStrings.xml" to sst,
+                    "xl/worksheets/sheet1.xml" to sheet,
+                )) {
+                    zout.putNextEntry(java.util.zip.ZipEntry(n))
+                    zout.write(b)
+                    zout.closeEntry()
+                }
+            }
+            val loadedSst = PublicFeedLoaders.loadS301NtsExpenseRatios("15050748", sstXlsx)
+            assertEquals(1, loadedSst.value.size)
+            assertEquals("722000", loadedSst.value[0].industryCode)
+            assertEquals("소프트웨어공급업", loadedSst.value[0].industryName)
+            assertEquals(ScaledDecimal(1940L, 2), loadedSst.value[0].basicExpenseRatePct)
+            assertEquals(ScaledDecimal(6410L, 2), loadedSst.value[0].simpleExpenseRatePct)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `test06 clean room pass 2 regressions verify linear phone regex exec_dt neutralization maxcell boundary spaced dropped names and loader bounds`() {
+        // 1. M1: PHONE_RX linear-time on 60,000 spaces (zero quadratic ReDoS)
+        val phoneStress = "(02)1234" + " ".repeat(60_000) + "X"
+        val t0 = System.nanoTime()
+        val (cleanStress, _) = PublicFeedPiiSanitizer.sanitizeFreeText(phoneStress)
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+        assertTrue(elapsedMs < 1_000L, "PHONE_RX took ${elapsedMs}ms (expected <1000ms)")
+        assertTrue(cleanStress.startsWith("(02)1234"))
+
+        // 2. L2 + EMAIL_RX ReDoS regression: Cell at exact maxCellChars starting with '=' AND pathological
+        //    email-like domain runs must both finish in <1000ms (linear time, zero quadratic backtracking).
+        val exactCapFormula = "=" + "A".repeat(ArchiveSecurityLimits.DEFAULT.maxCellChars - 1)
+        val t1 = System.nanoTime()
+        val (cleanExact, _) = PublicFeedPiiSanitizer.sanitizeFreeText(exactCapFormula)
+        val exactElapsedMs = (System.nanoTime() - t1) / 1_000_000L
+        assertTrue(exactElapsedMs < 1_000L, "exactCapFormula sanitize took ${exactElapsedMs}ms (expected <1000ms)")
+        assertTrue(cleanExact.startsWith("'="))
+
+        val emailRedosStress = "a@" + "a.".repeat(30_000) + "!"
+        val t2 = System.nanoTime()
+        PublicFeedPiiSanitizer.sanitizeFreeText(emailRedosStress)
+        val emailElapsedMs = (System.nanoTime() - t2) / 1_000_000L
+        assertTrue(emailElapsedMs < 1_000L, "EMAIL_RX stress took ${emailElapsedMs}ms (expected <1000ms)")
+
+        assertEquals(
+            "ERR_CSV_CELL_TOO_LARGE",
+            assertFailsWith<Layer0Error> {
+                PublicFeedPiiSanitizer.sanitizeFreeText("A".repeat(ArchiveSecurityLimits.DEFAULT.maxCellChars + 1))
+            }.code,
+        )
+
+        // 3. M2: EXEC_DT / 집행일시 CSV formula injection is neutralized across C1-01 and C1-02
+        val hostileC101 = """{"odExpense":{"row":[{"ORG_NM":"서울특별시","DEPT_NM":"재무과","EXEC_DT":"=CMD|'/C calc'!A0","TITLE":"정상간담회","EXEC_PURPOSE":"시책협의","EXEC_AMOUNT":"100000","WRITER":"홍 길 동"}]}}""".toByteArray()
+        val loadedC101 = PublicFeedLoaders.loadC101SeoulOdExpense(hostileC101)
+        assertTrue(loadedC101.value[0].executedOn.startsWith("'="), "Expected EXEC_DT neutralized: ${loadedC101.value[0].executedOn}")
+
+        val hostileC102Csv = "기관명,부서명,집행일시,제목,집행목적,집행금액,작성자\n국세청,징세과,\"=1+1\",\"홍길동 회의\",\"홍 길 동 협의\",100000,\"홍 길 동\"\n".toByteArray()
+        val loadedC102 = PublicFeedLoaders.loadC102DataGoKrInstitutionalExpense("15090703", hostileC102Csv)
+        assertTrue(loadedC102.value[0].executedOn.startsWith("'="))
+        // L4: Spaced name in dropped column ('홍 길 동') scrubs BOTH spaced and compact occurrences!
+        assertFalse(loadedC102.value[0].sanitizedTitle.contains("홍길동"))
+        assertFalse(loadedC102.value[0].sanitizedExecPurpose.contains("홍 길 동"))
+
+        // 4. L4: assertZeroPiiLeak catches residual labeled official name if bypass ever attempted
+        assertEquals(
+            "ERR_PII_NAME_LEAK",
+            assertFailsWith<Layer0Error> {
+                PublicFeedPiiSanitizer.assertZeroPiiLeak(mapOf("TITLE" to "참석자: 김가온, 박서준"))
+            }.code,
+        )
+
+        // 5. L4/L5: CSV & JSON byte caps and BT-02 PDF magic refusal on C1-02/C5-03/S3-03/C1-01
+        val tinyLimits = ArchiveSecurityLimits(
+            maxEntryUncompressedBytes = 32L,
+            maxTotalUncompressedBytes = 32L,
+            maxCsvBytes = 32L,
+        )
+        assertEquals(
+            "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+            assertFailsWith<Layer0Error> {
+                PublicFeedLoaders.loadC503NtsPublicInterestStatsCsv("15121136", "big.csv", "a,b,c,d,e\n".repeat(10).toByteArray(), limits = tinyLimits)
+            }.code,
+        )
+        assertEquals(
+            "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+            assertFailsWith<Layer0Error> {
+                PublicFeedLoaders.loadS303MoelMinimumWage("a,b,c,d,e\n".repeat(10).toByteArray(), null, limits = tinyLimits)
+            }.code,
+        )
+        assertEquals(
+            "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+            assertFailsWith<Layer0Error> {
+                PublicFeedLoaders.loadC101SeoulOdExpense(hostileC101, limits = tinyLimits)
+            }.code,
+        )
+        val fakePdfBytes = "%PDF-1.7\n1 0 obj\n".toByteArray()
+        assertEquals(
+            "ERR_BT02_OCR_INTAKE_DISABLED_VERIFIED",
+            assertFailsWith<Layer0Error> {
+                PublicFeedLoaders.loadS303MoelMinimumWage(fakePdfBytes, null)
+            }.code,
+        )
+        assertEquals(
+            "ERR_BT02_OCR_INTAKE_DISABLED_VERIFIED",
+            assertFailsWith<Layer0Error> {
+                PublicFeedLoaders.loadC102DataGoKrInstitutionalExpense("15090703", fakePdfBytes)
+            }.code,
+        )
+    }
 }

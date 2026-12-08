@@ -16,12 +16,15 @@ data class CsvSanitizedCell(
  */
 object KoreanAmountParser {
     private val NEGATIVE_PREFIX_CHARS = setOf('△', '▲', '▽', '▼', '-', '\u2212', '\uFF0D')
-    private val STRIPPABLE_WS = setOf(' ', '\t', '\u00A0', '\u3000')
+    private val STRIPPABLE_WS = setOf(' ', '\t', '\u00A0', '\u3000', '\uFEFF')
+
+    private fun isAsciiDigit(ch: Char): Boolean = ch in '0'..'9'
 
     /**
      * Parses Korean accounting currency strings into exact integer minor units (`Long`).
      * Supports `△1,234,000`, `▲500,000`, `(1,234,000)`, `-1,234,000`, `₩1,234,000원`, and `+500,000`.
-     * Rejects non-zero decimals (`ERR_FLOAT_FORBIDDEN`) and ambiguous double signs (`ERR_INVALID_KOREAN_AMOUNT`).
+     * Enforces strict ASCII digits (`0..9`) to prevent fullwidth/Unicode digit corruption,
+     * rejects non-zero decimals (`ERR_FLOAT_FORBIDDEN`), trailing dots, and ambiguous double signs.
      */
     fun parseKoreanAmountMinor(raw: String): Long {
         val norm = CanonicalJson.normalizeNfc(raw).trim { it in STRIPPABLE_WS || it == '\r' || it == '\n' }
@@ -64,7 +67,6 @@ object KoreanAmountParser {
             throw Layer0Error("ERR_INVALID_KOREAN_AMOUNT", "Nested/double sign marker forbidden in amount: '$raw'")
         }
 
-        // Remove currency symbols if placed after the sign (e.g., "△₩1,234,000").
         working = working
             .replace("₩", "")
             .replace("\uFFE6", "")
@@ -74,7 +76,12 @@ object KoreanAmountParser {
 
         if (working.contains('.')) {
             val parts = working.split('.')
-            if (parts.size != 2 || parts[0].isEmpty() || !parts[0].all { it.isDigit() } || !parts[1].all { it.isDigit() }) {
+            if (parts.size != 2 ||
+                parts[0].isEmpty() ||
+                parts[1].isEmpty() ||
+                !parts[0].all(::isAsciiDigit) ||
+                !parts[1].all(::isAsciiDigit)
+            ) {
                 throw Layer0Error("ERR_INVALID_KOREAN_AMOUNT", "Malformed decimal Korean amount: '$raw'")
             }
             if (parts[1].any { it != '0' }) {
@@ -86,8 +93,8 @@ object KoreanAmountParser {
             working = parts[0]
         }
 
-        if (working.isEmpty() || !working.all { it.isDigit() }) {
-            throw Layer0Error("ERR_INVALID_KOREAN_AMOUNT", "Non-digit characters in Korean amount: '$raw'")
+        if (working.isEmpty() || !working.all(::isAsciiDigit)) {
+            throw Layer0Error("ERR_INVALID_KOREAN_AMOUNT", "Non-ASCII-digit characters in Korean amount: '$raw'")
         }
 
         var magnitude = 0L
@@ -112,7 +119,7 @@ object KoreanAmountParser {
 
     /**
      * Parses an exact decimal rate or percentage (e.g., `"12.40%"`, `"△3.3%"`, `"0.15"`) into
-     * an exact integer [ScaledDecimal] with ZERO floating-point arithmetic.
+     * an exact integer [ScaledDecimal] with ZERO floating-point arithmetic and strict ASCII digits.
      */
     fun parseExactScaledDecimal(raw: String, targetScale: Short = 2): ScaledDecimal {
         require(targetScale in 0..18) { "targetScale must be 0..18" }
@@ -132,12 +139,15 @@ object KoreanAmountParser {
             working = working.substring(1).trim { it in STRIPPABLE_WS }
         }
         val parts = working.split('.')
-        if (parts.size > 2 || parts[0].isEmpty() || !parts[0].all { it.isDigit() }) {
+        if (parts.size > 2 || parts[0].isEmpty() || !parts[0].all(::isAsciiDigit)) {
             throw Layer0Error("ERR_INVALID_SCALED_DECIMAL", "Invalid scaled decimal '$raw'")
         }
+        if (parts.size == 2 && parts[1].isEmpty()) {
+            throw Layer0Error("ERR_INVALID_SCALED_DECIMAL", "Trailing decimal point forbidden in '$raw'")
+        }
         val fracRaw = if (parts.size == 2) parts[1] else ""
-        if (!fracRaw.all { it.isDigit() }) {
-            throw Layer0Error("ERR_INVALID_SCALED_DECIMAL", "Invalid fractional digits in '$raw'")
+        if (!fracRaw.all(::isAsciiDigit)) {
+            throw Layer0Error("ERR_INVALID_SCALED_DECIMAL", "Non-ASCII fractional digits in '$raw'")
         }
         if (fracRaw.length > targetScale.toInt()) {
             val extra = fracRaw.substring(targetScale.toInt())
@@ -165,28 +175,40 @@ object KoreanAmountParser {
 
 /**
  * Deterministic OWASP CSV / Spreadsheet Formula Injection sanitizer and strict RFC-4180 utilities.
- * Neutralizes `=`, `+`, `-`, `@`, `\t`, `\r`, `\n`, and leading-quote / leading-whitespace escape variants.
+ * Neutralizes `=`, `+`, `-`, `@`, `\t`, `\r`, `\n`, leading-quote / BOM / whitespace escape variants,
+ * and multi-line formula smuggling even behind a leading apostrophe.
  */
 object CsvSecuritySanitizer {
     private val FORMULA_TRIGGERS = setOf('=', '+', '-', '@')
     private val CONTROL_TRIGGERS = setOf('\t', '\r', '\n')
-    private val SPACE_PREFIX_CHARS = setOf(' ', '\u00A0', '\u3000')
+    private val SPACE_PREFIX_CHARS = setOf(' ', '\u00A0', '\u3000', '\uFEFF', '\u000B', '\u000C', '\u200B')
 
     /**
-     * Inspects [raw] for direct or obfuscated spreadsheet formula injection triggers:
-     * - Direct leading `=`, `+`, `-`, `@`, `\t`, `\r`, `\n`
-     * - Leading whitespace/quotes followed by `=`, `+`, `-`, `@`, `\t`, `\r` (e.g., `"=CMD|..."`, `  +1+1`, `""=HYPERLINK(...)`)
+     * Inspects [raw] for direct, obfuscated, or multi-line spreadsheet formula injection triggers.
      */
     fun detectFormulaTrigger(raw: String): String? {
         if (raw.isEmpty()) return null
         val norm = CanonicalJson.normalizeNfc(raw)
-        if (norm.startsWith("'")) return null
+
+        // Multi-line formula smuggling MUST be checked even when the cell starts with an apostrophe.
+        for (idx in 0 until norm.length - 1) {
+            if (norm[idx] == '\r' || norm[idx] == '\n') {
+                var j = idx + 1
+                while (j < norm.length && (norm[j] == '"' || norm[j] in SPACE_PREFIX_CHARS)) j++
+                if (j < norm.length && (norm[j] in FORMULA_TRIGGERS || norm[j] == '\t')) {
+                    return "MULTILINE_FORMULA_SMUGGLING"
+                }
+            }
+        }
+        if (norm.startsWith("'")) {
+            if (norm.any { it in CONTROL_TRIGGERS }) return "CONTROL_IN_QUOTED_CELL"
+            return null
+        }
 
         val first = norm[0]
         if (first in FORMULA_TRIGGERS) return "DIRECT_PREFIX_$first"
         if (first in CONTROL_TRIGGERS) return "CONTROL_PREFIX_0x${first.code.toString(16)}"
 
-        // Scan past leading whitespace and leading quote-escape wrappers (`"`, `""`, etc.).
         var i = 0
         var sawQuoteOrSpace = false
         while (i < norm.length && (norm[i] == '"' || norm[i] in SPACE_PREFIX_CHARS)) {
@@ -198,24 +220,13 @@ object CsvSecuritySanitizer {
             if (next in FORMULA_TRIGGERS) return "ESCAPED_LEADING_TRIGGER_$next"
             if (next in CONTROL_TRIGGERS) return "ESCAPED_LEADING_CONTROL_0x${next.code.toString(16)}"
         }
-
-        // Reject embedded newline/CR followed by formula prefix (multi-line cell smuggling).
-        for (idx in 0 until norm.length - 1) {
-            if (norm[idx] == '\r' || norm[idx] == '\n') {
-                var j = idx + 1
-                while (j < norm.length && (norm[j] == '"' || norm[j] in SPACE_PREFIX_CHARS)) j++
-                if (j < norm.length && (norm[j] in FORMULA_TRIGGERS || norm[j] == '\t')) {
-                    return "MULTILINE_FORMULA_SMUGGLING"
-                }
-            }
-        }
         return null
     }
 
     /**
-     * Neutralizes formula injection in an untrusted text cell by stripping leading control
-     * injection prefixes (`\r`, `\n`, `\t`) when present and prefixing a literal apostrophe (`'`).
-     * Idempotent: already-neutralized cells starting with `'` are returned unchanged.
+     * Neutralizes formula injection in an untrusted text cell by flattening control characters
+     * (`\r`, `\n`, `\t`) and prefixing a literal apostrophe (`'`) when not already prefixed.
+     * Idempotent: already-clean cells starting with `'` without control chars pass through unchanged.
      */
     fun neutralizeCell(raw: String, maxChars: Int = ArchiveSecurityLimits.DEFAULT.maxCellChars): CsvSanitizedCell {
         val norm = CanonicalJson.normalizeNfc(raw)
@@ -232,8 +243,10 @@ object CsvSecuritySanitizer {
             .replace('\r', ' ')
             .replace('\n', ' ')
             .replace('\t', ' ')
+            .trimStart('\uFEFF', '\u200B')
+        val result = if (flattened.startsWith("'")) flattened else "'$flattened"
         return CsvSanitizedCell(
-            sanitized = "'$flattened",
+            sanitized = result,
             wasNeutralized = true,
             triggerKind = trigger,
         )
@@ -254,14 +267,14 @@ object CsvSecuritySanitizer {
     }
 
     /**
-     * Strict RFC-4180 CSV parser supporting quoted commas, doubled quotes (`""`), and embedded
-     * newlines inside quotes, while enforcing row/column/cell limits.
+     * Strict RFC-4180 CSV parser supporting quoted commas, doubled quotes (`""`), UTF-8 BOM stripping,
+     * and embedded newlines inside quotes, with eager per-character cell length enforcement.
      */
     fun parseCsvRecordsStrict(
         text: String,
         limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
     ): List<List<String>> {
-        val norm = CanonicalJson.normalizeNfc(text)
+        val norm = CanonicalJson.normalizeNfc(text).removePrefix("\uFEFF")
         val rows = mutableListOf<List<String>>()
         val currentRow = mutableListOf<String>()
         val cell = StringBuilder()
@@ -269,10 +282,14 @@ object CsvSecuritySanitizer {
         var i = 0
         val n = norm.length
 
-        fun pushCell() {
-            if (cell.length > limits.maxCellChars) {
+        fun appendChar(ch: Char) {
+            if (cell.length >= limits.maxCellChars) {
                 throw Layer0Error("ERR_CSV_CELL_TOO_LARGE", "CSV cell exceeded maxCellChars=${limits.maxCellChars}")
             }
+            cell.append(ch)
+        }
+
+        fun pushCell() {
             currentRow.add(cell.toString())
             if (currentRow.size > limits.maxCsvColumns) {
                 throw Layer0Error("ERR_CSV_COLUMN_LIMIT_EXCEEDED", "CSV row exceeded maxCsvColumns=${limits.maxCsvColumns}")
@@ -295,14 +312,14 @@ object CsvSecuritySanitizer {
             if (inQuotes) {
                 if (c == '"') {
                     if (i + 1 < n && norm[i + 1] == '"') {
-                        cell.append('"')
+                        appendChar('"')
                         i += 2
                     } else {
                         inQuotes = false
                         i++
                     }
                 } else {
-                    cell.append(c)
+                    appendChar(c)
                     i++
                 }
             } else {
@@ -311,7 +328,7 @@ object CsvSecuritySanitizer {
                         if (cell.isEmpty()) {
                             inQuotes = true
                         } else {
-                            cell.append(c)
+                            appendChar(c)
                         }
                         i++
                     }
@@ -330,7 +347,7 @@ object CsvSecuritySanitizer {
                         i++
                     }
                     else -> {
-                        cell.append(c)
+                        appendChar(c)
                         i++
                     }
                 }

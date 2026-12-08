@@ -75,11 +75,15 @@ object OoxmlSurgicalParser {
         val wbDoc = parseXml(readEntryBytes(zf, "xl/workbook.xml", budget), "xl/workbook.xml", budget.limits)
         val relsDoc = parseXml(readEntryBytes(zf, "xl/_rels/workbook.xml.rels", budget), "xl/_rels/workbook.xml.rels", budget.limits)
         val relMap = linkedMapOf<String, String>()
-        val relNodes = relsDoc.getElementsByTagName("Relationship")
+        val relNodes = relsDoc.getElementsByTagNameNS("*", "Relationship")
         for (i in 0 until relNodes.length) {
             val el = relNodes.item(i) as Element
             val id = el.getAttribute("Id")
             val rawTarget = el.getAttribute("Target")
+            if (el.getAttribute("TargetMode").trim().equals("External", ignoreCase = true)) {
+                ArchiveXmlSecurityGuard.validateExternalRelationshipTarget(rawTarget)
+                continue
+            }
             relMap[id] = ArchiveXmlSecurityGuard.resolveContainedArchiveRelativeTarget("xl", rawTarget)
         }
         val sheets = mutableListOf<Pair<String, String>>()
@@ -136,19 +140,22 @@ object OoxmlSurgicalParser {
                 if (name.startsWith("xl/drawings/") || name.startsWith("xl/media/") || name.endsWith(".rels")) {
                     drawingCrcs[name] = e.crc
                 }
-                if (!e.isDirectory && (lower.endsWith(".xml") || lower.endsWith(".rels"))) {
+                if (!e.isDirectory && (lower.endsWith(".xml") || lower.endsWith(".rels") || lower.endsWith(".vml"))) {
                     xmlChecked++
                     try {
                         val xmlBytes = ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, e, budget)
                         val doc = parseXml(xmlBytes, name, limits)
                         if (lower.endsWith(".rels")) {
-                            val rNodes = doc.getElementsByTagName("Relationship")
+                            val rNodes = doc.getElementsByTagNameNS("*", "Relationship")
                             val targets = mutableListOf<String>()
                             val relBaseDir = name.substringBefore("/_rels/", missingDelimiterValue = "")
                             for (i in 0 until rNodes.length) {
-                                val target = (rNodes.item(i) as Element).getAttribute("Target")
-                                val targetMode = (rNodes.item(i) as Element).getAttribute("TargetMode")
-                                if (!targetMode.equals("External", ignoreCase = true) && target.isNotBlank()) {
+                                val el = rNodes.item(i) as Element
+                                val target = el.getAttribute("Target")
+                                val targetMode = el.getAttribute("TargetMode").trim()
+                                if (targetMode.equals("External", ignoreCase = true)) {
+                                    ArchiveXmlSecurityGuard.validateExternalRelationshipTarget(target)
+                                } else if (target.isNotBlank()) {
                                     ArchiveXmlSecurityGuard.resolveContainedArchiveRelativeTarget(relBaseDir, target)
                                 }
                                 targets.add(target)

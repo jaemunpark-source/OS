@@ -40,7 +40,12 @@ class Bt02IngestRefusalOffTests {
     private val sampleJpegBytes: ByteArray = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10)
     private val sampleTiffBytes: ByteArray = byteArrayOf(0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00)
     private val sampleWebpBytes: ByteArray = "RIFF\u0010\u0000\u0000\u0000WEBPVP8 ".toByteArray(Charsets.ISO_8859_1)
-    private val sampleBmpBytes: ByteArray = byteArrayOf('B'.code.toByte(), 'M'.code.toByte(), 0x1E, 0x00, 0x00, 0x00)
+    private val sampleBmpBytes: ByteArray = byteArrayOf(
+        'B'.code.toByte(), 'M'.code.toByte(),
+        54, 0, 0, 0, // declared file size = 54
+        0, 0, 0, 0, // reserved = 0
+        54, 0, 0, 0, // pixel data offset = 54
+    )
 
     private fun failOnAnySqlConnectionProxy(sqlAttempts: AtomicInteger): Connection {
         return Proxy.newProxyInstance(
@@ -271,6 +276,23 @@ class Bt02IngestRefusalOffTests {
                     contentSha256 = staged.contentSha256,
                     quarantineReason = "bad",
                 )
+            }.code,
+        )
+    }
+
+    @Test
+    fun `test05 bt02 avoids false positive on bm prefixed flat csv while blocking offset padded pdf magic`() {
+        val legitimateBmCsv = "BM_CODE,DATE,AMOUNT\r\nBM01,2026-11-01,100000\r\n".toByteArray(Charsets.UTF_8)
+        assertEquals(
+            DocumentIntakeFormat.CSV,
+            Bt02OcrIntakeGateway.assertFlatExportAllowed("bm_ledger.csv", legitimateBmCsv),
+        )
+
+        val paddedPdf = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte(), '\n'.code.toByte()) + samplePdfBytes
+        assertEquals(
+            Bt02OcrIntakeGateway.ERR_DISABLED_VERIFIED,
+            assertFailsWith<Layer0Error> {
+                Bt02OcrIntakeGateway.assertFlatExportAllowed("disguised_bom.csv", paddedPdf)
             }.code,
         )
     }

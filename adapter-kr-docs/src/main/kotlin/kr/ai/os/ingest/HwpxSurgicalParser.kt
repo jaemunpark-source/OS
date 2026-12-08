@@ -75,12 +75,136 @@ object HwpxSurgicalParser {
         return false
     }
 
+    /**
+     * Mandatory pre-flight firewall run before ANY `HWPXReader.fromFile` invocation.
+     * `hwpxlib` 1.0.9 uses an unhardened `SAXParserFactory` and parses ANY ZIP entry referenced by
+     * `META-INF/container.xml` `<rootfile full-path>` or `content.hpf` `<item media-type="*xml*" href>` /
+     * `<spine><itemref>` regardless of file extension. This firewall parses every such entry (plus all
+     * standard XML/OCF entries) through hardened Xerces DOM (`disallow-doctype-decl=true`) BEFORE
+     * `hwpxlib` ever sees the file.
+     */
+    internal fun preValidateHwpxForHwpxlib(
+        file: File,
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
+    ) {
+        ArchiveXmlSecurityGuard.validateZipArchive(file, limits)
+        val budget = ArchiveBudget(limits)
+        val validatedEntries = HashSet<String>()
+        ZipFile(file).use { zf ->
+            fun parseEntryStrictly(entryPath: String): Document? {
+                val safePath = ArchiveXmlSecurityGuard.validateZipEntryPath(entryPath)
+                val entry = zf.getEntry(safePath) ?: return null
+                if (entry.isDirectory) return null
+                val bytes = ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, entry, budget)
+                val doc = parseXml(bytes, safePath, limits)
+                validatedEntries.add(safePath)
+                return doc
+            }
+
+            // 1. Validate core OCF metadata & discover all rootfile package documents (regardless of extension)
+            parseEntryStrictly("version.xml")
+            parseEntryStrictly("META-INF/manifest.xml")
+            parseEntryStrictly("META-INF/container.rdf")
+            val packagePaths = linkedSetOf("Contents/content.hpf")
+            val containerDoc = parseEntryStrictly("META-INF/container.xml")
+            if (containerDoc != null) {
+                val rootfiles = containerDoc.getElementsByTagNameNS("*", "rootfile")
+                for (i in 0 until rootfiles.length) {
+                    val el = rootfiles.item(i) as Element
+                    val rawFp = el.getAttribute("full-path")
+                    if (rawFp.isEmpty()) continue
+                    if (rawFp != rawFp.trim()) {
+                        throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Whitespace-padded rootfile full-path rejected: '$rawFp'")
+                    }
+                    packagePaths.add(ArchiveXmlSecurityGuard.validateZipEntryPath(rawFp))
+                }
+            }
+
+            // 2. Parse every package document (.hpf or custom path) and validate every XML/spine href target.
+            //    CRITICAL: hwpxlib 1.0.9 looks up zipFile.getEntry(item.href()) directly from the ZIP root
+            //    (e.g. href="Contents/section0.xml" or href="settings.xml"), while OCF allows pkgBaseDir-relative
+            //    paths (e.g. href="section0.dat"). Resolve & strictly parse BOTH candidates if present.
+            val referencedXmlTargets = linkedSetOf<String>()
+            for (pkgPath in packagePaths) {
+                val pkgDoc = parseEntryStrictly(pkgPath) ?: continue
+                val pkgBaseDir = pkgPath.substringBeforeLast('/', missingDelimiterValue = "")
+                val spineIds = HashSet<String>()
+                val itemRefs = pkgDoc.getElementsByTagNameNS("*", "itemref")
+                for (i in 0 until itemRefs.length) {
+                    val el = itemRefs.item(i) as Element
+                    val idref = el.getAttribute("idref").trim()
+                    if (idref.isNotEmpty()) spineIds.add(idref)
+                }
+                val items = pkgDoc.getElementsByTagNameNS("*", "item")
+                for (i in 0 until items.length) {
+                    val el = items.item(i) as Element
+                    val rawHref = el.getAttribute("href")
+                    if (rawHref.isEmpty()) continue
+                    if (rawHref != rawHref.trim()) {
+                        throw Layer0Error("ERR_ZIP_SLIP_TRAVERSAL", "Whitespace-padded HWPX manifest href rejected: '$rawHref'")
+                    }
+                    val id = el.getAttribute("id").trim()
+                    val idLower = id.lowercase()
+                    val mediaType = el.getAttribute("media-type").trim().lowercase()
+                    val isXmlOrSpine = mediaType.isEmpty() ||
+                        mediaType.contains("xml") ||
+                        id in spineIds ||
+                        idLower.contains("header") ||
+                        idLower.contains("section") ||
+                        idLower.contains("setting")
+
+                    val rootCandidate = ArchiveXmlSecurityGuard.resolveContainedArchiveRelativeTarget("", rawHref)
+                    val relCandidate = ArchiveXmlSecurityGuard.resolveContainedArchiveRelativeTarget(pkgBaseDir, rawHref)
+                    if (isXmlOrSpine) {
+                        referencedXmlTargets.add(rootCandidate)
+                        referencedXmlTargets.add(relCandidate)
+                    }
+                }
+            }
+
+            for (target in referencedXmlTargets) {
+                if (target !in validatedEntries) {
+                    parseEntryStrictly(target)
+                }
+            }
+
+            // 3. Enforce hardened XML parsing on all remaining XML-extension OR XML-content entries in the archive
+            //    (even if renamed to .dat/.bin and padded with >256 spaces before <!DOCTYPE).
+            val allEntries = zf.entries()
+            while (allEntries.hasMoreElements()) {
+                val e = allEntries.nextElement()
+                if (e.isDirectory) continue
+                val safeName = ArchiveXmlSecurityGuard.validateZipEntryPath(e.name)
+                if (safeName in validatedEntries) continue
+                val lower = safeName.lowercase()
+                val isXmlExt = lower.endsWith(".xml") || lower.endsWith(".hpf") || lower.endsWith(".rdf") ||
+                    lower.endsWith(".rels") || lower.endsWith(".vml") || lower.endsWith(".svg")
+                if (isXmlExt) {
+                    parseEntryStrictly(safeName)
+                } else if (safeName != "mimetype") {
+                    val bytes = ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, e, budget)
+                    if (ArchiveXmlSecurityGuard.looksLikeXmlPayload(bytes)) {
+                        parseXml(bytes, safeName, limits)
+                        validatedEntries.add(safeName)
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun openValidatedHwpx(
+        file: File,
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
+    ): kr.dogfoot.hwpxlib.`object`.HWPXFile {
+        preValidateHwpxForHwpxlib(file, limits)
+        return HWPXReader.fromFile(file)
+    }
+
     internal fun extractHwpxlibText(
         file: File,
         limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
     ): Pair<Boolean, String> {
-        ArchiveXmlSecurityGuard.validateZipArchive(file, limits)
-        val hwpx = HWPXReader.fromFile(file)
+        val hwpx = openValidatedHwpx(file, limits)
         val txt = TextExtractor.extract(
             hwpx,
             TextExtractMethod.InsertControlTextBetweenParagraphText,
@@ -147,7 +271,10 @@ object HwpxSurgicalParser {
                 if (n.startsWith("BinData/")) binDataCrcs[n] = e.crc
                 if (SECTION_REGEX.matches(n)) sectionNames.add(n)
                 val lower = n.lowercase()
-                if (!e.isDirectory && (lower.endsWith(".xml") || lower.endsWith(".hpf") || lower.endsWith(".rdf"))) {
+                if (!e.isDirectory &&
+                    (lower.endsWith(".xml") || lower.endsWith(".hpf") || lower.endsWith(".rdf") ||
+                        lower.endsWith(".rels") || lower.endsWith(".vml"))
+                ) {
                     try {
                         val bytes = ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zf, e, scanBudget)
                         parseXml(bytes, n, limits)
@@ -208,7 +335,11 @@ object HwpxSurgicalParser {
             }
         }
 
-        val (hwpxOk, hwpxTxt) = extractHwpxlibText(file, limits)
+        val (hwpxOk, hwpxTxt) = if (badXml.isEmpty()) {
+            extractHwpxlibText(file, limits)
+        } else {
+            false to ""
+        }
         return HwpxInspection(
             docId = docId,
             sections = sectionNames.size,

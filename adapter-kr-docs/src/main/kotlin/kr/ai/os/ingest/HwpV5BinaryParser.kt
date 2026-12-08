@@ -89,7 +89,9 @@ object HwpV5BinaryParser {
         1, 2, 3, 4, 5, 6, 7, 8, 9,
         11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
     )
-    private val KOREAN_AMOUNT_TOKEN_RX = Regex("""[△▲▽▼+\-−－]?\s*₩?\s*\d{1,3}(?:,\d{3})+\s*원?""")
+    private val KOREAN_AMOUNT_TOKEN_RX = Regex(
+        """(?:[△▲▽▼+\-−－][ \t]*+(?:₩[ \t]*+)?|₩[ \t]*+)?\d{1,3}(?:,\d{3})+(?:[ \t]*+원)?""",
+    )
 
     fun hasOle2Magic(bytes: ByteArray): Boolean {
         if (bytes.size < OLE2_MAGIC.size) return false
@@ -187,12 +189,20 @@ object HwpV5BinaryParser {
         val payload: ByteArray,
     )
 
+    private const val MAX_RECORDS_PER_STREAM = 500_000
+
     internal fun decodeTaggedRecords(streamBytes: ByteArray, context: String): List<RawHwpRecord> {
         val records = mutableListOf<RawHwpRecord>()
         val buf = ByteBuffer.wrap(streamBytes).order(ByteOrder.LITTLE_ENDIAN)
         var offset = 0
         val n = streamBytes.size
         while (offset < n) {
+            if (records.size >= MAX_RECORDS_PER_STREAM) {
+                throw Layer0Error(
+                    "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+                    "HWP stream '$context' exceeded maxRecords=$MAX_RECORDS_PER_STREAM",
+                )
+            }
             if (offset + 4 > n) {
                 throw Layer0Error("ERR_HWP_MALFORMED_RECORD", "Truncated HWP record header in '$context' at offset=$offset")
             }
@@ -208,7 +218,7 @@ object HwpV5BinaryParser {
                 size = buf.getInt(offset)
                 offset += 4
             }
-            if (size < 0 || offset + size > n) {
+            if (size < 0 || size > n - offset) {
                 throw Layer0Error(
                     "ERR_HWP_MALFORMED_RECORD",
                     "Invalid HWP record payload length=$size at offset=$offset (streamLen=$n) in '$context'",
@@ -278,12 +288,11 @@ object HwpV5BinaryParser {
             throw Layer0Error("ERR_HWP_INVALID_CONTAINER", "Input does not start with OLE2/CFB magic bytes")
         }
 
-        val budget = ArchiveBudget(
-            limits.copy(
-                maxEntryUncompressedBytes = limits.maxOle2StreamBytes,
-                maxTotalUncompressedBytes = limits.maxOle2TotalBytes,
-            ),
+        val effectiveLimits = limits.copy(
+            maxEntryUncompressedBytes = limits.maxOle2StreamBytes,
+            maxTotalUncompressedBytes = limits.maxOle2TotalBytes,
         )
+        val budget = ArchiveBudget(effectiveLimits)
 
         val fs = try {
             POIFSFileSystem(ByteArrayInputStream(rawBytes))
@@ -324,7 +333,7 @@ object HwpV5BinaryParser {
                 if (docInfoEntry != null) {
                     val rawDocInfo = readBoundedOle2Document(docInfoEntry, "DocInfo", limits, budget)
                     val docInfoStream = if (header.compressed) {
-                        ArchiveXmlSecurityGuard.inflateBounded(rawDocInfo, true, "DocInfo", limits, budget)
+                        ArchiveXmlSecurityGuard.inflateBounded(rawDocInfo, true, "DocInfo", budget.limits, budget)
                     } else {
                         rawDocInfo
                     }
@@ -372,7 +381,9 @@ object HwpV5BinaryParser {
                 val entry = sIter.next()
                 val m = SECTION_NAME_RX.matchEntire(entry.name)
                 if (m != null && entry is DocumentEntry) {
-                    sectionEntries.add(m.groupValues[1].toInt() to entry)
+                    val secNo = m.groupValues[1].toIntOrNull()
+                        ?: throw Layer0Error("ERR_HWP_MALFORMED_RECORD", "Invalid HWP section index '${entry.name}'")
+                    sectionEntries.add(secNo to entry)
                 }
             }
             sectionEntries.sortBy { it.first }
@@ -391,7 +402,7 @@ object HwpV5BinaryParser {
                 val streamName = "BodyText/Section$secIdx"
                 val rawSec = readBoundedOle2Document(docEntry, streamName, limits, budget)
                 val secBytes = if (header.compressed) {
-                    ArchiveXmlSecurityGuard.inflateBounded(rawSec, true, streamName, limits, budget)
+                    ArchiveXmlSecurityGuard.inflateBounded(rawSec, true, streamName, budget.limits, budget)
                 } else {
                     rawSec
                 }

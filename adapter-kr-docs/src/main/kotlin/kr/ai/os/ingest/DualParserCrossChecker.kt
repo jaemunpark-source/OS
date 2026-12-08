@@ -1,7 +1,6 @@
 package kr.ai.os.ingest
 
 import kr.ai.os.core.CanonicalJson
-import kr.dogfoot.hwpxlib.reader.HWPXReader
 import org.apache.poi.openxml4j.util.ZipSecureFile
 import org.apache.poi.ss.usermodel.CellType
 import org.apache.poi.xssf.usermodel.XSSFWorkbook
@@ -27,12 +26,15 @@ data class DualParseCrossCheckReport(
  * - `.hwpx`: Direct hardened OWPML DOM XML vs `kr.dogfoot.hwpxlib`
  * - `.xls`: Apache POI `HSSFWorkbook` vs independent raw BIFF8 binary record walker
  * - `.hwp`: `HwpV5BinaryParser` `BodyText` tagged records vs `PrvText` preview stream
- * - CP949 `.csv`: `Cp949ApParser` vs independent RFC-4180 + CP949 + integer-sum validator
+ * - CP949 `.csv`: `Cp949ApParser` vs independent zero-shared-code CSV & exact-integer validator
  */
 object DualParserCrossChecker {
+    private val ZIP_SECURE_LOCK = Any()
+
     /**
      * Cross-checks `.xlsx` structural invariants between `OoxmlSurgicalParser` and Apache POI `XSSFWorkbook`.
-     * Pre-flights ZIP entries via `ArchiveXmlSecurityGuard` before POI opens the archive.
+     * Pre-flights ZIP entries via `ArchiveXmlSecurityGuard` before POI opens the archive and
+     * restores `ZipSecureFile` global static settings cleanly under a monitor lock.
      */
     fun verifyXlsxDualParse(
         file: File,
@@ -42,26 +44,34 @@ object DualParserCrossChecker {
         val surgical = OoxmlSurgicalParser.inspect(file, docId, limits)
         val mismatches = mutableListOf<String>()
 
-        ZipSecureFile.setMaxEntrySize(limits.maxEntryUncompressedBytes)
-        ZipSecureFile.setMaxFileCount(limits.maxEntries.toLong())
-
         val poiSheets = mutableListOf<String>()
         var poiFormulas = 0
         var poiMerged = 0
-        FileInputStream(file).use { fis ->
-            XSSFWorkbook(fis).use { wb ->
-                for (i in 0 until wb.numberOfSheets) {
-                    val sheet = wb.getSheetAt(i)
-                    poiSheets.add(CanonicalJson.normalizeNfc(sheet.sheetName))
-                    poiMerged += sheet.numMergedRegions
-                    for (row in sheet) {
-                        for (cell in row) {
-                            if (cell.cellType == CellType.FORMULA) {
-                                poiFormulas++
+        synchronized(ZIP_SECURE_LOCK) {
+            val prevMaxEntry = ZipSecureFile.getMaxEntrySize()
+            val prevMaxCount = ZipSecureFile.getMaxFileCount()
+            try {
+                ZipSecureFile.setMaxEntrySize(limits.maxEntryUncompressedBytes)
+                ZipSecureFile.setMaxFileCount(limits.maxEntries.toLong())
+                FileInputStream(file).use { fis ->
+                    XSSFWorkbook(fis).use { wb ->
+                        for (i in 0 until wb.numberOfSheets) {
+                            val sheet = wb.getSheetAt(i)
+                            poiSheets.add(CanonicalJson.normalizeNfc(sheet.sheetName))
+                            poiMerged += sheet.numMergedRegions
+                            for (row in sheet) {
+                                for (cell in row) {
+                                    if (cell.cellType == CellType.FORMULA) {
+                                        poiFormulas++
+                                    }
+                                }
                             }
                         }
                     }
                 }
+            } finally {
+                ZipSecureFile.setMaxEntrySize(prevMaxEntry)
+                ZipSecureFile.setMaxFileCount(prevMaxCount)
             }
         }
 
@@ -108,7 +118,7 @@ object DualParserCrossChecker {
         val surgical = HwpxSurgicalParser.inspect(file, docId, limits)
         val directBodyText = HwpxSurgicalParser.extractDirectOwpmlBodyText(file, limits)
         val (_, hwpxlibText) = HwpxSurgicalParser.extractHwpxlibText(file, limits)
-        val hwpxObj = HWPXReader.fromFile(file)
+        val hwpxObj = HwpxSurgicalParser.openValidatedHwpx(file, limits)
         val hwpxlibSections = hwpxObj.sectionXMLFileList().count()
 
         val mismatches = mutableListOf<String>()
@@ -232,7 +242,88 @@ object DualParserCrossChecker {
     }
 
     /**
+     * Truly independent second implementation of CSV tokenization (zero shared code with
+     * `CsvSecuritySanitizer` or `KoreanAmountParser`) for dual-parser cross-verification.
+     */
+    private fun independentTokenizeCsv(decoded: String): List<List<String>> {
+        val clean = decoded.removePrefix("\uFEFF")
+        val out = mutableListOf<List<String>>()
+        val row = mutableListOf<String>()
+        val sb = StringBuilder()
+        var quoted = false
+        var idx = 0
+        while (idx < clean.length) {
+            val ch = clean[idx]
+            if (quoted) {
+                if (ch == '"' && idx + 1 < clean.length && clean[idx + 1] == '"') {
+                    sb.append('"')
+                    idx += 2
+                } else if (ch == '"') {
+                    quoted = false
+                    idx++
+                } else {
+                    sb.append(ch)
+                    idx++
+                }
+            } else {
+                when (ch) {
+                    '"' -> {
+                        if (sb.isEmpty()) quoted = true else sb.append(ch)
+                        idx++
+                    }
+                    ',' -> {
+                        row.add(sb.toString())
+                        sb.setLength(0)
+                        idx++
+                    }
+                    '\r', '\n' -> {
+                        row.add(sb.toString())
+                        sb.setLength(0)
+                        if (row.size > 1 || row[0].isNotBlank()) out.add(row.toList())
+                        row.clear()
+                        if (ch == '\r' && idx + 1 < clean.length && clean[idx + 1] == '\n') idx += 2 else idx++
+                    }
+                    else -> {
+                        sb.append(ch)
+                        idx++
+                    }
+                }
+            }
+        }
+        if (sb.isNotEmpty() || row.isNotEmpty()) {
+            row.add(sb.toString())
+            if (row.size > 1 || row[0].isNotBlank()) out.add(row.toList())
+        }
+        return out
+    }
+
+    private fun independentParseKoreanLong(raw: String): Long {
+        var s = CanonicalJson.normalizeNfc(raw).trim()
+            .replace("KRW", "", ignoreCase = true)
+            .replace("원", "")
+            .replace("₩", "")
+            .replace(",", "")
+            .trim()
+        var neg = false
+        if (s.startsWith("(") && s.endsWith(")")) {
+            neg = true
+            s = s.substring(1, s.length - 1).trim()
+        } else if (s.startsWith("△") || s.startsWith("▲") || s.startsWith("▽") || s.startsWith("▼") ||
+            s.startsWith("-") || s.startsWith("\u2212") || s.startsWith("\uFF0D")
+        ) {
+            neg = true
+            s = s.substring(1).trim()
+        } else if (s.startsWith("+")) {
+            s = s.substring(1).trim()
+        }
+        require(s.isNotEmpty() && s.all { it in '0'..'9' }) { "Independent amount validator rejected '$raw'" }
+        val v = s.toLong()
+        return if (neg) Math.negateExact(v) else v
+    }
+
+    /**
      * Independent CP949 + RFC-4180 + exact integer-sum CSV validator cross-checked against `Cp949ApParser`.
+     * Uses zero shared parsing or amount code so bugs cannot cancel out across parsers.
      */
     fun verifyCp949CsvDualParse(
         csvFile: File,
@@ -248,7 +339,7 @@ object DualParserCrossChecker {
                 .decode(ByteBuffer.wrap(rawBytes))
                 .toString(),
         )
-        val records = CsvSecuritySanitizer.parseCsvRecordsStrict(decoded, limits)
+        val records = independentTokenizeCsv(decoded)
         val mismatches = mutableListOf<String>()
 
         val expectedRows = maxOf(0, records.size - 1)
@@ -265,8 +356,8 @@ object DualParserCrossChecker {
                 mismatches.add("COL_COUNT_INVALID_ROW_$i:${cols.size}")
                 continue
             }
-            val s = KoreanAmountParser.parseKoreanAmountMinor(cols[4])
-            val v = KoreanAmountParser.parseKoreanAmountMinor(cols[5])
+            val s = independentParseKoreanLong(cols[4])
+            val v = independentParseKoreanLong(cols[5])
             indepSupplySum = Math.addExact(indepSupplySum, s)
             indepVatSum = Math.addExact(indepVatSum, v)
             indepTotalSum = Math.addExact(indepTotalSum, Math.addExact(s, v))
@@ -301,7 +392,7 @@ object DualParserCrossChecker {
             docId = docId,
             format = "CSV_CP949",
             primaryParser = "Cp949ApParser",
-            secondaryParser = "IndependentRfc4180AndExactSumValidator",
+            secondaryParser = "IndependentZeroSharedCodeCsvAndExactSumValidator",
             passed = mismatches.isEmpty(),
             metrics = mapOf(
                 "row_count" to primary.vouchers.size,
