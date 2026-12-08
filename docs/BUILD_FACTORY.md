@@ -1,6 +1,6 @@
 # Unattended `$0`-API Build Factory Guide (`v2` — Three-Zone Conveyor & Frontier Arena)
 
-This guide explains how to operate the three-zone merge conveyor (`RED` / `ARENA` / `GREEN`), vertical Frontier Arena tournament runner (`bakeoff_runner.py`), independent second-AI reviewer with bounded daytime Green auto-patching, overnight multi-step build controller, and four-layer verification stack using flat-rate subscriptions (`agy` + `codex`, and optionally `claude`). Metered API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`) are stripped automatically across all builders, reviewers, and default runs to enforce `$0` API billing — unlocking ONLY on explicit operator opt-in (`--allow-metered-api`) with a manifest dollar cap for live `Pool 1` Arena scoring passes.
+This guide explains how to operate the three-zone merge conveyor (`RED` / `ARENA` / `GREEN`), vertical Frontier Arena tournament runner (`bakeoff_runner.py`), independent second-AI reviewer with bounded daytime Green auto-patching, overnight multi-step build controller, and four-layer verification stack using flat-rate subscriptions (`agy` + `codex`, and optionally `claude`). Metered API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`) are stripped automatically across all builders, reviewers, and default runs to enforce `$0` API billing — unlocking ONLY on explicit operator opt-in (`--allow-metered-api`) with a two-stage `$5–$15` screening slice before the full `$35` gate against a test-only external `Pool 1` dataset (`Canon Sync #9.4`). `$0` flat-rate CLIs (`codex`/`claude`, strictly outside `src/main`) serve only as commercial counterfactual baselines, never to eliminate internal Arena architectures.
 
 ---
 
@@ -54,16 +54,16 @@ python3 scripts/factory/second_model_review.py doctor
 python3 scripts/factory/second_model_review.py watch --auto-merge-green --auto-patch-green --max-patch-rounds 2 --interval 60
 ```
 
-### Vertical Frontier Arena Bake-Off (validate manifest -> run tournament -> promote #1 winner PR)
+### Vertical Frontier Arena Bake-Off (3–5 competitors, `$5–$15` screen -> `$35` full Pool 1 gate -> promote #1 winner PR)
 ```bash
-# 1. Validate Arena manifest, disjoint frozen interface vs allowed_paths, and hard gates
+# 1. Validate Arena manifest (3+ competitors, disjoint frozen interface vs allowed_paths, $5-$15 screen & Pool 1 env)
 python3 scripts/factory/bakeoff_runner.py validate --manifest bakeoffs/memory-v1.example.json
 
-# 2. Run isolated worktree tournament ($0-API by default; add --allow-metered-api for budget-capped live Pool 1 scoring)
-python3 scripts/factory/bakeoff_runner.py run --manifest bakeoffs/memory-v1.example.json --allow-metered-api
+# 2. Run isolated two-stage tournament ($5-$15 screen eliminates weak branches before full $35 Pool 1 gate)
+python3 scripts/factory/bakeoff_runner.py run --manifest bakeoffs/memory-v1.example.json --pool1-dir /path/to/pool1-memory --allow-metered-api
 
-# 3. Promote ONLY the #1 passing winner into 1 unmerged PR targeting main
-python3 scripts/factory/bakeoff_runner.py run --manifest bakeoffs/memory-v1.example.json --allow-metered-api --promote-winner
+# 3. Promote ONLY the #1 full-gate passing winner into 1 unmerged PR targeting main
+python3 scripts/factory/bakeoff_runner.py run --manifest bakeoffs/memory-v1.example.json --pool1-dir /path/to/pool1-memory --allow-metered-api --promote-winner
 ```
 
 ### Overnight unattended multi-step build queue (exclusive lock + macOS `caffeinate`)
