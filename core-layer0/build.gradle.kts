@@ -1,3 +1,7 @@
+plugins {
+    `java-test-fixtures`
+}
+
 dependencies {
     api("org.jetbrains.kotlin:kotlin-reflect:2.2.21")
     api("com.fasterxml.jackson.module:jackson-module-kotlin:2.18.2")
