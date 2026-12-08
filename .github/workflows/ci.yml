@@ -57,7 +57,7 @@ jobs:
               exit 1
             fi
           fi
-          GOLDEN_DIFF="$(git diff --name-only "$BASE_REF"...HEAD -- '**/*IntegrationTest.kt' '**/*AdversarialSuiteTest.kt' '**/CoreLayer0Test.kt' '**/AdapterKrDocsTest.kt' '**/*Golden*' '**/Wave1Pr12CoreRedTests.kt' '**/*RedTest.kt' '**/*RedTests.kt' '**/*CoreRedTests.kt')"
+          GOLDEN_DIFF="$(git diff --name-only --diff-filter=MDRT "$BASE_REF"...HEAD -- '**/*IntegrationTest.kt' '**/*AdversarialSuiteTest.kt' '**/CoreLayer0Test.kt' '**/AdapterKrDocsTest.kt' '**/*Golden*' '**/Wave1Pr12CoreRedTests.kt' '**/*RedTest.kt' '**/*RedTests.kt' '**/*CoreRedTests.kt')"
           if [ -n "$GOLDEN_DIFF" ]; then
             if [[ ",$PR_LABELS," != *",allow-test-refactor,"* ]]; then
               echo "ERROR: Protected golden/red test files edited without founder GitHub label allow-test-refactor + Clean-Room Proof Packet:"
