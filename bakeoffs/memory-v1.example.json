@@ -1,0 +1,76 @@
+{
+  "arena_id": "memory-v1-stage2",
+  "problem_name": "Enterprise Memory & 30-Day Multi-Turn Context Resolution",
+  "base_ref": "origin/main",
+  "frozen_interface_paths": [
+    "core-layer0/**",
+    "memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryEngineModule.kt",
+    "memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryModels.kt",
+    "contracts/**"
+  ],
+  "allowed_paths": [
+    "memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryEngine.kt",
+    "memory-engine/src/main/kotlin/kr/ai/os/memory/Band1MemoryStore.kt",
+    "memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryDatabaseBootstrap.kt",
+    "memory-engine/src/main/kotlin/kr/ai/os/memory/MemoryGuards.kt",
+    "memory-engine/src/main/resources/sql/schema_memory_v1.sql",
+    "memory-engine/src/test/**"
+  ],
+  "contract_command": [
+    "./gradlew",
+    ":memory-engine:test",
+    ":vertical-slice:test",
+    "--tests",
+    "*Wave2Bt12MemoryStubResetRehearsalTest",
+    "--no-daemon",
+    "--build-cache"
+  ],
+  "benchmark_command": [
+    "./gradlew",
+    ":vertical-slice:test",
+    "--tests",
+    "*Wave2Bt11AblationIntegrationTest",
+    "--no-daemon",
+    "--build-cache"
+  ],
+  "require_strict_beat_naive": true,
+  "hard_gates": [
+    { "metric": "tier1_statutory_silent_errors", "op": "==", "value": 0 },
+    { "metric": "alio_controlling_precision_pct", "op": ">=", "value": 95.0 },
+    { "metric": "alio_controlling_recall_pct", "op": ">=", "value": 95.0 },
+    { "metric": "retired_memo_citation_pct", "op": "<=", "value": 1.0 },
+    { "metric": "rival_dept_override_leaks", "op": "==", "value": 0 },
+    { "metric": "stub_swap_neighbor_edits", "op": "==", "value": 0 }
+  ],
+  "ranking_keys": [
+    { "metric": "statutory_exact_accuracy_pct", "direction": "desc" },
+    { "metric": "alio_controlling_precision_pct", "direction": "desc" },
+    { "metric": "tier2_silent_errors_per_100", "direction": "asc" },
+    { "metric": "p95_retrieval_ms", "direction": "asc" }
+  ],
+  "metered_api_budget_usd": 35.0,
+  "timeout_seconds": 2400,
+  "competitors": [
+    {
+      "id": "mem-a-hybrid-pgvector",
+      "label": "Hybrid pgvector + pg_bigm + Conflict Stubs",
+      "branch": "bakeoff/memory-v1/hybrid-pgvector-bigm",
+      "account_note": "Account 2",
+      "architecture_summary": "pgvector HNSW + Korean pg_bigm hybrid retrieval with explicit temporal conflict stubs and deterministic authority tie-breaking."
+    },
+    {
+      "id": "mem-b-temporal-sql-graph",
+      "label": "Structured SQL Temporal Precedence Graph",
+      "branch": "bakeoff/memory-v1/temporal-sql-graph",
+      "account_note": "Account 3",
+      "architecture_summary": "Exact PostgreSQL recursive CTE precedence graph over dated rules and revocations with pg_bigm alias recall fallback."
+    },
+    {
+      "id": "mem-c-prefilter-longctx",
+      "label": "Deterministic Pre-Filter + Long-Context Synthesis",
+      "branch": "bakeoff/memory-v1/prefilter-longctx",
+      "account_note": "Account 4",
+      "architecture_summary": "Narrow deterministic entity/period/department SQL pre-filter feeding active rule cards directly into frontier synthesis without vector index complexity."
+    }
+  ]
+}
