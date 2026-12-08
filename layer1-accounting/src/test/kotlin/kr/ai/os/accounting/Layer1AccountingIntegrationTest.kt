@@ -66,6 +66,7 @@ class Layer1AccountingIntegrationTest {
     private val aiAgent = ActorRef(ActorKind.AGENT, "agent:fin_01", agentId = "AGENT_FIN_01", sponsorSeatId = "SEAT_FIN_MGR")
 
     private lateinit var cfoPolicyActId: UUID
+    private var monotonicBaseUtc: Instant = Instant.parse("2026-12-02T01:00:00Z")
 
     @BeforeClass
     fun setUp() {
@@ -1970,7 +1971,8 @@ class Layer1AccountingIntegrationTest {
         )
 
         // 4. Hard rolling 24h (counterparty, contract) splitting block (쪼개기 결재 차단; cap = 15M).
-        val baseTs24h = Instant.parse("2026-12-02T01:00:00Z")
+        val baseTs24h = maxOf(Instant.parse("2026-12-02T01:00:00Z"), Instant.ofEpochSecond(Instant.now().epochSecond + 3_600L))
+        monotonicBaseUtc = baseTs24h
         coreService.postApVoucher(
             ApVoucherRequest(
                 entityId = mainEntity,
@@ -2040,7 +2042,7 @@ class Layer1AccountingIntegrationTest {
         }
 
         // 5. Hard rolling 30d (counterparty, contract) splitting block (cap = 25M across multi-week splits).
-        val day1 = Instant.parse("2026-12-03T02:00:00Z")
+        val day1 = baseTs24h.plusSeconds(86_400L)
         coreService.postApVoucher(
             ApVoucherRequest(
                 entityId = mainEntity,
@@ -2104,7 +2106,7 @@ class Layer1AccountingIntegrationTest {
 
         // 6. Concurrent splitting race test: 6 threads race 5.5M vouchers on same (counterparty, contract) vs 15M cap.
         // At most 2 can succeed (11M <= 15M); remaining 4 MUST fail closed with ERR_TRANSACTION_SPLITTING_BLOCKED!
-        val raceTs = Instant.parse("2027-01-10T04:00:00Z")
+        val raceTs = day1.plusSeconds(38L * 86_400L)
         val pool = Executors.newFixedThreadPool(6)
         val startLatch = CountDownLatch(1)
         val doneLatch = CountDownLatch(6)
@@ -2230,7 +2232,7 @@ class Layer1AccountingIntegrationTest {
     fun test08BlindQaAdversarialSecurityMathAndAtomicityRegressions() {
         val periodJul = PeriodId("2026-07")
         val periodAug = PeriodId("2026-08")
-        val qaTsBase = Instant.parse("2027-01-12T01:00:00Z")
+        val qaTsBase = maxOf(Instant.parse("2027-01-12T01:00:00Z"), monotonicBaseUtc.plusSeconds(41L * 86_400L))
 
         // B-02: Atomic period lock enforcement across ALL Layer-1 services + monotonic forward transition guard.
         // Note: periodSep (2026-09) is permanently FILED_LOCKED from test02.
