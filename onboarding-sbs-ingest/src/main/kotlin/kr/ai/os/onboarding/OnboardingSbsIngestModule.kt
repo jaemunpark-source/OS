@@ -31,9 +31,62 @@ data class ProjectionRebuildDrillReceipt(
     val elapsedMs: Long,
 )
 
+/**
+ * Port for monotonic UTC updates to `public.mirror_sync_watermark` (`B-01`).
+ * Allows clean post-`PR #19` swap to `WriteGate.upsertMirrorSyncWatermarkUtc` without rewriting services.
+ */
+interface MirrorWatermarkPort {
+    fun upsertMirrorSyncWatermarkUtc(
+        conn: Connection,
+        entityId: String,
+        subledgerDomain: String,
+        syncedThroughUtc: Instant,
+        maxStalenessSeconds: Int = 86_400,
+    ): Instant
+}
+
+object PgMirrorWatermarkPort : MirrorWatermarkPort {
+    override fun upsertMirrorSyncWatermarkUtc(
+        conn: Connection,
+        entityId: String,
+        subledgerDomain: String,
+        syncedThroughUtc: Instant,
+        maxStalenessSeconds: Int,
+    ): Instant {
+        val sql = """
+            INSERT INTO public.mirror_sync_watermark
+                (entity_id, subledger_domain, synced_through_ts, max_staleness_seconds)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (entity_id, subledger_domain)
+            DO UPDATE SET
+                synced_through_ts = GREATEST(public.mirror_sync_watermark.synced_through_ts, EXCLUDED.synced_through_ts),
+                max_staleness_seconds = EXCLUDED.max_staleness_seconds
+            RETURNING synced_through_ts
+        """.trimIndent()
+        conn.prepareStatement(sql).use { ps ->
+            ps.setString(1, entityId)
+            ps.setString(2, subledgerDomain)
+            ps.setTimestamp(3, Timestamp.from(syncedThroughUtc))
+            ps.setInt(4, maxStalenessSeconds)
+            ps.executeQuery().use { rs ->
+                rs.next()
+                return rs.getTimestamp(1).toInstant()
+            }
+        }
+    }
+}
+
+internal fun addExactKrw(a: Long, b: Long, context: String = "amount"): Long =
+    try {
+        Math.addExact(a, b)
+    } catch (_: ArithmeticException) {
+        throw OnboardingError("ERR_AMOUNT_OVERFLOW", "Int64 overflow while summing $context ($a + $b)")
+    }
+
 object OnboardingDatabaseBootstrap {
     const val SCHEMA_NAME: String = "onboarding"
     private val PROJ_DRILL_SCHEMA_REGEX = Regex("""^[a-z][a-z0-9_]*_proj_drill$""")
+    private val ALLOWED_RESET_DB_REGEX = Regex("""^[a-z0-9_]+_(test|drill)$""")
 
     val FORWARD_MIGRATIONS: List<SqlMigrationSpec> = listOf(
         SqlMigrationSpec(
@@ -54,7 +107,28 @@ object OnboardingDatabaseBootstrap {
             description = "G5-3 additive expand->migrate->verify v1 to v2 column evolution",
             resourcePath = "/sql/migrations/V003__g53_expand_migrate_evolution_v2.sql",
         ),
+        SqlMigrationSpec(
+            version = 4,
+            migrationId = "V004__onboarding_force_rls_and_constraints",
+            description = "Fail-closed FORCE RLS across all 15 onboarding tables, composite tenant FK, TX-03a ref & SQL CHECK invariants",
+            resourcePath = "/sql/migrations/V004__onboarding_force_rls_and_constraints.sql",
+        ),
     )
+
+    fun setLocalEntityContext(conn: Connection, entityId: EntityId) {
+        setLocalEntityContext(conn, entityId.value)
+    }
+
+    fun setLocalEntityContext(conn: Connection, entityId: String) {
+        val clean = CanonicalJson.normalizeNfc(entityId).trim()
+        if (clean.isEmpty()) {
+            throw OnboardingError("ERR_RLS_EMPTY_ENTITY_ID", "Tenant entity_id must not be blank when setting RLS context")
+        }
+        conn.prepareStatement("SELECT set_config('app.current_entity_id', ?, true)").use { ps ->
+            ps.setString(1, clean)
+            ps.execute()
+        }
+    }
 
     /**
      * Production forward-only SQL migration entry point (`F7`).
@@ -91,6 +165,12 @@ object OnboardingDatabaseBootstrap {
     }
 
     internal fun resetTestEphemeralOnboardingSchema(cfg: PgConfig) {
+        if (!ALLOWED_RESET_DB_REGEX.matches(cfg.database.trim().lowercase())) {
+            throw OnboardingError(
+                "ERR_DESTRUCTIVE_RESET_FORBIDDEN",
+                "resetOnboardingSchema=true is restricted strictly to *_test or *_drill databases; rejected '${cfg.database}'",
+            )
+        }
         DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { adminConn ->
             adminConn.autoCommit = false
             try {
@@ -152,6 +232,7 @@ object OnboardingDatabaseBootstrap {
                     st.execute("GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA $projectionSchema TO ${cfg.writerRole}")
                 }
 
+                setLocalEntityContext(adminConn, entityId)
                 adminConn.prepareStatement(
                     """
                     INSERT INTO $projectionSchema.monthly_rollup (
@@ -250,26 +331,11 @@ object OnboardingDatabaseBootstrap {
         subledgerDomain: String,
         syncedThroughUtc: Instant,
         maxStalenessSeconds: Int = 86_400,
-    ): Instant {
-        val sql = """
-            INSERT INTO public.mirror_sync_watermark
-                (entity_id, subledger_domain, synced_through_ts, max_staleness_seconds)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT (entity_id, subledger_domain)
-            DO UPDATE SET
-                synced_through_ts = GREATEST(public.mirror_sync_watermark.synced_through_ts, EXCLUDED.synced_through_ts),
-                max_staleness_seconds = EXCLUDED.max_staleness_seconds
-            RETURNING synced_through_ts
-        """.trimIndent()
-        conn.prepareStatement(sql).use { ps ->
-            ps.setString(1, entityId)
-            ps.setString(2, subledgerDomain)
-            ps.setTimestamp(3, Timestamp.from(syncedThroughUtc))
-            ps.setInt(4, maxStalenessSeconds)
-            ps.executeQuery().use { rs ->
-                rs.next()
-                return rs.getTimestamp(1).toInstant()
-            }
-        }
-    }
+    ): Instant = PgMirrorWatermarkPort.upsertMirrorSyncWatermarkUtc(
+        conn = conn,
+        entityId = entityId,
+        subledgerDomain = subledgerDomain,
+        syncedThroughUtc = syncedThroughUtc,
+        maxStalenessSeconds = maxStalenessSeconds,
+    )
 }

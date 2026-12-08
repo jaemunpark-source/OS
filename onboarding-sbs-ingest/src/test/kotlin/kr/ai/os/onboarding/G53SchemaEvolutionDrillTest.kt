@@ -104,23 +104,26 @@ class G53SchemaEvolutionDrillTest {
             conn.commit()
         }
 
-        // Apply forward v1 -> v2 migration (V003) on top of live populated 12-month data with ZERO schema drop.
+        // Apply forward v1 -> v2 + V004 FORCE RLS migrations on top of live populated 12-month data with ZERO schema drop.
         val v2Report = OnboardingDatabaseBootstrap.applyForwardMigrations(cfg)
-        assertEquals(1, v2Report.newlyApplied.size)
-        assertEquals("V003__g53_expand_migrate_evolution_v2", v2Report.newlyApplied.single().migrationId)
+        assertEquals(2, v2Report.newlyApplied.size)
+        assertEquals("V003__g53_expand_migrate_evolution_v2", v2Report.newlyApplied[0].migrationId)
+        assertEquals("V004__onboarding_force_rls_and_constraints", v2Report.newlyApplied[1].migrationId)
         assertEquals(2, v2Report.alreadyAppliedCount)
-        assertEquals(3, v2Report.currentVersion)
+        assertEquals(4, v2Report.currentVersion)
 
-        // Verify idempotent re-run applies 0 migrations and validates all 3 checksums cleanly.
+        // Verify idempotent re-run applies 0 migrations and validates all 4 checksums cleanly.
         val replayReport = OnboardingDatabaseBootstrap.applyForwardMigrations(cfg)
         assertEquals(0, replayReport.newlyApplied.size)
-        assertEquals(3, replayReport.alreadyAppliedCount)
+        assertEquals(4, replayReport.alreadyAppliedCount)
 
-        // Verify 0 data loss across all 12 months + new v2 columns populated and constrained.
+        // Verify 0 data loss across all 12 months + new v2 columns populated and constrained (under FORCE RLS tenant GUC).
         var migratedMonths = 0
         var migratedDebit = 0L
         var migratedCredit = 0L
         writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityId.value)
             conn.prepareStatement(
                 """
                 SELECT period_ym, total_debit_krw, total_credit_krw,
@@ -142,6 +145,7 @@ class G53SchemaEvolutionDrillTest {
                     }
                 }
             }
+            conn.commit()
         }
         assertEquals(12, migratedMonths, "All 12 months must survive v1->v2 forward evolution intact")
         assertEquals(expectedAnnualDebit, migratedDebit)

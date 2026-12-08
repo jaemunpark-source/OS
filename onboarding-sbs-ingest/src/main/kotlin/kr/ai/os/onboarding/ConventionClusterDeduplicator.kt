@@ -220,6 +220,7 @@ class ConventionClusterService(private val writerPool: HikariDataSource) {
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, resolution.entityId.value)
                 conn.prepareStatement(
                     """
                     INSERT INTO onboarding.convention_cluster_rule (
@@ -254,20 +255,28 @@ class ConventionClusterService(private val writerPool: HikariDataSource) {
     fun loadResolvedClusterKeys(entityId: EntityId): Set<String> {
         val out = linkedSetOf<String>()
         writerPool.connection.use { conn ->
-            conn.prepareStatement(
-                """
-                SELECT cluster_key
-                FROM onboarding.convention_cluster_rule
-                WHERE entity_id = ?
-                ORDER BY cluster_key ASC
-                """.trimIndent(),
-            ).use { ps ->
-                ps.setString(1, entityId.value)
-                ps.executeQuery().use { rs ->
-                    while (rs.next()) {
-                        out.add(rs.getString("cluster_key"))
+            conn.autoCommit = false
+            try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityId.value)
+                conn.prepareStatement(
+                    """
+                    SELECT cluster_key
+                    FROM onboarding.convention_cluster_rule
+                    WHERE entity_id = ?
+                    ORDER BY cluster_key ASC
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.executeQuery().use { rs ->
+                        while (rs.next()) {
+                            out.add(rs.getString("cluster_key"))
+                        }
                     }
                 }
+                conn.commit()
+            } catch (e: Throwable) {
+                runCatching { conn.rollback() }
+                throw e
             }
         }
         return out

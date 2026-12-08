@@ -54,6 +54,124 @@ data class Sw00NormalizedLedger(
     fun effectiveProfileId(): String = discoveredProfileId ?: erpProfile.name
 }
 
+enum class CanonicalKoreanAccountClass {
+    CASH_AND_BANK,
+    ACCOUNTS_RECEIVABLE,
+    INVENTORY,
+    VAT_INPUT,
+    ACCOUNTS_PAYABLE,
+    VAT_OUTPUT,
+    OTHER_PAYABLE,
+    REVENUE,
+    COGS,
+    SGA_EXPENSE,
+    FIXED_ASSET,
+    OTHER,
+}
+
+/**
+ * COA-portable Korean account classifier (`M-09`).
+ * Resolves canonical account class by Korean account name first (supporting arbitrary custom & 4-digit firm COAs),
+ * falling back to standard 4-digit / 5-digit K-GAAP / Douzone / Younglimwon / Ecount / SAP-KR code prefixes.
+ */
+object KoreanAccountClassifier {
+    private val CASH_BANK_NAMES = listOf("보통예금", "당좌예금", "현금", "예금", "제예금", "정기예금", "외화예금", "CASH", "BANK")
+    private val AR_NAMES = listOf("외상매출금", "매출채권", "받을어음", "ACCOUNTS_RECEIVABLE", "AR_TRADE")
+    private val INVENTORY_NAMES = listOf("재고자산", "원재료", "부재료", "재공품", "반제품", "제품", "상품", "저장품", "INVENTORY")
+    private val VAT_INPUT_NAMES = listOf("부가세대급금", "선급부가세", "VAT_INPUT")
+    private val AP_NAMES = listOf("외상매입금", "매입채무", "지급어음", "ACCOUNTS_PAYABLE", "AP_TRADE")
+    private val VAT_OUTPUT_NAMES = listOf("부가세예수금", "예수부가세", "VAT_OUTPUT")
+    private val OTHER_PAYABLE_NAMES = listOf("미지급금", "미지급비용", "OTHER_PAYABLE")
+    private val REVENUE_NAMES = listOf("상품매출", "제품매출", "용역매출", "공사수익", "매출액", "매출", "REVENUE", "SALES")
+    private val COGS_NAMES = listOf(
+        "상품매입", "원재료매입", "매출원가", "외주가공비", "매입운반비", "제조원가", "원재료비", "부재료비", "COGS",
+    )
+    private val SGA_NAMES = listOf(
+        "판관비", "판매비와관리비", "접대비", "소모품비", "통신비", "임차료", "출장비", "여비교통비",
+        "복리후생비", "지급수수료", "감가상각비", "급여", "상여금", "퇴직급여", "잡비", "광고선전비",
+        "보험료", "운반비", "수선비", "차량유지비", "수도광열비", "전력비", "교육훈련비", "도서인쇄비",
+        "세금과공과", "관리비", "SGA", "SG&A",
+    )
+    private val FIXED_ASSET_NAMES = listOf("기계장치", "유형자산", "고정자산", "차량운반구", "비품", "건물", "토지", "감가상각누계액")
+
+    fun classify(accountCode: String, accountName: String): CanonicalKoreanAccountClass {
+        val nameNorm = CanonicalJson.normalizeNfc(accountName).trim().replace(" ", "").uppercase()
+        val codeDigits = CanonicalJson.normalizeNfc(accountCode).trim().filter { it.isDigit() }
+
+        // 1. Account-name dictionary takes precedence (so custom/non-standard COAs classify accurately).
+        if (nameNorm.isNotEmpty() && nameNorm != codeDigits) {
+            when {
+                VAT_INPUT_NAMES.any { nameNorm.contains(it) } -> return CanonicalKoreanAccountClass.VAT_INPUT
+                VAT_OUTPUT_NAMES.any { nameNorm.contains(it) } -> return CanonicalKoreanAccountClass.VAT_OUTPUT
+                AR_NAMES.any { nameNorm.contains(it) } -> return CanonicalKoreanAccountClass.ACCOUNTS_RECEIVABLE
+                AP_NAMES.any { nameNorm.contains(it) } -> return CanonicalKoreanAccountClass.ACCOUNTS_PAYABLE
+                OTHER_PAYABLE_NAMES.any { nameNorm.contains(it) } -> return CanonicalKoreanAccountClass.OTHER_PAYABLE
+                CASH_BANK_NAMES.any { nameNorm.contains(it) } -> return CanonicalKoreanAccountClass.CASH_AND_BANK
+                COGS_NAMES.any { nameNorm.contains(it) } -> return CanonicalKoreanAccountClass.COGS
+                REVENUE_NAMES.any { nameNorm.contains(it) } -> return CanonicalKoreanAccountClass.REVENUE
+                SGA_NAMES.any { nameNorm.contains(it) } -> return CanonicalKoreanAccountClass.SGA_EXPENSE
+                FIXED_ASSET_NAMES.any { nameNorm.contains(it) } -> return CanonicalKoreanAccountClass.FIXED_ASSET
+                INVENTORY_NAMES.any { nameNorm.contains(it) } -> return CanonicalKoreanAccountClass.INVENTORY
+            }
+        }
+
+        // 2. Standard 4-digit & 5-digit K-GAAP / Douzone / Younglimwon / Ecount / SAP-KR code fallback.
+        if (codeDigits.length >= 3) {
+            val prefix3 = codeDigits.substring(0, 3)
+            when (prefix3) {
+                "101", "102", "103" -> return CanonicalKoreanAccountClass.CASH_AND_BANK
+                "108", "110" -> return CanonicalKoreanAccountClass.ACCOUNTS_RECEIVABLE
+                "135" -> return CanonicalKoreanAccountClass.VAT_INPUT
+                "146", "150", "151", "152", "153", "169" -> return CanonicalKoreanAccountClass.INVENTORY
+                "251", "252" -> return CanonicalKoreanAccountClass.ACCOUNTS_PAYABLE
+                "253" -> return CanonicalKoreanAccountClass.OTHER_PAYABLE
+                "255" -> return CanonicalKoreanAccountClass.VAT_OUTPUT
+            }
+            when {
+                codeDigits.startsWith("20") || codeDigits.startsWith("21") -> return CanonicalKoreanAccountClass.FIXED_ASSET
+                codeDigits.startsWith("4") -> return CanonicalKoreanAccountClass.REVENUE
+                codeDigits.startsWith("5") -> return CanonicalKoreanAccountClass.COGS
+                codeDigits.startsWith("8") -> return CanonicalKoreanAccountClass.SGA_EXPENSE
+            }
+        }
+        return CanonicalKoreanAccountClass.OTHER
+    }
+
+    fun isCashOrBank(line: NormalizedJournalLine): Boolean =
+        classify(line.accountCode, line.accountName) == CanonicalKoreanAccountClass.CASH_AND_BANK
+
+    fun isBankDepositAccount(line: NormalizedJournalLine): Boolean {
+        val nameNorm = CanonicalJson.normalizeNfc(line.accountName).trim().replace(" ", "").uppercase()
+        val codeDigits = CanonicalJson.normalizeNfc(line.accountCode).trim().filter { it.isDigit() }
+        if (nameNorm.contains("보통예금") || nameNorm.contains("당좌예금") || nameNorm.contains("외화예금") ||
+            nameNorm.contains("제예금") || nameNorm.contains("BANK")
+        ) {
+            return true
+        }
+        if (nameNorm.contains("현금") || nameNorm.contains("CASH")) return false
+        return codeDigits.length >= 3 && (codeDigits.startsWith("102") || codeDigits.startsWith("103"))
+    }
+
+    fun isAccountsReceivable(line: NormalizedJournalLine): Boolean =
+        classify(line.accountCode, line.accountName) == CanonicalKoreanAccountClass.ACCOUNTS_RECEIVABLE
+
+    fun isAccountsPayable(line: NormalizedJournalLine): Boolean =
+        classify(line.accountCode, line.accountName) == CanonicalKoreanAccountClass.ACCOUNTS_PAYABLE
+
+    fun isVatAccount(line: NormalizedJournalLine): Boolean {
+        val cls = classify(line.accountCode, line.accountName)
+        return cls == CanonicalKoreanAccountClass.VAT_INPUT || cls == CanonicalKoreanAccountClass.VAT_OUTPUT
+    }
+
+    fun isExpenseAccount(line: NormalizedJournalLine): Boolean {
+        val cls = classify(line.accountCode, line.accountName)
+        return cls == CanonicalKoreanAccountClass.COGS || cls == CanonicalKoreanAccountClass.SGA_EXPENSE
+    }
+
+    fun isSgaExpense(line: NormalizedJournalLine): Boolean =
+        classify(line.accountCode, line.accountName) == CanonicalKoreanAccountClass.SGA_EXPENSE
+}
+
 object Sw00ErpNormalizer {
     private val EXCEL_EPOCH: LocalDate = LocalDate.of(1899, 12, 30)
     private val STRICT_COMPACT_DATE_FMT: DateTimeFormatter =
@@ -69,30 +187,45 @@ object Sw00ErpNormalizer {
     private val INT_REGEX = Regex("""^[+-]?\d+$""")
 
     /**
-     * Strict integer KRW won parser. Rejects any floating-point / decimal representation with ERR_FLOAT_FORBIDDEN.
+     * Strict integer KRW won parser (`M-09`).
+     * Supports Korean triangle negatives (`△`/`▲`) and accounting parentheses `(...)`, and rejects any
+     * floating-point / decimal representation with `ERR_FLOAT_FORBIDDEN`.
      */
     fun parseStrictIntegerKrw(raw: String, fieldName: String = "amount"): Long {
-        val cleaned = CanonicalJson.normalizeNfc(raw)
+        val baseCleaned = CanonicalJson.normalizeNfc(raw)
             .replace("￦", "")
             .replace("₩", "")
             .replace("원", "")
             .replace(",", "")
             .trim()
+        val cleaned = if (baseCleaned.startsWith("'") && baseCleaned.length > 1 && baseCleaned[1] in setOf('+', '-', '△', '▲')) {
+            baseCleaned.substring(1).trim()
+        } else {
+            baseCleaned
+        }
         if (cleaned.isEmpty() || cleaned == "-") return 0L
         val accountingNeg = cleaned.startsWith("(") && cleaned.endsWith(")")
-        val core = if (accountingNeg) cleaned.substring(1, cleaned.length - 1).trim() else cleaned
+        val triangleNeg = !accountingNeg && (cleaned.startsWith("△") || cleaned.startsWith("▲"))
+        val core = when {
+            accountingNeg -> cleaned.substring(1, cleaned.length - 1).trim()
+            triangleNeg -> cleaned.substring(1).trim()
+            else -> cleaned
+        }
         if (core.contains('.') || core.contains('e', ignoreCase = true)) {
             throw OnboardingError(
                 "ERR_FLOAT_FORBIDDEN",
                 "Floating-point or fractional value forbidden in $fieldName: '$raw'",
             )
         }
+        if (triangleNeg && (core.startsWith("-") || core.startsWith("+") || core.startsWith("△") || core.startsWith("▲"))) {
+            throw OnboardingError("ERR_INVALID_INTEGER_AMOUNT", "Ambiguous double sign in $fieldName: '$raw'")
+        }
         if (!INT_REGEX.matches(core)) {
             throw OnboardingError("ERR_INVALID_INTEGER_AMOUNT", "Non-integer amount in $fieldName: '$raw'")
         }
         val parsed = core.toLongOrNull()
             ?: throw OnboardingError("ERR_AMOUNT_OVERFLOW", "Int64 overflow in $fieldName: '$raw'")
-        return if (accountingNeg) -parsed else parsed
+        return if (accountingNeg || triangleNeg) -parsed else parsed
     }
 
     fun parseFlexibleDate(raw: String): LocalDate? {
@@ -114,11 +247,14 @@ object Sw00ErpNormalizer {
         return runCatching { LocalDate.parse(dashed, STRICT_DASH_DATE_FMT) }.getOrNull()
     }
 
-    fun detectProfileFromScrubbed(bytes: ByteArray, format: Sw00InputFormat): Sw00ErpProfile {
+    fun detectProfileFromScrubbedOrNull(bytes: ByteArray, format: Sw00InputFormat): Sw00ErpProfile? {
         val probe = when (format) {
             Sw00InputFormat.CSV, Sw00InputFormat.TSV -> {
                 val (txt, _, _) = Sw00LocalPiiScrubber.decodeFlatTextStrict(bytes)
-                txt.lineSequence().take(20).joinToString(" ")
+                val delim = if (format == Sw00InputFormat.TSV) '\t' else ','
+                Sw00LocalPiiScrubber.parseDelimitedRecords(txt, delim)
+                    .take(20)
+                    .joinToString(" ") { it.second.joinToString(" ") }
             }
             Sw00InputFormat.XLSX -> {
                 val rows = readXlsxAllRows(bytes)
@@ -129,10 +265,17 @@ object Sw00ErpNormalizer {
                 txt.take(4000)
             }
         }
-        return detectProfileFromHeaderText(probe)
+        return detectProfileFromHeaderTextOrNull(probe)
     }
 
-    fun detectProfileFromHeaderText(headerText: String): Sw00ErpProfile {
+    fun detectProfileFromScrubbed(bytes: ByteArray, format: Sw00InputFormat): Sw00ErpProfile =
+        detectProfileFromScrubbedOrNull(bytes, format)
+            ?: throw OnboardingError(
+                "ERR_SW00_UNRECOGNIZED_SCHEMA",
+                "Unrecognized $format ERP schema; route unseen schemas through BT-17 unseen-schema discovery instead of silent DOUZONE fallback",
+            )
+
+    fun detectProfileFromHeaderTextOrNull(headerText: String): Sw00ErpProfile? {
         val lower = CanonicalJson.normalizeNfc(headerText).lowercase()
         return when {
             lower.contains("refdate") || lower.contains("ojdt") || lower.contains("jdt1") ||
@@ -143,31 +286,49 @@ object Sw00ErpNormalizer {
                 lower.contains("younglimwon") -> Sw00ErpProfile.YOUNGLIMWON
             lower.contains("순번") || lower.contains("ecount") || lower.contains("부가세유형") ||
                 (lower.contains("일자") && lower.contains("프로젝트")) -> Sw00ErpProfile.ECOUNT
-            else -> Sw00ErpProfile.DOUZONE
+            lower.contains("douzone") || lower.contains("더존") || lower.contains("회계일자") ||
+                lower.contains("전표일자") || lower.contains("전표번호") || lower.contains("세무구분") ||
+                lower.contains("차대구분") || lower.contains("taxinvoice") -> Sw00ErpProfile.DOUZONE
+            else -> null
         }
     }
+
+    fun detectProfileFromHeaderText(headerText: String): Sw00ErpProfile =
+        detectProfileFromHeaderTextOrNull(headerText)
+            ?: throw OnboardingError(
+                "ERR_SW00_UNRECOGNIZED_SCHEMA",
+                "Unrecognized ERP header schema (no SAP_KR/YOUNGLIMWON/ECOUNT/DOUZONE signature matched); route through BT-17 discovery",
+            )
 
     fun normalizeScrubbedArtifact(
         artifact: Sw00ScrubbedArtifact,
         profileOverride: Sw00ErpProfile? = null,
+        unseenSchemaFallback: ((Sw00ScrubbedArtifact) -> Sw00NormalizedLedger)? = null,
     ): Sw00NormalizedLedger {
         // Always enforce Room-1 zero-PII air-lock before parsing any SW00 artifact.
         Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact)
 
-        return when (artifact.inputFormat) {
-            Sw00InputFormat.CSV, Sw00InputFormat.TSV -> {
-                val (text, _, _) = Sw00LocalPiiScrubber.decodeFlatTextStrict(artifact.scrubbedBytes)
-                val delimiter = if (artifact.inputFormat == Sw00InputFormat.TSV) '\t' else ','
-                val rawRows = text.split("\r\n", "\n").mapIndexed { idx, line ->
-                    (idx + 1) to Sw00LocalPiiScrubber.parseDelimitedLine(line, delimiter)
+        try {
+            return when (artifact.inputFormat) {
+                Sw00InputFormat.CSV, Sw00InputFormat.TSV -> {
+                    val (text, _, _) = Sw00LocalPiiScrubber.decodeFlatTextStrict(artifact.scrubbedBytes)
+                    val delimiter = if (artifact.inputFormat == Sw00InputFormat.TSV) '\t' else ','
+                    val rawRows = Sw00LocalPiiScrubber.parseDelimitedRecords(text, delimiter)
+                    normalizeTabularRows(rawRows, artifact.inputFormat, profileOverride)
                 }
-                normalizeTabularRows(rawRows, artifact.inputFormat, profileOverride)
+                Sw00InputFormat.XLSX -> {
+                    val rawRows = readXlsxAllRows(artifact.scrubbedBytes)
+                    normalizeTabularRows(rawRows, Sw00InputFormat.XLSX, profileOverride)
+                }
+                Sw00InputFormat.XML -> normalizeXmlBytes(artifact.scrubbedBytes, profileOverride)
             }
-            Sw00InputFormat.XLSX -> {
-                val rawRows = readXlsxAllRows(artifact.scrubbedBytes)
-                normalizeTabularRows(rawRows, Sw00InputFormat.XLSX, profileOverride)
+        } catch (ex: OnboardingError) {
+            if (unseenSchemaFallback != null &&
+                (ex.code == "ERR_SW00_UNRECOGNIZED_SCHEMA" || ex.code == "ERR_SW00_HEADER_NOT_FOUND")
+            ) {
+                return unseenSchemaFallback(artifact)
             }
-            Sw00InputFormat.XML -> normalizeXmlBytes(artifact.scrubbedBytes, profileOverride)
+            throw ex
         }
     }
 
@@ -185,7 +346,10 @@ object Sw00ErpNormalizer {
             }
         }
         if (headerRowIdx < 0) {
-            throw OnboardingError("ERR_SW00_HEADER_NOT_FOUND", "Could not locate ERP journal header row in $format export")
+            throw OnboardingError(
+                "ERR_SW00_UNRECOGNIZED_SCHEMA",
+                "Unrecognized ERP tabular header schema in $format export; route through BT-17 unseen-schema discovery",
+            )
         }
 
         val headerLineNo = rawRows[headerRowIdx].first
@@ -315,10 +479,14 @@ object Sw00ErpNormalizer {
         val root = doc.documentElement
         val rootTag = (root.localName ?: root.nodeName).lowercase()
         val erpAttr = root.getAttribute("erp").ifEmpty { root.getAttribute("profile") }
-        val profile = profileOverride ?: if (erpAttr.isNotEmpty()) {
-            detectProfileFromHeaderText(erpAttr)
-        } else {
-            Sw00ErpProfile.DOUZONE
+        val profile = when {
+            profileOverride != null -> profileOverride
+            erpAttr.isNotEmpty() -> detectProfileFromHeaderText(erpAttr)
+            rootTag.contains("taxinvoice") -> Sw00ErpProfile.DOUZONE
+            else -> throw OnboardingError(
+                "ERR_SW00_UNRECOGNIZED_SCHEMA",
+                "XML root <$rootTag> missing recognized erp/profile attribute (non-TaxInvoice XML refuses silent DOUZONE fallback)",
+            )
         }
 
         val lines = mutableListOf<NormalizedJournalLine>()
@@ -580,7 +748,7 @@ object Sw00ErpNormalizer {
     }
 
     private fun isSubtotalOrPageBreakRow(cols: List<String>, dateColIdx: Int?): Boolean {
-        val firstNonEmpty = cols.firstOrNull { it.isNotEmpty() }?.uppercase() ?: return true
+        val firstNonEmpty = cols.firstOrNull { it.isNotEmpty() }?.removePrefix("'")?.uppercase() ?: return true
         if (firstNonEmpty.startsWith("---") || firstNonEmpty.startsWith("===")) return true
         if (firstNonEmpty.startsWith("PAGE ") || firstNonEmpty.startsWith("페이지")) return true
         val hasValidDate = dateColIdx != null && parseFlexibleDate(cols.getOrNull(dateColIdx) ?: "") != null
@@ -686,10 +854,14 @@ object Sw00ErpNormalizer {
     }
 
     private fun isInternalOrSystemAccount(accountCode: String, accountName: String): Boolean {
-        val c = accountCode.trim()
-        return c in setOf("10100", "10300", "13500", "25500", "81100", "81800", "82200", "90100") ||
-            accountName.contains("현금") || accountName.contains("보통예금") ||
-            accountName.contains("부가세") || accountName.contains("감가상각")
+        val cls = KoreanAccountClassifier.classify(accountCode, accountName)
+        return cls in setOf(
+            CanonicalKoreanAccountClass.CASH_AND_BANK,
+            CanonicalKoreanAccountClass.VAT_INPUT,
+            CanonicalKoreanAccountClass.VAT_OUTPUT,
+        ) ||
+            accountCode.trim() in setOf("81100", "81800", "82200", "90100", "8110", "8180", "8220", "9010") ||
+            accountName.contains("감가상각")
     }
 
     internal fun readXlsxAllRowsInternal(xlsxBytes: ByteArray): List<Pair<Int, List<String>>> =

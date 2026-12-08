@@ -561,6 +561,7 @@ class WebWorkbenchIntegrationTest {
         assertEquals(303, sw01Resp.statusCode(), "Stage 5 SW01 verify failed: ${sw01Resp.body()}")
         val caseHtml5 = getPage(casePath).body()
         val sw01ReceiptDb = writerPool.connection.use { conn ->
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, firm1Entity.value)
             conn.prepareStatement("SELECT sw01_receipt_json::text FROM web_workbench.shadow_workflow_case WHERE entity_id = ? ORDER BY created_at_utc DESC LIMIT 1").use { ps ->
                 ps.setString(1, firm1Entity.value)
                 ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else "" }
@@ -720,10 +721,11 @@ class WebWorkbenchIntegrationTest {
                 }
             }
 
-            // Forward v1 -> v2 evolution without data loss + idempotent replay + deterministic projection rebuild.
+            // Forward v1 -> v2 + V003 FORCE RLS evolution without data loss + idempotent replay + deterministic projection rebuild.
             val v2Rep = WebWorkbenchDatabaseBootstrap.applyForwardMigrations(drillCfg)
-            assertEquals(1, v2Rep.newlyApplied.size)
-            assertEquals("V002__web_workbench_v2_evolution", v2Rep.newlyApplied.single().migrationId)
+            assertEquals(2, v2Rep.newlyApplied.size)
+            assertEquals("V002__web_workbench_v2_evolution", v2Rep.newlyApplied[0].migrationId)
+            assertEquals("V003__web_workbench_force_rls_and_fks", v2Rep.newlyApplied[1].migrationId)
             assertEquals(0, WebWorkbenchDatabaseBootstrap.applyForwardMigrations(drillCfg).newlyApplied.size)
 
             val proj1 = WebWorkbenchDatabaseBootstrap.executeTestEphemeralProjectionRebuildDrill(drillCfg, firm1Entity)
@@ -741,6 +743,176 @@ class WebWorkbenchIntegrationTest {
                     }
                 }
             }
+        }
+    }
+
+    @Test
+    fun test04ForceRlsCrossTenantIsolationIdorStrictStage4GateHttp413AndCompositeFk() {
+        // 1. Verify ENABLE + FORCE ROW LEVEL SECURITY on ALL 3 web_workbench.* tables in pg_class.
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
+            conn.prepareStatement(
+                """
+                SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'web_workbench' AND c.relkind = 'r' AND c.relname <> 'schema_migrations'
+                ORDER BY c.relname
+                """.trimIndent(),
+            ).use { ps ->
+                ps.executeQuery().use { rs ->
+                    val tables = mutableListOf<String>()
+                    while (rs.next()) {
+                        val name = rs.getString("relname")
+                        assertTrue(rs.getBoolean("relrowsecurity"), "web_workbench.$name must have ENABLE RLS")
+                        assertTrue(rs.getBoolean("relforcerowsecurity"), "web_workbench.$name must have FORCE RLS")
+                        tables.add(name)
+                    }
+                    assertEquals(
+                        listOf("g53_workbench_monthly_summary", "shadow_stage_audit", "shadow_workflow_case"),
+                        tables,
+                    )
+                }
+            }
+        }
+
+        // 2. Stage 1 + Stage 2 case under FIRM1; verify Stage 4 strictly rejects DRAFT_READY (must reach DIFF_READY first).
+        val sampleCsv = """
+            회계일자,전표번호,계정코드,계정과목명,거래처코드,차변금액,대변금액,적요,증빙구분
+            2026-11-18,P2P-GATE-1,50100,상품매입,V-HANBIT-01,1000000,0,게이트 검증,TAX_INVOICE
+            2026-11-18,P2P-GATE-1,25100,외상매입금,V-HANBIT-01,0,1000000,게이트 검증,TAX_INVOICE
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val created = service.stage1UploadSourceDoc(firm1Entity, "gate_test.csv", sampleCsv)
+        val drafted = service.stage2GenerateDraft(created.caseId)
+        assertEquals(WorkbenchStage.DRAFT_READY, drafted.stage)
+
+        val skipDiffErr = assertFailsWith<WebWorkbenchError> {
+            service.stage4SubmitReviewerDecision(
+                caseId = drafted.caseId,
+                reviewerActor = acctMgrActor,
+                decision = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
+                rationaleNote = "Attempting to skip Stage 3 diff",
+            )
+        }
+        assertEquals("ERR_WORKBENCH_STAGE_ORDER", skipDiffErr.code)
+        assertEquals(409, skipDiffErr.httpStatus)
+
+        // 3. Cross-tenant FORCE RLS + IDOR proof:
+        //    - Unset app.current_entity_id returns 0 rows.
+        //    - Entity B cannot read/mutate FIRM1 rows directly or via WebWorkbenchService.loadCaseOrThrow.
+        val otherEntity = EntityId("FIRM2_TENANT_B")
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            // Unset GUC -> 0 rows
+            conn.createStatement().use { st ->
+                st.executeQuery("SELECT COUNT(*) FROM web_workbench.shadow_workflow_case").use { rs ->
+                    rs.next()
+                    assertEquals(0, rs.getInt(1), "Unset app.current_entity_id must see 0 web_workbench cases")
+                }
+                st.executeQuery("SELECT COUNT(*) FROM web_workbench.shadow_stage_audit").use { rs ->
+                    rs.next()
+                    assertEquals(0, rs.getInt(1), "Unset app.current_entity_id must see 0 shadow_stage_audit rows")
+                }
+            }
+            // Entity B context -> 0 rows visible & 0 rows updated on Entity A's case_id
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, otherEntity.value)
+            conn.prepareStatement("SELECT COUNT(*) FROM web_workbench.shadow_workflow_case WHERE case_id = ?").use { ps ->
+                ps.setObject(1, drafted.caseId)
+                ps.executeQuery().use { rs ->
+                    rs.next()
+                    assertEquals(0, rs.getInt(1), "Entity B must NOT see Entity A's shadow_workflow_case")
+                }
+            }
+            conn.prepareStatement("UPDATE web_workbench.shadow_workflow_case SET reviewer_note = 'PWNED' WHERE case_id = ?").use { ps ->
+                ps.setObject(1, drafted.caseId)
+                assertEquals(0, ps.executeUpdate(), "Entity B must NOT mutate Entity A's shadow_workflow_case")
+            }
+            // Composite parent FK + RLS block cross-tenant/orphan audit insert
+            assertFailsWith<SQLException> {
+                conn.prepareStatement(
+                    """
+                    INSERT INTO web_workbench.shadow_stage_audit (
+                        audit_id, case_ref, entity_id, stage, actor_label, detail_json
+                    ) VALUES (?, ?, ?, 'SOURCE_DOC', 'attacker', '{}'::jsonb)
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, UUID.randomUUID())
+                    ps.setObject(2, drafted.caseId)
+                    ps.setString(3, otherEntity.value)
+                    ps.executeUpdate()
+                }
+            }
+            conn.rollback()
+        }
+
+        // Cross-tenant IDOR check via second tenant-scoped WebWorkbenchService instance
+        val otherService = WebWorkbenchService(
+            writerPool = writerPool,
+            writeGate = writeGate,
+            cpaCfg = cpaCfg,
+            scopeConfig = Firm1ShadowScopeConfig(allowedEntityId = otherEntity, allowedFormat = Sw00InputFormat.CSV),
+            localScrubberSalt = localSalt,
+            sw01ArtifactRoot = sw01Dir,
+        )
+        val idorErr = assertFailsWith<WebWorkbenchError> { otherService.loadCaseOrThrow(drafted.caseId) }
+        assertEquals("ERR_WORKBENCH_CASE_NOT_FOUND", idorErr.code)
+        assertEquals(404, idorErr.httpStatus)
+
+        // 4. Composite FK check even within same tenant (orphan case_ref fails SQLSTATE 23503)
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, firm1Entity.value)
+            val fkErr = assertFailsWith<SQLException> {
+                conn.prepareStatement(
+                    """
+                    INSERT INTO web_workbench.shadow_stage_audit (
+                        audit_id, case_ref, entity_id, stage, actor_label, detail_json
+                    ) VALUES (?, ?, ?, 'SOURCE_DOC', 'test', '{}'::jsonb)
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, UUID.randomUUID())
+                    ps.setObject(2, UUID.randomUUID())
+                    ps.setString(3, firm1Entity.value)
+                    ps.executeUpdate()
+                }
+            }
+            assertEquals("23503", fkErr.sqlState, "Orphan case_ref must trigger FK violation 23503")
+            conn.rollback()
+        }
+
+        // 5. Bounded HTTP POST body limits -> HTTP 413 on upload and form actions!
+        WebWorkbenchServer(
+            service = service,
+            defaultReviewerActor = acctMgrActor,
+            port = 0,
+            maxUploadBodyBytes = 512L,
+            maxFormBodyBytes = 128L,
+        ).use { boundedServer ->
+            val bPort = boundedServer.start()
+            val bBase = "http://127.0.0.1:$bPort"
+
+            val bigUploadReq = HttpRequest.newBuilder(URI.create("$bBase/cases/upload"))
+                .header("Content-Type", "text/csv; charset=utf-8")
+                .header("Accept", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString("A".repeat(1024), StandardCharsets.UTF_8))
+                .build()
+            val bigUploadResp = http.send(bigUploadReq, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+            assertEquals(413, bigUploadResp.statusCode())
+            assertEquals(
+                "ERR_WORKBENCH_PAYLOAD_TOO_LARGE",
+                CanonicalJson.mapper.readTree(bigUploadResp.body()).path("error_code").asText(),
+            )
+
+            val bigFormReq = HttpRequest.newBuilder(URI.create("$bBase/cases/${drafted.caseId}/review"))
+                .header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+                .header("Accept", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString("rationale=" + "X".repeat(300), StandardCharsets.UTF_8))
+                .build()
+            val bigFormResp = http.send(bigFormReq, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+            assertEquals(413, bigFormResp.statusCode())
+            assertEquals(
+                "ERR_WORKBENCH_PAYLOAD_TOO_LARGE",
+                CanonicalJson.mapper.readTree(bigFormResp.body()).path("error_code").asText(),
+            )
         }
     }
 }

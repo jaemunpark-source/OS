@@ -240,6 +240,7 @@ class Phase2MigrationSeamsAndBt17Test {
             )
         }
         writerPool.connection.use { conn ->
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entitySeam1.value)
             conn.prepareStatement("SELECT COUNT(*) FROM onboarding.rule_reply_compilation WHERE entity_id = ?").use { ps ->
                 ps.setString(1, entitySeam1.value)
                 ps.executeQuery().use { rs ->
@@ -278,6 +279,7 @@ class Phase2MigrationSeamsAndBt17Test {
 
         // Verify persisted counts in PG18.
         writerPool.connection.use { conn ->
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entitySeam1.value)
             conn.prepareStatement("SELECT COUNT(*) FROM onboarding.rule_reply_voucher_transform WHERE compilation_ref = ?").use { ps ->
                 ps.setObject(1, res.compilationId)
                 ps.executeQuery().use { rs ->
@@ -489,6 +491,7 @@ class Phase2MigrationSeamsAndBt17Test {
         assertEquals(unseenProfileId, scanResult.effectiveProfileId())
         assertEquals(0L, scanResult.financialBridge.trialBalanceDriftKrw)
         writerPool.connection.use { conn ->
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityBt17.value)
             conn.prepareStatement("SELECT erp_profile FROM onboarding.sw00_scan_run WHERE scan_id = ?").use { ps ->
                 ps.setObject(1, scanResult.scanId)
                 ps.executeQuery().use { rs ->
@@ -513,6 +516,7 @@ class Phase2MigrationSeamsAndBt17Test {
         }
         assertEquals("ERR_BT17_UNMAPPABLE_SCHEMA_QUARANTINED", qErr.code)
         writerPool.connection.use { conn ->
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityBt17.value)
             conn.prepareStatement("SELECT COUNT(*) FROM onboarding.bt17_quarantine_log WHERE entity_id = ? AND reason_code = ?").use { ps ->
                 ps.setString(1, entityBt17.value)
                 ps.setString(2, "ERR_BT17_UNMAPPABLE_SCHEMA_QUARANTINED")
@@ -526,6 +530,7 @@ class Phase2MigrationSeamsAndBt17Test {
         // Negative SQL CHECK proof: invalid/malformed erp_profile still triggers SQLSTATE 23514.
         writerPool.connection.use { conn ->
             conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityBt17.value)
             val sqlEx = assertFailsWith<SQLException> {
                 conn.prepareStatement(
                     """

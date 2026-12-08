@@ -7,6 +7,7 @@ import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.EntityId
 import kr.ai.os.onboarding.DisabledBranchId
 import kr.ai.os.onboarding.Firm1ShadowScopeConfig
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.net.InetSocketAddress
 import java.net.URLDecoder
@@ -22,6 +23,8 @@ class WebWorkbenchServer(
     private val service: WebWorkbenchService,
     private val defaultReviewerActor: ActorRef,
     port: Int = 0,
+    private val maxUploadBodyBytes: Long = MAX_UPLOAD_BODY_BYTES,
+    private val maxFormBodyBytes: Long = MAX_FORM_BODY_BYTES,
 ) : Closeable {
     private val server: HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", port), 0)
     private val executor = Executors.newFixedThreadPool(4)
@@ -75,7 +78,7 @@ class WebWorkbenchServer(
 
         if (method == "POST" && path == "/cases/upload") {
             val contentType = ex.requestHeaders.getFirst("Content-Type")?.lowercase().orEmpty()
-            val bodyBytes = ex.requestBody.readBytes()
+            val bodyBytes = readBoundedBody(ex, maxUploadBodyBytes)
             val (entityIdStr, fileName, workflowCode, payloadBytes) = if (contentType.contains("application/x-www-form-urlencoded")) {
                 val form = parseFormUrlEncoded(String(bodyBytes, StandardCharsets.UTF_8))
                 val eid = form["entity_id"]?.ifBlank { null } ?: service.scopeConfig.allowedEntityId.value
@@ -114,7 +117,7 @@ class WebWorkbenchServer(
                     return
                 }
                 method == "POST" && caseSegments.size == 3 && caseSegments[2] == "draft" -> {
-                    val form = parseFormUrlEncoded(String(ex.requestBody.readBytes(), StandardCharsets.UTF_8))
+                    val form = parseFormUrlEncoded(String(readBoundedBody(ex, maxFormBodyBytes), StandardCharsets.UTF_8))
                     val reqLive = form["lane5a_live_autopost"].equals("true", ignoreCase = true)
                     val updated = service.stage2GenerateDraft(caseId, requestLane5aLiveAutoPost = reqLive)
                     if (wantsJson(ex)) {
@@ -125,7 +128,7 @@ class WebWorkbenchServer(
                     return
                 }
                 method == "POST" && caseSegments.size == 3 && caseSegments[2] == "diff" -> {
-                    val form = parseFormUrlEncoded(String(ex.requestBody.readBytes(), StandardCharsets.UTF_8))
+                    val form = parseFormUrlEncoded(String(readBoundedBody(ex, maxUploadBodyBytes), StandardCharsets.UTF_8))
                     val incCsv = form["incumbent_csv"].orEmpty().toByteArray(StandardCharsets.UTF_8)
                     val updated = service.stage3ComputeIncumbentDiff(caseId, incCsv)
                     if (wantsJson(ex)) {
@@ -144,7 +147,7 @@ class WebWorkbenchServer(
                     return
                 }
                 method == "POST" && caseSegments.size == 3 && caseSegments[2] == "review" -> {
-                    val form = parseFormUrlEncoded(String(ex.requestBody.readBytes(), StandardCharsets.UTF_8))
+                    val form = parseFormUrlEncoded(String(readBoundedBody(ex, maxFormBodyBytes), StandardCharsets.UTF_8))
                     val decStr = form["decision"]?.ifBlank { null } ?: ReviewerDecisionKind.ACCEPT_OS_DRAFT.name
                     val decision = ReviewerDecisionKind.entries.firstOrNull { it.name == decStr }
                         ?: throw WebWorkbenchError("ERR_WORKBENCH_INVALID_DECISION", "Invalid reviewer decision '$decStr'", 400)
@@ -216,7 +219,7 @@ class WebWorkbenchServer(
             handler(ex)
         } catch (err: WebWorkbenchError) {
             if (wantsJson(ex) || ex.requestURI.path.startsWith("/api/")) {
-                sendJson(
+                return sendJson(
                     ex,
                     err.httpStatus,
                     linkedMapOf(
@@ -233,11 +236,11 @@ class WebWorkbenchServer(
                     isolatedScreens = service.listIsolatedCustomerScreens(),
                     bannerError = "${err.code}: ${err.message}",
                 )
-                sendHtml(ex, err.httpStatus, html)
+                return sendHtml(ex, err.httpStatus, html)
             }
         } catch (err: kr.ai.os.core.Layer0Error) {
             val status = if (err.code.contains("FORBIDDEN") || err.code.contains("NOT_LIVE") || err.code.contains("ABOLISHED")) 403 else 400
-            sendJson(
+            return sendJson(
                 ex,
                 status,
                 linkedMapOf(
@@ -247,7 +250,7 @@ class WebWorkbenchServer(
                 ),
             )
         } catch (e: Exception) {
-            sendJson(
+            return sendJson(
                 ex,
                 500,
                 linkedMapOf(
@@ -259,6 +262,36 @@ class WebWorkbenchServer(
         } finally {
             ex.close()
         }
+    }
+
+    private fun readBoundedBody(ex: HttpExchange, maxBytes: Long): ByteArray {
+        val declaredLen = ex.requestHeaders.getFirst("Content-Length")?.trim()?.toLongOrNull()
+        if (declaredLen != null && declaredLen > maxBytes) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_PAYLOAD_TOO_LARGE",
+                "Request Content-Length ($declaredLen bytes) exceeds limit ($maxBytes bytes)",
+                httpStatus = 413,
+            )
+        }
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0L
+        ex.requestBody.use { stream ->
+            while (true) {
+                val n = stream.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw WebWorkbenchError(
+                        "ERR_WORKBENCH_PAYLOAD_TOO_LARGE",
+                        "Request body exceeded limit ($maxBytes bytes)",
+                        httpStatus = 413,
+                    )
+                }
+                out.write(buf, 0, n)
+            }
+        }
+        return out.toByteArray()
     }
 
     private fun addSecurityHeaders(ex: HttpExchange) {
@@ -315,4 +348,9 @@ class WebWorkbenchServer(
     }
 
     private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+
+    companion object {
+        const val MAX_UPLOAD_BODY_BYTES: Long = 50L * 1024L * 1024L
+        const val MAX_FORM_BODY_BYTES: Long = 1L * 1024L * 1024L
+    }
 }

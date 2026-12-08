@@ -22,6 +22,7 @@ import kr.ai.os.onboarding.Bt05ShadowScopeGate
 import kr.ai.os.onboarding.DisabledBranchId
 import kr.ai.os.onboarding.Firm1ShadowScopeConfig
 import kr.ai.os.onboarding.NormalizedJournalLine
+import kr.ai.os.onboarding.OnboardingDatabaseBootstrap
 import kr.ai.os.onboarding.OnboardingError
 import kr.ai.os.onboarding.Sw00ErpNormalizer
 import kr.ai.os.onboarding.Sw00InputFormat
@@ -190,8 +191,8 @@ class WebWorkbenchService(
             Bt05ShadowScopeGate.assertJournalLinesWithinShadowScope(scopeConfig, ledger.lines)
         }
 
-        val totalDebit = ledger.lines.sumOf { it.debitKrw }
-        val totalCredit = ledger.lines.sumOf { it.creditKrw }
+        val totalDebit = ledger.lines.fold(0L) { acc, l -> Math.addExact(acc, l.debitKrw) }
+        val totalCredit = ledger.lines.fold(0L) { acc, l -> Math.addExact(acc, l.creditKrw) }
         if (totalDebit <= 0L || totalDebit != totalCredit) {
             throw WebWorkbenchError(
                 "ERR_WORKBENCH_UNBALANCED_SOURCE_DOC",
@@ -209,6 +210,7 @@ class WebWorkbenchService(
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityId.value)
                 conn.prepareStatement(
                     """
                     INSERT INTO web_workbench.shadow_workflow_case (
@@ -267,7 +269,7 @@ class WebWorkbenchService(
         }
         val existing = loadCaseOrThrow(caseId)
         val draftLegs = existing.normalizedLines
-        val netSum = draftLegs.sumOf { it.signedAmountKrw }
+        val netSum = draftLegs.fold(0L) { acc, l -> Math.addExact(acc, l.signedAmountKrw) }
         if (netSum != 0L) {
             throw WebWorkbenchError("ERR_WORKBENCH_DRAFT_UNBALANCED", "Draft legs failed ₩0 sum conservation (net=$netSum)", 422)
         }
@@ -276,6 +278,7 @@ class WebWorkbenchService(
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, existing.entityId)
                 conn.prepareStatement(
                     """
                     UPDATE web_workbench.shadow_workflow_case
@@ -340,12 +343,12 @@ class WebWorkbenchService(
         val osByKey = linkedMapOf<Triple<String, String, String>, Long>()
         for (l in existing.draftLegs) {
             val k = Triple(l.voucherNo, l.accountCode, l.counterpartyCode)
-            osByKey[k] = (osByKey[k] ?: 0L) + l.signedAmountKrw
+            osByKey[k] = Math.addExact(osByKey[k] ?: 0L, l.signedAmountKrw)
         }
         val incByKey = linkedMapOf<Triple<String, String, String>, Long>()
         for (l in incumbentLedger.lines) {
             val k = Triple(l.voucherNo, l.accountCode, l.counterpartyCode)
-            incByKey[k] = (incByKey[k] ?: 0L) + (l.debitKrw - l.creditKrw)
+            incByKey[k] = Math.addExact(incByKey[k] ?: 0L, Math.subtractExact(l.debitKrw, l.creditKrw))
         }
 
         val allKeys = (osByKey.keys + incByKey.keys).sortedWith(
@@ -381,6 +384,7 @@ class WebWorkbenchService(
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, existing.entityId)
                 conn.prepareStatement(
                     """
                     UPDATE web_workbench.shadow_workflow_case
@@ -438,7 +442,7 @@ class WebWorkbenchService(
         }
 
         val existing = loadCaseOrThrow(caseId)
-        if (existing.stage != WorkbenchStage.DIFF_READY && existing.stage != WorkbenchStage.DRAFT_READY) {
+        if (existing.stage != WorkbenchStage.DIFF_READY) {
             throw WebWorkbenchError("ERR_WORKBENCH_STAGE_ORDER", "Case must reach DIFF_READY before reviewer decision", 409)
         }
 
@@ -498,6 +502,7 @@ class WebWorkbenchService(
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, existing.entityId)
                 conn.prepareStatement(
                     """
                     UPDATE web_workbench.shadow_workflow_case
@@ -576,6 +581,7 @@ class WebWorkbenchService(
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, existing.entityId)
                 conn.prepareStatement(
                     """
                     UPDATE web_workbench.shadow_workflow_case
@@ -622,27 +628,35 @@ class WebWorkbenchService(
     fun listCases(): List<ShadowWorkflowCaseView> {
         val out = mutableListOf<ShadowWorkflowCaseView>()
         writerPool.connection.use { conn ->
-            conn.prepareStatement(
-                """
-                SELECT case_id, entity_id, workflow_code, source_format, source_file_name, source_sha256,
-                       stage, lane5a_mode, staff_ai_enabled, daily_double_approval_enabled,
-                       total_debit_krw, total_credit_krw, voucher_count,
-                       normalized_lines_json, draft_json, diff_json, diff_exception_count,
-                       reviewer_seat_id, reviewer_decision, reviewer_note,
-                       signed_t3_ref, signed_b1_ref,
-                       sw01_verdict, sw01_manifest_sha256, sw01_checks_passed, sw01_checks_total,
-                       created_at_utc, updated_at_utc
-                FROM web_workbench.shadow_workflow_case
-                WHERE entity_id = ?
-                ORDER BY created_at_utc DESC
-                """.trimIndent(),
-            ).use { ps ->
-                ps.setString(1, scopeConfig.allowedEntityId.value)
-                ps.executeQuery().use { rs ->
-                    while (rs.next()) {
-                        out.add(readCaseRow(rs))
+            conn.autoCommit = false
+            try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, scopeConfig.allowedEntityId.value)
+                conn.prepareStatement(
+                    """
+                    SELECT case_id, entity_id, workflow_code, source_format, source_file_name, source_sha256,
+                           stage, lane5a_mode, staff_ai_enabled, daily_double_approval_enabled,
+                           total_debit_krw, total_credit_krw, voucher_count,
+                           normalized_lines_json, draft_json, diff_json, diff_exception_count,
+                           reviewer_seat_id, reviewer_decision, reviewer_note,
+                           signed_t3_ref, signed_b1_ref,
+                           sw01_verdict, sw01_manifest_sha256, sw01_checks_passed, sw01_checks_total,
+                           created_at_utc, updated_at_utc
+                    FROM web_workbench.shadow_workflow_case
+                    WHERE entity_id = ?
+                    ORDER BY created_at_utc DESC
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, scopeConfig.allowedEntityId.value)
+                    ps.executeQuery().use { rs ->
+                        while (rs.next()) {
+                            out.add(readCaseRow(rs))
+                        }
                     }
                 }
+                conn.commit()
+            } catch (e: Throwable) {
+                runCatching { conn.rollback() }
+                throw e
             }
         }
         return out
@@ -650,27 +664,34 @@ class WebWorkbenchService(
 
     fun loadCaseOrThrow(caseId: UUID): ShadowWorkflowCaseView {
         writerPool.connection.use { conn ->
-            conn.prepareStatement(
-                """
-                SELECT case_id, entity_id, workflow_code, source_format, source_file_name, source_sha256,
-                       stage, lane5a_mode, staff_ai_enabled, daily_double_approval_enabled,
-                       total_debit_krw, total_credit_krw, voucher_count,
-                       normalized_lines_json, draft_json, diff_json, diff_exception_count,
-                       reviewer_seat_id, reviewer_decision, reviewer_note,
-                       signed_t3_ref, signed_b1_ref,
-                       sw01_verdict, sw01_manifest_sha256, sw01_checks_passed, sw01_checks_total,
-                       created_at_utc, updated_at_utc
-                FROM web_workbench.shadow_workflow_case
-                WHERE case_id = ?
-                """.trimIndent(),
-            ).use { ps ->
-                ps.setObject(1, caseId)
-                ps.executeQuery().use { rs ->
-                    if (!rs.next()) {
-                        throw WebWorkbenchError("ERR_WORKBENCH_CASE_NOT_FOUND", "Shadow workflow case '$caseId' not found", 404)
+            conn.autoCommit = false
+            try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, scopeConfig.allowedEntityId.value)
+                val row = conn.prepareStatement(
+                    """
+                    SELECT case_id, entity_id, workflow_code, source_format, source_file_name, source_sha256,
+                           stage, lane5a_mode, staff_ai_enabled, daily_double_approval_enabled,
+                           total_debit_krw, total_credit_krw, voucher_count,
+                           normalized_lines_json, draft_json, diff_json, diff_exception_count,
+                           reviewer_seat_id, reviewer_decision, reviewer_note,
+                           signed_t3_ref, signed_b1_ref,
+                           sw01_verdict, sw01_manifest_sha256, sw01_checks_passed, sw01_checks_total,
+                           created_at_utc, updated_at_utc
+                    FROM web_workbench.shadow_workflow_case
+                    WHERE case_id = ? AND entity_id = ?
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, caseId)
+                    ps.setString(2, scopeConfig.allowedEntityId.value)
+                    ps.executeQuery().use { rs ->
+                        if (rs.next()) readCaseRow(rs) else null
                     }
-                    return readCaseRow(rs)
                 }
+                conn.commit()
+                return row ?: throw WebWorkbenchError("ERR_WORKBENCH_CASE_NOT_FOUND", "Shadow workflow case '$caseId' not found", 404)
+            } catch (e: Throwable) {
+                runCatching { conn.rollback() }
+                throw e
             }
         }
     }

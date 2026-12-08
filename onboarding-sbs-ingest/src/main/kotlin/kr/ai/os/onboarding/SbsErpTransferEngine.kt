@@ -943,7 +943,7 @@ object SbsTransferProtocol {
             }
             var cleanMatches = 0
             for (r in rows) {
-                actualPostedRevDebit += r.debitKrw
+                actualPostedRevDebit = addExactKrw(actualPostedRevDebit, r.debitKrw, "sbs.reconcile.actualPostedRevDebit")
                 val fieldErr = checkRowMatchesEntry(r, revEntry)
                 if (fieldErr != null) {
                     mismatches.add(fieldErr)
@@ -978,7 +978,7 @@ object SbsTransferProtocol {
             }
             var validRows = 0
             for (r in rows) {
-                actualPostedOrigDebit += r.debitKrw
+                actualPostedOrigDebit = addExactKrw(actualPostedOrigDebit, r.debitKrw, "sbs.reconcile.actualPostedOrigDebit")
                 val err = checkRowMatchesEntry(r, origEntry)
                 if (err != null) {
                     mismatches.add(err)
@@ -1041,13 +1041,18 @@ object SbsTransferProtocol {
             }
         }
 
-        val netDebitDriftKrw = (actualPostedOrigDebit - actualPostedRevDebit) - originalManifest.totalDebitKrw
+        val netDebitDriftKrw = Math.subtractExact(
+            Math.subtractExact(actualPostedOrigDebit, actualPostedRevDebit),
+            originalManifest.totalDebitKrw,
+        )
         val isClean = missingTags.isEmpty() &&
             unresolvedDuplicateTags.isEmpty() &&
             pendingTags.isEmpty() &&
             mismatches.isEmpty() &&
             reversalIssues.isEmpty() &&
+            outOfBand.isEmpty() &&
             netDebitDriftKrw == 0L &&
+            tbVerified &&
             tbAccountDrifts.isEmpty()
 
         return SbsReconciliationReport(
@@ -1303,9 +1308,47 @@ object SbsTransferProtocol {
 
 class SbsErpTransferService(
     private val writerPool: HikariDataSource,
-    private val writeGate: WriteGate,
+    @Suppress("unused") private val writeGate: WriteGate,
+    private val watermarkPort: MirrorWatermarkPort = PgMirrorWatermarkPort,
+    private val shadowScope: Firm1ShadowScopeConfig? = null,
 ) {
-    fun persistMasterSnapshot(snapshot: SbsMasterSnapshot): String {
+    private fun enforceShadowScopeOnVouchers(
+        entityId: EntityId,
+        workflowCode: String,
+        vouchers: Collection<SbsVoucherInput>,
+    ) {
+        val scope = shadowScope ?: return
+        Bt05ShadowScopeGate.assertEntityAndWorkflowInScope(scope, listOf(entityId), workflowCode)
+        val pseudoLines = vouchers.flatMap { v ->
+            v.lines.mapIndexed { idx, l ->
+                NormalizedJournalLine(
+                    sourceLineNo = idx + 1,
+                    erpProfile = Sw00ErpProfile.DOUZONE,
+                    voucherNo = v.sourceEventId.toString(),
+                    postingDate = v.postingDate,
+                    accountCode = l.accountCode,
+                    accountName = l.accountCode,
+                    counterpartyCode = l.partnerCode,
+                    debitKrw = l.debitKrw,
+                    creditKrw = l.creditKrw,
+                    memo = "${v.headerMemo} ${l.lineMemo}".trim(),
+                    costCenter = l.costCenterCode,
+                    evidenceType = v.voucherType,
+                )
+            }
+        }
+        if (pseudoLines.isNotEmpty()) {
+            Bt05ShadowScopeGate.assertJournalLinesWithinShadowScope(scope, pseudoLines)
+        }
+    }
+
+    fun persistMasterSnapshot(
+        snapshot: SbsMasterSnapshot,
+        workflowCode: String = Firm1ShadowScopeConfig.P2P_SHADOW_WORKFLOW_CODE,
+    ): String {
+        shadowScope?.let { scope ->
+            Bt05ShadowScopeGate.assertEntityAndWorkflowInScope(scope, listOf(snapshot.entityId), workflowCode)
+        }
         val sha = CanonicalJson.sha256Tagged(
             CanonicalJson.serialize(
                 linkedMapOf(
@@ -1323,6 +1366,7 @@ class SbsErpTransferService(
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, snapshot.entityId.value)
                 conn.prepareStatement(
                     """
                     INSERT INTO onboarding.sbs_erp_master_snapshot (
@@ -1354,13 +1398,19 @@ class SbsErpTransferService(
     /**
      * Persists a sealed SBS batch into PG18, honoring Room-1 outbox HOLD_UNWIND fences when linked to an outbox row.
      */
-    fun persistExportBundle(bundle: SbsExportBundle, outboxId: UUID? = null): SbsExportBundle {
+    fun persistExportBundle(
+        bundle: SbsExportBundle,
+        outboxId: UUID? = null,
+        workflowCode: String = Firm1ShadowScopeConfig.P2P_SHADOW_WORKFLOW_CODE,
+    ): SbsExportBundle {
+        enforceShadowScopeOnVouchers(bundle.manifest.entityId, workflowCode, bundle.vouchersByTag.values)
         SbsTransferProtocol.verifyBatchSeal(bundle.manifest, bundle.files)
         val m = bundle.manifest
 
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, m.entityId.value)
                 if (outboxId != null) {
                     val outboxRow = conn.prepareStatement(
                         "SELECT status, entity_id FROM public.outbound_dispatch_outbox WHERE outbox_id = ? FOR UPDATE",
@@ -1478,7 +1528,29 @@ class SbsErpTransferService(
         erpTrialBalance: List<ErpTrialBalanceEntry>? = null,
         outboxClaim: OutboxClaimedItem? = null,
         nowUtc: Instant = Instant.now(),
+        workflowCode: String = Firm1ShadowScopeConfig.P2P_SHADOW_WORKFLOW_CODE,
+        beforeCommitHook: (() -> Unit)? = null,
     ): SbsReconciliationReport {
+        shadowScope?.let { scope ->
+            Bt05ShadowScopeGate.assertEntityAndWorkflowInScope(scope, listOf(originalManifest.entityId), workflowCode)
+            val tbPseudoLines = originalManifest.trialBalanceVector.entries.mapIndexed { idx, (acct, net) ->
+                NormalizedJournalLine(
+                    sourceLineNo = idx + 1,
+                    erpProfile = Sw00ErpProfile.DOUZONE,
+                    voucherNo = originalManifest.batchId,
+                    postingDate = originalManifest.businessDate,
+                    accountCode = acct,
+                    accountName = acct,
+                    counterpartyCode = "",
+                    debitKrw = if (net >= 0L) net else 0L,
+                    creditKrw = if (net < 0L) -net else 0L,
+                    memo = "",
+                )
+            }
+            if (tbPseudoLines.isNotEmpty()) {
+                Bt05ShadowScopeGate.assertJournalLinesWithinShadowScope(scope, tbPseudoLines)
+            }
+        }
         if (outboxClaim != null && outboxClaim.entityId != originalManifest.entityId.value) {
             throw OnboardingError(
                 "ERR_OUTBOX_TENANT_MISMATCH",
@@ -1498,6 +1570,7 @@ class SbsErpTransferService(
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, rawReport.entityId.value)
                 if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN && outboxClaim != null) {
                     val outboxCheck = conn.prepareStatement(
                         "SELECT status, entity_id, claimed_by, dispatch_attempts FROM public.outbound_dispatch_outbox WHERE outbox_id = ? FOR UPDATE",
@@ -1542,7 +1615,7 @@ class SbsErpTransferService(
                 }
 
                 if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN) {
-                    stampedWatermarkUtc = OnboardingDatabaseBootstrap.upsertMirrorSyncWatermarkUtc(
+                    stampedWatermarkUtc = watermarkPort.upsertMirrorSyncWatermarkUtc(
                         conn = conn,
                         entityId = rawReport.entityId.value,
                         subledgerDomain = OnboardingSbsIngestModule.SUBLEDGER_SBS_ERP_GL,
@@ -1562,6 +1635,7 @@ class SbsErpTransferService(
                         "pending_unapproved_tags" to rawReport.pendingUnapprovedTags,
                         "mismatch_count" to rawReport.fieldMismatches.size,
                         "reversal_issues" to rawReport.reversalIssues,
+                        "out_of_band_erp_voucher_nos" to rawReport.outOfBandErpVoucherNos,
                         "net_debit_drift_krw" to rawReport.netDebitDriftKrw,
                         "tb_verified" to rawReport.tbVerified,
                         "tb_account_drifts" to rawReport.tbAccountDrifts.toSortedMap(),
@@ -1603,26 +1677,43 @@ class SbsErpTransferService(
                     ps.executeUpdate()
                 }
 
+                if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN && outboxClaim != null) {
+                    val receiptJson = CanonicalJson.serialize(
+                        linkedMapOf(
+                            "reconcile_id" to rawReport.reconcileId.toString(),
+                            "batch_id" to rawReport.batchId,
+                            "status" to "RECONCILED_CLEAN",
+                            "watermark_utc" to (stampedWatermarkUtc ?: nowUtc).toString(),
+                        ),
+                    )
+                    val updatedOutbox = conn.prepareStatement(
+                        """
+                        UPDATE public.outbound_dispatch_outbox
+                        SET status = 'DISPATCHED', vendor_receipt_json = ?::jsonb, updated_at_utc = clock_timestamp()
+                        WHERE outbox_id = ? AND entity_id = ? AND claimed_by = ? AND dispatch_attempts = ? AND status = 'DISPATCHING'
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setString(1, receiptJson)
+                        ps.setObject(2, outboxClaim.outboxId)
+                        ps.setString(3, rawReport.entityId.value)
+                        ps.setString(4, outboxClaim.claimedBy)
+                        ps.setInt(5, outboxClaim.dispatchAttempts)
+                        ps.executeUpdate()
+                    }
+                    if (updatedOutbox != 1) {
+                        throw OnboardingError(
+                            "ERR_OUTBOX_LEASE_FENCE_LOST",
+                            "Atomic outbox finalization lost lease for ${outboxClaim.outboxId} (worker=${outboxClaim.claimedBy}, attempt=${outboxClaim.dispatchAttempts})",
+                        )
+                    }
+                }
+
+                beforeCommitHook?.invoke()
                 conn.commit()
             } catch (e: Throwable) {
                 runCatching { conn.rollback() }
                 throw e
             }
-        }
-
-        if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN && outboxClaim != null) {
-            writeGate.outboxFinalize(
-                outboxId = outboxClaim.outboxId,
-                workerId = outboxClaim.claimedBy,
-                dispatchAttempts = outboxClaim.dispatchAttempts,
-                finalStatus = "DISPATCHED",
-                vendorReceipt = mapOf(
-                    "reconcile_id" to rawReport.reconcileId.toString(),
-                    "batch_id" to rawReport.batchId,
-                    "status" to "RECONCILED_CLEAN",
-                    "watermark_utc" to (stampedWatermarkUtc ?: nowUtc).toString(),
-                ),
-            )
         }
 
         return rawReport.copy(watermarkStampedUtc = stampedWatermarkUtc)

@@ -5,6 +5,7 @@ import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.PgConfig
 import kr.ai.os.onboarding.ForwardMigrationReport
+import kr.ai.os.onboarding.OnboardingDatabaseBootstrap
 import kr.ai.os.onboarding.ProjectionRebuildDrillReceipt
 import kr.ai.os.onboarding.SqlMigrationBootstrap
 import kr.ai.os.onboarding.SqlMigrationSpec
@@ -77,6 +78,12 @@ object WebWorkbenchDatabaseBootstrap {
             description = "G5-3 additive v1->v2 columns on shadow_workflow_case and monthly summary",
             resourcePath = "/sql/migrations/V002__web_workbench_v2_evolution.sql",
         ),
+        SqlMigrationSpec(
+            version = 3,
+            migrationId = "V003__web_workbench_force_rls_and_fks",
+            description = "Fail-closed FORCE RLS across all 3 web_workbench tables and composite tenant audit FK",
+            resourcePath = "/sql/migrations/V003__web_workbench_force_rls_and_fks.sql",
+        ),
     )
 
     /**
@@ -146,6 +153,7 @@ object WebWorkbenchDatabaseBootstrap {
                     st.execute("GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA $projectionSchema TO ${cfg.writerRole}")
                 }
 
+                OnboardingDatabaseBootstrap.setLocalEntityContext(adminConn, entityId)
                 adminConn.prepareStatement(
                     """
                     INSERT INTO $projectionSchema.workbench_monthly_rollup (

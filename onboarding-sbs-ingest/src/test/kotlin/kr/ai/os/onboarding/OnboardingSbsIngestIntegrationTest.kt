@@ -712,6 +712,7 @@ class OnboardingSbsIngestIntegrationTest {
 
         // Verify persisted PostgreSQL 18 rows + immutability trigger!
         writerPool.connection.use { conn ->
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entitySw00.value)
             conn.prepareStatement("SELECT bouncer_tier, trial_balance_drift_krw, workflows_executed_count FROM onboarding.sw00_scan_run WHERE scan_id = ?").use { ps ->
                 ps.setObject(1, result.scanId)
                 ps.executeQuery().use { rs ->
@@ -1455,6 +1456,7 @@ class OnboardingSbsIngestIntegrationTest {
 
         // Verify persisted PostgreSQL 18 counts (4 batches, 5 staging rows) & UTC watermark.
         writerPool.connection.use { conn ->
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityPlant.value)
             conn.prepareStatement("SELECT COUNT(*) FROM onboarding.plant_ingest_batch WHERE entity_id = ?").use { ps ->
                 ps.setString(1, entityPlant.value)
                 ps.executeQuery().use { rs ->
@@ -1557,6 +1559,7 @@ class OnboardingSbsIngestIntegrationTest {
 
         // Prove ZERO rows entered PG18 staging tables for any blocked EX-H04 attempt.
         writerPool.connection.use { conn ->
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, blockedEntity.value)
             conn.prepareStatement("SELECT COUNT(*) FROM onboarding.plant_ingest_batch WHERE entity_id = ?").use { ps ->
                 ps.setString(1, blockedEntity.value)
                 ps.executeQuery().use { rs ->
@@ -1948,6 +1951,7 @@ class OnboardingSbsIngestIntegrationTest {
             }.code,
         )
         writerPool.connection.use { conn ->
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entitySbs.value)
             conn.prepareStatement("SELECT synced_through_ts FROM public.mirror_sync_watermark WHERE entity_id = ? AND subledger_domain = 'SBS_ERP_GL'").use { ps ->
                 ps.setString(1, entitySbs.value)
                 ps.executeQuery().use { rs ->

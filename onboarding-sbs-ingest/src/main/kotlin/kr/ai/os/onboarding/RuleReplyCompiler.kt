@@ -231,8 +231,8 @@ object RuleReplyCompiler {
         var totalCredit = 0L
 
         for ((voucherNo, vLines) in byVoucher) {
-            val origDr = vLines.sumOf { it.debitKrw }
-            val origCr = vLines.sumOf { it.creditKrw }
+            val origDr = vLines.fold(0L) { acc, l -> addExactKrw(acc, l.debitKrw, "ruleReply.origDr@$voucherNo") }
+            val origCr = vLines.fold(0L) { acc, l -> addExactKrw(acc, l.creditKrw, "ruleReply.origCr@$voucherNo") }
             if (origDr != origCr) {
                 throw OnboardingError(
                     "ERR_RULE_REPLY_CONSERVATION_BROKEN",
@@ -266,10 +266,22 @@ object RuleReplyCompiler {
                             cur = cur.copy(evidenceType = rule.targetEvidenceType!!)
                         }
                         RuleReplyActionKind.SPLIT_GROSS_TO_NET_AND_VAT_10PCT -> {
+                            if (splitEmittedVat != null) {
+                                throw OnboardingError(
+                                    "ERR_RULE_REPLY_CANNOT_SPLIT_LINE",
+                                    "Line in voucher '$voucherNo' was already split by an earlier rule (rule=${rule.ruleId})",
+                                )
+                            }
                             if (cur.debitKrw > 0L && cur.creditKrw == 0L) {
                                 val gross = cur.debitKrw
                                 val vat = gross / 11L
-                                val supply = gross - vat
+                                if (vat <= 0L) {
+                                    throw OnboardingError(
+                                        "ERR_RULE_REPLY_CANNOT_SPLIT_LINE",
+                                        "Cannot split debit line with gross=$gross KRW (<11 KRW yields 0 VAT) in voucher '$voucherNo' (rule=${rule.ruleId})",
+                                    )
+                                }
+                                val supply = Math.subtractExact(gross, vat)
                                 cur = cur.copy(
                                     accountCode = rule.targetAccountCode?.ifBlank { cur.accountCode } ?: cur.accountCode,
                                     accountName = rule.targetAccountName?.ifBlank { cur.accountName } ?: cur.accountName,
@@ -277,20 +289,24 @@ object RuleReplyCompiler {
                                     supplyAmountKrw = supply,
                                     vatAmountKrw = vat,
                                 )
-                                if (vat > 0L) {
-                                    splitEmittedVat = origLine.copy(
-                                        accountCode = rule.vatAccountCode,
-                                        accountName = rule.vatAccountName,
-                                        debitKrw = vat,
-                                        creditKrw = 0L,
-                                        supplyAmountKrw = supply,
-                                        vatAmountKrw = vat,
-                                    )
-                                }
+                                splitEmittedVat = origLine.copy(
+                                    accountCode = rule.vatAccountCode,
+                                    accountName = rule.vatAccountName,
+                                    debitKrw = vat,
+                                    creditKrw = 0L,
+                                    supplyAmountKrw = supply,
+                                    vatAmountKrw = vat,
+                                )
                             } else if (cur.creditKrw > 0L && cur.debitKrw == 0L) {
                                 val gross = cur.creditKrw
                                 val vat = gross / 11L
-                                val supply = gross - vat
+                                if (vat <= 0L) {
+                                    throw OnboardingError(
+                                        "ERR_RULE_REPLY_CANNOT_SPLIT_LINE",
+                                        "Cannot split credit line with gross=$gross KRW (<11 KRW yields 0 VAT) in voucher '$voucherNo' (rule=${rule.ruleId})",
+                                    )
+                                }
+                                val supply = Math.subtractExact(gross, vat)
                                 cur = cur.copy(
                                     accountCode = rule.targetAccountCode?.ifBlank { cur.accountCode } ?: cur.accountCode,
                                     accountName = rule.targetAccountName?.ifBlank { cur.accountName } ?: cur.accountName,
@@ -298,16 +314,20 @@ object RuleReplyCompiler {
                                     supplyAmountKrw = supply,
                                     vatAmountKrw = vat,
                                 )
-                                if (vat > 0L) {
-                                    splitEmittedVat = origLine.copy(
-                                        accountCode = rule.vatAccountCode,
-                                        accountName = rule.vatAccountName,
-                                        debitKrw = 0L,
-                                        creditKrw = vat,
-                                        supplyAmountKrw = supply,
-                                        vatAmountKrw = vat,
-                                    )
-                                }
+                                splitEmittedVat = origLine.copy(
+                                    accountCode = rule.vatAccountCode,
+                                    accountName = rule.vatAccountName,
+                                    debitKrw = 0L,
+                                    creditKrw = vat,
+                                    supplyAmountKrw = supply,
+                                    vatAmountKrw = vat,
+                                )
+                            } else {
+                                throw OnboardingError(
+                                    "ERR_RULE_REPLY_CANNOT_SPLIT_LINE",
+                                    "SPLIT_GROSS_TO_NET_AND_VAT_10PCT requires a strictly single-sided positive line " +
+                                        "(voucher='$voucherNo', debit=${cur.debitKrw}, credit=${cur.creditKrw}, rule=${rule.ruleId})",
+                                )
                             }
                         }
                     }
@@ -318,8 +338,8 @@ object RuleReplyCompiler {
                 }
             }
 
-            val nextDr = nextLines.sumOf { it.debitKrw }
-            val nextCr = nextLines.sumOf { it.creditKrw }
+            val nextDr = nextLines.fold(0L) { acc, l -> addExactKrw(acc, l.debitKrw, "ruleReply.nextDr@$voucherNo") }
+            val nextCr = nextLines.fold(0L) { acc, l -> addExactKrw(acc, l.creditKrw, "ruleReply.nextCr@$voucherNo") }
             if (nextDr != nextCr || nextDr != origDr || nextCr != origCr) {
                 throw OnboardingError(
                     "ERR_RULE_REPLY_CONSERVATION_BROKEN",
@@ -327,8 +347,8 @@ object RuleReplyCompiler {
                         "(before=$origDr/$origCr, after=$nextDr/$nextCr)",
                 )
             }
-            totalDebit += nextDr
-            totalCredit += nextCr
+            totalDebit = addExactKrw(totalDebit, nextDr, "ruleReply.totalDebit")
+            totalCredit = addExactKrw(totalCredit, nextCr, "ruleReply.totalCredit")
             outputLines.addAll(nextLines)
 
             if (appliedIds.isNotEmpty()) {
@@ -406,6 +426,7 @@ class RuleReplyBatchService(private val writerPool: HikariDataSource) {
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityId.value)
                 val rulesJson = CanonicalJson.serialize(
                     program.rules.map { r ->
                         linkedMapOf(

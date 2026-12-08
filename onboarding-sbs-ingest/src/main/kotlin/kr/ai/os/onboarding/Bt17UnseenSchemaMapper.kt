@@ -157,15 +157,13 @@ object Bt17UnseenSchemaMapper {
         val rawRows: List<Pair<Int, List<String>>> = when (artifact.inputFormat) {
             Sw00InputFormat.CSV, Sw00InputFormat.TSV -> {
                 val (text, _, _) = Sw00LocalPiiScrubber.decodeFlatTextStrict(artifact.scrubbedBytes)
-                val nonBlankLines = text.split("\r\n", "\n")
                 val delimiter = if (artifact.inputFormat == Sw00InputFormat.TSV) {
                     '\t'
                 } else {
-                    sniffDelimiter(nonBlankLines)
+                    sniffDelimiter(text)
                 }
-                nonBlankLines.mapIndexed { idx, line ->
-                    (idx + 1) to Sw00LocalPiiScrubber.parseDelimitedLine(line, delimiter)
-                        .map { Sw00LocalPiiScrubber.foldFullWidthAscii(it).trim() }
+                Sw00LocalPiiScrubber.parseDelimitedRecords(text, delimiter).map { (lineNo, cols) ->
+                    lineNo to cols.map { Sw00LocalPiiScrubber.foldFullWidthAscii(it).trim() }
                 }
             }
             Sw00InputFormat.XLSX -> {
@@ -421,12 +419,14 @@ object Bt17UnseenSchemaMapper {
         )
     }
 
-    private fun sniffDelimiter(lines: List<String>): Char {
-        val sample = lines.filter { it.isNotBlank() }.take(15)
+    private fun sniffDelimiter(text: String): Char {
         var bestDelim = ','
         var bestScore = -1
         for (d in DELIMITER_CANDIDATES) {
-            val counts = sample.map { Sw00LocalPiiScrubber.parseDelimitedLine(it, d).size }.filter { it >= 4 }
+            val records = Sw00LocalPiiScrubber.parseDelimitedRecords(text, d)
+                .filter { (_, cols) -> cols.any { it.isNotBlank() } }
+                .take(15)
+            val counts = records.map { it.second.size }.filter { it >= 4 }
             val score = counts.size * 10 + (counts.maxOrNull() ?: 0)
             if (score > bestScore) {
                 bestScore = score
@@ -438,7 +438,8 @@ object Bt17UnseenSchemaMapper {
 
     private fun looksNumericOrDate(cell: String): Boolean {
         if (Sw00ErpNormalizer.parseFlexibleDate(cell) != null) return true
-        val stripped = cell.replace(",", "").replace("₩", "").replace("￦", "").replace("원", "").trim()
+        val stripped = cell.removePrefix("'").replace(",", "").replace("₩", "").replace("￦", "").replace("원", "")
+            .replace("△", "-").replace("▲", "-").trim()
         return stripped.isNotEmpty() && stripped.all { it.isDigit() || it == '-' || it == '+' || it == '.' }
     }
 
@@ -450,7 +451,8 @@ object Bt17UnseenSchemaMapper {
         val dcHits = values.count { it.uppercase() in dcTokens }
         if (dcHits * 2 >= values.size) return Bt17ColumnShape.DC_FLAG_TOKEN
         val intHits = values.count { v ->
-            val clean = v.replace(",", "").replace("₩", "").replace("￦", "").replace("원", "").trim()
+            val clean = v.removePrefix("'").replace(",", "").replace("₩", "").replace("￦", "").replace("원", "")
+                .replace("△", "-").replace("▲", "-").trim()
             clean.matches(Regex("""^[+-]?\d+$"""))
         }
         if (intHits * 2 >= values.size) return Bt17ColumnShape.INT_AMOUNT
@@ -505,9 +507,9 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
         }
 
         val ledger = Bt17UnseenSchemaMapper.applyFrozenMapper(artifact, mapper, hygienic)
-        val totalDebit = ledger.lines.sumOf { it.debitKrw }
-        val totalCredit = ledger.lines.sumOf { it.creditKrw }
-        val drift = totalDebit - totalCredit
+        val totalDebit = ledger.lines.fold(0L) { acc, l -> addExactKrw(acc, l.debitKrw, "bt17.totalDebit") }
+        val totalCredit = ledger.lines.fold(0L) { acc, l -> addExactKrw(acc, l.creditKrw, "bt17.totalCredit") }
+        val drift = Math.subtractExact(totalDebit, totalCredit)
         if (requireZeroTieOut && drift != 0L) {
             val receipt = persistQuarantine(
                 entityId = entityId,
@@ -539,39 +541,51 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
 
     fun loadFrozenMapper(entityId: EntityId, headerFingerprintSha256: String): FrozenDeterministicErpMapper? {
         writerPool.connection.use { conn ->
-            conn.prepareStatement(
-                """
-                SELECT mapper_id, erp_profile, input_format, discovery_provider_id,
-                       column_map_json, mapper_sha256, frozen_at_utc
-                FROM onboarding.bt17_discovered_mapper
-                WHERE entity_id = ? AND header_fingerprint_sha256 = ?
-                ORDER BY frozen_at_utc DESC LIMIT 1
-                """.trimIndent(),
-            ).use { ps ->
-                ps.setString(1, entityId.value)
-                ps.setString(2, headerFingerprintSha256)
-                ps.executeQuery().use { rs ->
-                    if (!rs.next()) return null
-                    val colJson = rs.getString("column_map_json")
-                    val node = CanonicalJson.mapper.readTree(colJson)
-                    val colMap = linkedMapOf<String, Int>()
-                    val fields = node.fields()
-                    while (fields.hasNext()) {
-                        val (k, v) = fields.next()
-                        colMap[k] = v.asInt()
+            conn.autoCommit = false
+            try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityId.value)
+                val loaded = conn.prepareStatement(
+                    """
+                    SELECT mapper_id, erp_profile, input_format, discovery_provider_id,
+                           column_map_json, mapper_sha256, frozen_at_utc
+                    FROM onboarding.bt17_discovered_mapper
+                    WHERE entity_id = ? AND header_fingerprint_sha256 = ?
+                    ORDER BY frozen_at_utc DESC LIMIT 1
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.setString(2, headerFingerprintSha256)
+                    ps.executeQuery().use { rs ->
+                        if (!rs.next()) {
+                            null
+                        } else {
+                            val colJson = rs.getString("column_map_json")
+                            val node = CanonicalJson.mapper.readTree(colJson)
+                            val colMap = linkedMapOf<String, Int>()
+                            val fields = node.fields()
+                            while (fields.hasNext()) {
+                                val (k, v) = fields.next()
+                                colMap[k] = v.asInt()
+                            }
+                            FrozenDeterministicErpMapper(
+                                mapperId = rs.getObject("mapper_id") as UUID,
+                                entityId = entityId,
+                                discoveredProfileId = ErpProfileId(rs.getString("erp_profile")),
+                                inputFormat = Sw00InputFormat.valueOf(rs.getString("input_format")),
+                                headerFingerprintSha256 = headerFingerprintSha256,
+                                discoveryProviderId = rs.getString("discovery_provider_id"),
+                                canonicalToColumnIndex = colMap,
+                                mapperSha256 = rs.getString("mapper_sha256"),
+                                frozenAtUtc = rs.getTimestamp("frozen_at_utc").toInstant(),
+                            )
+                        }
                     }
-                    return FrozenDeterministicErpMapper(
-                        mapperId = rs.getObject("mapper_id") as UUID,
-                        entityId = entityId,
-                        discoveredProfileId = ErpProfileId(rs.getString("erp_profile")),
-                        inputFormat = Sw00InputFormat.valueOf(rs.getString("input_format")),
-                        headerFingerprintSha256 = headerFingerprintSha256,
-                        discoveryProviderId = rs.getString("discovery_provider_id"),
-                        canonicalToColumnIndex = colMap,
-                        mapperSha256 = rs.getString("mapper_sha256"),
-                        frozenAtUtc = rs.getTimestamp("frozen_at_utc").toInstant(),
-                    )
                 }
+                conn.commit()
+                return loaded
+            } catch (e: Throwable) {
+                runCatching { conn.rollback() }
+                throw e
             }
         }
     }
@@ -580,6 +594,7 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, mapper.entityId.value)
                 conn.prepareStatement(
                     """
                     INSERT INTO onboarding.bt17_discovered_mapper (
@@ -622,6 +637,7 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityId.value)
                 conn.prepareStatement(
                     """
                     INSERT INTO onboarding.bt17_quarantine_log (
