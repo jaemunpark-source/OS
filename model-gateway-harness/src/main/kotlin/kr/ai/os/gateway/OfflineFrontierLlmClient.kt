@@ -245,12 +245,19 @@ class OfflineFrontierLlmClient(
             if (kvCacheEnabled) {
                 sysBlock["cache_control"] = mapOf("type" to "ephemeral")
             }
+            val (thinkingBlock, effortStr) = when (req.thinkingEffort) {
+                ThinkingEffortLevel.HIGH -> mapOf("type" to "adaptive") to "high"
+                ThinkingEffortLevel.MEDIUM -> mapOf("type" to "adaptive") to "medium"
+                ThinkingEffortLevel.LOW -> mapOf("type" to "adaptive") to "low"
+                ThinkingEffortLevel.MINIMAL -> mapOf("type" to "disabled") to "low"
+            }
             linkedMapOf(
                 "model" to config.modelSnapshotId,
                 "max_tokens" to req.maxTokens,
                 "system" to listOf(sysBlock),
                 "messages" to listOf(mapOf("role" to "user", "content" to normPrompt)),
-                "thinking_effort" to req.thinkingEffort.name,
+                "thinking" to thinkingBlock,
+                "output_config" to mapOf("effort" to effortStr),
             )
         }
         FrontierApiDialect.OPENAI_CHAT_COMPLETIONS -> linkedMapOf(

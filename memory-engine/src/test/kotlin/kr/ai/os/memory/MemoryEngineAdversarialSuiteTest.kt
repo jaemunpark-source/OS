@@ -138,6 +138,14 @@ class MemoryEngineAdversarialSuiteTest {
     fun tearDown() {
         if (::readerPool.isInitialized) readerPool.close()
         if (::writerPool.isInitialized) writerPool.close()
+        if (::cfg.isInitialized) {
+            DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { adminConn ->
+                adminConn.autoCommit = true
+                adminConn.createStatement().use { st ->
+                    st.execute("DROP SCHEMA IF EXISTS brain, core_memory CASCADE")
+                }
+            }
+        }
     }
 
     private fun seedEntity(entityId: EntityId) {

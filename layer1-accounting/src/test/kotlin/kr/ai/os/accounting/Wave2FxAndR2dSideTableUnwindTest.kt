@@ -509,6 +509,19 @@ class Wave2FxAndR2dSideTableUnwindTest {
             ),
         )
         assertEquals(13_850_000L, apSpendRes.krwFunctionalAmount)
+        assertTrue(apSpendRes.triggeredForeignExchangeActAlert, "USD 10,000 invoice must generate >$5,000 FX regulatory pack")
+        assertTrue(apSpendRes.unsignedExportPack != null)
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            val prePackStatus = conn.prepareStatement(
+                "SELECT status FROM l1_acct.fx_regulatory_report_pack WHERE entity_id = ? AND linked_event_id = ?",
+            ).use { ps ->
+                ps.setString(1, entity.value)
+                ps.setObject(2, apSpendRes.eventId)
+                ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getString(1) }
+            }
+            assertEquals("UNSIGNED_EXPORT_READY", prePackStatus)
+        }
 
         // 2. Unwind all 3 root events via CascadeUnwindEngine!
         val invUnwind = unwindEngine.executePreVatCascadeUnwind(
@@ -589,6 +602,16 @@ class Wave2FxAndR2dSideTableUnwindTest {
                     assertEquals(0L, rs.getLong(2), "Spend log net amount must be ₩0")
                 }
             }
+
+            // m-01: Unwound >$5,000 foreign AP invoice must mark its un-exported FX regulatory report pack CANCELLED.
+            val postPackStatus = conn.prepareStatement(
+                "SELECT status FROM l1_acct.fx_regulatory_report_pack WHERE entity_id = ? AND linked_event_id = ?",
+            ).use { ps ->
+                ps.setString(1, entity.value)
+                ps.setObject(2, apSpendRes.eventId)
+                ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getString(1) }
+            }
+            assertEquals("CANCELLED", postPackStatus, "m-01: unwound FX regulatory pack must transition to CANCELLED")
         }
 
         // 4. Prove re-posting the corrected $10,000 invoice succeeds cleanly (because ₩13.85M unwound to ₩0 inside 24h cap ₩25M)!
@@ -841,6 +864,192 @@ class Wave2FxAndR2dSideTableUnwindTest {
                     conn.createStatement().use { it.execute("DROP DATABASE IF EXISTS $migDb WITH (FORCE)") }
                 }
             }
+        }
+    }
+
+    @Test(dependsOnMethods = ["test02 r2d CascadeUnwindEngine emits immutable contra-reversals across all 3 Layer-1 side tables with zero drift and preserved triggers"])
+    fun `test04 B-03 month-end COGS excludes unwound receipts and shipments and allows re-close after CLOSING_SNAPSHOT unwind`() {
+        val sku = "SKU-W2-COGS-UNWIND"
+
+        // 1. Live Receipt 1: 10 units @ ₩1,000 = ₩10,000.
+        invService.recordInventoryReceipt(
+            req = PhysicalInventoryMovementRequest(
+                entityId = entity,
+                actor = finMgr,
+                occurredOn = LocalDate.of(2026, 11, 16),
+                attributedPeriod = periodNov,
+                itemId = sku,
+                lotId = "LOT-COGS-LIVE",
+                qty = 10L,
+                totalCostKrw = 10_000L,
+                nowUtc = baseNow.plus(Duration.ofDays(3)),
+            ),
+            counterpartyId = "SUPPLIER_COGS_LIVE",
+        )
+
+        // 2. Erroneous Receipt 2: 10 units @ ₩9,000 = ₩90,000 -> UNWOUND before month-end close!
+        val (errReceiptEvId, _) = invService.recordInventoryReceipt(
+            req = PhysicalInventoryMovementRequest(
+                entityId = entity,
+                actor = finMgr,
+                occurredOn = LocalDate.of(2026, 11, 17),
+                attributedPeriod = periodNov,
+                itemId = sku,
+                lotId = "LOT-COGS-ERR",
+                qty = 10L,
+                totalCostKrw = 90_000L,
+                nowUtc = baseNow.plus(Duration.ofDays(3)).plusSeconds(60),
+            ),
+            counterpartyId = "SUPPLIER_COGS_ERR",
+        )
+        val recUnwind = unwindEngine.executePreVatCascadeUnwind(
+            entityId = entity,
+            rootEventId = errReceiptEvId,
+            rootEventPeriod = periodNov,
+            actor = cfo,
+            unwindPeriod = periodNov,
+            unwindReasonCode = "B03_ERRONEOUS_RECEIPT_UNWIND",
+            nowUtc = baseNow.plus(Duration.ofDays(3)).plusSeconds(120),
+        )
+        assertEquals(1, recUnwind.reversedInventoryLayerIds.size)
+
+        // 3. Live Shipment 1: 4 units from LOT-COGS-LIVE; Erroneous Shipment 2: 3 units -> UNWOUND!
+        invService.recordInventoryShipment(
+            PhysicalInventoryMovementRequest(
+                entityId = entity,
+                actor = finMgr,
+                occurredOn = LocalDate.of(2026, 11, 18),
+                attributedPeriod = periodNov,
+                itemId = sku,
+                lotId = "LOT-COGS-LIVE",
+                qty = 4L,
+                nowUtc = baseNow.plus(Duration.ofDays(3)).plusSeconds(180),
+            ),
+        )
+        val errShipEvId = invService.recordInventoryShipment(
+            PhysicalInventoryMovementRequest(
+                entityId = entity,
+                actor = finMgr,
+                occurredOn = LocalDate.of(2026, 11, 19),
+                attributedPeriod = periodNov,
+                itemId = sku,
+                lotId = "LOT-COGS-LIVE",
+                qty = 3L,
+                nowUtc = baseNow.plus(Duration.ofDays(3)).plusSeconds(240),
+            ),
+        )
+        val shipUnwind = unwindEngine.executePreVatCascadeUnwind(
+            entityId = entity,
+            rootEventId = errShipEvId,
+            rootEventPeriod = periodNov,
+            actor = cfo,
+            unwindPeriod = periodNov,
+            unwindReasonCode = "B03_ERRONEOUS_SHIPMENT_UNWIND",
+            nowUtc = baseNow.plus(Duration.ofDays(3)).plusSeconds(300),
+        )
+        assertEquals(1, shipUnwind.reversedInventoryLayerIds.size)
+
+        // 4. Month-end COGS close with physical count = 6 (10 live received - 4 live shipped):
+        //    Unwound Receipt 2 (₩90,000) & unwound Shipment 2 (3 units) MUST be completely excluded ->
+        //    COGS = ₩4,000, ending qty = 6, ending cost = ₩6,000, zero phantom shrinkage!
+        val close1 = invService.runMonthEndCogsAndStockCountClose(
+            entityId = entity,
+            actor = cfo,
+            itemId = sku,
+            attributedPeriod = periodNov,
+            closingDate = LocalDate.of(2026, 11, 30),
+            physicalCountedQty = 6L,
+            nowUtc = baseNow.plus(Duration.ofDays(4)),
+        )
+        assertEquals(4_000L, close1.calculation.cogsKrw, "B-03: unwound receipt/shipment must not misprice COGS")
+        assertEquals(0L, close1.calculation.stockCountVarianceQty, "B-03: zero phantom shrinkage from unwound movements")
+        assertEquals(0L, close1.calculation.shrinkageLossKrw)
+        assertEquals(6L, close1.calculation.finalEndingQty)
+        assertEquals(6_000L, close1.calculation.finalEndingCostKrw)
+
+        // 5. While CLOSING_SNAPSHOT is active, a second close MUST still be rejected.
+        assertEquals(
+            "ERR_TX03A_ALREADY_CLOSED_FOR_PERIOD",
+            assertFailsWith<Layer0Error> {
+                invService.runMonthEndCogsAndStockCountClose(
+                    entityId = entity,
+                    actor = cfo,
+                    itemId = sku,
+                    attributedPeriod = periodNov,
+                    closingDate = LocalDate.of(2026, 11, 30),
+                    physicalCountedQty = 6L,
+                    nowUtc = baseNow.plus(Duration.ofDays(4)).plusSeconds(30),
+                )
+            }.code,
+        )
+
+        // 6. Unwind the TX-03a CLOSING_SNAPSHOT event -> must cleanly allow re-closing the period!
+        val closeUnwind = unwindEngine.executePreVatCascadeUnwind(
+            entityId = entity,
+            rootEventId = requireNotNull(close1.statutoryEventId),
+            rootEventPeriod = periodNov,
+            actor = cfo,
+            unwindPeriod = periodNov,
+            unwindReasonCode = "B03_RECOUNT_RECLOSE_PERIOD",
+            nowUtc = baseNow.plus(Duration.ofDays(4)).plusSeconds(60),
+        )
+        assertEquals(1, closeUnwind.reversedInventoryLayerIds.size)
+
+        // 7. Re-close the same period with updated physical count = 5 (1 unit shrinkage = ₩1,000).
+        val close2 = invService.runMonthEndCogsAndStockCountClose(
+            entityId = entity,
+            actor = cfo,
+            itemId = sku,
+            attributedPeriod = periodNov,
+            closingDate = LocalDate.of(2026, 11, 30),
+            physicalCountedQty = 5L,
+            nowUtc = baseNow.plus(Duration.ofDays(4)).plusSeconds(120),
+        )
+        assertEquals(4_000L, close2.calculation.cogsKrw)
+        assertEquals(-1L, close2.calculation.stockCountVarianceQty)
+        assertEquals(1_000L, close2.calculation.shrinkageLossKrw)
+        assertEquals(5L, close2.calculation.finalEndingQty)
+        assertEquals(5_000L, close2.calculation.finalEndingCostKrw)
+
+        // 8. Verify physical warehouse main bin equals exact recounted 5 units and only 1 active CLOSING_SNAPSHOT exists.
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            val whQty = conn.prepareStatement(
+                """
+                SELECT COALESCE(SUM(txn_balance), 0)
+                FROM public.balance_current
+                WHERE entity_id = ? AND book_id = 'PHYSICAL' AND resource_class = 'INVENTORY_LOT'
+                  AND item_id = ? AND account_or_bin_id = ? AND stock_status = 'AVAILABLE'
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, entity.value)
+                ps.setString(2, sku)
+                ps.setString(3, KoreanAccounts.PHYSICAL_WAREHOUSE_MAIN)
+                ps.executeQuery().use { rs -> rs.next(); rs.getLong(1) }
+            }
+            assertEquals(5L, whQty, "Physical WH_MAIN balance after re-close must match recounted 5 units")
+
+            val activeClosingCount = conn.prepareStatement(
+                """
+                SELECT COUNT(*)
+                FROM l1_acct.inventory_cost_layer orig
+                WHERE orig.entity_id = ? AND orig.item_id = ? AND orig.attributed_period = ?
+                  AND orig.movement_kind = 'CLOSING_SNAPSHOT'
+                  AND orig.is_reversal = FALSE
+                  AND NOT EXISTS (
+                      SELECT 1 FROM l1_acct.inventory_cost_layer rev
+                      WHERE rev.entity_id = orig.entity_id
+                        AND rev.is_reversal = TRUE
+                        AND rev.reversal_of_id = orig.layer_id
+                  )
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, entity.value)
+                ps.setString(2, sku)
+                ps.setString(3, periodNov.value)
+                ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
+            }
+            assertEquals(1, activeClosingCount, "Exactly 1 unreversed CLOSING_SNAPSHOT must exist after re-close")
         }
     }
 }

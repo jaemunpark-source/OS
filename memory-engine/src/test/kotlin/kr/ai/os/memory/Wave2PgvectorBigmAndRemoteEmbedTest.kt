@@ -128,10 +128,10 @@ class Wave2PgvectorBigmAndRemoteEmbedTest {
         // 1. Verify extensions, vector column type, partial HNSW indexes, and gin_bigm_ops index in PG18 catalog.
         DriverManager.getConnection(testCfg.jdbcUrl(), testCfg.superUser, testCfg.superPassword).use { adminConn ->
             val exts = mutableSetOf<String>()
-            adminConn.prepareStatement("SELECT extname FROM pg_extension WHERE extname IN ('vector', 'pg_bigm')").use { ps ->
+            adminConn.prepareStatement("SELECT extname FROM pg_extension WHERE extname IN ('vector', 'pg_bigm', 'pg_trgm')").use { ps ->
                 ps.executeQuery().use { rs -> while (rs.next()) exts.add(rs.getString(1)) }
             }
-            assertEquals(setOf("vector", "pg_bigm"), exts)
+            assertEquals(setOf("vector", "pg_bigm", "pg_trgm"), exts)
 
             val colType = adminConn.prepareStatement(
                 """
@@ -151,16 +151,22 @@ class Wave2PgvectorBigmAndRemoteEmbedTest {
                 ps.executeQuery().use { rs -> while (rs.next()) indexDefs[rs.getString(1)] = rs.getString(2) }
             }
             assertTrue(indexDefs["idx_brain_docs_bigm"]?.contains("gin_bigm_ops") == true, "Missing gin_bigm_ops index: $indexDefs")
+            assertFalse(indexDefs.containsKey("idx_brain_docs_trgm"), "Zero pg_trgm indexes allowed on brain.memory_docs: $indexDefs")
+            assertTrue(indexDefs.values.none { it.contains("gin_trgm_ops") }, "Zero gin_trgm_ops indexes allowed on brain: $indexDefs")
             assertTrue(indexDefs["idx_brain_emb_hnsw_64"]?.contains("USING hnsw") == true, "Missing HNSW 64 index: $indexDefs")
             assertTrue(indexDefs["idx_brain_emb_hnsw_1536"]?.contains("USING hnsw") == true, "Missing HNSW 1536 index: $indexDefs")
         }
 
-        // 2. Verify l0_pack_reader CANNOT execute pg_bigm or pgvector functions (42501 lockdown preserved).
+        // 2. Verify l0_pack_reader CANNOT execute pg_bigm, pg_trgm, or pgvector functions (42501 lockdown preserved).
         DriverManager.getConnection(testCfg.jdbcUrl(), testCfg.readerRole, testCfg.readerPassword).use { rConn ->
             val exBigm = assertFailsWith<SQLException> {
                 rConn.createStatement().use { it.executeQuery("SELECT public.bigm_similarity('선급', '선급금')") }
             }
             assertEquals("42501", exBigm.sqlState)
+            val exTrgm = assertFailsWith<SQLException> {
+                rConn.createStatement().use { it.executeQuery("SELECT public.similarity('선급', '선급금')") }
+            }
+            assertEquals("42501", exTrgm.sqlState)
             val exVec = assertFailsWith<SQLException> {
                 rConn.createStatement().use { it.executeQuery("SELECT public.vector_dims('[1,0,0]'::public.vector)") }
             }
@@ -431,6 +437,50 @@ class Wave2PgvectorBigmAndRemoteEmbedTest {
             }
             assertEquals("ACTIVE", survivorStatus)
             assertFalse(survivorStatus == "REVOKED")
+        }
+    }
+
+    @Test(dependsOnMethods = ["test03 Graph-C MemoryPurgePort revokes lineage and deletes embeddings inside single pool connection"])
+    fun `test04 M-02 schema_memory_v1 self-heals brain memory_embeddings after DROP SCHEMA public CASCADE`() {
+        // Simulate another suite running resetSchemas=true (`DROP SCHEMA public CASCADE`), which drops public.vector
+        // and amputates brain.memory_embeddings.embedding while leaving brain.memory_embeddings table behind.
+        DatabasePool.bootstrapSchemaAndRoles(testCfg, resetSchemas = true)
+        DatabasePool.preProvisionPeriods(testCfg, listOf(PeriodId("2026-11")))
+
+        DriverManager.getConnection(testCfg.jdbcUrl(), testCfg.superUser, testCfg.superPassword).use { adminConn ->
+            val colBefore = adminConn.prepareStatement(
+                """
+                SELECT COUNT(*)
+                FROM pg_attribute a
+                JOIN pg_class c ON c.oid = a.attrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'brain' AND c.relname = 'memory_embeddings'
+                  AND a.attname = 'embedding' AND NOT a.attisdropped
+                """.trimIndent(),
+            ).use { ps -> ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) } }
+            assertEquals(0, colBefore, "DROP SCHEMA public CASCADE must have dropped brain.memory_embeddings.embedding")
+        }
+
+        // Re-applying schema_memory_v1 with resetMemorySchemas=false must detect v_udt IS NULL and self-heal cleanly.
+        MemoryDatabaseBootstrap.bootstrapMemorySchema(testCfg, resetMemorySchemas = false)
+
+        DriverManager.getConnection(testCfg.jdbcUrl(), testCfg.superUser, testCfg.superPassword).use { adminConn ->
+            val healedType = adminConn.prepareStatement(
+                """
+                SELECT a.atttypid::regtype::text
+                FROM pg_attribute a
+                JOIN pg_class c ON c.oid = a.attrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'brain' AND c.relname = 'memory_embeddings'
+                  AND a.attname = 'embedding' AND NOT a.attisdropped
+                """.trimIndent(),
+            ).use { ps -> ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getString(1) } }
+            assertEquals("vector", healedType, "Self-healed brain.memory_embeddings.embedding must be public.vector")
+
+            val hnswCount = adminConn.prepareStatement(
+                "SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'brain' AND tablename = 'memory_embeddings' AND indexname = 'idx_brain_emb_hnsw_64'",
+            ).use { ps -> ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) } }
+            assertEquals(1, hnswCount, "HNSW index idx_brain_emb_hnsw_64 must be recreated after self-heal")
         }
     }
 }

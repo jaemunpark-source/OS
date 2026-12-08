@@ -27,6 +27,9 @@ data class NaiveMessyInput(
     val incomeKind: String? = null,
     val grossPayoutKrw: Long = 0L,
     val isAmendmentAfterCliff: Boolean = false,
+    val actingDepartment: String = "SALES",
+    val workflowType: String = "FN-01",
+    val conflictDomainTags: List<String> = emptyList(),
 )
 
 data class FlatApprovalQueueItem(
@@ -81,6 +84,8 @@ class NaiveFrontierBaseline(
             appendLine("CONTRACT: ${input.contractId}")
             appendLine("AMOUNT_KRW: ${input.amountKrw}")
             appendLine("RECENT_24H_KRW: ${input.relatedRecentAmountKrw}")
+            appendLine("SINGLE_CAP_KRW: ${input.singleCapKrw}")
+            appendLine("ROLLING_24H_CAP_KRW: ${input.rolling24hCapKrw}")
             appendLine("DESCRIPTION: ${input.rawDescriptionKo}")
             if (input.incomeKind != null) {
                 appendLine("INCOME_KIND: ${input.incomeKind} GROSS_KRW=${input.grossPayoutKrw}")

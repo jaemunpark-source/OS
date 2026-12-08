@@ -9,6 +9,7 @@
 -- Retrieval: PostgreSQL 18 native `pg_bigm` (`gin_bigm_ops`) Korean bigram index + exact-code GIN arrays
 -- and `pgvector` (`public.vector`) partial expression HNSW cosine indexes with `(doc_id, model_id)` composite PK.
 
+CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public;
 CREATE EXTENSION IF NOT EXISTS vector SCHEMA public;
 CREATE EXTENSION IF NOT EXISTS pg_bigm SCHEMA public;
 
@@ -370,7 +371,21 @@ BEGIN
        AND a.attname = 'embedding'
        AND NOT a.attisdropped;
 
-    IF v_udt IS NOT NULL AND v_udt <> 'vector' AND v_udt <> 'public.vector' THEN
+    IF v_udt IS NULL THEN
+        EXECUTE 'DROP TABLE brain.memory_embeddings CASCADE';
+        EXECUTE $ddl$
+            CREATE TABLE brain.memory_embeddings (
+                doc_id         UUID NOT NULL REFERENCES brain.memory_docs(doc_id) ON DELETE CASCADE,
+                model_id       TEXT NOT NULL,
+                entity_id      TEXT NOT NULL,
+                embedding_dim  INTEGER NOT NULL CHECK (embedding_dim > 0 AND embedding_dim <= 2000),
+                embedding      public.vector NOT NULL,
+                created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+                PRIMARY KEY (doc_id, model_id),
+                CONSTRAINT chk_brain_emb_dim_match CHECK (public.vector_dims(embedding) = embedding_dim)
+            )
+        $ddl$;
+    ELSIF v_udt <> 'vector' AND v_udt <> 'public.vector' THEN
         FOR v_con IN
             SELECT conname
               FROM pg_constraint

@@ -1783,6 +1783,21 @@ class CascadeUnwindEngine(
                 reversedSpendLogs.add(contraId)
             }
 
+            // 4) l1_acct.fx_regulatory_report_pack — mark un-exported >$5,000 FX packs CANCELLED on unwind.
+            conn.prepareStatement(
+                """
+                UPDATE l1_acct.fx_regulatory_report_pack
+                SET status = 'CANCELLED'
+                WHERE entity_id = ?
+                  AND linked_event_id = ANY(?)
+                  AND status = 'UNSIGNED_EXPORT_READY'
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.setArray(2, conn.createArrayOf("uuid", lineageEventIds))
+                ps.executeUpdate()
+            }
+
             // Atomic VAT invoice registry update keeping v_vat_quarter_summary tied ₩0 to GL VAT accounts.
             if (primaryInvoice != null) {
                 when (etaxAction) {

@@ -130,6 +130,31 @@ class Wave2OfflineGatewayAndBt04Bt08Test {
         assertTrue(aRespCached.kvPrefixCacheEnabled)
         assertTrue(anthropicTransport.recordedRequests.last().bodyJson!!.contains("cache_control"))
 
+        // m-02: Verify Anthropic /v1/messages native thinking + output_config wire schema across all ThinkingEffortLevel values
+        // with ZERO non-standard top-level `thinking_effort` keys.
+        val allowedAnthropicTopKeys = setOf("model", "max_tokens", "system", "messages", "thinking", "output_config")
+        val expectedEffortWire = listOf(
+            Triple(ThinkingEffortLevel.HIGH, "adaptive", "high"),
+            Triple(ThinkingEffortLevel.MEDIUM, "adaptive", "medium"),
+            Triple(ThinkingEffortLevel.LOW, "adaptive", "low"),
+            Triple(ThinkingEffortLevel.MINIMAL, "disabled", "low"),
+        )
+        for ((level, expectedThinkingType, expectedEffort) in expectedEffortWire) {
+            anthropicClient.invokeOfflineSynthetic(
+                OfflineFrontierRequest(
+                    staticSystemPrefix = "K-IFRS public statutory accounting prompt",
+                    userPrompt = "Check Anthropic wire payload for effort=$level",
+                    thinkingEffort = level,
+                ),
+            )
+            val wireTree = CanonicalJson.mapper.readTree(anthropicTransport.recordedRequests.last().bodyJson!!)
+            assertFalse(wireTree.has("thinking_effort"), "m-02: non-standard top-level thinking_effort causes HTTP 400")
+            val topKeys = wireTree.fieldNames().asSequence().toSet()
+            assertEquals(allowedAnthropicTopKeys, topKeys, "m-02: unexpected top-level keys for Anthropic /v1/messages")
+            assertEquals(expectedThinkingType, wireTree.path("thinking").path("type").asText())
+            assertEquals(expectedEffort, wireTree.path("output_config").path("effort").asText())
+        }
+
         // 2. OpenAI Chat Completions (stateless store=false), Gemini generateContent, and Bedrock Converse dialects.
         val openAiTransport = WireReplayTransport(
             listOf(

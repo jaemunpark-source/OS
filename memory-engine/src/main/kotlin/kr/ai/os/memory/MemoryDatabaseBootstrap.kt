@@ -86,7 +86,7 @@ object MemoryDatabaseBootstrap {
                     JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass
                     JOIN pg_extension e ON e.oid = d.refobjid
                     WHERE n.nspname = 'public'
-                      AND e.extname IN ('vector', 'pg_bigm')
+                      AND e.extname IN ('vector', 'pg_bigm', 'pg_trgm')
                 LOOP
                     EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', v_fn.sig);
                     EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM ${cfg.readerRole}', v_fn.sig);
