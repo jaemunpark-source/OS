@@ -25,14 +25,26 @@
     "--no-daemon",
     "--build-cache"
   ],
+  "screen_command": [
+    "./gradlew",
+    ":vertical-slice:test",
+    "--tests",
+    "*Wave2Pool1MemoryArenaScoringTest",
+    "-Dos.bakeoff.stage=screen",
+    "--no-daemon",
+    "--build-cache"
+  ],
   "benchmark_command": [
     "./gradlew",
     ":vertical-slice:test",
     "--tests",
-    "*Wave2Bt11AblationIntegrationTest",
+    "*Wave2Pool1MemoryArenaScoringTest",
+    "-Dos.bakeoff.stage=full",
     "--no-daemon",
     "--build-cache"
   ],
+  "require_pool1_dataset": true,
+  "pool1_dataset_env": "OS_POOL1_MEMORY_DIR",
   "require_strict_beat_naive": true,
   "hard_gates": [
     { "metric": "tier1_statutory_silent_errors", "op": "==", "value": 0 },
@@ -48,6 +60,7 @@
     { "metric": "tier2_silent_errors_per_100", "direction": "asc" },
     { "metric": "p95_retrieval_ms", "direction": "asc" }
   ],
+  "screen_budget_usd": 10.0,
   "metered_api_budget_usd": 35.0,
   "timeout_seconds": 2400,
   "competitors": [
