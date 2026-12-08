@@ -85,6 +85,12 @@ object WebWorkbenchDatabaseBootstrap {
             description = "Fail-closed FORCE RLS across all 3 web_workbench tables and composite tenant audit FK",
             resourcePath = "/sql/migrations/V003__web_workbench_force_rls_and_fks.sql",
         ),
+        SqlMigrationSpec(
+            version = 4,
+            migrationId = "V004__web_workbench_stage_monotonicity",
+            description = "Monotonic case stage check constraint and immutable signed B1/T3 trigger",
+            resourcePath = "/sql/migrations/V004__web_workbench_stage_monotonicity.sql",
+        ),
     )
 
     /**
@@ -316,6 +322,9 @@ object WebWorkbenchDatabaseBootstrap {
                 EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA web_workbench TO %I', v_mod_role);
                 EXECUTE format('GRANT INSERT ON web_workbench.shadow_workflow_case, web_workbench.shadow_stage_audit, web_workbench.g53_workbench_monthly_summary TO %I', v_mod_role);
                 EXECUTE format('GRANT UPDATE ON web_workbench.shadow_workflow_case TO %I', v_mod_role);
+                IF to_regprocedure('web_workbench.fn_enforce_case_stage_monotonicity()') IS NOT NULL THEN
+                    EXECUTE format('GRANT EXECUTE ON FUNCTION web_workbench.fn_enforce_case_stage_monotonicity() TO %I, %I', '${cfg.writerRole}', v_mod_role);
+                END IF;
 
                 EXECUTE format('REVOKE EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) FROM %I', v_mod_role);
                 FOR v_fn IN
@@ -338,17 +347,12 @@ object WebWorkbenchDatabaseBootstrap {
                     EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM %I', v_fn.sig, v_mod_role);
                 END LOOP;
 
-                REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON web_workbench.schema_migrations FROM PUBLIC, ${cfg.writerRole}, ${cfg.readerRole};
-                EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON web_workbench.schema_migrations FROM %I', v_mod_role);
-                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_module_readonly') THEN
-                    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON web_workbench.schema_migrations FROM l0_module_readonly;
-                END IF;
-                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$auditorRole') THEN
-                    REVOKE ALL ON web_workbench.schema_migrations FROM $auditorRole;
-                END IF;
             END
             ${'$'}${'$'};
             """.trimIndent(),
         )
+        // MJ-01 / BLOCKER-4: Re-revoke runtime DML on BOTH onboarding.schema_migrations & web_workbench.schema_migrations
+        // after DatabasePool.enforcePostExtensionPrivilegeLockdown regardless of multi-module boot order.
+        SqlMigrationBootstrap.revokeRuntimeMigrationTableWrites(st, cfg, auditorRole)
     }
 }

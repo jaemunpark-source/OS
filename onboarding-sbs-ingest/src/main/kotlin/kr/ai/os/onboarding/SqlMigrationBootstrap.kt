@@ -221,7 +221,68 @@ object SqlMigrationBootstrap {
                     FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation()
                 """.trimIndent(),
             )
+            // BLOCKER-4: Fail-closed FORCE RLS with strictly read-only SELECT policy and ZERO INSERT/UPDATE/DELETE policies.
+            // Superuser migrations bypass RLS cleanly, while every runtime/sandbox role is unconditionally blocked
+            // even if a subsequent module bootstrap re-invokes GRANT INSERT ON ALL TABLES IN SCHEMA.
+            st.execute("ALTER TABLE $schemaName.schema_migrations ENABLE ROW LEVEL SECURITY")
+            st.execute("ALTER TABLE $schemaName.schema_migrations FORCE ROW LEVEL SECURITY")
+            st.execute("DROP POLICY IF EXISTS p_rls_schema_migrations_ro ON $schemaName.schema_migrations")
+            st.execute(
+                """
+                CREATE POLICY p_rls_schema_migrations_ro ON $schemaName.schema_migrations
+                    AS PERMISSIVE FOR SELECT USING (true)
+                """.trimIndent(),
+            )
         }
+    }
+
+    /**
+     * Post-lockdown defense-in-depth privilege revocation across all module `schema_migrations` tables (`BLOCKER-4`).
+     * Must be invoked after `DatabasePool.enforcePostExtensionPrivilegeLockdown` in any module bootstrap.
+     */
+    fun revokeRuntimeMigrationTableWrites(
+        st: java.sql.Statement,
+        cfg: PgConfig,
+        auditorRole: String = "l0_auditor_readonly",
+    ) {
+        st.execute(
+            """
+            DO ${'$'}${'$'}
+            DECLARE
+                v_sch TEXT;
+                v_tbl TEXT;
+                v_role TEXT;
+            BEGIN
+                FOREACH v_sch IN ARRAY ARRAY['onboarding', 'web_workbench']
+                LOOP
+                    v_tbl := v_sch || '.schema_migrations';
+                    IF to_regclass(v_tbl) IS NOT NULL THEN
+                        EXECUTE format(
+                            'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON %s FROM PUBLIC, %I, %I',
+                            v_tbl, '${cfg.writerRole}', '${cfg.readerRole}'
+                        );
+                        FOREACH v_role IN ARRAY ARRAY[
+                            'l0_mod_writer_onboarding',
+                            'l0_mod_writer_web_workbench',
+                            'l0_module_readonly'
+                        ]
+                        LOOP
+                            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+                                EXECUTE format(
+                                    'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON %s FROM %I',
+                                    v_tbl, v_role
+                                );
+                            END IF;
+                        END LOOP;
+                        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$auditorRole') THEN
+                            EXECUTE format('REVOKE ALL ON %s FROM %I', v_tbl, '$auditorRole');
+                        END IF;
+                    END IF;
+                END LOOP;
+            END
+            ${'$'}${'$'};
+            """.trimIndent(),
+        )
     }
 
     private fun loadAppliedMigrations(conn: Connection, schemaName: String): Map<Int, AppliedMigrationRecord> {

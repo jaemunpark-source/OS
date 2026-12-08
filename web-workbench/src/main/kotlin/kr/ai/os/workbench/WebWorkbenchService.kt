@@ -289,6 +289,13 @@ class WebWorkbenchService(
             Bt05ShadowScopeGate.assertLane5aSimulatedOnly(scopeConfig, requestLane5aLiveAutoPost)
         }
         val existing = loadCaseOrThrow(caseId)
+        if (existing.stage != WorkbenchStage.SOURCE_DOC || existing.signedB1Ref != null || existing.signedT3Ref != null) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_STAGE_ORDER",
+                "Draft generation requires unsigned SOURCE_DOC stage (current=${existing.stage})",
+                409,
+            )
+        }
         val draftLegs = existing.normalizedLines
         val netSum = draftLegs.fold(0L) { acc, l -> Math.addExact(acc, l.signedAmountKrw) }
         if (netSum != 0L) {
@@ -300,11 +307,11 @@ class WebWorkbenchService(
             conn.autoCommit = false
             try {
                 OnboardingDatabaseBootstrap.setLocalEntityContext(conn, existing.entityId)
-                conn.prepareStatement(
+                val updated = conn.prepareStatement(
                     """
                     UPDATE web_workbench.shadow_workflow_case
                     SET stage = ?, draft_json = ?::jsonb, updated_at_utc = ?
-                    WHERE case_id = ? AND entity_id = ?
+                    WHERE case_id = ? AND entity_id = ? AND stage = 'SOURCE_DOC' AND signed_b1_ref IS NULL AND signed_t3_ref IS NULL
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setString(1, WorkbenchStage.DRAFT_READY.name)
@@ -313,6 +320,13 @@ class WebWorkbenchService(
                     ps.setObject(4, caseId)
                     ps.setString(5, existing.entityId)
                     ps.executeUpdate()
+                }
+                if (updated != 1) {
+                    throw WebWorkbenchError(
+                        "ERR_WORKBENCH_STAGE_ORDER",
+                        "Case '$caseId' is no longer in unsigned SOURCE_DOC stage",
+                        409,
+                    )
                 }
                 insertStageAudit(
                     conn = conn,
@@ -343,8 +357,16 @@ class WebWorkbenchService(
         nowUtc: Instant = Instant.now(),
     ): ShadowWorkflowCaseView {
         val existing = loadCaseOrThrow(caseId)
-        if (existing.draftLegs.isEmpty()) {
-            throw WebWorkbenchError("ERR_WORKBENCH_STAGE_ORDER", "Draft must be generated before computing incumbent ERP diff", 409)
+        if (existing.draftLegs.isEmpty() ||
+            existing.stage !in setOf(WorkbenchStage.DRAFT_READY, WorkbenchStage.DIFF_READY) ||
+            existing.signedB1Ref != null ||
+            existing.signedT3Ref != null
+        ) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_STAGE_ORDER",
+                "Incumbent ERP diff requires unsigned DRAFT_READY or DIFF_READY stage (current=${existing.stage})",
+                409,
+            )
         }
         val incumbentScrubbed = guardScope {
             Sw00LocalPiiScrubber.scrubOffline(
@@ -406,11 +428,11 @@ class WebWorkbenchService(
             conn.autoCommit = false
             try {
                 OnboardingDatabaseBootstrap.setLocalEntityContext(conn, existing.entityId)
-                conn.prepareStatement(
+                val updated = conn.prepareStatement(
                     """
                     UPDATE web_workbench.shadow_workflow_case
                     SET stage = ?, diff_json = ?::jsonb, diff_exception_count = ?, updated_at_utc = ?
-                    WHERE case_id = ? AND entity_id = ?
+                    WHERE case_id = ? AND entity_id = ? AND stage IN ('DRAFT_READY', 'DIFF_READY') AND signed_b1_ref IS NULL AND signed_t3_ref IS NULL
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setString(1, WorkbenchStage.DIFF_READY.name)
@@ -420,6 +442,13 @@ class WebWorkbenchService(
                     ps.setObject(5, caseId)
                     ps.setString(6, existing.entityId)
                     ps.executeUpdate()
+                }
+                if (updated != 1) {
+                    throw WebWorkbenchError(
+                        "ERR_WORKBENCH_STAGE_ORDER",
+                        "Case '$caseId' is no longer in unsigned DRAFT_READY/DIFF_READY stage",
+                        409,
+                    )
                 }
                 insertStageAudit(
                     conn = conn,
@@ -472,8 +501,8 @@ class WebWorkbenchService(
         }
 
         val existing = loadCaseOrThrow(caseId)
-        if (existing.stage != WorkbenchStage.DIFF_READY) {
-            throw WebWorkbenchError("ERR_WORKBENCH_STAGE_ORDER", "Case must reach DIFF_READY before reviewer decision", 409)
+        if (existing.stage != WorkbenchStage.DIFF_READY || existing.signedB1Ref != null || existing.signedT3Ref != null) {
+            throw WebWorkbenchError("ERR_WORKBENCH_STAGE_ORDER", "Case must reach unsigned DIFF_READY before reviewer decision", 409)
         }
 
         val parsedDates = existing.draftLegs.map { LocalDate.parse(it.postingDate) }
@@ -561,7 +590,7 @@ class WebWorkbenchService(
                     UPDATE web_workbench.shadow_workflow_case
                     SET stage = ?, reviewer_seat_id = ?, reviewer_decision = ?, reviewer_note = ?,
                         signed_t3_ref = ?, signed_b1_ref = ?, updated_at_utc = ?
-                    WHERE case_id = ? AND entity_id = ? AND stage = 'DIFF_READY'
+                    WHERE case_id = ? AND entity_id = ? AND stage = 'DIFF_READY' AND signed_b1_ref IS NULL AND signed_t3_ref IS NULL
                 """.trimIndent(),
                 binder = { ps ->
                     ps.setString(1, WorkbenchStage.REVIEWER_SIGNED.name)
@@ -629,7 +658,10 @@ class WebWorkbenchService(
         nowUtc: Instant = Instant.now(),
     ): Pair<ShadowWorkflowCaseView, Sw01VerificationReport> {
         val existing = loadCaseOrThrow(caseId)
-        if (existing.signedT3Ref == null || existing.signedB1Ref == null) {
+        if (existing.signedT3Ref == null ||
+            existing.signedB1Ref == null ||
+            existing.stage !in setOf(WorkbenchStage.REVIEWER_SIGNED, WorkbenchStage.SW01_VERIFIED)
+        ) {
             throw WebWorkbenchError("ERR_WORKBENCH_STAGE_ORDER", "Reviewer must sign sample before SW01 verification", 409)
         }
         val resolvedFiscalYear = fiscalYear
@@ -661,13 +693,13 @@ class WebWorkbenchService(
             conn.autoCommit = false
             try {
                 OnboardingDatabaseBootstrap.setLocalEntityContext(conn, existing.entityId)
-                conn.prepareStatement(
+                val updated = conn.prepareStatement(
                     """
                     UPDATE web_workbench.shadow_workflow_case
                     SET stage = ?, sw01_verdict = ?, sw01_manifest_sha256 = ?,
                         sw01_checks_passed = ?, sw01_checks_total = ?,
                         sw01_receipt_json = ?::jsonb, updated_at_utc = ?
-                    WHERE case_id = ? AND entity_id = ?
+                    WHERE case_id = ? AND entity_id = ? AND stage IN ('REVIEWER_SIGNED', 'SW01_VERIFIED') AND signed_b1_ref IS NOT NULL AND signed_t3_ref IS NOT NULL
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setString(1, WorkbenchStage.SW01_VERIFIED.name)
@@ -680,6 +712,13 @@ class WebWorkbenchService(
                     ps.setObject(8, caseId)
                     ps.setString(9, existing.entityId)
                     ps.executeUpdate()
+                }
+                if (updated != 1) {
+                    throw WebWorkbenchError(
+                        "ERR_WORKBENCH_STAGE_ORDER",
+                        "Case '$caseId' must remain in signed REVIEWER_SIGNED/SW01_VERIFIED stage for SW01 verification",
+                        409,
+                    )
                 }
                 insertStageAudit(
                     conn = conn,

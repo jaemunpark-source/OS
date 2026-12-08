@@ -224,6 +224,24 @@ class G53SchemaEvolutionDrillTest {
             conn.rollback()
         }
 
+        // BLOCKER-4: Verify FORCE ROW LEVEL SECURITY is enabled on onboarding.schema_migrations.
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
+            conn.prepareStatement(
+                """
+                SELECT c.relrowsecurity, c.relforcerowsecurity
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'onboarding' AND c.relname = 'schema_migrations'
+                """.trimIndent(),
+            ).use { ps ->
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next())
+                    assertTrue(rs.getBoolean("relrowsecurity"), "onboarding.schema_migrations must have ENABLE RLS")
+                    assertTrue(rs.getBoolean("relforcerowsecurity"), "onboarding.schema_migrations must have FORCE RLS")
+                }
+            }
+        }
+
         // MN-02: Drill helper rejects non-test/non-drill DB names and nonDestructiveSchemaMode=true.
         assertEquals(
             "ERR_DESTRUCTIVE_RESET_FORBIDDEN",

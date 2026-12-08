@@ -1361,4 +1361,400 @@ class Stage1BlockerAuditRegressionTest {
         )
         assertTrue(!plantRes.watermarkStampedUtc.isAfter(Instant.now().plusSeconds(60)), "MN-03: Plant ingest must clamp future watermark")
     }
+
+    @Test
+    fun test10Round2BlindAuditBlocker2Blocker3Blocker5Minor1Minor2AdversarialRegressions() {
+        val localSalt = "r2-local-salt-2026"
+        val r2Entity = EntityId("ENT_R2_ADV_01")
+        val at = "\u0040"
+        val zwsp = "\u200B"
+
+        // =========================================================================
+        // BLOCKER-2 (All 18 SW00 zero-PII bypass payloads) + MINOR-2 ("연락처")
+        // =========================================================================
+        val zwRrn = "880101-${zwsp}1234567"
+        val zwFrn = "900505-${zwsp}5123456"
+        val zwBank = "110-${zwsp}123-456789"
+        val zwBiz = "123-${zwsp}05-67890"
+        val zwPhone = "010-${zwsp}1234-5678"
+        val zwName = "김${zwsp}철수"
+        val zwEmail = "hong${zwsp}${at}${zwsp}company.co.kr"
+        val enDashBiz = "123\u201305\u201367890"
+        val spaceBiz = "123 05 67890"
+        val tabBiz = "123\t05\t67890"
+        val nbspBiz = "123\u00A005\u00A067890"
+        val nlBiz = "123\n05\n67890"
+        val enDashPhone = "011\u2013234\u20135678"
+        val nbspPhone = "011\u00A0234\u00A05678"
+        val nlPhone = "011\n234\n5678"
+        val dotPhone = "010.1234.5678"
+        val tabName = "김\t철수"
+        val nlName = "김\n철수"
+        val fwEmail = "\uFF48\uFF4F\uFF4E\uFF47\uFF20\uFF43\uFF4F\uFF4D\uFF50\uFF41\uFF4E\uFF59\uFF0E\uFF43\uFF4F\uFF0E\uFF4B\uFF52"
+
+        val all18BypassPayloads = listOf(
+            zwRrn, zwFrn, zwBank, zwBiz, zwPhone, zwName, zwEmail,
+            enDashBiz, spaceBiz, tabBiz, nbspBiz, nlBiz,
+            enDashPhone, nbspPhone, nlPhone, dotPhone,
+            tabName, nlName, fwEmail,
+        )
+
+        val bypassCsv = buildString {
+            appendLine("회계일자,전표번호,계정코드,거래처코드,차변금액,대변금액,적요")
+            all18BypassPayloads.forEachIndexed { idx, payload ->
+                val vNo = "R2-PII-${idx + 1}"
+                val quoted = "\"" + payload.replace("\"", "\"\"") + "\""
+                appendLine("2026-11-15,$vNo,50100,V100,100000,0,$quoted")
+                appendLine("2026-11-15,$vNo,25100,V100,0,100000,상대계정")
+            }
+            // MINOR-2: "연락처 011–234–5678" and "연락망 담당부 확인" must preserve nouns while redacting phone!
+            appendLine("2026-11-15,R2-MN2-1,50100,V100,50000,0,\"연락처 $enDashPhone 연락망 담당부 확인\"")
+            appendLine("2026-11-15,R2-MN2-1,25100,V100,0,50000,상대계정")
+        }.toByteArray(StandardCharsets.UTF_8)
+
+        val r2Scrubbed = Sw00LocalPiiScrubber.scrubOffline(
+            descriptor = Sw00IntakeDescriptor("r2_18_bypasses.csv", bypassCsv),
+            localSalt = localSalt,
+            entityId = r2Entity,
+        )
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(r2Scrubbed)
+        val r2Out = String(r2Scrubbed.scrubbedBytes, StandardCharsets.UTF_8)
+        assertFalse(r2Out.contains(zwsp), "BLOCKER-2: Zero-width space must be stripped from scrubbed output")
+        for (raw in all18BypassPayloads) {
+            assertFalse(r2Out.contains(raw), "BLOCKER-2: Raw bypass payload '$raw' leaked in scrubbedBytes")
+        }
+        for (fragment in listOf("880101", "900505", "1234567", "5123456", "456789", "67890", "5678", "김철수", "company.co.kr")) {
+            assertFalse(r2Out.contains(fragment), "BLOCKER-2: Unredacted PII fragment '$fragment' leaked in scrubbedBytes")
+        }
+        // MINOR-2: Protected accounting/contact nouns must survive verbatim.
+        assertTrue(r2Out.contains("연락처"), "MINOR-2: '연락처' must NOT be false-positively redacted")
+        assertTrue(r2Out.contains("연락망"), "MINOR-2: '연락망' must NOT be false-positively redacted")
+        assertTrue(r2Out.contains("담당부"), "MINOR-2: '담당부' must NOT be false-positively redacted")
+        assertTrue(r2Out.contains("TOK_PHONE_"), "MINOR-2: Phone after '연락처' must still be redacted")
+
+        // Prove assertAirLockZeroPii independently blocks EVERY SINGLE ONE of the 18+ raw payloads if injected into scrubbedBytes!
+        val cleanBaseCsv = """
+            회계일자,전표번호,계정코드,거래처코드,차변금액,대변금액,적요
+            2026-11-15,CLEAN-1,50100,V100,100000,0,정상 전표
+            2026-11-15,CLEAN-1,25100,V100,0,100000,정상 상대
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val cleanScrubbed = Sw00LocalPiiScrubber.scrubOffline(
+            descriptor = Sw00IntakeDescriptor("clean_base.csv", cleanBaseCsv),
+            localSalt = localSalt,
+            entityId = r2Entity,
+        )
+        assertEquals(0, cleanScrubbed.certificate.totalRedactions)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(cleanScrubbed)
+
+        for (raw in all18BypassPayloads) {
+            val injectedBytes = (String(cleanScrubbed.scrubbedBytes, StandardCharsets.UTF_8) +
+                "\n2026-11-15,INJ-1,50100,V100,10000,0,\"${raw.replace("\"", "\"\"")}\"").toByteArray(StandardCharsets.UTF_8)
+            val injSha = CanonicalJson.sha256Tagged(injectedBytes)
+            val forgedSha = Sw00LocalPiiScrubber.computeCertificateSha256(
+                certId = cleanScrubbed.certificate.certId,
+                entityId = r2Entity,
+                scanId = cleanScrubbed.certificate.scanId,
+                inputFormat = Sw00InputFormat.CSV,
+                erpProfile = cleanScrubbed.certificate.erpProfile,
+                inputSha256 = cleanScrubbed.certificate.inputSha256,
+                scrubbedOutputSha256 = injSha,
+                redactionCountsByKind = emptyMap(),
+                totalRedactions = 0,
+                residualLeakCount = 0,
+                pipaBasis = cleanScrubbed.certificate.pipaBasis,
+                issuedAtUtc = cleanScrubbed.certificate.issuedAtUtc,
+                discoveredProfileId = cleanScrubbed.certificate.discoveredProfileId,
+                leakFingerprintsSealSha256 = cleanScrubbed.certificate.leakFingerprintsSealSha256,
+            )
+            val err = assertFailsWith<OnboardingError>("BLOCKER-2 air-lock must reject injected payload '$raw'") {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    cleanScrubbed.copy(
+                        scrubbedBytes = injectedBytes,
+                        certificate = cleanScrubbed.certificate.copy(
+                            scrubbedOutputSha256 = injSha,
+                            certificateSha256 = forgedSha,
+                        ),
+                    ),
+                )
+            }
+            assertEquals("ERR_SW00_UNREDACTED_PII_LEAK", err.code, "Air-lock mismatch for injected payload '$raw'")
+        }
+
+        // =========================================================================
+        // MINOR-1: Zero-redaction certificate with null leakFingerprintsSealSha256 or null key MUST fail closed!
+        // =========================================================================
+        val zeroRedactionNullSealSha = Sw00LocalPiiScrubber.computeCertificateSha256(
+            certId = cleanScrubbed.certificate.certId,
+            entityId = r2Entity,
+            scanId = cleanScrubbed.certificate.scanId,
+            inputFormat = Sw00InputFormat.CSV,
+            erpProfile = cleanScrubbed.certificate.erpProfile,
+            inputSha256 = cleanScrubbed.certificate.inputSha256,
+            scrubbedOutputSha256 = cleanScrubbed.certificate.scrubbedOutputSha256,
+            redactionCountsByKind = emptyMap(),
+            totalRedactions = 0,
+            residualLeakCount = 0,
+            pipaBasis = cleanScrubbed.certificate.pipaBasis,
+            issuedAtUtc = cleanScrubbed.certificate.issuedAtUtc,
+            discoveredProfileId = cleanScrubbed.certificate.discoveredProfileId,
+            leakFingerprintsSealSha256 = null,
+        )
+        assertEquals(
+            "ERR_SW00_CERT_TAMPER_DETECTED",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    cleanScrubbed.copy(
+                        certificate = cleanScrubbed.certificate.copy(
+                            leakFingerprintsSealSha256 = null,
+                            certificateSha256 = zeroRedactionNullSealSha,
+                        ),
+                    ),
+                )
+            }.code,
+        )
+        assertEquals(
+            "ERR_SW00_CERT_TAMPER_DETECTED",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    cleanScrubbed.copy(
+                        certificate = cleanScrubbed.certificate.copy(
+                            leakFingerprintKey = null,
+                        ),
+                    ),
+                )
+            }.code,
+        )
+
+        // =========================================================================
+        // BLOCKER-3: All 12 obfuscated IN07B EX-H04 write-control payloads blocked with 0 PG rows!
+        // =========================================================================
+        val plantService = PlantIngestService(writerPool, writeGate = writeGate)
+        val bl03Entity = EntityId("ENT_R2_BL03_PLANT")
+        val validJsonBytes = """
+            {"records":[{"plant_code":"P1","work_order_no":"WO-1","lot_code":"LOT-1","item_code":"ITEM-1","posting_date":"2026-11-15","unit_cost_krw":1000,"qty_produced":1,"total_cost_krw":1000,"scrap_qty":0}]}
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+        val obfuscated12Requests = listOf(
+            // 1. Full-width JSON verb POST
+            PlantIngestRequest(bl03Entity, "BL3-01", PlantInputFormat.REST_JSON, "GET", "https://mes.local/ro/lots", """{"method":"\uFF30\uFF2F\uFF33\uFF34","records":[]}""".toByteArray(StandardCharsets.UTF_8)),
+            // 2. Full-width JSON verb PUT
+            PlantIngestRequest(bl03Entity, "BL3-02", PlantInputFormat.REST_JSON, "GET", "https://mes.local/ro/lots", """{"action":"\uFF30\uFF35\uFF34","records":[]}""".toByteArray(StandardCharsets.UTF_8)),
+            // 3. Zero-width space in WriteSingleRegister
+            PlantIngestRequest(bl03Entity, "BL3-03", PlantInputFormat.OPC_UA_JSON, "OPCUA_READ_ONLY", "opc.tcp://mes.local/ro", """{"op":"W${zwsp}riteSingleRegister","records":[]}""".toByteArray(StandardCharsets.UTF_8)),
+            // 4. JSON unicode escape \u200b in WriteSingleRegister
+            PlantIngestRequest(bl03Entity, "BL3-04", PlantInputFormat.OPC_UA_JSON, "OPCUA_READ_ONLY", "opc.tcp://mes.local/ro", """{"op":"W\u200briteSingleRegister","records":[]}""".toByteArray(StandardCharsets.UTF_8)),
+            // 5. Zero-width space in CallMethod
+            PlantIngestRequest(bl03Entity, "BL3-05", PlantInputFormat.OPC_UA_JSON, "OPCUA_READ_ONLY", "opc.tcp://mes.local/ro", """{"op":"Call${zwsp}Method","records":[]}""".toByteArray(StandardCharsets.UTF_8)),
+            // 6. Zero-width space in 설비제어
+            PlantIngestRequest(bl03Entity, "BL3-06", PlantInputFormat.REST_JSON, "GET", "https://mes.local/ro/lots", """{"note":"설비${zwsp}제어","records":[]}""".toByteArray(StandardCharsets.UTF_8)),
+            // 7. Zero-width space in 긴급정지
+            PlantIngestRequest(bl03Entity, "BL3-07", PlantInputFormat.REST_JSON, "GET", "https://mes.local/ro/lots", """{"note":"긴급${zwsp}정지","records":[]}""".toByteArray(StandardCharsets.UTF_8)),
+            // 8. Zero-width space in sourceUri
+            PlantIngestRequest(bl03Entity, "BL3-08", PlantInputFormat.REST_JSON, "GET", "https://mes.local/W${zwsp}riteSingleRegister", validJsonBytes),
+            // 9. Zero-width space in requestMetadata verb
+            PlantIngestRequest(bl03Entity, "BL3-09", PlantInputFormat.REST_JSON, "GET", "https://mes.local/ro/lots", validJsonBytes, requestMetadata = mapOf("op" to "P${zwsp}OST")),
+            // 10. Combining mark in writeSingleRegister
+            PlantIngestRequest(bl03Entity, "BL3-10", PlantInputFormat.OPC_UA_JSON, "OPCUA_READ_ONLY", "opc.tcp://mes.local/ro", """{"op":"w\u0301riteSingleRegister","records":[]}""".toByteArray(StandardCharsets.UTF_8)),
+            // 11. En-dash separator in 설비–제어
+            PlantIngestRequest(bl03Entity, "BL3-11", PlantInputFormat.REST_JSON, "GET", "https://mes.local/ro/lots", """{"note":"설비\u2013제어","records":[]}""".toByteArray(StandardCharsets.UTF_8)),
+            // 12. Dot separator in Call.Method
+            PlantIngestRequest(bl03Entity, "BL3-12", PlantInputFormat.OPC_UA_JSON, "OPCUA_READ_ONLY", "opc.tcp://mes.local/ro", """{"op":"Call.Method","records":[]}""".toByteArray(StandardCharsets.UTF_8)),
+        )
+        for (req in obfuscated12Requests) {
+            val err = assertFailsWith<OnboardingError>("BLOCKER-3 must block ${req.batchId}") {
+                plantService.ingestReadOnlyBatch(req)
+            }
+            assertEquals("ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN", err.code, "Wrong code for ${req.batchId}")
+        }
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, bl03Entity.value)
+            conn.prepareStatement("SELECT COUNT(*) FROM onboarding.plant_ingest_batch WHERE entity_id = ?").use { ps ->
+                ps.setString(1, bl03Entity.value)
+                ps.executeQuery().use { rs ->
+                    rs.next()
+                    assertEquals(0, rs.getInt(1), "BLOCKER-3: Zero rows may stage for blocked EX-H04 requests")
+                }
+            }
+            conn.commit()
+        }
+
+        // =========================================================================
+        // BLOCKER-5: SBS reconcileAndStampWatermark enforces persisted onboarding.sbs_export_batch.outbox_id!
+        // =========================================================================
+        val sbsService = SbsErpTransferService(writerPool, writeGate)
+        val bl05Entity = EntityId("ENT_R2_BL05_SBS")
+        val bl05BizDate = LocalDate.of(2026, 11, 22)
+        val bl05Master = SbsMasterSnapshot(
+            entityId = bl05Entity,
+            erpProfile = SbsErpProfile.DOUZONE,
+            capturedAtUtc = Instant.parse("2026-11-22T00:00:00Z"),
+            accountCodes = setOf("50100", "25100"),
+            partnerCodes = setOf("V100"),
+        )
+        val sbsVouchersA = listOf(
+            SbsVoucherInput(
+                sourceEventId = UUID.randomUUID(),
+                postingDate = bl05BizDate,
+                headerMemo = "원재료 입고 A",
+                lines = listOf(
+                    SbsVoucherLine(1, "50100", "V100", 700_000L, 0L, "상품매입"),
+                    SbsVoucherLine(2, "25100", "V100", 0L, 700_000L, "외상매입금"),
+                ),
+            ),
+        )
+        val sbsVouchersC = listOf(
+            SbsVoucherInput(
+                sourceEventId = UUID.randomUUID(),
+                postingDate = bl05BizDate,
+                headerMemo = "원재료 입고 C",
+                lines = listOf(
+                    SbsVoucherLine(1, "50100", "V100", 700_000L, 0L, "상품매입"),
+                    SbsVoucherLine(2, "25100", "V100", 0L, 700_000L, "외상매입금"),
+                ),
+            ),
+        )
+        // Seed entity + open period via WriteGate submit for o1 (Batch A), o2 (Batch B), o3 (Batch C).
+        seedTenant(bl05Entity)
+        val o1Id = assertNotNull(
+            writeGate.submit(
+                SubmitBundle(
+                    entityId = bl05Entity,
+                    actor = cfoActor,
+                    packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
+                    moduleId = "SBS_TRANSFER",
+                    recordType = "sbs.daily_batch_bl05_a",
+                    occurredOn = bl05BizDate,
+                    attributedPeriod = PeriodId("2026-11"),
+                    compartmentId = "FINANCE",
+                    payload = mapOf("batch_id" to "SBS-BL05-A"),
+                    queueOutboxExportKey = "SBS-BL05-A-OUTBOX",
+                    queueOutboxChannel = "SBS_ERP_FILE",
+                ),
+            ).outboxId,
+        )
+        val o2Id = assertNotNull(
+            writeGate.submit(
+                SubmitBundle(
+                    entityId = bl05Entity,
+                    actor = cfoActor,
+                    packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
+                    moduleId = "SBS_TRANSFER",
+                    recordType = "sbs.daily_batch_bl05_b",
+                    occurredOn = bl05BizDate,
+                    attributedPeriod = PeriodId("2026-11"),
+                    compartmentId = "FINANCE",
+                    payload = mapOf("batch_id" to "SBS-BL05-B"),
+                    queueOutboxExportKey = "SBS-BL05-B-OUTBOX",
+                    queueOutboxChannel = "SBS_ERP_FILE",
+                ),
+            ).outboxId,
+        )
+        val o3Id = assertNotNull(
+            writeGate.submit(
+                SubmitBundle(
+                    entityId = bl05Entity,
+                    actor = cfoActor,
+                    packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
+                    moduleId = "SBS_TRANSFER",
+                    recordType = "sbs.daily_batch_bl05_c",
+                    occurredOn = bl05BizDate,
+                    attributedPeriod = PeriodId("2026-11"),
+                    compartmentId = "FINANCE",
+                    payload = mapOf("batch_id" to "SBS-BL05-C"),
+                    queueOutboxExportKey = "SBS-BL05-C-OUTBOX",
+                    queueOutboxChannel = "SBS_ERP_FILE",
+                ),
+            ).outboxId,
+        )
+
+        val bundleA = SbsTransferProtocol.exportDailyBatch(
+            batchId = "SBS-BL05-A",
+            entityId = bl05Entity,
+            businessDate = bl05BizDate,
+            erpProfile = SbsErpProfile.DOUZONE,
+            encoding = SbsFileEncoding.UTF8_BOM,
+            vouchers = sbsVouchersA,
+            masterSnapshot = bl05Master,
+        )
+        val bundleC = SbsTransferProtocol.exportDailyBatch(
+            batchId = "SBS-BL05-C",
+            entityId = bl05Entity,
+            businessDate = bl05BizDate,
+            erpProfile = SbsErpProfile.DOUZONE,
+            encoding = SbsFileEncoding.UTF8_BOM,
+            vouchers = sbsVouchersC,
+            masterSnapshot = bl05Master,
+        )
+        sbsService.persistExportBundle(bundleA, outboxId = o1Id)
+        sbsService.persistExportBundle(bundleC, outboxId = o3Id)
+
+        // Claim all 3 outboxes, then freeze o1 via HOLD_UNWIND while keeping o2 and o3 active (DISPATCHING).
+        val claims = (1..3).map { assertNotNull(writeGate.outboxClaim(bl05Entity, "worker-bl05-$it")) }.associateBy { it.outboxId }
+        val claimO2 = claims.getValue(o2Id)
+        assertTrue(writeGate.outboxHoldUnwind(o1Id))
+
+        val vA = bundleA.manifest.vouchers.single()
+        val logA = listOf(ErpPostingLogRow("ERP-BL05-A", vA.postingDate, ErpVoucherStatus.POSTED, vA.debitKrw, vA.creditKrw, vA.lineCount, vA.taggedMemo20ByteSafe))
+        val tbA = bundleA.manifest.trialBalanceVector.map { (a, n) -> ErpTrialBalanceEntry(a, n) }
+
+        // Exploit 5a: outboxClaim = null on HOLD_UNWIND-bound Batch A MUST fail closed!
+        val errNullOnHold = assertFailsWith<OnboardingError> {
+            sbsService.reconcileAndStampWatermark(bundleA.manifest, logA, erpTrialBalance = tbA, outboxClaim = null)
+        }
+        assertEquals("ERR_OUTBOX_HOLD_UNWIND_FROZEN", errNullOnHold.code)
+
+        // Exploit 5b: Swapping active outbox o2 onto HOLD_UNWIND-bound Batch A MUST fail closed and leave o2 untouched!
+        val errSwapOnHold = assertFailsWith<OnboardingError> {
+            sbsService.reconcileAndStampWatermark(bundleA.manifest, logA, erpTrialBalance = tbA, outboxClaim = claimO2)
+        }
+        assertEquals("ERR_OUTBOX_HOLD_UNWIND_FROZEN", errSwapOnHold.code)
+
+        // Exploit 5c: Active-bound Batch C with outboxClaim = null OR swapped claimO2 MUST fail with ERR_OUTBOX_LEASE_FENCE_LOST!
+        val vC = bundleC.manifest.vouchers.single()
+        val logC = listOf(ErpPostingLogRow("ERP-BL05-C", vC.postingDate, ErpVoucherStatus.POSTED, vC.debitKrw, vC.creditKrw, vC.lineCount, vC.taggedMemo20ByteSafe))
+        val tbC = bundleC.manifest.trialBalanceVector.map { (a, n) -> ErpTrialBalanceEntry(a, n) }
+        assertEquals(
+            "ERR_OUTBOX_LEASE_FENCE_LOST",
+            assertFailsWith<OnboardingError> {
+                sbsService.reconcileAndStampWatermark(bundleC.manifest, logC, erpTrialBalance = tbC, outboxClaim = null)
+            }.code,
+        )
+        assertEquals(
+            "ERR_OUTBOX_LEASE_FENCE_LOST",
+            assertFailsWith<OnboardingError> {
+                sbsService.reconcileAndStampWatermark(bundleC.manifest, logC, erpTrialBalance = tbC, outboxClaim = claimO2)
+            }.code,
+        )
+
+        // Verify 0 recon rows, 0 watermark rows, and o2/o3 remain DISPATCHING!
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, bl05Entity.value)
+            conn.prepareStatement("SELECT COUNT(*) FROM onboarding.sbs_reconciliation_run WHERE entity_id = ?").use { ps ->
+                ps.setString(1, bl05Entity.value)
+                ps.executeQuery().use { rs ->
+                    rs.next()
+                    assertEquals(0, rs.getInt(1), "BLOCKER-5: Zero reconciliation rows may commit on bound-outbox bypass attempts")
+                }
+            }
+            conn.prepareStatement("SELECT COUNT(*) FROM public.mirror_sync_watermark WHERE entity_id = ?").use { ps ->
+                ps.setString(1, bl05Entity.value)
+                ps.executeQuery().use { rs ->
+                    rs.next()
+                    assertEquals(0, rs.getInt(1), "BLOCKER-5: Mirror watermark must remain untouched")
+                }
+            }
+            for (oid in listOf(o2Id, o3Id)) {
+                conn.prepareStatement("SELECT status FROM public.outbound_dispatch_outbox WHERE outbox_id = ?").use { ps ->
+                    ps.setObject(1, oid)
+                    ps.executeQuery().use { rs ->
+                        assertTrue(rs.next())
+                        assertEquals("DISPATCHING", rs.getString("status"), "BLOCKER-5: Unrelated outbox $oid must remain DISPATCHING")
+                    }
+                }
+            }
+            conn.commit()
+        }
+    }
 }

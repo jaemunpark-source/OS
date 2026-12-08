@@ -292,9 +292,10 @@ object Sw00LocalPiiScrubber {
         """(?<!\d)(\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))([1-8]\d{6})(?:\.0+)?(?!\d)""",
     )
 
-    // Korean mobile phones (010/011/016/017/018/019), hyphenated, spaced, international +82, or compact 10-11 digits.
+    // Korean mobile phones (010/011/016/017/018/019), hyphenated, en/em-dash, dot, whitespace/NBSP/newline, international +82, or compact 10-11 digits.
+    private const val PHONE_SEP = """(?:$PII_SEP|[\s\u00A0]*\.[\s\u00A0]*)?"""
     private val PHONE_REGEX = Regex(
-        """(?<!\d)(?:(?:\+?82[- ]?0?1[016789]|01[016789])[- ]?\d{3,4}[- ]?\d{4})(?!\d)""",
+        """(?<!\d)(?:(?:\+?82${PHONE_SEP}0?1[016789]|01[016789])${PHONE_SEP}\d{3,4}${PHONE_SEP}\d{4})(?!\d)""",
     )
 
     // Hyphenated, en/em-dash, or whitespace-separated Korean bank account numbers (11..15 digits).
@@ -316,7 +317,7 @@ object Sw00LocalPiiScrubber {
         """(?<!\d)(\d{11,15})(?:\.0+)?(?!\d)""",
     )
 
-    private val BIZ_NO_REGEX = Regex("""(?<!\d)(\d{3})-(\d{2})-(\d{5})(?!\d)""")
+    private val BIZ_NO_REGEX = Regex("""(?<!\d)(\d{3})$PII_SEP(\d{2})$PII_SEP(\d{5})(?!\d)""")
     private val BIZ_NO_COMPACT_REGEX = Regex("""(?<!\d)(\d{3})(\d{2})(\d{5})(?!\d)""")
     private val BIZ_NO_LABELED_CUES = listOf("사업자", "bizno", "biz_no", "tax_id", "등록번호", "공급자", "거래처")
 
@@ -357,20 +358,20 @@ object Sw00LocalPiiScrubber {
         "김이박최정강조윤장임한오서신권황안송류전홍고문양손배백허유남심노하곽성차주우구민진지엄채원천방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제탁국어은편용"
 
     private val SPACED_KOREAN_NAME_1_1_1_REGEX = Regex(
-        """(?<![가-힣])([$KR_SURNAME_CLASS])[ \u00A0]+([가-힣])[ \u00A0]+([가-힣])(?![가-힣])""",
+        """(?<![가-힣])([$KR_SURNAME_CLASS])[\s\u00A0]+([가-힣])[\s\u00A0]+([가-힣])(?![가-힣])""",
     )
     private val SPACED_KOREAN_NAME_1_2_REGEX = Regex(
-        """(?<![가-힣])([$KR_SURNAME_CLASS])[ \u00A0]+([가-힣]{2})(?=(?:님|씨|과장|대리|부장|팀장|이사|대표|주임|사원|차장|상무|전무|의|을|를|은|는|이|가|과|와|에|께|에게)?(?:[^가-힣]|$))""",
+        """(?<![가-힣])([$KR_SURNAME_CLASS])[\s\u00A0]+([가-힣]{2})(?=(?:님|씨|과장|대리|부장|팀장|이사|대표|주임|사원|차장|상무|전무|의|을|를|은|는|이|가|과|와|에|께|에게)?(?:[^가-힣]|$))""",
     )
     private val HONORIFIC_KOREAN_NAME_REGEX = Regex(
-        """(?<![가-힣])([$KR_SURNAME_CLASS][가-힣]{1,2})[ \u00A0]*(?=님|씨|과장|대리|부장|팀장|이사|대표|주임|사원|차장|상무|전무|에게|께)""",
+        """(?<![가-힣])([$KR_SURNAME_CLASS][가-힣]{1,2})[\s\u00A0]*(?=님|씨|과장|대리|부장|팀장|이사|대표|주임|사원|차장|상무|전무|에게|께)""",
     )
     private val BARE_SURNAME_3CHAR_NAME_REGEX = Regex(
         """(?<![가-힣])([$KR_SURNAME_CLASS][가-힣]{2})(?=(?:의|을|를|은|는|이|가|과|와|에|께|에게|님|씨)?(?:[^가-힣]|$))""",
     )
     private val COMPANY_PREFIX_REGEX = Regex("""(?:주식회사|유한회사|\(주\)|㈜)\s*$""")
     private val CANDIDATE_HANGUL_TOKEN_REGEX = Regex("""(?<![가-힣])[가-힣]{2,4}(?![가-힣])""")
-    private val CANDIDATE_SPACED_HANGUL_REGEX = Regex("""(?<![가-힣])[가-힣][ \u00A0]+[가-힣](?:[ \u00A0]+[가-힣])?(?![가-힣])""")
+    private val CANDIDATE_SPACED_HANGUL_REGEX = Regex("""(?<![가-힣])[가-힣][\s\u00A0]+[가-힣](?:[\s\u00A0]+[가-힣])?(?![가-힣])""")
     private val CANDIDATE_DIGIT_RUN_REGEX = Regex("""(?<!\d)\d{10,15}(?!\d)""")
     private val FORMULA_PREFIX_CHARS = setOf('=', '+', '-', '\u0040')
 
@@ -455,6 +456,7 @@ object Sw00LocalPiiScrubber {
         "관리부", "재무부", "회계부", "인사부", "총무부", "기획부", "구매부", "개발부", "품질부",
         "생산팀", "영업팀", "관리팀", "재무팀", "회계팀", "인사팀", "총무팀", "기획팀", "구매팀",
         "개발팀", "품질팀", "물류팀", "자금팀", "세무팀", "감사팀", "법무팀", "전략팀", "운영팀",
+        "연락처", "연락망", "담당부",
     )
 
     private val BARE_KOREAN_NAME_REGEX = Regex("""^[가-힣]{2,4}$""")
@@ -750,6 +752,13 @@ object Sw00LocalPiiScrubber {
                 "Room-1 air-lock rejected unredacted Class-0 PII in scrubbed payload: ${leaks.take(5)}",
             )
         }
+        // MINOR-1: Unconditionally require non-blank leakFingerprintsSealSha256 & leakFingerprintKey even on 0-redaction certs.
+        if (c.leakFingerprintsSealSha256.isNullOrBlank() || c.leakFingerprintKey.isNullOrBlank()) {
+            throw OnboardingError(
+                "ERR_SW00_CERT_TAMPER_DETECTED",
+                "ZeroPiiCertificate omitted mandatory leakFingerprintsSealSha256 or leakFingerprintKey",
+            )
+        }
     }
 
     internal fun computeLeakFingerprintsSeal(
@@ -936,13 +945,23 @@ object Sw00LocalPiiScrubber {
     internal fun foldFullWidthAscii(s: String): String {
         val sb = StringBuilder(s.length)
         for (ch in s) {
+            // BLOCKER-2: Strip invisible Unicode format/zero-width chars (\u200B, \u200C, \u200D, \uFEFF, \u00AD, \u2060, fillers).
+            if (Character.getType(ch) == Character.FORMAT.toInt() ||
+                ch == '\u180E' || ch == '\u3164' || ch == '\uFFA0' || ch == '\u115F' || ch == '\u1160'
+            ) {
+                continue
+            }
             when {
                 ch in '\uFF10'..'\uFF19' -> sb.append((ch.code - 0xFF10 + '0'.code).toChar())
+                ch in '\uFF21'..'\uFF3A' -> sb.append((ch.code - 0xFF21 + 'A'.code).toChar())
+                ch in '\uFF41'..'\uFF5A' -> sb.append((ch.code - 0xFF41 + 'a'.code).toChar())
+                ch == '\uFF3F' -> sb.append('_')
                 ch == '\uFF0D' -> sb.append('-')
                 ch == '\uFF0B' -> sb.append('+')
                 ch == '\u3000' -> sb.append(' ')
                 ch == '\uFF20' -> sb.append('\u0040')
                 ch == '\uFF0E' -> sb.append('.')
+                ch == '\uFF05' -> sb.append('%')
                 else -> sb.append(ch)
             }
         }
@@ -1291,8 +1310,8 @@ object Sw00LocalPiiScrubber {
     }
 
     private fun harvestPersonCandidate(raw: String, harvestedNames: MutableSet<String>) {
-        val trimmed = CanonicalJson.normalizeNfc(raw).trim()
-        val compact = trimmed.replace(Regex("""[ \u00A0]+"""), "")
+        val trimmed = foldFullWidthAscii(raw).trim()
+        val compact = trimmed.replace(Regex("""[\s\u00A0]+"""), "")
         if (BARE_KOREAN_NAME_REGEX.matches(compact) && compact !in ACCOUNTING_NOUN_PROTECTLIST) {
             harvestedNames.add(compact)
         }
@@ -1372,9 +1391,11 @@ object Sw00LocalPiiScrubber {
         for (m in BIZ_NO_REGEX.findAll(folded)) {
             val mid2 = m.groupValues[2]
             val compact10 = m.groupValues[1] + mid2 + m.groupValues[3]
+            val hyphenForm = "${m.groupValues[1]}-$mid2-${m.groupValues[3]}"
             if (isSolePropBizNoMiddleDigits(mid2) || (isSolePropContext && mid2.toIntOrNull() !in 81..88)) {
                 harvestedSolePropBizNos.add(m.value)
                 harvestedSolePropBizNos.add(compact10)
+                harvestedSolePropBizNos.add(hyphenForm)
             }
         }
         val hasBizLabel = BIZ_NO_LABELED_CUES.any { folded.contains(it, ignoreCase = true) }
@@ -1545,7 +1566,7 @@ object Sw00LocalPiiScrubber {
 
         // 8. Personal names: explicit person column, spaced Hangul names, honorific/bare Hangul names, and harvested names.
         if (isPersonColumn) {
-            val compactPerson = text.trim().replace(Regex("""[ \u00A0]+"""), "")
+            val compactPerson = text.trim().replace(Regex("""[\s\u00A0]+"""), "")
             if (BARE_KOREAN_NAME_REGEX.matches(compactPerson) && compactPerson !in ACCOUNTING_NOUN_PROTECTLIST) {
                 counts["PERSON_NAME"] = (counts["PERSON_NAME"] ?: 0) + 1
                 return tokenize("PERSON", compactPerson, localSalt)
@@ -2155,7 +2176,7 @@ object Sw00LocalPiiScrubber {
                     }
                 }
                 for (m in CANDIDATE_SPACED_HANGUL_REGEX.findAll(folded)) {
-                    val collapsed = m.value.replace(Regex("""[ \u00A0]+"""), "")
+                    val collapsed = m.value.replace(Regex("""[\s\u00A0]+"""), "")
                     if (computeLeakFingerprint(leakFingerprintKey, "NAME", collapsed) in harvestedLeakFingerprints) {
                         leaks.add("$loc:FINGERPRINT_PERSON_NAME")
                         break

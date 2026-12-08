@@ -128,19 +128,24 @@ object PlantExH04WriteControlFirewall {
         "actuator", "control", "controlcmd", "plc", "recipe", "targetrpm", "speedoverride",
     )
 
-    private val COMPACT_SEP_REGEX = Regex("""[_\-\s]+""")
+    private val COMPACT_SEP_REGEX = Regex("""[_\-\s\u00A0‐‑‒–—./:·]+""")
+    private val BARE_SEP_NORM_REGEX = Regex("""[‐‑‒–—./:·]+""")
+    private val FORMAT_OR_COMBINING_REGEX = Regex("""[\p{Cf}\p{Mn}]+""")
     private val CAMEL_BOUNDARY_1 = Regex("""(?<=[a-z])(?=[A-Z])""")
     private val CAMEL_BOUNDARY_2 = Regex("""(?<=[A-Z])(?=[A-Z][a-z])""")
     private val BARE_WRITE_VERB_WORD_REGEX = Regex("""(?<![A-Z0-9])(WRITE|COMMAND|CONTROL|EXECUTE|MUTATE)(?![A-Z0-9])""")
 
-    internal fun foldAndNormalize(input: String): String =
-        CanonicalJson.normalizeNfc(Normalizer.normalize(input, Normalizer.Form.NFKC))
+    internal fun foldAndNormalize(input: String): String {
+        val nfkc = Normalizer.normalize(input, Normalizer.Form.NFKC)
+        val nfdStripped = Normalizer.normalize(nfkc, Normalizer.Form.NFD).replace(FORMAT_OR_COMBINING_REGEX, "")
+        return CanonicalJson.normalizeNfc(nfdStripped)
+    }
 
     internal fun normalizeCompact(input: String): String =
         foldAndNormalize(input).lowercase().replace(COMPACT_SEP_REGEX, "")
 
     internal fun findBareWriteVerb(input: String): String? {
-        val folded = foldAndNormalize(input)
+        val folded = foldAndNormalize(input).replace(BARE_SEP_NORM_REGEX, " ")
         val split = folded
             .replace(CAMEL_BOUNDARY_1, " ")
             .replace(CAMEL_BOUNDARY_2, " ")
@@ -250,9 +255,12 @@ object PlantExH04WriteControlFirewall {
                         }
                     }
                     if (kCompact in CONTROL_FIELD_KEYS_COMPACT && v.isTextual) {
-                        val vl = CanonicalJson.normalizeNfc(v.asText()).trim().uppercase()
+                        val vl = foldAndNormalize(v.asText()).trim().uppercase()
                         val vlCompact = normalizeCompact(v.asText())
-                        if (vl in FORBIDDEN_WRITE_VERBS || FORBIDDEN_WRITE_COMPACT_MARKERS.any { vlCompact.contains(it) }) {
+                        if (vl in FORBIDDEN_WRITE_VERBS ||
+                            FORBIDDEN_WRITE_COMPACT_MARKERS.any { vlCompact.contains(it) } ||
+                            findBareWriteVerb(v.asText()) != null
+                        ) {
                             throw OnboardingError(
                                 "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
                                 "EX-H04 hard-blocked write-control operation '$k=$vl' at $path",
@@ -317,7 +325,7 @@ object PlantExH04WriteControlFirewall {
 
     fun assertNoWriteControlCsvCells(cols: List<String>, lineNo: Int) {
         for (c in cols) {
-            val trimmed = CanonicalJson.normalizeNfc(c).trim()
+            val trimmed = foldAndNormalize(c).trim()
             if (trimmed.isEmpty()) continue
             findBareWriteVerb(trimmed)?.let { verb ->
                 throw OnboardingError(

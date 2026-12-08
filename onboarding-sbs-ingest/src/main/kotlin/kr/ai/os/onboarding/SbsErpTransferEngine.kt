@@ -1574,63 +1574,118 @@ class SbsErpTransferService(
             requestedNowUtc = null,
         ) { tx ->
             var alreadyFinalizedSameBatch = false
-            if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN && outboxClaim != null) {
-                val outboxCheck = tx.queryReadOnly(
-                    sql = "SELECT status, entity_id, claimed_by, dispatch_attempts, vendor_receipt_json::text FROM public.outbound_dispatch_outbox WHERE outbox_id = ?",
-                    binder = { ps -> ps.setObject(1, outboxClaim.outboxId) },
-                    mapper = { rs ->
-                        if (rs.next()) {
-                            arrayOf(
-                                rs.getString("status"),
-                                rs.getString("entity_id"),
-                                rs.getString("claimed_by"),
-                                rs.getInt("dispatch_attempts"),
-                                rs.getString(5),
-                            )
-                        } else {
-                            null
-                        }
+            if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN) {
+                // BLOCKER-5: Enforce persisted batch -> outbox_id binding so HOLD_UNWIND cannot be bypassed via
+                // outboxClaim=null or by substituting another batch's active outboxClaim.
+                val batchOutboxId: UUID? = tx.queryReadOnly(
+                    sql = "SELECT outbox_id FROM onboarding.sbs_export_batch WHERE entity_id = ? AND batch_id = ?",
+                    binder = { ps ->
+                        ps.setString(1, rawReport.entityId.value)
+                        ps.setString(2, rawReport.batchId)
                     },
-                ) ?: throw OnboardingError("ERR_OUTBOX_NOT_FOUND", "Outbox row ${outboxClaim.outboxId} not found")
+                    mapper = { rs -> if (rs.next()) rs.getObject(1) as UUID? else null },
+                )
 
-                val statusDb = outboxCheck[0] as String
-                val entityIdDb = outboxCheck[1] as String
-                val claimedByDb = outboxCheck[2] as String?
-                val attemptsDb = outboxCheck[3] as Int
-                val vendorReceiptRaw = outboxCheck[4] as String?
-                if (entityIdDb != rawReport.entityId.value) {
-                    throw OnboardingError(
-                        "ERR_OUTBOX_TENANT_MISMATCH",
-                        "Outbox ${outboxClaim.outboxId} belongs to '$entityIdDb', not '${rawReport.entityId.value}'",
-                    )
-                }
-                if (statusDb in setOf("HOLD_UNWIND", "CANCELLED", "HALTED")) {
-                    throw OnboardingError(
-                        "ERR_OUTBOX_HOLD_UNWIND_FROZEN",
-                        "Outbox ${outboxClaim.outboxId} is frozen/terminated (status=$statusDb); watermark not stamped",
-                    )
-                }
-                if (statusDb == "DISPATCHED") {
-                    val receiptBatchId = vendorReceiptRaw
-                        ?.takeIf { it.isNotBlank() }
-                        ?.let { runCatching { CanonicalJson.mapper.readTree(it).path("batch_id").asText("") }.getOrDefault("") }
-                        .orEmpty()
-                    if (receiptBatchId == rawReport.batchId &&
-                        claimedByDb == outboxClaim.claimedBy &&
-                        attemptsDb == outboxClaim.dispatchAttempts
-                    ) {
-                        alreadyFinalizedSameBatch = true
-                    } else {
+                if (batchOutboxId != null) {
+                    val boundStatus = tx.queryReadOnly(
+                        sql = "SELECT status, entity_id FROM public.outbound_dispatch_outbox WHERE outbox_id = ?",
+                        binder = { ps -> ps.setObject(1, batchOutboxId) },
+                        mapper = { rs -> if (rs.next()) rs.getString("status") to rs.getString("entity_id") else null },
+                    ) ?: throw OnboardingError("ERR_OUTBOX_NOT_FOUND", "Bound outbox row $batchOutboxId for batch '${rawReport.batchId}' not found")
+                    if (boundStatus.second != rawReport.entityId.value) {
                         throw OnboardingError(
-                            "ERR_OUTBOX_LEASE_FENCE_LOST",
-                            "Outbox ${outboxClaim.outboxId} already finalized for a different batch or lease (receiptBatchId='$receiptBatchId', expected='${rawReport.batchId}')",
+                            "ERR_OUTBOX_TENANT_MISMATCH",
+                            "Bound outbox $batchOutboxId belongs to '${boundStatus.second}', not '${rawReport.entityId.value}'",
                         )
                     }
-                } else if (statusDb != "DISPATCHING" || claimedByDb != outboxClaim.claimedBy || attemptsDb != outboxClaim.dispatchAttempts) {
-                    throw OnboardingError(
-                        "ERR_OUTBOX_LEASE_FENCE_LOST",
-                        "Stale outbox lease for ${outboxClaim.outboxId} (worker=${outboxClaim.claimedBy}, attempt=${outboxClaim.dispatchAttempts}, status=$statusDb)",
+                    if (boundStatus.first in setOf("HOLD_UNWIND", "CANCELLED", "HALTED")) {
+                        throw OnboardingError(
+                            "ERR_OUTBOX_HOLD_UNWIND_FROZEN",
+                            "Batch '${rawReport.batchId}' bound outbox $batchOutboxId is frozen/terminated (status=${boundStatus.first}); watermark not stamped",
+                        )
+                    }
+                    if (outboxClaim == null || outboxClaim.outboxId != batchOutboxId) {
+                        throw OnboardingError(
+                            "ERR_OUTBOX_LEASE_FENCE_LOST",
+                            "Batch '${rawReport.batchId}' is bound to outbox $batchOutboxId; supplied outboxClaim=${outboxClaim?.outboxId} rejected",
+                        )
+                    }
+                } else if (outboxClaim != null) {
+                    // Prevent cross-batch outbox hijacking: an outbox already bound to another batch cannot be reused here.
+                    val ownerBatchId: String? = tx.queryReadOnly(
+                        sql = "SELECT batch_id FROM onboarding.sbs_export_batch WHERE entity_id = ? AND outbox_id = ?",
+                        binder = { ps ->
+                            ps.setString(1, rawReport.entityId.value)
+                            ps.setObject(2, outboxClaim.outboxId)
+                        },
+                        mapper = { rs -> if (rs.next()) rs.getString(1) else null },
                     )
+                    if (ownerBatchId != null && ownerBatchId != rawReport.batchId) {
+                        throw OnboardingError(
+                            "ERR_OUTBOX_LEASE_FENCE_LOST",
+                            "Outbox ${outboxClaim.outboxId} is already bound to batch '$ownerBatchId', not '${rawReport.batchId}'",
+                        )
+                    }
+                }
+
+                if (outboxClaim != null) {
+                    val outboxCheck = tx.queryReadOnly(
+                        sql = "SELECT status, entity_id, claimed_by, dispatch_attempts, vendor_receipt_json::text FROM public.outbound_dispatch_outbox WHERE outbox_id = ?",
+                        binder = { ps -> ps.setObject(1, outboxClaim.outboxId) },
+                        mapper = { rs ->
+                            if (rs.next()) {
+                                arrayOf(
+                                    rs.getString("status"),
+                                    rs.getString("entity_id"),
+                                    rs.getString("claimed_by"),
+                                    rs.getInt("dispatch_attempts"),
+                                    rs.getString(5),
+                                )
+                            } else {
+                                null
+                            }
+                        },
+                    ) ?: throw OnboardingError("ERR_OUTBOX_NOT_FOUND", "Outbox row ${outboxClaim.outboxId} not found")
+
+                    val statusDb = outboxCheck[0] as String
+                    val entityIdDb = outboxCheck[1] as String
+                    val claimedByDb = outboxCheck[2] as String?
+                    val attemptsDb = outboxCheck[3] as Int
+                    val vendorReceiptRaw = outboxCheck[4] as String?
+                    if (entityIdDb != rawReport.entityId.value) {
+                        throw OnboardingError(
+                            "ERR_OUTBOX_TENANT_MISMATCH",
+                            "Outbox ${outboxClaim.outboxId} belongs to '$entityIdDb', not '${rawReport.entityId.value}'",
+                        )
+                    }
+                    if (statusDb in setOf("HOLD_UNWIND", "CANCELLED", "HALTED")) {
+                        throw OnboardingError(
+                            "ERR_OUTBOX_HOLD_UNWIND_FROZEN",
+                            "Outbox ${outboxClaim.outboxId} is frozen/terminated (status=$statusDb); watermark not stamped",
+                        )
+                    }
+                    if (statusDb == "DISPATCHED") {
+                        val receiptBatchId = vendorReceiptRaw
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { runCatching { CanonicalJson.mapper.readTree(it).path("batch_id").asText("") }.getOrDefault("") }
+                            .orEmpty()
+                        if (receiptBatchId == rawReport.batchId &&
+                            claimedByDb == outboxClaim.claimedBy &&
+                            attemptsDb == outboxClaim.dispatchAttempts
+                        ) {
+                            alreadyFinalizedSameBatch = true
+                        } else {
+                            throw OnboardingError(
+                                "ERR_OUTBOX_LEASE_FENCE_LOST",
+                                "Outbox ${outboxClaim.outboxId} already finalized for a different batch or lease (receiptBatchId='$receiptBatchId', expected='${rawReport.batchId}')",
+                            )
+                        }
+                    } else if (statusDb != "DISPATCHING" || claimedByDb != outboxClaim.claimedBy || attemptsDb != outboxClaim.dispatchAttempts) {
+                        throw OnboardingError(
+                            "ERR_OUTBOX_LEASE_FENCE_LOST",
+                            "Stale outbox lease for ${outboxClaim.outboxId} (worker=${outboxClaim.claimedBy}, attempt=${outboxClaim.dispatchAttempts}, status=$statusDb)",
+                        )
+                    }
                 }
             }
 

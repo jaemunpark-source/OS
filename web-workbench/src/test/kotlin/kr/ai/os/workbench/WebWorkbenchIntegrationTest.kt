@@ -760,11 +760,12 @@ class WebWorkbenchIntegrationTest {
                 }
             }
 
-            // Forward v1 -> v2 + V003 FORCE RLS evolution without data loss + idempotent replay + deterministic projection rebuild.
+            // Forward v1 -> v2 + V003 FORCE RLS + V004 monotonic stage evolution without data loss + idempotent replay + deterministic projection rebuild.
             val v2Rep = WebWorkbenchDatabaseBootstrap.applyForwardMigrations(drillCfg)
-            assertEquals(2, v2Rep.newlyApplied.size)
+            assertEquals(3, v2Rep.newlyApplied.size)
             assertEquals("V002__web_workbench_v2_evolution", v2Rep.newlyApplied[0].migrationId)
             assertEquals("V003__web_workbench_force_rls_and_fks", v2Rep.newlyApplied[1].migrationId)
+            assertEquals("V004__web_workbench_stage_monotonicity", v2Rep.newlyApplied[2].migrationId)
             assertEquals(0, WebWorkbenchDatabaseBootstrap.applyForwardMigrations(drillCfg).newlyApplied.size)
 
             val proj1 = WebWorkbenchDatabaseBootstrap.executeTestEphemeralProjectionRebuildDrill(drillCfg, firm1Entity)
@@ -1283,5 +1284,256 @@ class WebWorkbenchIntegrationTest {
                 )
             }.code,
         )
+    }
+
+    @Test
+    fun test08Round2Blocker1Blocker4Major1StageRewindBootOrderAndHeaderSmuggling() {
+        val sampleCsv = """
+            회계일자,전표번호,계정코드,계정과목명,거래처코드,차변금액,대변금액,적요,증빙구분
+            2026-11-21,P2P-R2-1,50100,상품매입,V-HANBIT-01,600000,0,2차 감사 매입,TAX_INVOICE
+            2026-11-21,P2P-R2-1,13500,부가세대급금,V-HANBIT-01,60000,0,2차 감사 부가세,TAX_INVOICE
+            2026-11-21,P2P-R2-1,25100,외상매입금,V-HANBIT-01,0,660000,2차 감사 외상,TAX_INVOICE
+        """.trimIndent()
+
+        // =========================================================================
+        // BLOCKER-1: Stage rewind (/diff & /draft after REVIEWER_SIGNED / SW01_VERIFIED) -> HTTP 409 + DB trigger block!
+        // =========================================================================
+        val c1 = service.stage1UploadSourceDoc(firm1Entity, "r2_bl1.csv", sampleCsv.toByteArray(StandardCharsets.UTF_8))
+        service.stage2GenerateDraft(c1.caseId)
+        service.stage3ComputeIncumbentDiff(c1.caseId, sampleCsv.toByteArray(StandardCharsets.UTF_8))
+        val signed = service.stage4SubmitReviewerDecision(
+            caseId = c1.caseId,
+            reviewerActor = acctMgrActor,
+            decision = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
+            rationaleNote = "Initial single statutory posting",
+        )
+        assertEquals(WorkbenchStage.REVIEWER_SIGNED, signed.stage)
+        val initialB1 = assertNotNull(signed.signedB1Ref)
+
+        // HTTP POST /diff on REVIEWER_SIGNED case MUST fail 409 (no rewind to DIFF_READY)!
+        val rewindDiffResp = postForm(
+            "/cases/${c1.caseId}/diff",
+            mapOf("incumbent_csv" to sampleCsv),
+            acceptJson = true,
+        )
+        assertEquals(409, rewindDiffResp.statusCode(), "BLOCKER-1: POST /diff after REVIEWER_SIGNED must return 409")
+        assertEquals("ERR_WORKBENCH_STAGE_ORDER", CanonicalJson.mapper.readTree(rewindDiffResp.body()).path("error_code").asText())
+
+        // Second POST /review MUST also fail 409 and leave strictly 1 B1 event & 3 legs!
+        val secondReviewResp = postForm(
+            "/cases/${c1.caseId}/review",
+            mapOf("decision" to "ACCEPT_OS_DRAFT", "rationale" to "Duplicate attempt"),
+            acceptJson = true,
+        )
+        assertEquals(409, secondReviewResp.statusCode())
+
+        // HTTP POST /draft after REVIEWER_SIGNED MUST fail 409!
+        val rewindDraftResp1 = postForm("/cases/${c1.caseId}/draft", emptyMap(), acceptJson = true)
+        assertEquals(409, rewindDraftResp1.statusCode(), "BLOCKER-1: POST /draft after REVIEWER_SIGNED must return 409")
+
+        // Advance to SW01_VERIFIED, then verify BOTH /draft and /diff return 409!
+        val (verified, sw01Report) = service.stage5VerifySw01Receipt(c1.caseId)
+        assertEquals(WorkbenchStage.SW01_VERIFIED, verified.stage)
+        assertEquals("PASS", sw01Report.verdict)
+        assertEquals(409, postForm("/cases/${c1.caseId}/draft", emptyMap(), acceptJson = true).statusCode())
+        assertEquals(409, postForm("/cases/${c1.caseId}/diff", mapOf("incumbent_csv" to sampleCsv), acceptJson = true).statusCode())
+        assertEquals(WorkbenchStage.SW01_VERIFIED, service.loadCaseOrThrow(c1.caseId).stage)
+
+        // Verify strictly 1 B1 event & 3 statutory ledger legs exist for this case, AND direct DB trigger blocks rewind/overwrite!
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, firm1Entity.value)
+            conn.prepareStatement("SELECT COUNT(*) FROM public.event WHERE entity_id = ? AND payload_json->>'case_id' = ?").use { ps ->
+                ps.setString(1, firm1Entity.value)
+                ps.setString(2, c1.caseId.toString())
+                ps.executeQuery().use { rs ->
+                    rs.next()
+                    assertEquals(1, rs.getInt(1), "BLOCKER-1: Must have strictly 1 B1 event for case")
+                }
+            }
+            conn.prepareStatement("SELECT COUNT(*) FROM public.ledger_leg WHERE entity_id = ? AND event_id = ?").use { ps ->
+                ps.setString(1, firm1Entity.value)
+                ps.setObject(2, initialB1)
+                ps.executeQuery().use { rs ->
+                    rs.next()
+                    assertEquals(3, rs.getInt(1), "BLOCKER-1: Must have strictly 3 statutory legs (never doubled)")
+                }
+            }
+
+            val sp1 = conn.setSavepoint()
+            val rewindSqlErr = assertFailsWith<SQLException>("V004 trigger must block stage rewind in DB") {
+                conn.prepareStatement("UPDATE web_workbench.shadow_workflow_case SET stage = 'DIFF_READY' WHERE case_id = ? AND entity_id = ?").use { ps ->
+                    ps.setObject(1, c1.caseId)
+                    ps.setString(2, firm1Entity.value)
+                    ps.executeUpdate()
+                }
+            }
+            assertTrue(rewindSqlErr.message.orEmpty().contains("ERR_WORKBENCH_STAGE_REWIND_FORBIDDEN"))
+            conn.rollback(sp1)
+
+            val sp2 = conn.setSavepoint()
+            val clearRefErr = assertFailsWith<SQLException>("V004 trigger must block overwriting signed_b1_ref") {
+                conn.prepareStatement("UPDATE web_workbench.shadow_workflow_case SET signed_b1_ref = ? WHERE case_id = ? AND entity_id = ?").use { ps ->
+                    ps.setObject(1, UUID.randomUUID())
+                    ps.setObject(2, c1.caseId)
+                    ps.setString(3, firm1Entity.value)
+                    ps.executeUpdate()
+                }
+            }
+            assertTrue(clearRefErr.message.orEmpty().contains("ERR_WORKBENCH_SIGNED_REF_IMMUTABLE"))
+            conn.rollback(sp2)
+            conn.rollback()
+        }
+
+        // =========================================================================
+        // BLOCKER-4: Multi-module boot order (Onboarding -> WebWorkbench AND WebWorkbench -> Onboarding)
+        // MUST keep BOTH onboarding.schema_migrations & web_workbench.schema_migrations locked down for all runtime roles!
+        // =========================================================================
+        fun assertBothMigrationLedgersLockedDown(bootLabel: String) {
+            writerPool.connection.use { conn ->
+                conn.autoCommit = false
+                for (role in listOf<String?>(null, "l0_mod_writer_onboarding", "l0_mod_writer_web_workbench")) {
+                    val roleSp = conn.setSavepoint()
+                    if (role != null) {
+                        conn.createStatement().use { it.execute("SET LOCAL ROLE $role") }
+                    }
+                    for (schema in listOf("onboarding", "web_workbench")) {
+                        for (dml in listOf(
+                            "INSERT INTO $schema.schema_migrations (version, migration_id, description, checksum_sha256, execution_ms) VALUES (97, 'V097__forged_$schema', 'forged', 'sha256:0', 0)",
+                            "UPDATE $schema.schema_migrations SET description = 'tampered' WHERE version = 1",
+                            "DELETE FROM $schema.schema_migrations WHERE version = 1",
+                        )) {
+                            val sp = conn.setSavepoint()
+                            val ex = assertFailsWith<SQLException>("$bootLabel role=${role ?: "l0_core_writer"} must fail 42501 on $dml") {
+                                conn.createStatement().use { it.executeUpdate(dml) }
+                            }
+                            assertEquals("42501", ex.sqlState, "$bootLabel expected 42501 for role=${role ?: "l0_core_writer"} on $schema")
+                            conn.rollback(sp)
+                        }
+                    }
+                    conn.rollback(roleSp)
+                }
+                conn.rollback()
+            }
+        }
+
+        OnboardingDatabaseBootstrap.applyForwardMigrations(cfg)
+        WebWorkbenchDatabaseBootstrap.applyForwardMigrations(cfg)
+        assertBothMigrationLedgersLockedDown("onboarding-then-web_workbench")
+
+        WebWorkbenchDatabaseBootstrap.applyForwardMigrations(cfg)
+        OnboardingDatabaseBootstrap.applyForwardMigrations(cfg)
+        assertBothMigrationLedgersLockedDown("web_workbench-then-onboarding")
+
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
+            for (schema in listOf("onboarding", "web_workbench")) {
+                conn.prepareStatement(
+                    """
+                    SELECT c.relrowsecurity, c.relforcerowsecurity
+                    FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = ? AND c.relname = 'schema_migrations'
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, schema)
+                    ps.executeQuery().use { rs ->
+                        assertTrue(rs.next(), "$schema.schema_migrations missing")
+                        assertTrue(rs.getBoolean("relrowsecurity"), "$schema.schema_migrations must have ENABLE RLS")
+                        assertTrue(rs.getBoolean("relforcerowsecurity"), "$schema.schema_migrations must have FORCE RLS")
+                    }
+                }
+            }
+        }
+
+        // =========================================================================
+        // MAJOR-1: Duplicate security headers (Origin/Sec-Fetch-Site/Referer) & headerless Cookie POST -> HTTP 403!
+        // =========================================================================
+        val beforeRows = countWorkbenchAndCoreRows()
+        val formBody = listOf(
+            "_csrf=${URLEncoder.encode(acctMgrSession.csrfToken, StandardCharsets.UTF_8)}",
+            "entity_id=${URLEncoder.encode(firm1Entity.value, StandardCharsets.UTF_8)}",
+            "file_name=smuggle.csv",
+            "csv_payload=${URLEncoder.encode(sampleCsv, StandardCharsets.UTF_8)}",
+        ).joinToString("&")
+        val bodyBytes = formBody.toByteArray(StandardCharsets.UTF_8)
+
+        fun sendRawPost(extraHeaders: List<String>): Pair<Int, String> {
+            val port = server.boundPort()
+            java.net.Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 5_000
+                val rawReq = buildString {
+                    append("POST /cases/upload HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    append("Accept: application/json\r\n")
+                    append("Content-Type: application/x-www-form-urlencoded; charset=utf-8\r\n")
+                    append("Content-Length: ${bodyBytes.size}\r\n")
+                    append("Connection: close\r\n")
+                    for (h in extraHeaders) append("$h\r\n")
+                    append("\r\n")
+                }
+                val out = sock.getOutputStream()
+                out.write(rawReq.toByteArray(StandardCharsets.UTF_8))
+                out.write(bodyBytes)
+                out.flush()
+                val respText = sock.getInputStream().readBytes().toString(StandardCharsets.UTF_8)
+                val statusCode = respText.lineSequence().first().split(" ")[1].toInt()
+                val respBody = respText.substringAfter("\r\n\r\n", "")
+                return statusCode to respBody
+            }
+        }
+
+        // 1. Duplicate Origin headers (valid first + evil second) -> HTTP 403!
+        val (dupOriginCode, dupOriginBody) = sendRawPost(
+            listOf(
+                "Cookie: ${WebWorkbenchServer.SESSION_COOKIE_NAME}=${acctMgrSession.sessionId}",
+                "Origin: $baseUrl",
+                "Origin: https://evil.attacker.example",
+                "Sec-Fetch-Site: same-origin",
+            ),
+        )
+        assertEquals(403, dupOriginCode, "MAJOR-1: Duplicate Origin headers must return 403")
+        assertEquals("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", CanonicalJson.mapper.readTree(dupOriginBody).path("error_code").asText())
+
+        // 2. Duplicate Sec-Fetch-Site headers -> HTTP 403!
+        val (dupSfsCode, dupSfsBody) = sendRawPost(
+            listOf(
+                "Cookie: ${WebWorkbenchServer.SESSION_COOKIE_NAME}=${acctMgrSession.sessionId}",
+                "Origin: $baseUrl",
+                "Sec-Fetch-Site: same-origin",
+                "Sec-Fetch-Site: cross-site",
+            ),
+        )
+        assertEquals(403, dupSfsCode, "MAJOR-1: Duplicate Sec-Fetch-Site headers must return 403")
+        assertEquals("ERR_WORKBENCH_CSRF_CROSS_SITE", CanonicalJson.mapper.readTree(dupSfsBody).path("error_code").asText())
+
+        // 3. Duplicate Referer headers -> HTTP 403!
+        val (dupRefCode, dupRefBody) = sendRawPost(
+            listOf(
+                "Cookie: ${WebWorkbenchServer.SESSION_COOKIE_NAME}=${acctMgrSession.sessionId}",
+                "Referer: $baseUrl/",
+                "Referer: https://evil.attacker.example/",
+            ),
+        )
+        assertEquals(403, dupRefCode, "MAJOR-1: Duplicate Referer headers must return 403")
+        assertEquals("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", CanonicalJson.mapper.readTree(dupRefBody).path("error_code").asText())
+
+        // 4. Headerless Cookie POST (valid cookie + valid _csrf, ZERO Origin/Referer/Sec-Fetch-Site) -> HTTP 403!
+        val (headerlessCode, headerlessBody) = sendRawPost(
+            listOf("Cookie: ${WebWorkbenchServer.SESSION_COOKIE_NAME}=${acctMgrSession.sessionId}"),
+        )
+        assertEquals(403, headerlessCode, "MAJOR-1: Headerless cookie POST must return 403")
+        assertEquals("ERR_WORKBENCH_CSRF_ORIGIN_REQUIRED", CanonicalJson.mapper.readTree(headerlessBody).path("error_code").asText())
+
+        // Confirm ZERO DB mutations across all 4 rejected requests!
+        assertEquals(beforeRows, countWorkbenchAndCoreRows(), "MAJOR-1: Rejected smuggled/headerless POSTs must commit 0 DB rows")
+
+        // 5. Same-origin Cookie POST with valid Origin + _csrf MUST succeed (HTTP 201)!
+        val (validCookieCode, _) = sendRawPost(
+            listOf(
+                "Cookie: ${WebWorkbenchServer.SESSION_COOKIE_NAME}=${acctMgrSession.sessionId}",
+                "Origin: $baseUrl",
+            ),
+        )
+        assertEquals(201, validCookieCode, "MAJOR-1: Valid same-origin Cookie POST must return 201")
     }
 }

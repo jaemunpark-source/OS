@@ -111,12 +111,13 @@ class WebWorkbenchServer(
         executor.shutdownNow()
     }
 
-    private fun routeRequest(ex: HttpExchange, session: WorkbenchSession) {
+    private fun routeRequest(ex: HttpExchange, auth: AuthenticatedRequest) {
+        val session = auth.session
         val method = ex.requestMethod.uppercase()
         val path = ex.requestURI.path.trimEnd('/').ifEmpty { "/" }
 
         if (method != "GET" && method != "HEAD") {
-            enforceSameOrigin(ex)
+            enforceSameOrigin(ex, viaCookie = auth.viaCookie)
         }
 
         // Wired server-side fail-closed DISABLED_VERIFIED endpoints (`0` DB rows, `0` model calls).
@@ -319,8 +320,13 @@ class WebWorkbenchServer(
         throw WebWorkbenchError("ERR_WORKBENCH_NOT_FOUND", "No route for $method $path", 404)
     }
 
-    private fun authenticateRequest(ex: HttpExchange): WorkbenchSession {
-        val token = extractSessionToken(ex)
+    private data class AuthenticatedRequest(
+        val session: WorkbenchSession,
+        val viaCookie: Boolean,
+    )
+
+    private fun authenticateRequest(ex: HttpExchange): AuthenticatedRequest {
+        val (token, viaCookie) = extractSessionToken(ex)
         val session = sessionRegistry.resolveActive(token)
             ?: throw WebWorkbenchError(
                 "ERR_WORKBENCH_UNAUTHORIZED",
@@ -334,16 +340,20 @@ class WebWorkbenchServer(
                 httpStatus = 401,
             )
         }
-        return session
+        return AuthenticatedRequest(session = session, viaCookie = viaCookie)
     }
 
-    private fun extractSessionToken(ex: HttpExchange): String? {
-        val authHeader = ex.requestHeaders.getFirst("Authorization")?.trim()
+    private fun extractSessionToken(ex: HttpExchange): Pair<String?, Boolean> {
+        val authHeaders = ex.requestHeaders["Authorization"].orEmpty()
+        if (authHeaders.size > 1) {
+            throw WebWorkbenchError("ERR_WORKBENCH_UNAUTHORIZED", "Duplicate Authorization headers rejected", 401)
+        }
+        val authHeader = authHeaders.firstOrNull()?.trim()
         if (!authHeader.isNullOrBlank() && authHeader.length > 7 && authHeader.substring(0, 7).equals("Bearer ", ignoreCase = true)) {
             val tok = authHeader.substring(7).trim()
-            if (tok.isNotEmpty()) return tok
+            if (tok.isNotEmpty()) return tok to false
         }
-        val cookieHeaders = ex.requestHeaders["Cookie"] ?: return null
+        val cookieHeaders = ex.requestHeaders["Cookie"] ?: return null to false
         for (rawCookieHeader in cookieHeaders) {
             for (part in rawCookieHeader.split(';')) {
                 val eq = part.indexOf('=')
@@ -351,62 +361,115 @@ class WebWorkbenchServer(
                 val name = part.substring(0, eq).trim()
                 if (name == SESSION_COOKIE_NAME) {
                     val value = part.substring(eq + 1).trim()
-                    if (value.isNotEmpty()) return value
+                    if (value.isNotEmpty()) return value to true
                 }
             }
         }
-        return null
+        return null to false
     }
 
-    private fun enforceSameOrigin(ex: HttpExchange) {
-        val secFetchSite = ex.requestHeaders.getFirst("Sec-Fetch-Site")?.trim()?.lowercase()
-        if (!secFetchSite.isNullOrBlank() && secFetchSite != "same-origin" && secFetchSite != "none") {
+    private fun validateSameOriginUri(rawValue: String, headerName: String, expectedHost: String, expectedPort: Int) {
+        if (rawValue.isBlank() ||
+            rawValue.equals("null", ignoreCase = true) ||
+            rawValue.contains(',') ||
+            rawValue.any { it.isWhitespace() }
+        ) {
             throw WebWorkbenchError(
-                "ERR_WORKBENCH_CSRF_CROSS_SITE",
-                "Cross-site request blocked by Sec-Fetch-Site='$secFetchSite'",
+                "ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH",
+                "Invalid or smuggled $headerName header '$rawValue'",
                 httpStatus = 403,
             )
         }
-        val expectedHost = "127.0.0.1"
-        val expectedPort = boundPort()
+        val parsed = runCatching { URI.create(rawValue) }.getOrNull()
+            ?: throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Malformed $headerName header", 403)
+        if (parsed.rawUserInfo != null) {
+            throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Userinfo forbidden in $headerName header", 403)
+        }
+        if (headerName == "Origin" && (!parsed.rawPath.isNullOrEmpty() || parsed.rawQuery != null || parsed.rawFragment != null)) {
+            throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Non-origin components forbidden in Origin header", 403)
+        }
+        val port = if (parsed.port >= 0) parsed.port else if (parsed.scheme.equals("https", ignoreCase = true)) 443 else 80
+        val hostOk = parsed.host.equals(expectedHost, ignoreCase = true) || parsed.host.equals("localhost", ignoreCase = true)
+        if (!parsed.scheme.equals("http", ignoreCase = true) || !hostOk || port != expectedPort) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH",
+                "Cross-origin $headerName='$rawValue' does not match workbench origin http://$expectedHost:$expectedPort",
+                httpStatus = 403,
+            )
+        }
+    }
 
-        val originHeader = ex.requestHeaders.getFirst("Origin")?.trim()
-        if (!originHeader.isNullOrBlank()) {
-            if (originHeader.equals("null", ignoreCase = true)) {
-                throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Opaque 'null' Origin rejected", 403)
-            }
-            val parsed = runCatching { URI.create(originHeader) }.getOrNull()
-                ?: throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Malformed Origin header", 403)
-            val port = if (parsed.port >= 0) parsed.port else if (parsed.scheme.equals("https", ignoreCase = true)) 443 else 80
-            val hostOk = parsed.host.equals(expectedHost, ignoreCase = true) || parsed.host.equals("localhost", ignoreCase = true)
-            if (!parsed.scheme.equals("http", ignoreCase = true) || !hostOk || port != expectedPort) {
+    private fun enforceSameOrigin(ex: HttpExchange, viaCookie: Boolean) {
+        val rawSecFetch = ex.requestHeaders["Sec-Fetch-Site"].orEmpty()
+        val rawOrigin = ex.requestHeaders["Origin"].orEmpty()
+        val rawReferer = ex.requestHeaders["Referer"].orEmpty()
+
+        // MAJOR-1: Reject duplicate security headers to eliminate first-header smuggling.
+        if (rawSecFetch.size > 1) {
+            throw WebWorkbenchError("ERR_WORKBENCH_CSRF_CROSS_SITE", "Duplicate Sec-Fetch-Site headers rejected", 403)
+        }
+        if (rawOrigin.size > 1) {
+            throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Duplicate Origin headers rejected", 403)
+        }
+        if (rawReferer.size > 1) {
+            throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Duplicate Referer headers rejected", 403)
+        }
+
+        var hasSameOriginFetchSite = false
+        if (rawSecFetch.isNotEmpty()) {
+            val secFetchSite = rawSecFetch.single().trim().lowercase()
+            if (secFetchSite != "same-origin" && secFetchSite != "none") {
                 throw WebWorkbenchError(
-                    "ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH",
-                    "Cross-origin Origin='$originHeader' does not match workbench origin http://$expectedHost:$expectedPort",
+                    "ERR_WORKBENCH_CSRF_CROSS_SITE",
+                    "Cross-site request blocked by Sec-Fetch-Site='$secFetchSite'",
                     httpStatus = 403,
                 )
             }
-        } else {
-            val refererHeader = ex.requestHeaders.getFirst("Referer")?.trim()
-            if (!refererHeader.isNullOrBlank()) {
-                val parsed = runCatching { URI.create(refererHeader) }.getOrNull()
-                    ?: throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Malformed Referer header", 403)
-                val port = if (parsed.port >= 0) parsed.port else if (parsed.scheme.equals("https", ignoreCase = true)) 443 else 80
-                val hostOk = parsed.host.equals(expectedHost, ignoreCase = true) || parsed.host.equals("localhost", ignoreCase = true)
-                if (!parsed.scheme.equals("http", ignoreCase = true) || !hostOk || port != expectedPort) {
-                    throw WebWorkbenchError(
-                        "ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH",
-                        "Cross-origin Referer='$refererHeader' rejected",
-                        httpStatus = 403,
-                    )
-                }
+            if (secFetchSite == "same-origin") {
+                hasSameOriginFetchSite = true
             }
+        }
+
+        val expectedHost = "127.0.0.1"
+        val expectedPort = boundPort()
+
+        var hasValidOrigin = false
+        if (rawOrigin.isNotEmpty()) {
+            validateSameOriginUri(rawOrigin.single().trim(), "Origin", expectedHost, expectedPort)
+            hasValidOrigin = true
+        }
+
+        var hasValidReferer = false
+        if (rawReferer.isNotEmpty()) {
+            validateSameOriginUri(rawReferer.single().trim(), "Referer", expectedHost, expectedPort)
+            hasValidReferer = true
+        }
+
+        val hasCookieHeader = !ex.requestHeaders["Cookie"].isNullOrEmpty()
+        if ((viaCookie || hasCookieHeader) && !hasValidOrigin && !hasValidReferer && !hasSameOriginFetchSite) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_CSRF_ORIGIN_REQUIRED",
+                "Cookie-authenticated mutating requests require same-origin Origin, Referer, or Sec-Fetch-Site header",
+                httpStatus = 403,
+            )
         }
     }
 
     private fun verifyCsrfToken(ex: HttpExchange, session: WorkbenchSession, formCsrf: String?) {
-        val headerCsrf = ex.requestHeaders.getFirst(CSRF_HEADER_NAME)?.trim()?.ifBlank { null }
-        val provided = formCsrf?.trim()?.ifBlank { null } ?: headerCsrf
+        val headerCsrfValues = ex.requestHeaders[CSRF_HEADER_NAME].orEmpty()
+        if (headerCsrfValues.size > 1) {
+            throw WebWorkbenchError("ERR_WORKBENCH_CSRF_TOKEN_INVALID", "Duplicate $CSRF_HEADER_NAME headers rejected", 403)
+        }
+        val headerCsrf = headerCsrfValues.firstOrNull()?.trim()?.ifBlank { null }
+        val formClean = formCsrf?.trim()?.ifBlank { null }
+        if (formClean != null && headerCsrf != null && !MessageDigest.isEqual(
+                formClean.toByteArray(StandardCharsets.UTF_8),
+                headerCsrf.toByteArray(StandardCharsets.UTF_8),
+            )
+        ) {
+            throw WebWorkbenchError("ERR_WORKBENCH_CSRF_TOKEN_INVALID", "Conflicting _csrf form and $CSRF_HEADER_NAME header tokens", 403)
+        }
+        val provided = formClean ?: headerCsrf
         if (provided.isNullOrBlank()) {
             throw WebWorkbenchError(
                 "ERR_WORKBENCH_CSRF_TOKEN_INVALID",
@@ -442,12 +505,12 @@ class WebWorkbenchServer(
         }
     }
 
-    private fun handleSafely(ex: HttpExchange, handler: (HttpExchange, WorkbenchSession) -> Unit) {
+    private fun handleSafely(ex: HttpExchange, handler: (HttpExchange, AuthenticatedRequest) -> Unit) {
         var authedSession: WorkbenchSession? = null
         try {
-            val session = authenticateRequest(ex)
-            authedSession = session
-            handler(ex, session)
+            val auth = authenticateRequest(ex)
+            authedSession = auth.session
+            handler(ex, auth)
         } catch (err: WebWorkbenchError) {
             if (wantsJson(ex) || ex.requestURI.path.startsWith("/api/") || err.httpStatus == 401 || authedSession == null) {
                 return sendJson(
