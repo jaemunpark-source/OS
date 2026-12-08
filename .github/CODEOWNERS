@@ -5,7 +5,9 @@
 /.github/                           @jaemunpark-source
 /AGENTS.md                          @jaemunpark-source
 /build.gradle.kts                   @jaemunpark-source
-/gradle/verification.gradle.kts     @jaemunpark-source
+/settings.gradle.kts                @jaemunpark-source
+/gradle.properties                  @jaemunpark-source
+/gradle/                            @jaemunpark-source
 /core-layer0/                       @jaemunpark-source
 /docs/ENG_CANON.md                  @jaemunpark-source
 /docs/specs/                        @jaemunpark-source
@@ -14,6 +16,7 @@
 **/CoreLayer0Test.kt                @jaemunpark-source
 **/AdapterKrDocsTest.kt             @jaemunpark-source
 **/*Golden*                         @jaemunpark-source
-**/Wave1Pr12CoreRedTests.kt        @jaemunpark-source
+**/Wave1Pr12CoreRedTests.kt         @jaemunpark-source
+**/*RedTest.kt                      @jaemunpark-source
 **/*RedTests.kt                     @jaemunpark-source
 **/*CoreRedTests.kt                 @jaemunpark-source

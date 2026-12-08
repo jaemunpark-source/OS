@@ -1,6 +1,14 @@
 import groovy.json.JsonSlurper
 import java.io.File
 import org.gradle.api.GradleException
+import org.gradle.api.tasks.testing.Test
+
+subprojects {
+    tasks.withType<Test>().configureEach {
+        outputs.cacheIf("Live PG18 integration tests depend on external DB state") { false }
+        outputs.upToDateWhen { false }
+    }
+}
 
 val repoRoot: File = layout.projectDirectory.asFile
 val ignoredBuildDirs = setOf(".git", ".gradle", "build", ".pgdata", ".idea", ".vscode")
@@ -995,13 +1003,14 @@ tasks.register("auditContractsRegistry") {
         val declaredLive = (modReg["live_modules_count"] as? Number)?.toInt()
         val declaredPlanned = (modReg["planned_modules_count"] as? Number)?.toInt()
         if (liveMods.isEmpty() ||
+            liveDirs.size != liveMods.size ||
             liveDirs != settingsMods ||
-            declaredTotal != expectedTotal ||
-            (declaredLive != null && declaredLive != liveMods.size) ||
-            (declaredPlanned != null && declaredPlanned != plannedMods.size)
+            declaredTotal == null || declaredTotal != expectedTotal ||
+            declaredLive == null || declaredLive != liveMods.size ||
+            declaredPlanned == null || declaredPlanned != plannedMods.size
         ) {
             hits.add(
-                "MODULE_REGISTRY_COUNTS_INVALID(live=${liveMods.size},planned=${plannedMods.size},total=$declaredTotal,settings=${settingsMods.size})",
+                "MODULE_REGISTRY_COUNTS_INVALID(live=${liveMods.size}/$declaredLive,planned=${plannedMods.size}/$declaredPlanned,total=$declaredTotal,liveUniqueDirs=${liveDirs.size},settings=${settingsMods.size})",
             )
         }
         val allRegisteredGradlePaths = (liveMods + plannedMods).map { it["gradle_path"] as String }.toSet()
@@ -1021,7 +1030,7 @@ tasks.register("auditContractsRegistry") {
         @Suppress("UNCHECKED_CAST")
         val profiles = rp["profiles"] as List<Map<String, Any?>>
         val declaredProfiles = (rp["total_profiles"] as? Number)?.toInt()
-        if (profiles.isEmpty() || (declaredProfiles != null && profiles.size != declaredProfiles)) {
+        if (profiles.isEmpty() || declaredProfiles == null || profiles.size != declaredProfiles) {
             hits.add("RELEASE_PROFILES_COUNT_MISMATCH(actual=${profiles.size},declared=$declaredProfiles)")
         }
         val seenProfileIds = mutableSetOf<String>()
@@ -1050,7 +1059,7 @@ tasks.register("auditContractsRegistry") {
             }
         }
         val declaredTests = (rp["total_tests_in_register"] as? Number)?.toInt()
-        if (seenIds.isEmpty() || (declaredTests != null && seenIds.size != declaredTests)) {
+        if (seenIds.isEmpty() || declaredTests == null || seenIds.size != declaredTests) {
             hits.add("RELEASE_REGISTER_TOTAL_MISMATCH(actual=${seenIds.size},declared=$declaredTests)")
         }
         val rpRaw = File(contractsDir, "release_profiles_60.json").readText()
