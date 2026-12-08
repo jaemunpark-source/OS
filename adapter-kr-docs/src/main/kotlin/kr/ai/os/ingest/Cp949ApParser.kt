@@ -1,6 +1,7 @@
 package kr.ai.os.ingest
 
 import kr.ai.os.core.CanonicalJson
+import kr.ai.os.core.Layer0Error
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
@@ -30,6 +31,7 @@ data class Cp949ParseResult(
     val maxBankMemoCp949Bytes: Int,
     val odd19ByteTruncations: Int,
     val even20ByteTruncations: Int,
+    val formulaInjectionNeutralizedCount: Int = 0,
 )
 
 object Cp949ApParser {
@@ -98,56 +100,68 @@ object Cp949ApParser {
         return outFile
     }
 
-    private fun parseCsvLine(line: String): List<String> {
-        val cols = mutableListOf<String>()
-        val cur = StringBuilder()
-        var inQuotes = false
-        var i = 0
-        while (i < line.length) {
-            val c = line[i]
-            when {
-                c == '"' && inQuotes && i + 1 < line.length && line[i + 1] == '"' -> {
-                    cur.append('"')
-                    i++
-                }
-                c == '"' -> inQuotes = !inQuotes
-                c == ',' && !inQuotes -> {
-                    cols.add(cur.toString().trim())
-                    cur.clear()
-                }
-                else -> cur.append(c)
-            }
-            i++
-        }
-        cols.add(cur.toString().trim())
-        return cols
+    /**
+     * Neutralizes formula injection triggers in a CSV cell and RFC-4180 quotes it for safe export.
+     */
+    fun sanitizeCsvExportCell(raw: String): String = CsvSecuritySanitizer.formatSafeCsvCell(raw)
+
+    fun parseDirtyCsvStrict(
+        csvFile: File,
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
+    ): Cp949ParseResult {
+        val rawBytes = ArchiveXmlSecurityGuard.readBoundedFileBytes(csvFile, limits.maxCsvBytes)
+        Bt02OcrIntakeGateway.assertFlatExportAllowed(csvFile.name, rawBytes)
+        return parseDirtyCsvBytesStrict(rawBytes, limits)
     }
 
-    fun parseDirtyCsvStrict(csvFile: File): Cp949ParseResult {
-        val rawBytes = csvFile.readBytes()
+    fun parseDirtyCsvBytesStrict(
+        rawBytes: ByteArray,
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
+    ): Cp949ParseResult {
+        if (rawBytes.size.toLong() > limits.maxCsvBytes) {
+            throw Layer0Error("ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED", "CP949 CSV byte length=${rawBytes.size} exceeds cap=${limits.maxCsvBytes}")
+        }
+        if (DocumentIntakeFormat.detectPixelOrPdfMagic(rawBytes) != null) {
+            throw Layer0Error(
+                Bt02OcrIntakeGateway.ERR_DISABLED_VERIFIED,
+                "Disguised image/PDF payload rejected by BT-02 flat CSV wall",
+            )
+        }
         val decoder = CP949.newDecoder()
             .onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT)
         val decoded = CanonicalJson.normalizeNfc(decoder.decode(ByteBuffer.wrap(rawBytes)).toString())
         var mojibakeCount = decoded.count { it == '\uFFFD' }
 
-        val lines = decoded.split("\r\n", "\n").filter { it.isNotBlank() }
-        val rows = ArrayList<ParsedApVoucher>(maxOf(0, lines.size - 1))
+        val parsedRecords = CsvSecuritySanitizer.parseCsvRecordsStrict(decoded, limits)
+        val rows = ArrayList<ParsedApVoucher>(maxOf(0, parsedRecords.size - 1))
         var maxBytes = 0
         var odd19Count = 0
         var even20Count = 0
+        var formulaNeutralized = 0
 
-        for (idx in 1 until lines.size) {
-            val cols = parseCsvLine(lines[idx])
+        fun sanitizeField(raw: String): String {
+            val res = CsvSecuritySanitizer.neutralizeCell(raw, limits.maxCellChars)
+            if (res.wasNeutralized) formulaNeutralized++
+            return res.sanitized
+        }
+
+        for (idx in 1 until parsedRecords.size) {
+            val cols = parsedRecords[idx]
             require(cols.size == 8) { "Malformed CP949 CSV row #$idx: expected 8 cols, got ${cols.size}" }
-            val voucherNo = cols[0]
-            val occurredOn = LocalDate.parse(cols[1])
-            val vendorName = cols[2]
-            val vendorKind = cols[3]
-            val supply = cols[4].toLong()
-            val vat = cols[5].toLong()
-            val rawMemo = cols[6]
-            val rawNote = cols[7]
+            val voucherNo = sanitizeField(cols[0].trim())
+            val occurredOn = LocalDate.parse(cols[1].trim())
+            val vendorName = sanitizeField(cols[2].trim())
+            val vendorKind = sanitizeField(cols[3].trim())
+            val supply = KoreanAmountParser.parseKoreanAmountMinor(cols[4])
+            val vat = KoreanAmountParser.parseKoreanAmountMinor(cols[5])
+            val total = try {
+                Math.addExact(supply, vat)
+            } catch (ex: ArithmeticException) {
+                throw Layer0Error("ERR_INVALID_KOREAN_AMOUNT", "Int64 overflow computing totalAmountKrw at row #$idx")
+            }
+            val rawMemo = sanitizeField(cols[6])
+            val rawNote = sanitizeField(cols[7])
 
             val combinedFreeText = "$rawMemo | $rawNote"
             val rrn = RRN_REGEX.find(combinedFreeText)?.value
@@ -173,7 +187,7 @@ object Cp949ApParser {
                     vendorKind = vendorKind,
                     supplyAmountKrw = supply,
                     vatAmountKrw = vat,
-                    totalAmountKrw = supply + vat,
+                    totalAmountKrw = total,
                     bankMemo20ByteSafe = safeBankMemo,
                     bankMemoCp949Bytes = safeBytes.size,
                     rawMemoField = rawMemo,
@@ -190,6 +204,7 @@ object Cp949ApParser {
             maxBankMemoCp949Bytes = maxBytes,
             odd19ByteTruncations = odd19Count,
             even20ByteTruncations = even20Count,
+            formulaInjectionNeutralizedCount = formulaNeutralized,
         )
     }
 }
