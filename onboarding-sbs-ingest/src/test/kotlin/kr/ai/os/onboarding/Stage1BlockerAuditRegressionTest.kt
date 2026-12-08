@@ -373,6 +373,7 @@ class Stage1BlockerAuditRegressionTest {
                 pipaBasis = scrubbed.certificate.pipaBasis,
                 issuedAtUtc = scrubbed.certificate.issuedAtUtc,
                 discoveredProfileId = scrubbed.certificate.discoveredProfileId,
+                leakFingerprintsSealSha256 = scrubbed.certificate.leakFingerprintsSealSha256,
             ),
         )
         assertEquals(
@@ -409,6 +410,7 @@ class Stage1BlockerAuditRegressionTest {
                 pipaBasis = scrubbed2c.certificate.pipaBasis,
                 issuedAtUtc = scrubbed2c.certificate.issuedAtUtc,
                 discoveredProfileId = scrubbed2c.certificate.discoveredProfileId,
+                leakFingerprintsSealSha256 = scrubbed2c.certificate.leakFingerprintsSealSha256,
             ),
         )
         assertEquals(
@@ -613,7 +615,7 @@ class Stage1BlockerAuditRegressionTest {
         assertEquals(listOf("ERP-ROGUE-999"), oobReport.outOfBandErpVoucherNos)
         assertNull(oobReport.watermarkStampedUtc)
 
-        // 3. Atomic outbox finalize: pre-commit crash rolls back ALL THREE (watermark, recon run, outbox stays DISPATCHING)!
+        // 3. Fenced outbox finalize-before-commit: pre-commit crash rolls back watermark & recon run while keeping outbox DISPATCHING!
         val submitRes = writeGate.submit(
             SubmitBundle(
                 entityId = entityA,
@@ -662,7 +664,7 @@ class Stage1BlockerAuditRegressionTest {
             conn.commit()
         }
 
-        // Now complete cleanly -> outbox transitions to DISPATCHED atomically in the same transaction!
+        // Now complete cleanly -> fenced finalize commits outbox DISPATCHED before TX 1 commits recon run & watermark!
         val cleanRes = sbsService.reconcileAndStampWatermark(
             originalManifest = bundle.manifest,
             erpPostingLog = cleanLog,
@@ -947,5 +949,416 @@ class Stage1BlockerAuditRegressionTest {
                 )
             }.code,
         )
+    }
+
+    @Test
+    fun test09BlindAuditBl01Bl04Bl05Mj02Mn03AdversarialRegressions() {
+        // =========================================================================
+        // BL-01: Concurrent outboxHoldUnwind race rolls back sbs_reconciliation_run & watermark (zero split-brain),
+        //        and post-finalize crash recovers idempotently for same batch_id while rejecting mismatched batch_id!
+        // =========================================================================
+        val sbsService = SbsErpTransferService(writerPool, writeGate)
+        val raceEntity = EntityId("ENT_BL01_RACE")
+        seedTenant(raceEntity)
+        val bizDate = LocalDate.of(2026, 11, 22)
+        val master = SbsMasterSnapshot(
+            entityId = raceEntity,
+            erpProfile = SbsErpProfile.DOUZONE,
+            capturedAtUtc = Instant.parse("2026-11-22T00:00:00Z"),
+            accountCodes = setOf("50100", "25100"),
+            partnerCodes = setOf("V-BL01"),
+        )
+        val raceBundle = SbsTransferProtocol.exportDailyBatch(
+            batchId = "SBS-BL01-RACE",
+            entityId = raceEntity,
+            businessDate = bizDate,
+            erpProfile = SbsErpProfile.DOUZONE,
+            encoding = SbsFileEncoding.UTF8_BOM,
+            vouchers = listOf(
+                SbsVoucherInput(
+                    sourceEventId = UUID.randomUUID(),
+                    postingDate = bizDate,
+                    headerMemo = "원재료 매입",
+                    lines = listOf(
+                        SbsVoucherLine(1, "50100", "V-BL01", 1_500_000L, 0L, "상품매입"),
+                        SbsVoucherLine(2, "25100", "V-BL01", 0L, 1_500_000L, "외상매입금"),
+                    ),
+                ),
+            ),
+            masterSnapshot = master,
+        )
+        sbsService.persistExportBundle(raceBundle)
+        val rv0 = raceBundle.manifest.vouchers.single()
+        val raceLog = listOf(
+            ErpPostingLogRow("ERP-BL01-1", rv0.postingDate, ErpVoucherStatus.POSTED, rv0.debitKrw, rv0.creditKrw, rv0.lineCount, rv0.taggedMemo20ByteSafe),
+        )
+        val raceTb = raceBundle.manifest.trialBalanceVector.map { (a, n) -> ErpTrialBalanceEntry(a, n) }
+
+        val raceSubmit = writeGate.submit(
+            SubmitBundle(
+                entityId = raceEntity,
+                actor = cfoActor,
+                packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
+                moduleId = "SBS_TRANSFER",
+                recordType = "sbs.daily_batch_bl01_race",
+                occurredOn = bizDate,
+                attributedPeriod = PeriodId("2026-11"),
+                compartmentId = "FINANCE",
+                payload = mapOf("batch_id" to "SBS-BL01-RACE"),
+                queueOutboxExportKey = "SBS-BL01-RACE-KEY",
+                queueOutboxChannel = "SBS_ERP_FILE",
+            ),
+        )
+        val raceClaim = assertNotNull(writeGate.outboxClaim(raceEntity, "worker-bl01-race"))
+        assertEquals(raceSubmit.outboxId, raceClaim.outboxId)
+
+        // Inject concurrent HOLD_UNWIND right after TX 1 read and BEFORE outboxFinalize commits!
+        val holdErr = assertFailsWith<OnboardingError> {
+            sbsService.reconcileAndStampWatermark(
+                originalManifest = raceBundle.manifest,
+                erpPostingLog = raceLog,
+                erpTrialBalance = raceTb,
+                outboxClaim = raceClaim,
+                nowUtc = Instant.parse("2026-11-22T09:00:00Z"),
+                beforeCommitHook = {
+                    assertTrue(writeGate.outboxHoldUnwind(raceClaim.outboxId), "Concurrent HOLD_UNWIND must succeed")
+                },
+            )
+        }
+        assertEquals("ERR_OUTBOX_HOLD_UNWIND_FROZEN", holdErr.code)
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, raceEntity.value)
+            conn.prepareStatement("SELECT status FROM public.outbound_dispatch_outbox WHERE outbox_id = ?").use { ps ->
+                ps.setObject(1, raceClaim.outboxId)
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals("HOLD_UNWIND", rs.getString("status"))
+                }
+            }
+            conn.prepareStatement("SELECT COUNT(*) FROM onboarding.sbs_reconciliation_run WHERE entity_id = ? AND batch_id = 'SBS-BL01-RACE'").use { ps ->
+                ps.setString(1, raceEntity.value)
+                ps.executeQuery().use { rs ->
+                    rs.next()
+                    assertEquals(0, rs.getInt(1), "BL-01: Concurrent HOLD_UNWIND must roll back sbs_reconciliation_run to 0 rows")
+                }
+            }
+            conn.prepareStatement("SELECT COUNT(*) FROM public.mirror_sync_watermark WHERE entity_id = ? AND subledger_domain = 'SBS_ERP_GL'").use { ps ->
+                ps.setString(1, raceEntity.value)
+                ps.executeQuery().use { rs ->
+                    rs.next()
+                    assertEquals(0, rs.getInt(1), "BL-01: Concurrent HOLD_UNWIND must leave mirror_sync_watermark unchanged")
+                }
+            }
+            conn.commit()
+        }
+
+        // BL-01 Part B: Crash AFTER outboxFinalize commits DISPATCHED, BEFORE TX 1 commits -> idempotent retry succeeds for same batch_id,
+        // while reusing already-DISPATCHED outbox for a different batch_id fails closed!
+        val retryBundle = SbsTransferProtocol.exportDailyBatch(
+            batchId = "SBS-BL01-RETRY",
+            entityId = raceEntity,
+            businessDate = bizDate,
+            erpProfile = SbsErpProfile.DOUZONE,
+            encoding = SbsFileEncoding.UTF8_BOM,
+            vouchers = listOf(
+                SbsVoucherInput(
+                    sourceEventId = UUID.randomUUID(),
+                    postingDate = bizDate,
+                    headerMemo = "원재료 재시도",
+                    lines = listOf(
+                        SbsVoucherLine(1, "50100", "V-BL01", 900_000L, 0L, "상품매입"),
+                        SbsVoucherLine(2, "25100", "V-BL01", 0L, 900_000L, "외상매입금"),
+                    ),
+                ),
+            ),
+            masterSnapshot = master,
+        )
+        sbsService.persistExportBundle(retryBundle)
+        val retryV0 = retryBundle.manifest.vouchers.single()
+        val retryLog = listOf(
+            ErpPostingLogRow("ERP-BL01-R1", retryV0.postingDate, ErpVoucherStatus.POSTED, retryV0.debitKrw, retryV0.creditKrw, retryV0.lineCount, retryV0.taggedMemo20ByteSafe),
+        )
+        val retryTb = retryBundle.manifest.trialBalanceVector.map { (a, n) -> ErpTrialBalanceEntry(a, n) }
+        val retrySubmit = writeGate.submit(
+            SubmitBundle(
+                entityId = raceEntity,
+                actor = cfoActor,
+                packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
+                moduleId = "SBS_TRANSFER",
+                recordType = "sbs.daily_batch_bl01_retry",
+                occurredOn = bizDate,
+                attributedPeriod = PeriodId("2026-11"),
+                compartmentId = "FINANCE",
+                payload = mapOf("batch_id" to "SBS-BL01-RETRY"),
+                queueOutboxExportKey = "SBS-BL01-RETRY-KEY",
+                queueOutboxChannel = "SBS_ERP_FILE",
+            ),
+        )
+        val retryClaim = assertNotNull(writeGate.outboxClaim(raceEntity, "worker-bl01-retry"))
+        assertEquals(retrySubmit.outboxId, retryClaim.outboxId)
+
+        assertFailsWith<IllegalStateException> {
+            sbsService.reconcileAndStampWatermark(
+                originalManifest = retryBundle.manifest,
+                erpPostingLog = retryLog,
+                erpTrialBalance = retryTb,
+                outboxClaim = retryClaim,
+                nowUtc = Instant.parse("2026-11-22T10:00:00Z"),
+                afterOutboxFinalizeHook = { throw IllegalStateException("Crash between outboxFinalize and TX1 commit") },
+            )
+        }
+        // Forged retry with different batch_id MUST fail closed with ERR_OUTBOX_LEASE_FENCE_LOST!
+        val mismatchErr = assertFailsWith<OnboardingError> {
+            sbsService.reconcileAndStampWatermark(
+                originalManifest = raceBundle.manifest,
+                erpPostingLog = raceLog,
+                erpTrialBalance = raceTb,
+                outboxClaim = retryClaim,
+                nowUtc = Instant.parse("2026-11-22T10:01:00Z"),
+            )
+        }
+        assertEquals("ERR_OUTBOX_LEASE_FENCE_LOST", mismatchErr.code)
+
+        // Legitimate retry with matching batch_id recovers idempotently and commits recon run + watermark!
+        val recovered = sbsService.reconcileAndStampWatermark(
+            originalManifest = retryBundle.manifest,
+            erpPostingLog = retryLog,
+            erpTrialBalance = retryTb,
+            outboxClaim = retryClaim,
+            nowUtc = Instant.parse("2026-11-22T10:00:00Z"),
+        )
+        assertEquals(SbsReconcileStatus.RECONCILED_CLEAN, recovered.status)
+        assertEquals(Instant.parse("2026-11-22T10:00:00Z"), recovered.watermarkStampedUtc)
+
+        // =========================================================================
+        // BL-04: All 7 SW00 PIPA §58-2 scrubber/air-lock bypass payloads + leakFingerprintsSealSha256=null tamper!
+        // =========================================================================
+        val bl04BypassPayloads = listOf(
+            "850412 - 1234561",
+            "850412  1234561",
+            "850412\u00A01234561",
+            "850412\n1234561",
+            "900101 - 5123456",
+            "110 445 566778",
+            "110\u2013445\u2013566778",
+        )
+        val bl04Csv = buildString {
+            appendLine("회계일자,전표번호,계정코드,계정과목명,거래처코드,차변금액,대변금액,적요")
+            bl04BypassPayloads.forEachIndexed { idx, payload ->
+                val vno = "BL04-${idx + 1}"
+                appendLine("2026-11-15,$vno,50100,상품매입,V-01,100000,0,\"지급메모 $payload 기준 2026-11-15 1430\"")
+                appendLine("2026-11-15,$vno,25100,외상매입금,V-01,0,100000,정산완료")
+            }
+        }.toByteArray(StandardCharsets.UTF_8)
+        val bl04Scrubbed = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("bl04.csv", bl04Csv), localSalt, entityA)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(bl04Scrubbed)
+        val bl04Out = String(bl04Scrubbed.scrubbedBytes, StandardCharsets.UTF_8)
+        for (p in bl04BypassPayloads) {
+            assertFalse(bl04Out.contains(p), "BL-04 bypass '$p' leaked past scrubOffline")
+        }
+        assertTrue(bl04Out.contains("2026-11-15 1430"), "Benign ISO date+time must not be falsely redacted as bank account")
+
+        // Verify Room-1 air-lock stateless scanner also catches ALL 7 bypasses if smuggled into scrubbedBytes!
+        for (p in bl04BypassPayloads) {
+            val smuggled = (bl04Out + "\n2026-11-15,SMUG,50100,상품매입,V-01,1000,0,\"$p\"").toByteArray(StandardCharsets.UTF_8)
+            val smuggledSha = CanonicalJson.sha256Tagged(smuggled)
+            val forged = bl04Scrubbed.certificate.copy(
+                scrubbedOutputSha256 = smuggledSha,
+                certificateSha256 = Sw00LocalPiiScrubber.computeCertificateSha256(
+                    certId = bl04Scrubbed.certificate.certId,
+                    entityId = entityA,
+                    scanId = bl04Scrubbed.certificate.scanId,
+                    inputFormat = Sw00InputFormat.CSV,
+                    erpProfile = bl04Scrubbed.certificate.erpProfile,
+                    inputSha256 = bl04Scrubbed.certificate.inputSha256,
+                    scrubbedOutputSha256 = smuggledSha,
+                    redactionCountsByKind = bl04Scrubbed.certificate.redactionCountsByKind,
+                    totalRedactions = bl04Scrubbed.certificate.totalRedactions,
+                    residualLeakCount = 0,
+                    pipaBasis = bl04Scrubbed.certificate.pipaBasis,
+                    issuedAtUtc = bl04Scrubbed.certificate.issuedAtUtc,
+                    discoveredProfileId = bl04Scrubbed.certificate.discoveredProfileId,
+                    leakFingerprintsSealSha256 = bl04Scrubbed.certificate.leakFingerprintsSealSha256,
+                ),
+            )
+            assertEquals(
+                "ERR_SW00_UNREDACTED_PII_LEAK",
+                assertFailsWith<OnboardingError>("BL-04 air-lock must reject smuggled '$p'") {
+                    Sw00LocalPiiScrubber.assertAirLockZeroPii(bl04Scrubbed.copy(scrubbedBytes = smuggled, certificate = forged))
+                }.code,
+            )
+        }
+
+        // BL-04 seal bypass: setting leakFingerprintsSealSha256 = null MUST fail closed both with original AND recomputed certSha!
+        val nullSealOriginalSha = bl04Scrubbed.certificate.copy(leakFingerprintsSealSha256 = null)
+        assertEquals(
+            "ERR_SW00_CERT_TAMPER_DETECTED",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(bl04Scrubbed.copy(certificate = nullSealOriginalSha))
+            }.code,
+        )
+        val nullSealRecomputedSha = nullSealOriginalSha.copy(
+            certificateSha256 = Sw00LocalPiiScrubber.computeCertificateSha256(
+                certId = bl04Scrubbed.certificate.certId,
+                entityId = entityA,
+                scanId = bl04Scrubbed.certificate.scanId,
+                inputFormat = Sw00InputFormat.CSV,
+                erpProfile = bl04Scrubbed.certificate.erpProfile,
+                inputSha256 = bl04Scrubbed.certificate.inputSha256,
+                scrubbedOutputSha256 = bl04Scrubbed.certificate.scrubbedOutputSha256,
+                redactionCountsByKind = bl04Scrubbed.certificate.redactionCountsByKind,
+                totalRedactions = bl04Scrubbed.certificate.totalRedactions,
+                residualLeakCount = 0,
+                pipaBasis = bl04Scrubbed.certificate.pipaBasis,
+                issuedAtUtc = bl04Scrubbed.certificate.issuedAtUtc,
+                discoveredProfileId = bl04Scrubbed.certificate.discoveredProfileId,
+                leakFingerprintsSealSha256 = null,
+            ),
+        )
+        assertEquals(
+            "ERR_SW00_CERT_TAMPER_DETECTED",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(bl04Scrubbed.copy(certificate = nullSealRecomputedSha))
+            }.code,
+        )
+
+        // =========================================================================
+        // BL-05: All 5 EX-H04 machine write-control adversarial bypass payloads rejected with 0 PG18 rows!
+        // =========================================================================
+        val plantService = PlantIngestService(writerPool, writeGate = writeGate)
+        val bl05Entity = EntityId("ENT_BL05_EXH04")
+        val validPlantCsv = "work_order_no,occurred_on,item_id,lot_id,movement_kind,qty_minor,material_cost_krw\nWO-1,2026-11-10,SKU-1,L1,MATERIAL_ISSUE,10,1000\n"
+            .toByteArray(StandardCharsets.UTF_8)
+        val bl05Cases = listOf(
+            PlantIngestRequest(
+                bl05Entity, "BL05-1", PlantInputFormat.OPC_UA_JSON, "OPCUA_READ_ONLY", "opc.tcp://plc/read",
+                """{"messageType":"WriteSingleRegister","messages":[{"payload":{"work_order_no":"WO-1","occurred_on":"2026-11-10","item_id":"SKU-1","lot_id":"L1","qty_minor":10,"material_cost_krw":1000}}]}""".toByteArray(),
+            ),
+            PlantIngestRequest(
+                bl05Entity, "BL05-2", PlantInputFormat.CSV, "READ_ONLY_FILE", "plant/kr_ctrl.csv",
+                "work_order_no,occurred_on,item_id,lot_id,movement_kind,qty_minor,material_cost_krw\n설비제어-긴급정지-PLC쓰기명령,2026-11-10,SKU-1,밸브개방,MATERIAL_ISSUE,10,1000\n".toByteArray(),
+            ),
+            PlantIngestRequest(
+                bl05Entity, "BL05-3", PlantInputFormat.CSV, "READ_ONLY_FILE", "plant/fw_ctrl.csv",
+                "work_order_no,occurred_on,item_id,lot_id,movement_kind,qty_minor,material_cost_krw\nＷＲＩＴＥ-ＰＬＣ＿ＷＲＩＴＥ,2026-11-10,SKU-1,L1,MATERIAL_ISSUE,10,1000\n".toByteArray(),
+            ),
+            PlantIngestRequest(
+                bl05Entity, "BL05-4", PlantInputFormat.REST_JSON, "GET", "https://mes.plant.local/api/v1/plc/write",
+                """{"records":[{"work_order_no":"WO-1","occurred_on":"2026-11-10","item_id":"SKU-1","lot_id":"L1","qty_minor":10,"material_cost_krw":1000}]}""".toByteArray(),
+            ),
+            PlantIngestRequest(
+                bl05Entity, "BL05-5", PlantInputFormat.CSV, "READ_ONLY_FILE", "plant/meta.csv",
+                validPlantCsv,
+                requestMetadata = mapOf("command" to "start_line_1", "mode" to "WRITE NOW"),
+            ),
+        )
+        for (req in bl05Cases) {
+            assertEquals(
+                "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                assertFailsWith<OnboardingError>("BL-05 must block ${req.batchId}") {
+                    plantService.ingestReadOnlyBatch(req)
+                }.code,
+            )
+        }
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, bl05Entity.value)
+            for (tbl in listOf("onboarding.plant_ingest_batch", "onboarding.plant_cogs_lot_staging")) {
+                conn.prepareStatement("SELECT COUNT(*) FROM $tbl WHERE entity_id = ?").use { ps ->
+                    ps.setString(1, bl05Entity.value)
+                    ps.executeQuery().use { rs ->
+                        rs.next()
+                        assertEquals(0, rs.getInt(1), "BL-05 refused payloads must stage 0 rows into $tbl")
+                    }
+                }
+            }
+            conn.commit()
+        }
+
+        // =========================================================================
+        // MJ-02: BT-17 drifting mapper is quarantined and NEVER frozen into onboarding.bt17_discovered_mapper!
+        // =========================================================================
+        val mj02Entity = EntityId("ENT_MJ02_BT17_DRIFT")
+        val driftCsv = """
+            전표날짜,전표아이디,계정번호,계정라벨,거래처아이디,차변원화,대변원화,비고
+            2026-11-18,DRIFT-1,50100,상품매입,V-01,1000000,0,불일치 테스트
+            2026-11-18,DRIFT-1,25100,외상매입금,V-01,0,900000,차대 10만원 불일치
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val driftScrubbed = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("drift_unseen.csv", driftCsv), localSalt, mj02Entity)
+        val bt17Service = Bt17UnseenSchemaService(writerPool)
+        val driftProvider = object : UnseenSchemaDiscoveryProvider {
+            override val providerId: String = "mj02-drift-provider"
+            override fun discoverSchema(probe: Bt17SchemaProbe): Bt17SchemaDiscoveryProposal =
+                Bt17SchemaDiscoveryProposal(
+                    providerId = providerId,
+                    discoveredProfileId = ErpProfileId("BT17_MJ02_DRIFT_V1"),
+                    canonicalToColumnIndex = mapOf(
+                        "date" to 0,
+                        "voucher_no" to 1,
+                        "account_code" to 2,
+                        "account_name" to 3,
+                        "counterparty" to 4,
+                        "debit" to 5,
+                        "credit" to 6,
+                        "memo" to 7,
+                    ),
+                )
+        }
+        assertEquals(
+            "ERR_BT17_TIEOUT_BREAK_QUARANTINED",
+            assertFailsWith<OnboardingError> {
+                bt17Service.discoverFreezeAndMap(mj02Entity, driftScrubbed, driftProvider, requireZeroTieOut = true)
+            }.code,
+        )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, mj02Entity.value)
+            conn.prepareStatement("SELECT COUNT(*) FROM onboarding.bt17_discovered_mapper WHERE entity_id = ?").use { ps ->
+                ps.setString(1, mj02Entity.value)
+                ps.executeQuery().use { rs ->
+                    rs.next()
+                    assertEquals(0, rs.getInt(1), "MJ-02: Failed tie-out must persist 0 rows in onboarding.bt17_discovered_mapper")
+                }
+            }
+            conn.prepareStatement("SELECT COUNT(*) FROM onboarding.bt17_quarantine_log WHERE entity_id = ? AND reason_code = 'ERR_BT17_TIEOUT_BREAK_QUARANTINED'").use { ps ->
+                ps.setString(1, mj02Entity.value)
+                ps.executeQuery().use { rs ->
+                    rs.next()
+                    assertEquals(1, rs.getInt(1), "MJ-02: Failed tie-out must persist quarantine record")
+                }
+            }
+            conn.commit()
+        }
+
+        // =========================================================================
+        // MN-03: Far-future watermark timestamp (2099-01-01) is clamped to PG clock_timestamp()!
+        // =========================================================================
+        val mn03Entity = EntityId("ENT_MN03_CLOCK_CLAMP")
+        val farFuture = Instant.parse("2099-01-01T00:00:00Z")
+        val upperBound = Instant.now().plusSeconds(60)
+        val clamped1 = OnboardingDatabaseBootstrap.upsertMirrorSyncWatermarkUtc(
+            writeGate = writeGate,
+            entityId = mn03Entity.value,
+            subledgerDomain = OnboardingSbsIngestModule.SUBLEDGER_SBS_ERP_GL,
+            syncedThroughUtc = farFuture,
+        )
+        assertTrue(!clamped1.isAfter(upperBound), "MN-03: Future watermark must clamp to PG clock_timestamp(), got $clamped1")
+        assertTrue(clamped1.isBefore(farFuture))
+
+        // Monotonic non-regression still holds after clamping!
+        val earlier = Instant.parse("2026-01-01T00:00:00Z")
+        val kept = OnboardingDatabaseBootstrap.upsertMirrorSyncWatermarkUtc(
+            writeGate = writeGate,
+            entityId = mn03Entity.value,
+            subledgerDomain = OnboardingSbsIngestModule.SUBLEDGER_SBS_ERP_GL,
+            syncedThroughUtc = earlier,
+        )
+        assertEquals(clamped1, kept, "MN-03: Monotonic non-regression must still preserve watermark")
+
+        val plantRes = plantService.ingestReadOnlyBatch(
+            PlantIngestRequest(mn03Entity, "MN03-PLT-1", PlantInputFormat.CSV, "READ_ONLY_FILE", "plant/mn03.csv", validPlantCsv, ingestedAtUtc = farFuture),
+        )
+        assertTrue(!plantRes.watermarkStampedUtc.isAfter(Instant.now().plusSeconds(60)), "MN-03: Plant ingest must clamp future watermark")
     }
 }

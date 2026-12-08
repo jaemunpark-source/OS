@@ -54,6 +54,8 @@ object WriteGateMirrorWatermarkPort : MirrorWatermarkPort {
         maxStalenessSeconds: Int,
     ): Instant {
         val targetUtc = CoreSealHash.truncateToMicros(syncedThroughUtc)
+        val effNowUtc = CoreSealHash.truncateToMicros(tx.moduleExecutor().effNow)
+        val boundedTarget = if (targetUtc.isAfter(effNowUtc)) effNowUtc else targetUtc
         val existingUtc = tx.queryReadOnly(
             sql = "SELECT synced_through_ts FROM public.mirror_sync_watermark WHERE entity_id = ? AND subledger_domain = ?",
             binder = { ps ->
@@ -62,12 +64,12 @@ object WriteGateMirrorWatermarkPort : MirrorWatermarkPort {
             },
             mapper = { rs -> if (rs.next()) CoreSealHash.truncateToMicros(rs.getTimestamp(1).toInstant()) else null },
         )
-        if (existingUtc != null && !targetUtc.isAfter(existingUtc)) {
+        if (existingUtc != null && !boundedTarget.isAfter(existingUtc)) {
             return existingUtc
         }
         return tx.upsertMirrorSyncWatermarkUtc(
             subledgerDomain = subledgerDomain,
-            requestedSyncedThroughUtc = targetUtc,
+            requestedSyncedThroughUtc = boundedTarget,
             maxStalenessSeconds = maxStalenessSeconds,
         )
     }
@@ -162,6 +164,7 @@ object OnboardingDatabaseBootstrap {
     }
 
     internal fun resetTestEphemeralOnboardingSchema(cfg: PgConfig) {
+        DatabasePool.assertSchemaResetAllowed(cfg, resetRequested = true)
         if (!ALLOWED_RESET_DB_REGEX.matches(cfg.database.trim().lowercase())) {
             throw OnboardingError(
                 "ERR_DESTRUCTIVE_RESET_FORBIDDEN",
@@ -191,6 +194,13 @@ object OnboardingDatabaseBootstrap {
         entityId: EntityId,
         projectionSchema: String = "onboarding_proj_drill",
     ): ProjectionRebuildDrillReceipt {
+        DatabasePool.assertSchemaResetAllowed(cfg, resetRequested = true)
+        if (!ALLOWED_RESET_DB_REGEX.matches(cfg.database.trim().lowercase())) {
+            throw OnboardingError(
+                "ERR_DESTRUCTIVE_RESET_FORBIDDEN",
+                "executeTestEphemeralProjectionRebuildDrill is restricted strictly to *_test or *_drill databases; rejected '${cfg.database}'",
+            )
+        }
         if (!PROJ_DRILL_SCHEMA_REGEX.matches(projectionSchema)) {
             throw OnboardingError(
                 "ERR_G53_INVALID_DRILL_SCHEMA",
@@ -261,8 +271,8 @@ object OnboardingDatabaseBootstrap {
                         while (rs.next()) {
                             val dr = rs.getLong("total_debit_krw")
                             val cr = rs.getLong("total_credit_krw")
-                            sumDebit += dr
-                            sumCredit += cr
+                            sumDebit = addExactKrw(sumDebit, dr, "g53.onboarding.sumDebit")
+                            sumCredit = addExactKrw(sumCredit, cr, "g53.onboarding.sumCredit")
                             rows.add(
                                 linkedMapOf(
                                     "period_ym" to rs.getString("period_ym"),
@@ -317,11 +327,30 @@ object OnboardingDatabaseBootstrap {
         st.execute("GRANT USAGE ON SCHEMA onboarding TO ${cfg.writerRole}")
         st.execute("GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA onboarding TO ${cfg.writerRole}")
         DatabasePool.enforcePostExtensionPrivilegeLockdown(st, cfg)
+        // MJ-01: Lock down migration ledger table strictly to admin migrations (zero runtime/sandbox writes).
+        st.execute("REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON onboarding.schema_migrations FROM PUBLIC, ${cfg.writerRole}, ${cfg.readerRole}")
+        st.execute(
+            """
+            DO ${'$'}${'$'}
+            BEGIN
+                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_mod_writer_onboarding') THEN
+                    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON onboarding.schema_migrations FROM l0_mod_writer_onboarding;
+                END IF;
+                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_module_readonly') THEN
+                    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON onboarding.schema_migrations FROM l0_module_readonly;
+                END IF;
+                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_auditor_readonly') THEN
+                    REVOKE ALL ON onboarding.schema_migrations FROM l0_auditor_readonly;
+                END IF;
+            END
+            ${'$'}${'$'};
+            """.trimIndent(),
+        )
     }
 
     /**
      * Atomically advances `public.mirror_sync_watermark` in UTC monotonically (never regresses timestamp)
-     * strictly through `:core-layer0` `WriteGate.WriteGateTx.upsertMirrorSyncWatermarkUtc`.
+     * strictly through `:core-layer0` `WriteGate.WriteGateTx.upsertMirrorSyncWatermarkUtc` bounded by PG `clock_timestamp()`.
      */
     fun upsertMirrorSyncWatermarkUtc(
         writeGate: WriteGate,
@@ -331,7 +360,7 @@ object OnboardingDatabaseBootstrap {
         maxStalenessSeconds: Int = 86_400,
     ): Instant = writeGate.withEntityChainTx(
         entityId = EntityId(entityId),
-        requestedNowUtc = syncedThroughUtc,
+        requestedNowUtc = null,
     ) { tx ->
         WriteGateMirrorWatermarkPort.upsertMirrorSyncWatermarkUtc(
             tx = tx,

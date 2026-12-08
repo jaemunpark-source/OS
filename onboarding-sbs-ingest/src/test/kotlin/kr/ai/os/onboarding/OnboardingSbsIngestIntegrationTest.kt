@@ -380,6 +380,7 @@ class OnboardingSbsIngestIntegrationTest {
             residualLeakCount = 0,
             pipaBasis = "PIPA_58_2_LOCAL_ZERO_PII",
             issuedAtUtc = csvScrubbed.certificate.issuedAtUtc,
+            leakFingerprintsSealSha256 = csvScrubbed.certificate.leakFingerprintsSealSha256,
         )
         val forgedArtifact = csvScrubbed.copy(
             scrubbedBytes = tamperedBytes,

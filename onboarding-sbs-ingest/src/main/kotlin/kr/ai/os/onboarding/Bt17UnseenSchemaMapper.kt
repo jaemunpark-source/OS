@@ -502,7 +502,6 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
                     "BT-17 quarantined unseen schema (quarantineId=${receipt.quarantineId}, issues=$unmapped)",
                 )
             }
-            persistFrozenMapper(frozen)
             frozen to false
         }
 
@@ -528,6 +527,10 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
                 "ERR_BT17_TIEOUT_BREAK_QUARANTINED",
                 "BT-17 unseen-schema tie-out failed (drift=$drift KRW, quarantineId=${receipt.quarantineId})",
             )
+        }
+        // MJ-02: Persist immutable frozen mapper ONLY AFTER applyFrozenMapper and ₩0 tie-out succeed.
+        if (!fromCache) {
+            persistFrozenMapper(mapper)
         }
         return Bt17MappingExecutionResult(
             mapper = mapper,

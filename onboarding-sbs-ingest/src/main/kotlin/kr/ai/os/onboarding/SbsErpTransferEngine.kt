@@ -1531,6 +1531,7 @@ class SbsErpTransferService(
         nowUtc: Instant = Instant.now(),
         workflowCode: String = Firm1ShadowScopeConfig.P2P_SHADOW_WORKFLOW_CODE,
         beforeCommitHook: (() -> Unit)? = null,
+        afterOutboxFinalizeHook: (() -> Unit)? = null,
     ): SbsReconciliationReport {
         shadowScope?.let { scope ->
             Bt05ShadowScopeGate.assertEntityAndWorkflowInScope(scope, listOf(originalManifest.entityId), workflowCode)
@@ -1570,11 +1571,12 @@ class SbsErpTransferService(
         var stampedWatermarkUtc: Instant? = null
         writeGate.withEntityChainTx(
             entityId = rawReport.entityId,
-            requestedNowUtc = nowUtc,
+            requestedNowUtc = null,
         ) { tx ->
+            var alreadyFinalizedSameBatch = false
             if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN && outboxClaim != null) {
                 val outboxCheck = tx.queryReadOnly(
-                    sql = "SELECT status, entity_id, claimed_by, dispatch_attempts FROM public.outbound_dispatch_outbox WHERE outbox_id = ?",
+                    sql = "SELECT status, entity_id, claimed_by, dispatch_attempts, vendor_receipt_json::text FROM public.outbound_dispatch_outbox WHERE outbox_id = ?",
                     binder = { ps -> ps.setObject(1, outboxClaim.outboxId) },
                     mapper = { rs ->
                         if (rs.next()) {
@@ -1583,6 +1585,7 @@ class SbsErpTransferService(
                                 rs.getString("entity_id"),
                                 rs.getString("claimed_by"),
                                 rs.getInt("dispatch_attempts"),
+                                rs.getString(5),
                             )
                         } else {
                             null
@@ -1594,6 +1597,7 @@ class SbsErpTransferService(
                 val entityIdDb = outboxCheck[1] as String
                 val claimedByDb = outboxCheck[2] as String?
                 val attemptsDb = outboxCheck[3] as Int
+                val vendorReceiptRaw = outboxCheck[4] as String?
                 if (entityIdDb != rawReport.entityId.value) {
                     throw OnboardingError(
                         "ERR_OUTBOX_TENANT_MISMATCH",
@@ -1606,7 +1610,23 @@ class SbsErpTransferService(
                         "Outbox ${outboxClaim.outboxId} is frozen/terminated (status=$statusDb); watermark not stamped",
                     )
                 }
-                if (statusDb != "DISPATCHING" || claimedByDb != outboxClaim.claimedBy || attemptsDb != outboxClaim.dispatchAttempts) {
+                if (statusDb == "DISPATCHED") {
+                    val receiptBatchId = vendorReceiptRaw
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { runCatching { CanonicalJson.mapper.readTree(it).path("batch_id").asText("") }.getOrDefault("") }
+                        .orEmpty()
+                    if (receiptBatchId == rawReport.batchId &&
+                        claimedByDb == outboxClaim.claimedBy &&
+                        attemptsDb == outboxClaim.dispatchAttempts
+                    ) {
+                        alreadyFinalizedSameBatch = true
+                    } else {
+                        throw OnboardingError(
+                            "ERR_OUTBOX_LEASE_FENCE_LOST",
+                            "Outbox ${outboxClaim.outboxId} already finalized for a different batch or lease (receiptBatchId='$receiptBatchId', expected='${rawReport.batchId}')",
+                        )
+                    }
+                } else if (statusDb != "DISPATCHING" || claimedByDb != outboxClaim.claimedBy || attemptsDb != outboxClaim.dispatchAttempts) {
                     throw OnboardingError(
                         "ERR_OUTBOX_LEASE_FENCE_LOST",
                         "Stale outbox lease for ${outboxClaim.outboxId} (worker=${outboxClaim.claimedBy}, attempt=${outboxClaim.dispatchAttempts}, status=$statusDb)",
@@ -1678,25 +1698,29 @@ class SbsErpTransferService(
             )
 
             beforeCommitHook?.invoke()
-        }
 
-        if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN && outboxClaim != null) {
-            try {
-                writeGate.outboxFinalize(
-                    outboxId = outboxClaim.outboxId,
-                    workerId = outboxClaim.claimedBy,
-                    dispatchAttempts = outboxClaim.dispatchAttempts,
-                    finalStatus = "DISPATCHED",
-                    vendorReceipt = linkedMapOf(
-                        "reconcile_id" to rawReport.reconcileId.toString(),
-                        "batch_id" to rawReport.batchId,
-                        "status" to "RECONCILED_CLEAN",
-                        "watermark_utc" to (stampedWatermarkUtc ?: nowUtc).toString(),
-                    ),
-                )
-            } catch (err: Layer0Error) {
-                throw OnboardingError(err.code, err.message)
+            // Finalize outbox BEFORE TX 1 commits so any concurrent HOLD_UNWIND or lease loss rolls back
+            // both sbs_reconciliation_run and mirror_sync_watermark atomically with zero split-brain.
+            if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN && outboxClaim != null && !alreadyFinalizedSameBatch) {
+                try {
+                    writeGate.outboxFinalize(
+                        outboxId = outboxClaim.outboxId,
+                        workerId = outboxClaim.claimedBy,
+                        dispatchAttempts = outboxClaim.dispatchAttempts,
+                        finalStatus = "DISPATCHED",
+                        vendorReceipt = linkedMapOf(
+                            "reconcile_id" to rawReport.reconcileId.toString(),
+                            "batch_id" to rawReport.batchId,
+                            "status" to "RECONCILED_CLEAN",
+                            "watermark_utc" to (stampedWatermarkUtc ?: nowUtc).toString(),
+                        ),
+                    )
+                } catch (err: Layer0Error) {
+                    throw OnboardingError(err.code, err.message)
+                }
             }
+
+            afterOutboxFinalizeHook?.invoke()
         }
 
         return rawReport.copy(watermarkStampedUtc = stampedWatermarkUtc)

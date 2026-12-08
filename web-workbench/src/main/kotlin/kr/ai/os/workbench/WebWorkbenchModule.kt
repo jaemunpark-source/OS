@@ -64,6 +64,7 @@ data class IsolatedCustomerScreenSpec(
 
 object WebWorkbenchDatabaseBootstrap {
     private val PROJ_DRILL_SCHEMA_REGEX = Regex("""^[a-z][a-z0-9_]*_proj_drill$""")
+    private val ALLOWED_RESET_DB_REGEX = Regex("""^[a-z0-9_]+_(test|drill)$""")
 
     val FORWARD_MIGRATIONS: List<SqlMigrationSpec> = listOf(
         SqlMigrationSpec(
@@ -116,6 +117,14 @@ object WebWorkbenchDatabaseBootstrap {
         entityId: EntityId,
         projectionSchema: String = "web_workbench_proj_drill",
     ): ProjectionRebuildDrillReceipt {
+        DatabasePool.assertSchemaResetAllowed(cfg, resetRequested = true)
+        if (!ALLOWED_RESET_DB_REGEX.matches(cfg.database.trim().lowercase())) {
+            throw WebWorkbenchError(
+                "ERR_DESTRUCTIVE_RESET_FORBIDDEN",
+                "executeTestEphemeralProjectionRebuildDrill is restricted strictly to *_test or *_drill databases; rejected '${cfg.database}'",
+                httpStatus = 403,
+            )
+        }
         if (!PROJ_DRILL_SCHEMA_REGEX.matches(projectionSchema)) {
             throw WebWorkbenchError(
                 "ERR_G53_INVALID_DRILL_SCHEMA",
@@ -184,7 +193,7 @@ object WebWorkbenchDatabaseBootstrap {
                     ps.executeQuery().use { rs ->
                         while (rs.next()) {
                             val amt = rs.getLong("verified_krw_total")
-                            sumVerified += amt
+                            sumVerified = Math.addExact(sumVerified, amt)
                             rows.add(
                                 linkedMapOf(
                                     "period_ym" to rs.getString("period_ym"),
@@ -251,5 +260,95 @@ object WebWorkbenchDatabaseBootstrap {
         st.execute("GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA web_workbench TO ${cfg.writerRole}")
         st.execute("GRANT UPDATE ON web_workbench.shadow_workflow_case TO ${cfg.writerRole}")
         DatabasePool.enforcePostExtensionPrivilegeLockdown(st, cfg)
+
+        // Provision & lock down SafeModuleTxExecutor sandbox role `l0_mod_writer_web_workbench` (BL-02)
+        // and lock down `web_workbench.schema_migrations` against all runtime/sandbox roles (MJ-01).
+        st.execute(
+            """
+            DO ${'$'}${'$'}
+            DECLARE
+                v_db TEXT := current_database();
+                v_mod_role TEXT := 'l0_mod_writer_web_workbench';
+                v_other TEXT;
+                v_fn RECORD;
+            BEGIN
+                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_module_readonly') THEN
+                    REVOKE ALL ON SCHEMA web_workbench FROM l0_module_readonly;
+                    REVOKE ALL ON ALL TABLES IN SCHEMA web_workbench FROM l0_module_readonly;
+                    REVOKE ALL ON ALL SEQUENCES IN SCHEMA web_workbench FROM l0_module_readonly;
+                    REVOKE ALL ON ALL FUNCTIONS IN SCHEMA web_workbench FROM l0_module_readonly;
+                    GRANT USAGE ON SCHEMA web_workbench TO l0_module_readonly;
+                    GRANT SELECT ON ALL TABLES IN SCHEMA web_workbench TO l0_module_readonly;
+                END IF;
+
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_mod_role) THEN
+                    EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT', v_mod_role);
+                END IF;
+                EXECUTE format('GRANT %I TO ${cfg.writerRole} WITH INHERIT FALSE, SET TRUE', v_mod_role);
+                EXECUTE format('REVOKE ALL ON SCHEMA public, t3, pii_vault FROM %I', v_mod_role);
+                EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public, t3, pii_vault FROM %I', v_mod_role);
+                EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public, t3, pii_vault FROM %I', v_mod_role);
+                EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public, t3, pii_vault FROM %I', v_mod_role);
+                IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'audit_ro') THEN
+                    EXECUTE format('REVOKE ALL ON SCHEMA audit_ro FROM %I', v_mod_role);
+                    EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA audit_ro FROM %I', v_mod_role);
+                END IF;
+                EXECUTE format('REVOKE TEMP ON DATABASE %I FROM %I', v_db, v_mod_role);
+                EXECUTE format('GRANT USAGE ON SCHEMA public, t3 TO %I', v_mod_role);
+                EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA public TO %I', v_mod_role);
+                EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA t3 TO %I', v_mod_role);
+                IF to_regprocedure('public.fn_forbid_mutation()') IS NOT NULL THEN
+                    EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_forbid_mutation() TO %I', v_mod_role);
+                END IF;
+                FOR v_other IN
+                    SELECT nspname FROM pg_namespace
+                    WHERE nspname IN ('core_memory', 'brain', 'l1_acct', 'approval_desk', 'gateway', 'onboarding')
+                LOOP
+                    EXECUTE format('REVOKE ALL ON SCHEMA %I FROM %I', v_other, v_mod_role);
+                    EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM %I', v_other, v_mod_role);
+                    EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', v_other, v_mod_role);
+                    EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', v_other, v_mod_role);
+                END LOOP;
+
+                EXECUTE format('REVOKE ALL ON SCHEMA web_workbench FROM %I', v_mod_role);
+                EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA web_workbench FROM %I', v_mod_role);
+                EXECUTE format('GRANT USAGE ON SCHEMA web_workbench TO %I', v_mod_role);
+                EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA web_workbench TO %I', v_mod_role);
+                EXECUTE format('GRANT INSERT ON web_workbench.shadow_workflow_case, web_workbench.shadow_stage_audit, web_workbench.g53_workbench_monthly_summary TO %I', v_mod_role);
+                EXECUTE format('GRANT UPDATE ON web_workbench.shadow_workflow_case TO %I', v_mod_role);
+
+                EXECUTE format('REVOKE EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) FROM %I', v_mod_role);
+                FOR v_fn IN
+                    SELECT 'pg_catalog.' || p.oid::regprocedure::text AS sig
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'pg_catalog'
+                      AND (
+                          p.proname LIKE '%_to_xml%'
+                          OR p.proname IN (
+                              'ts_stat', 'ts_rewrite', 'pg_notify', 'pg_sleep', 'pg_sleep_for', 'pg_sleep_until',
+                              'pg_read_file', 'pg_read_binary_file', 'pg_ls_dir', 'pg_stat_file',
+                              'pg_terminate_backend', 'pg_cancel_backend', 'pg_reload_conf', 'pg_rotate_logfile'
+                          )
+                          OR p.proname LIKE 'lo_%'
+                          OR p.proname IN ('loread', 'lowrite')
+                          OR p.proname LIKE 'pg_%advisory_%lock%'
+                      )
+                LOOP
+                    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM %I', v_fn.sig, v_mod_role);
+                END LOOP;
+
+                REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON web_workbench.schema_migrations FROM PUBLIC, ${cfg.writerRole}, ${cfg.readerRole};
+                EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON web_workbench.schema_migrations FROM %I', v_mod_role);
+                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_module_readonly') THEN
+                    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON web_workbench.schema_migrations FROM l0_module_readonly;
+                END IF;
+                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$auditorRole') THEN
+                    REVOKE ALL ON web_workbench.schema_migrations FROM $auditorRole;
+                END IF;
+            END
+            ${'$'}${'$'};
+            """.trimIndent(),
+        )
     }
 }

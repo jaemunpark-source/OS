@@ -6,6 +6,7 @@ import kr.ai.os.core.ActorRef
 import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.EntityId
+import kr.ai.os.core.Layer0Error
 import kr.ai.os.core.LedgerLegInput
 import kr.ai.os.core.MinorAmount
 import kr.ai.os.core.PeriodId
@@ -35,6 +36,8 @@ import java.sql.Timestamp
 import java.time.Instant
 import java.time.LocalDate
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -58,6 +61,8 @@ class WebWorkbenchIntegrationTest {
     private lateinit var auditorPool: HikariDataSource
     private lateinit var writeGate: WriteGate
     private lateinit var service: WebWorkbenchService
+    private lateinit var sessionRegistry: WorkbenchSessionRegistry
+    private lateinit var acctMgrSession: WorkbenchSession
     private lateinit var server: WebWorkbenchServer
     private lateinit var http: HttpClient
     private lateinit var sw01Dir: Path
@@ -93,12 +98,12 @@ class WebWorkbenchIntegrationTest {
         }
 
         DatabasePool.bootstrapSchemaAndRoles(cfg, resetSchemas = false)
-        DatabasePool.preProvisionPeriods(cfg, (1..12).map { PeriodId("2026-%02d".format(it)) })
+        DatabasePool.preProvisionPeriods(cfg, listOf(PeriodId("2025-01"), PeriodId("2025-11")) + (1..12).map { PeriodId("2026-%02d".format(it)) })
         CpaAuditSchemaBootstrap.applyMigration(cpaCfg)
         OnboardingDatabaseBootstrap.applyForwardMigrations(cfg)
         WebWorkbenchDatabaseBootstrap.applyForwardMigrations(cfg)
 
-        writerPool = DatabasePool.createPool(cfg, cfg.writerRole, cfg.writerPassword, "wb-writer", maxPoolSize = 6)
+        writerPool = DatabasePool.createPool(cfg, cfg.writerRole, cfg.writerPassword, "wb-writer", maxPoolSize = 10)
         readerPool = DatabasePool.createPool(cfg, cfg.readerRole, cfg.readerPassword, "wb-reader", maxPoolSize = 2, autoCommit = true)
         auditorPool = CpaAuditSchemaBootstrap.createAuditorReadOnlyPool(cpaCfg, poolName = "wb-auditor", maxPoolSize = 2)
         writeGate = WriteGate(writerPool)
@@ -118,7 +123,9 @@ class WebWorkbenchIntegrationTest {
             sw01ArtifactRoot = sw01Dir,
             modelCallCounter = modelCallSpy,
         )
-        server = WebWorkbenchServer(service, defaultReviewerActor = acctMgrActor, port = 0)
+        sessionRegistry = WorkbenchSessionRegistry()
+        acctMgrSession = sessionRegistry.issueSession(acctMgrActor, firm1Entity)
+        server = WebWorkbenchServer(service, sessionRegistry = sessionRegistry, port = 0)
         val port = server.start()
         baseUrl = "http://127.0.0.1:$port"
         http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build()
@@ -144,8 +151,13 @@ class WebWorkbenchIntegrationTest {
     }
 
     private fun seedFirm1Tenant() {
-        val eid = firm1Entity.value
-        val periodJan = PeriodId("2026-01")
+        seedTenantForFiscalYear(firm1Entity, 2026)
+    }
+
+    private fun seedTenantForFiscalYear(targetEntity: EntityId, fiscalYear: Int) {
+        val eid = targetEntity.value
+        val periodJan = PeriodId("$fiscalYear-01")
+        val periodNov = PeriodId("$fiscalYear-11")
         val leRowId = UUID.randomUUID()
         val leExt = mapOf("biz_reg_no" to "110-81-55001")
         val leAttr = mapOf("company_name_ko" to "(주)퍼스트섀도우")
@@ -153,7 +165,7 @@ class WebWorkbenchIntegrationTest {
         val seatRowId = UUID.randomUUID()
         val seatCompartments = listOf("FINANCE", "GOV")
         val holdRowId = UUID.randomUUID()
-        val holdIso = "2026-01-01T00:00:00Z"
+        val holdIso = "$fiscalYear-01-01T00:00:00Z"
         val cpRowId = UUID.randomUUID()
         val cpExt = mapOf("biz_reg_no" to "220-81-55002")
         val cpAttr = mapOf("is_related_party" to false, "relationship_kind" to "UNRELATED")
@@ -188,8 +200,8 @@ class WebWorkbenchIntegrationTest {
                 ps.executeUpdate()
             }
             for ((pRid, pid, startOn, endOn) in listOf(
-                listOf(periodJanRowId, "2026-01", "2026-01-01", "2026-01-31"),
-                listOf(periodNovRowId, "2026-11", "2026-11-01", "2026-11-30"),
+                listOf(periodJanRowId, periodJan.value, "$fiscalYear-01-01", "$fiscalYear-01-31"),
+                listOf(periodNovRowId, periodNov.value, "$fiscalYear-11-01", "$fiscalYear-11-30"),
             )) {
                 conn.prepareStatement(
                     "INSERT INTO period (row_id, entity_id, book_id, period_id, start_on, end_on, state, valid_from_seq) VALUES (?, ?, 'STATUTORY', ?, ?::date, ?::date, 'OPEN', 0)",
@@ -244,11 +256,11 @@ class WebWorkbenchIntegrationTest {
             }
             PiiVault.upsertPersonPii(
                 conn = conn,
-                entityId = firm1Entity,
+                entityId = targetEntity,
                 subjectKind = "CONTACT",
                 fullName = "합성회계팀장",
                 govIdNumber = "SYNTH-RRN-FIRM1-01",
-                piiTokenId = "pii_firm1_contact_01",
+                piiTokenId = "pii_firm1_contact_$fiscalYear",
             )
             conn.prepareStatement(
                 """
@@ -266,19 +278,19 @@ class WebWorkbenchIntegrationTest {
             conn.commit()
         }
 
-        // Commit 1:1 T3 governance events + 2026-01-01 RP06A opening balance + sealed PII read-access hour bucket via real WriteGate.
-        val t0 = Instant.parse("2026-01-01T00:00:00Z")
+        // Commit 1:1 T3 governance events + FY opening balance + sealed PII read-access hour bucket via real WriteGate.
+        val t0 = Instant.parse("$fiscalYear-01-01T00:00:00Z")
         var step = 10L
         fun commitGov(rt: String, payload: Map<String, Any?>) {
             step += 10L
             writeGate.submit(
                 SubmitBundle(
-                    entityId = firm1Entity,
+                    entityId = targetEntity,
                     actor = acctMgrActor,
                     packId = "sys.core",
                     moduleId = "CORE",
                     recordType = rt,
-                    occurredOn = LocalDate.of(2026, 1, 1),
+                    occurredOn = LocalDate.of(fiscalYear, 1, 1),
                     attributedPeriod = periodJan,
                     compartmentId = "GOV",
                     payload = payload,
@@ -361,8 +373,8 @@ class WebWorkbenchIntegrationTest {
             ),
         )
         for ((pRid, pid, startOn, endOn) in listOf(
-            listOf(periodJanRowId, "2026-01", "2026-01-01", "2026-01-31"),
-            listOf(periodNovRowId, "2026-11", "2026-11-01", "2026-11-30"),
+            listOf(periodJanRowId, periodJan.value, "$fiscalYear-01-01", "$fiscalYear-01-31"),
+            listOf(periodNovRowId, periodNov.value, "$fiscalYear-11-01", "$fiscalYear-11-30"),
         )) {
             commitGov(
                 "sys.period_transition",
@@ -382,16 +394,16 @@ class WebWorkbenchIntegrationTest {
         step += 10L
         val glOb = writeGate.submit(
             SubmitBundle(
-                entityId = firm1Entity,
+                entityId = targetEntity,
                 actor = acctMgrActor,
                 packId = "vendor.onboarding.v1",
                 moduleId = "P2P_AP_VOUCHER_SHADOW",
                 recordType = "gl.opening_balance_rp06a",
-                occurredOn = LocalDate.of(2026, 1, 1),
+                occurredOn = LocalDate.of(fiscalYear, 1, 1),
                 attributedPeriod = periodJan,
                 compartmentId = "FINANCE",
                 uiLaneLabel = "DIRECT",
-                payload = mapOf("opening" to "RP06A_FIRM1_2026"),
+                payload = mapOf("opening" to "RP06A_FIRM1_$fiscalYear"),
                 legs = listOf(
                     LedgerLegInput(
                         compartmentId = "FINANCE",
@@ -410,16 +422,16 @@ class WebWorkbenchIntegrationTest {
         )
         assertEquals("COMMITTED", glOb.outcome)
 
-        val readAuditTs = Instant.parse("2026-11-02T08:05:00Z")
+        val readAuditTs = Instant.parse("$fiscalYear-11-02T08:05:00Z")
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             PiiVault.recordReadAccess(
                 conn = conn,
-                entityId = firm1Entity,
+                entityId = targetEntity,
                 actor = acctMgrActor,
                 targetKind = "PERSON_PII",
-                targetIds = listOf("pii_firm1_contact_01"),
-                piiVaultRefs = listOf("pii_firm1_contact_01"),
+                targetIds = listOf("pii_firm1_contact_$fiscalYear"),
+                piiVaultRefs = listOf("pii_firm1_contact_$fiscalYear"),
                 accessAction = "VIEW",
                 reasonCode = "FIRM1_SHADOW_BASELINE_AUDIT",
                 nowUtc = readAuditTs,
@@ -441,7 +453,7 @@ class WebWorkbenchIntegrationTest {
         }
         assertTrue(readBuckets.isNotEmpty())
         for (bucket in readBuckets) {
-            writeGate.sealReadAccessHour(firm1Entity, bucket)
+            writeGate.sealReadAccessHour(targetEntity, bucket)
         }
     }
 
@@ -450,16 +462,42 @@ class WebWorkbenchIntegrationTest {
             "${URLEncoder.encode(k, StandardCharsets.UTF_8)}=${URLEncoder.encode(v, StandardCharsets.UTF_8)}"
         }
 
-    private fun postForm(path: String, params: Map<String, String>, acceptJson: Boolean = false): HttpResponse<String> {
+    private fun postForm(
+        path: String,
+        params: Map<String, String>,
+        acceptJson: Boolean = false,
+        session: WorkbenchSession? = acctMgrSession,
+        includeCsrf: Boolean = true,
+        origin: String? = baseUrl,
+        secFetchSite: String? = "same-origin",
+        csrfOverride: String? = null,
+    ): HttpResponse<String> {
+        val effectiveParams = linkedMapOf<String, String>()
+        effectiveParams.putAll(params)
+        if (includeCsrf && session != null && "_csrf" !in effectiveParams) {
+            effectiveParams["_csrf"] = csrfOverride ?: session.csrfToken
+        }
         val builder = HttpRequest.newBuilder(URI.create("$baseUrl$path"))
             .header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
-            .POST(HttpRequest.BodyPublishers.ofString(encodeForm(params), StandardCharsets.UTF_8))
+            .POST(HttpRequest.BodyPublishers.ofString(encodeForm(effectiveParams), StandardCharsets.UTF_8))
+        if (session != null) {
+            builder.header("Cookie", "${WebWorkbenchServer.SESSION_COOKIE_NAME}=${session.sessionId}")
+        }
+        if (origin != null) builder.header("Origin", origin)
+        if (secFetchSite != null) builder.header("Sec-Fetch-Site", secFetchSite)
         if (acceptJson) builder.header("Accept", "application/json")
         return http.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
     }
 
-    private fun getPage(path: String, acceptJson: Boolean = false): HttpResponse<String> {
+    private fun getPage(
+        path: String,
+        acceptJson: Boolean = false,
+        session: WorkbenchSession? = acctMgrSession,
+    ): HttpResponse<String> {
         val builder = HttpRequest.newBuilder(URI.create("$baseUrl$path")).GET()
+        if (session != null) {
+            builder.header("Cookie", "${WebWorkbenchServer.SESSION_COOKIE_NAME}=${session.sessionId}")
+        }
         if (acceptJson) builder.header("Accept", "application/json")
         return http.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
     }
@@ -487,6 +525,7 @@ class WebWorkbenchIntegrationTest {
         assertEquals(200, home.statusCode())
         val homeHtml = home.body()
         assertFalse(homeHtml.contains("<script", ignoreCase = true), "Workbench HTML must contain zero JavaScript")
+        assertTrue(homeHtml.contains("name=\"_csrf\""), "HTML POST forms must embed per-session CSRF token")
         assertTrue(homeHtml.contains("DISABLED_VERIFIED"))
         assertTrue(homeHtml.contains("bt02_ocr_image_pdf_intake"))
         assertTrue(homeHtml.contains("fixed_assets_ledger_and_depreciation_20xx_8180"))
@@ -882,7 +921,7 @@ class WebWorkbenchIntegrationTest {
         // 5. Bounded HTTP POST body limits -> HTTP 413 on upload and form actions!
         WebWorkbenchServer(
             service = service,
-            defaultReviewerActor = acctMgrActor,
+            sessionRegistry = sessionRegistry,
             port = 0,
             maxUploadBodyBytes = 512L,
             maxFormBodyBytes = 128L,
@@ -893,6 +932,10 @@ class WebWorkbenchIntegrationTest {
             val bigUploadReq = HttpRequest.newBuilder(URI.create("$bBase/cases/upload"))
                 .header("Content-Type", "text/csv; charset=utf-8")
                 .header("Accept", "application/json")
+                .header("Authorization", "Bearer ${acctMgrSession.sessionId}")
+                .header("Origin", bBase)
+                .header("Sec-Fetch-Site", "same-origin")
+                .header(WebWorkbenchServer.CSRF_HEADER_NAME, acctMgrSession.csrfToken)
                 .POST(HttpRequest.BodyPublishers.ofString("A".repeat(1024), StandardCharsets.UTF_8))
                 .build()
             val bigUploadResp = http.send(bigUploadReq, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
@@ -905,6 +948,10 @@ class WebWorkbenchIntegrationTest {
             val bigFormReq = HttpRequest.newBuilder(URI.create("$bBase/cases/${drafted.caseId}/review"))
                 .header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
                 .header("Accept", "application/json")
+                .header("Authorization", "Bearer ${acctMgrSession.sessionId}")
+                .header("Origin", bBase)
+                .header("Sec-Fetch-Site", "same-origin")
+                .header(WebWorkbenchServer.CSRF_HEADER_NAME, acctMgrSession.csrfToken)
                 .POST(HttpRequest.BodyPublishers.ofString("rationale=" + "X".repeat(300), StandardCharsets.UTF_8))
                 .build()
             val bigFormResp = http.send(bigFormReq, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
@@ -914,5 +961,327 @@ class WebWorkbenchIntegrationTest {
                 CanonicalJson.mapper.readTree(bigFormResp.body()).path("error_code").asText(),
             )
         }
+    }
+
+    @Test
+    fun test05Bl02FlagExceptionIncumbentOverrideZeroStatutoryLegsAndConcurrentReviewRace() {
+        val sampleCsv = """
+            회계일자,전표번호,계정코드,계정과목명,거래처코드,차변금액,대변금액,적요,증빙구분
+            2026-11-19,P2P-BL02-1,50100,상품매입,V-HANBIT-01,1000000,0,부품 매입,TAX_INVOICE
+            2026-11-19,P2P-BL02-1,13500,부가세대급금,V-HANBIT-01,100000,0,부품 부가세,TAX_INVOICE
+            2026-11-19,P2P-BL02-1,25100,외상매입금,V-HANBIT-01,0,1100000,부품 외상,TAX_INVOICE
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+        fun prepareDiffReadyCase(fileTag: String): ShadowWorkflowCaseView {
+            val c1 = service.stage1UploadSourceDoc(firm1Entity, "$fileTag.csv", sampleCsv)
+            service.stage2GenerateDraft(c1.caseId)
+            return service.stage3ComputeIncumbentDiff(c1.caseId, sampleCsv)
+        }
+
+        // (a) FLAG_EXCEPTION MUST post 0 rows into STATUTORY public.ledger_leg and mark event status EXCEPTION_FLAGGED.
+        val flagCase = prepareDiffReadyCase("bl02_flag")
+        val flagged = service.stage4SubmitReviewerDecision(
+            caseId = flagCase.caseId,
+            reviewerActor = acctMgrActor,
+            decision = ReviewerDecisionKind.FLAG_EXCEPTION,
+            rationaleNote = "Flagged discrepancy for accounting manager investigation",
+        )
+        assertNotNull(flagged.signedB1Ref)
+        writerPool.connection.use { conn ->
+            conn.prepareStatement("SELECT status FROM public.event WHERE entity_id = ? AND event_id = ?").use { ps ->
+                ps.setString(1, firm1Entity.value)
+                ps.setObject(2, flagged.signedB1Ref)
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals("EXCEPTION_FLAGGED", rs.getString("status"))
+                }
+            }
+            conn.prepareStatement("SELECT COUNT(*) FROM public.ledger_leg WHERE entity_id = ? AND event_id = ?").use { ps ->
+                ps.setString(1, firm1Entity.value)
+                ps.setObject(2, flagged.signedB1Ref)
+                ps.executeQuery().use { rs ->
+                    rs.next()
+                    assertEquals(0, rs.getInt(1), "BL-02: FLAG_EXCEPTION must post 0 rows to public.ledger_leg")
+                }
+            }
+        }
+
+        // (b) ACCEPT_INCUMBENT_OVERRIDE MUST post 0 rejected OS draft legs into STATUTORY public.ledger_leg.
+        val overrideCase = prepareDiffReadyCase("bl02_override")
+        val overridden = service.stage4SubmitReviewerDecision(
+            caseId = overrideCase.caseId,
+            reviewerActor = acctMgrActor,
+            decision = ReviewerDecisionKind.ACCEPT_INCUMBENT_OVERRIDE,
+            rationaleNote = "Incumbent ERP journal entry is authoritative; do not post rejected OS draft",
+        )
+        assertNotNull(overridden.signedB1Ref)
+        writerPool.connection.use { conn ->
+            conn.prepareStatement("SELECT status FROM public.event WHERE entity_id = ? AND event_id = ?").use { ps ->
+                ps.setString(1, firm1Entity.value)
+                ps.setObject(2, overridden.signedB1Ref)
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals("INCUMBENT_OVERRIDE_RECORDED", rs.getString("status"))
+                }
+            }
+            conn.prepareStatement("SELECT COUNT(*) FROM public.ledger_leg WHERE entity_id = ? AND event_id = ?").use { ps ->
+                ps.setString(1, firm1Entity.value)
+                ps.setObject(2, overridden.signedB1Ref)
+                ps.executeQuery().use { rs ->
+                    rs.next()
+                    assertEquals(0, rs.getInt(1), "BL-02: ACCEPT_INCUMBENT_OVERRIDE must post 0 rejected OS draft legs")
+                }
+            }
+        }
+
+        // (c) CountDownLatch concurrent double-POST /cases/{id}/review -> strictly ONE 200, ONE 409, ONE B1 event, 3 legs!
+        val raceCase = prepareDiffReadyCase("bl02_race")
+        val startLatch = CountDownLatch(1)
+        val readyLatch = CountDownLatch(2)
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val futures = (1..2).map { idx ->
+                pool.submit<Int> {
+                    readyLatch.countDown()
+                    startLatch.await()
+                    val resp = postForm(
+                        "/cases/${raceCase.caseId}/review",
+                        mapOf("decision" to "ACCEPT_OS_DRAFT", "rationale" to "Concurrent race attempt #$idx"),
+                        acceptJson = true,
+                    )
+                    resp.statusCode()
+                }
+            }
+            readyLatch.await()
+            startLatch.countDown()
+            val statuses = futures.map { it.get() }.sorted()
+            assertEquals(listOf(200, 409), statuses, "BL-02: Concurrent /review double-POST must yield exactly [200, 409]")
+        } finally {
+            pool.shutdownNow()
+        }
+
+        writerPool.connection.use { conn ->
+            conn.prepareStatement(
+                "SELECT event_id FROM public.event WHERE entity_id = ? AND payload_json->>'case_id' = ?",
+            ).use { ps ->
+                ps.setString(1, firm1Entity.value)
+                ps.setString(2, raceCase.caseId.toString())
+                ps.executeQuery().use { rs ->
+                    val eventIds = mutableListOf<UUID>()
+                    while (rs.next()) eventIds.add(rs.getObject(1) as UUID)
+                    assertEquals(1, eventIds.size, "BL-02: Concurrent double-POST must commit strictly 1 B1 event")
+                    conn.prepareStatement("SELECT COUNT(*) FROM public.ledger_leg WHERE entity_id = ? AND event_id = ?").use { lps ->
+                        lps.setString(1, firm1Entity.value)
+                        lps.setObject(2, eventIds.single())
+                        lps.executeQuery().use { lrs ->
+                            lrs.next()
+                            assertEquals(3, lrs.getInt(1), "BL-02: Winning ACCEPT_OS_DRAFT must post exactly 3 legs (not 6)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun test06Bl03UnauthenticatedCrossSiteCsrfAnd2faEnforcement() {
+        val sampleCsv = """
+            회계일자,전표번호,계정코드,계정과목명,거래처코드,차변금액,대변금액,적요,증빙구분
+            2026-11-20,P2P-BL03-1,50100,상품매입,V-HANBIT-01,500000,0,보안 검증,TAX_INVOICE
+            2026-11-20,P2P-BL03-1,25100,외상매입금,V-HANBIT-01,0,500000,보안 검증,TAX_INVOICE
+        """.trimIndent()
+        val seededCase = service.stage1UploadSourceDoc(firm1Entity, "bl03_seed.csv", sampleCsv.toByteArray(StandardCharsets.UTF_8))
+        service.stage2GenerateDraft(seededCase.caseId)
+        service.stage3ComputeIncumbentDiff(seededCase.caseId, sampleCsv.toByteArray(StandardCharsets.UTF_8))
+
+        val beforeRows = countWorkbenchAndCoreRows()
+
+        // (a) Unauthenticated GET / and POST /cases/upload & POST /cases/{id}/review -> HTTP 401 with 0 DB mutations!
+        assertEquals(401, getPage("/", session = null).statusCode())
+        val unauthUpload = postForm(
+            "/cases/upload",
+            mapOf("entity_id" to firm1Entity.value, "file_name" to "unauth.csv", "csv_payload" to sampleCsv),
+            acceptJson = true,
+            session = null,
+            includeCsrf = false,
+        )
+        assertEquals(401, unauthUpload.statusCode())
+        val unauthReview = postForm(
+            "/cases/${seededCase.caseId}/review",
+            mapOf("decision" to "ACCEPT_OS_DRAFT", "rationale" to "unauth"),
+            acceptJson = true,
+            session = null,
+            includeCsrf = false,
+        )
+        assertEquals(401, unauthReview.statusCode())
+
+        // Revoked session -> HTTP 401!
+        val revokedSess = sessionRegistry.issueSession(acctMgrActor, firm1Entity)
+        sessionRegistry.revoke(revokedSess.sessionId)
+        assertEquals(401, getPage("/", session = revokedSess).statusCode())
+
+        // (b) Cross-site Origin & Sec-Fetch-Site -> HTTP 403 with 0 DB mutations!
+        val csrfCrossOrigin = postForm(
+            "/cases/upload",
+            mapOf("entity_id" to firm1Entity.value, "file_name" to "evil.csv", "csv_payload" to sampleCsv),
+            acceptJson = true,
+            origin = "https://evil.attacker.example",
+            secFetchSite = "cross-site",
+        )
+        assertEquals(403, csrfCrossOrigin.statusCode())
+        val csrfReviewCrossOrigin = postForm(
+            "/cases/${seededCase.caseId}/review",
+            mapOf("decision" to "ACCEPT_OS_DRAFT", "rationale" to "csrf"),
+            acceptJson = true,
+            origin = "https://evil.attacker.example",
+            secFetchSite = "cross-site",
+        )
+        assertEquals(403, csrfReviewCrossOrigin.statusCode())
+
+        // (c) Missing or wrong per-session CSRF token on same-origin -> HTTP 403 with 0 DB mutations!
+        val missingCsrfUpload = postForm(
+            "/cases/upload",
+            mapOf("entity_id" to firm1Entity.value, "file_name" to "nocsrf.csv", "csv_payload" to sampleCsv),
+            acceptJson = true,
+            includeCsrf = false,
+        )
+        assertEquals(403, missingCsrfUpload.statusCode())
+        assertEquals("ERR_WORKBENCH_CSRF_TOKEN_INVALID", CanonicalJson.mapper.readTree(missingCsrfUpload.body()).path("error_code").asText())
+
+        val wrongCsrfReview = postForm(
+            "/cases/${seededCase.caseId}/review",
+            mapOf("decision" to "ACCEPT_OS_DRAFT", "rationale" to "wrong csrf"),
+            acceptJson = true,
+            csrfOverride = "00000000000000000000000000000000",
+        )
+        assertEquals(403, wrongCsrfReview.statusCode())
+        assertEquals("ERR_WORKBENCH_CSRF_TOKEN_INVALID", CanonicalJson.mapper.readTree(wrongCsrfReview.body()).path("error_code").asText())
+
+        // (d) Authenticated session lacking hw2faVerified=true -> HTTP 403 on /review with 0 DB mutations!
+        val no2faActor = acctMgrActor.copy(hw2faVerified = false)
+        val no2faSession = sessionRegistry.issueSession(no2faActor, firm1Entity)
+        val no2faReview = postForm(
+            "/cases/${seededCase.caseId}/review",
+            mapOf("decision" to "ACCEPT_OS_DRAFT", "rationale" to "missing 2fa"),
+            acceptJson = true,
+            session = no2faSession,
+        )
+        assertEquals(403, no2faReview.statusCode())
+        assertEquals("ERR_WORKBENCH_REVIEWER_2FA_REQUIRED", CanonicalJson.mapper.readTree(no2faReview.body()).path("error_code").asText())
+
+        assertEquals(beforeRows, countWorkbenchAndCoreRows(), "BL-03: All unauthenticated/CSRF/no-2FA rejections must write 0 DB rows")
+    }
+
+    @Test
+    fun test07Mj01Mn01Mn02SchemaMigrationsLockdownPerVoucherBalanceDynamicFiscalYearAndDrillGuard() {
+        // MJ-01: l0_core_writer and l0_mod_writer_web_workbench MUST get SQLSTATE 42501 on INSERT/UPDATE/DELETE against web_workbench.schema_migrations!
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            for (dml in listOf(
+                "INSERT INTO web_workbench.schema_migrations (version, migration_id, description, checksum_sha256, execution_ms) VALUES (99, 'V099__forged', 'forged', 'sha256:0', 0)",
+                "UPDATE web_workbench.schema_migrations SET description = 'tampered' WHERE version = 1",
+                "DELETE FROM web_workbench.schema_migrations WHERE version = 1",
+            )) {
+                val sp = conn.setSavepoint()
+                val ex = assertFailsWith<SQLException>("l0_core_writer must fail 42501 on: $dml") {
+                    conn.createStatement().use { it.executeUpdate(dml) }
+                }
+                assertEquals("42501", ex.sqlState)
+                conn.rollback(sp)
+            }
+            conn.createStatement().use { it.execute("SET LOCAL ROLE l0_mod_writer_web_workbench") }
+            for (dml in listOf(
+                "INSERT INTO web_workbench.schema_migrations (version, migration_id, description, checksum_sha256, execution_ms) VALUES (98, 'V098__forged', 'forged', 'sha256:0', 0)",
+                "UPDATE web_workbench.schema_migrations SET description = 'tampered' WHERE version = 1",
+                "DELETE FROM web_workbench.schema_migrations WHERE version = 1",
+            )) {
+                val sp = conn.setSavepoint()
+                val ex = assertFailsWith<SQLException>("l0_mod_writer_web_workbench must fail 42501 on: $dml") {
+                    conn.createStatement().use { it.executeUpdate(dml) }
+                }
+                assertEquals("42501", ex.sqlState)
+                conn.rollback(sp)
+            }
+            conn.rollback()
+        }
+        // Admin UPDATE/DELETE also blocked by trg_schema_migrations_immutable (fn_forbid_mutation).
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
+            conn.autoCommit = true
+            assertFailsWith<SQLException>("trg_schema_migrations_immutable must block direct UPDATE on web_workbench.schema_migrations") {
+                conn.createStatement().use { it.executeUpdate("UPDATE web_workbench.schema_migrations SET description = 'bad' WHERE version = 1") }
+            }
+        }
+
+        // MN-01 (a): Multi-voucher unbalanced CSV (overall sum = 0, but individual vouchers imbalanced) MUST fail with ERR_WORKBENCH_UNBALANCED_VOUCHER!
+        val multiVoucherImbalancedCsv = """
+            회계일자,전표번호,계정코드,계정과목명,거래처코드,차변금액,대변금액,적요
+            2026-11-15,V-BAD-1,50100,상품매입,V-HANBIT-01,1000000,0,차변만 있는 전표1
+            2026-11-15,V-BAD-2,25100,외상매입금,V-HANBIT-01,0,1000000,대변만 있는 전표2
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val unbalErr = assertFailsWith<WebWorkbenchError> {
+            service.stage1UploadSourceDoc(firm1Entity, "imbalanced_vouchers.csv", multiVoucherImbalancedCsv)
+        }
+        assertEquals("ERR_WORKBENCH_UNBALANCED_VOUCHER", unbalErr.code)
+        assertEquals(422, unbalErr.httpStatus)
+
+        // MN-01 (b): Multi-period mixed CSV MUST fail with ERR_WORKBENCH_MULTI_PERIOD_UPLOAD!
+        val multiPeriodCsv = """
+            회계일자,전표번호,계정코드,계정과목명,거래처코드,차변금액,대변금액,적요
+            2026-01-15,V-P1,50100,상품매입,V-HANBIT-01,100000,0,1월 전표
+            2026-01-15,V-P1,25100,외상매입금,V-HANBIT-01,0,100000,1월 전표
+            2026-11-15,V-P2,50100,상품매입,V-HANBIT-01,200000,0,11월 전표
+            2026-11-15,V-P2,25100,외상매입금,V-HANBIT-01,0,200000,11월 전표
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val multiPeriodErr = assertFailsWith<WebWorkbenchError> {
+            service.stage1UploadSourceDoc(firm1Entity, "multi_period.csv", multiPeriodCsv)
+        }
+        assertEquals("ERR_WORKBENCH_MULTI_PERIOD_UPLOAD", multiPeriodErr.code)
+        assertEquals(422, multiPeriodErr.httpStatus)
+
+        // MN-01 (c): Non-2026 (FY 2025) case derives fiscalYear=2025 dynamically in Stage 5 and verifies SW01 9/9 PASS!
+        val fy2025Entity = EntityId("FIRM1_KR_FY2025")
+        seedTenantForFiscalYear(fy2025Entity, 2025)
+        val fy2025Service = WebWorkbenchService(
+            writerPool = writerPool,
+            writeGate = writeGate,
+            cpaCfg = cpaCfg,
+            scopeConfig = Firm1ShadowScopeConfig(allowedEntityId = fy2025Entity, allowedFormat = Sw00InputFormat.CSV),
+            localScrubberSalt = localSalt,
+            sw01ArtifactRoot = sw01Dir,
+        )
+        val fy2025Csv = """
+            회계일자,전표번호,계정코드,계정과목명,거래처코드,차변금액,대변금액,적요,증빙구분
+            2025-11-15,P2P-FY2025-1,50100,상품매입,V-HANBIT-01,800000,0,2025년 매입,TAX_INVOICE
+            2025-11-15,P2P-FY2025-1,25100,외상매입금,V-HANBIT-01,0,800000,2025년 외상,TAX_INVOICE
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val c2025 = fy2025Service.stage1UploadSourceDoc(fy2025Entity, "fy2025.csv", fy2025Csv)
+        fy2025Service.stage2GenerateDraft(c2025.caseId)
+        fy2025Service.stage3ComputeIncumbentDiff(c2025.caseId, fy2025Csv)
+        fy2025Service.stage4SubmitReviewerDecision(c2025.caseId, acctMgrActor, ReviewerDecisionKind.ACCEPT_OS_DRAFT, "FY2025 signed")
+        val (verified2025, sw01Report2025) = fy2025Service.stage5VerifySw01Receipt(c2025.caseId)
+        assertEquals("PASS", verified2025.sw01Verdict, "FY2025 SW01 failed: ${sw01Report2025.defects}")
+        assertEquals(sw01Report2025.checksTotal, sw01Report2025.checksPassed)
+        val manifest2025 = CanonicalJson.mapper.readTree(Path.of(sw01Report2025.bundleDir).resolve("exit_manifest_v1.json").toFile())
+        assertEquals(2025, manifest2025.path("fiscal_year").asInt(), "MN-01: Stage 5 must derive fiscal_year=2025 dynamically")
+
+        // MN-02: WebWorkbenchDatabaseBootstrap drill helper rejects non-test DB & nonDestructiveSchemaMode=true!
+        assertEquals(
+            "ERR_DESTRUCTIVE_RESET_FORBIDDEN",
+            assertFailsWith<WebWorkbenchError> {
+                WebWorkbenchDatabaseBootstrap.executeTestEphemeralProjectionRebuildDrill(
+                    cfg = cfg.copy(database = "os_prod"),
+                    entityId = firm1Entity,
+                )
+            }.code,
+        )
+        assertEquals(
+            "ERR_DESTRUCTIVE_SCHEMA_RESET_FORBIDDEN",
+            assertFailsWith<Layer0Error> {
+                WebWorkbenchDatabaseBootstrap.executeTestEphemeralProjectionRebuildDrill(
+                    cfg = cfg.copy(nonDestructiveSchemaMode = true),
+                    entityId = firm1Entity,
+                )
+            }.code,
+        )
     }
 }

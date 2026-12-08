@@ -213,6 +213,14 @@ object SqlMigrationBootstrap {
                 )
                 """.trimIndent(),
             )
+            st.execute("DROP TRIGGER IF EXISTS trg_schema_migrations_immutable ON $schemaName.schema_migrations")
+            st.execute(
+                """
+                CREATE TRIGGER trg_schema_migrations_immutable
+                    BEFORE UPDATE OR DELETE ON $schemaName.schema_migrations
+                    FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation()
+                """.trimIndent(),
+            )
         }
     }
 

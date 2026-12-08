@@ -27,6 +27,7 @@ object WorkbenchHtmlRenderer {
         cases: List<ShadowWorkflowCaseView>,
         isolatedScreens: List<IsolatedCustomerScreenSpec>,
         bannerError: String? = null,
+        csrfToken: String = "",
     ): String = renderLayout(
         title = "Firm #1 Shadow Workbench (BT-05 P2P)",
         scope = scope,
@@ -41,6 +42,7 @@ object WorkbenchHtmlRenderer {
                   <h2>Stage 1: Flat Source Doc Intake (CS-021 / BT-05)</h2>
                   <p>Scoped strictly to <strong>${escapeHtml(scope.allowedEntityId.value)}</strong> · Format: <strong>${escapeHtml(scope.allowedFormat.name)}</strong> · Workflow: <strong>${escapeHtml(scope.allowedWorkflowCode)}</strong></p>
                   <form method="POST" action="/cases/upload" data-testid="form-stage1-upload">
+                    <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}" />
                     <input type="hidden" name="entity_id" value="${escapeHtml(scope.allowedEntityId.value)}" />
                     <input type="hidden" name="workflow_code" value="${escapeHtml(scope.allowedWorkflowCode)}" />
                     <label>File Name (.csv only): <input type="text" name="file_name" value="firm1_p2p_shadow.csv" required /></label>
@@ -87,6 +89,7 @@ object WorkbenchHtmlRenderer {
         scope: Firm1ShadowScopeConfig,
         c: ShadowWorkflowCaseView,
         bannerError: String? = null,
+        csrfToken: String = "",
     ): String = renderLayout(
         title = "Case ${c.caseId} — ${c.stage.name}",
         scope = scope,
@@ -119,6 +122,7 @@ object WorkbenchHtmlRenderer {
                 append(
                     """
                     <form method="POST" action="/cases/${escapeHtml(c.caseId.toString())}/draft" data-testid="form-stage2-draft">
+                      <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}" />
                       <button type="submit" data-testid="btn-stage2-draft">Generate Simulated P2P Draft</button>
                     </form>
                     """.trimIndent(),
@@ -139,6 +143,7 @@ object WorkbenchHtmlRenderer {
                 append(
                     """
                     <form method="POST" action="/cases/${escapeHtml(c.caseId.toString())}/diff" data-testid="form-stage3-diff">
+                      <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}" />
                       <label>Incumbent ERP Flat CSV:<textarea name="incumbent_csv" rows="4" required>회계일자,전표번호,계정코드,계정과목명,거래처코드,차변금액,대변금액,적요
 2026-11-15,P2P-001,50100,상품매입,V-HANBIT-01,1000000,0,기존ERP 기표
 2026-11-15,P2P-001,13500,부가세대급금,V-HANBIT-01,100000,0,기존ERP 부가세
@@ -163,6 +168,7 @@ object WorkbenchHtmlRenderer {
                 append(
                     """
                     <form method="POST" action="/cases/${escapeHtml(c.caseId.toString())}/review" data-testid="form-stage4-review">
+                      <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}" />
                       <label>Decision:
                         <select name="decision">
                           <option value="ACCEPT_OS_DRAFT">ACCEPT_OS_DRAFT</option>
@@ -191,6 +197,7 @@ object WorkbenchHtmlRenderer {
                 append(
                     """
                     <form method="POST" action="/cases/${escapeHtml(c.caseId.toString())}/verify-sw01" data-testid="form-stage5-sw01">
+                      <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}" />
                       <button type="submit" data-testid="btn-stage5-sw01">Export &amp; Run Offline SW01 Verifier</button>
                     </form>
                     """.trimIndent(),

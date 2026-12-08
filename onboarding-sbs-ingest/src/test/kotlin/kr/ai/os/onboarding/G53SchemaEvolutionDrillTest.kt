@@ -4,12 +4,14 @@ import com.zaxxer.hikari.HikariDataSource
 import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.EntityId
+import kr.ai.os.core.Layer0Error
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.PgConfig
 import org.testng.annotations.AfterClass
 import org.testng.annotations.BeforeClass
 import org.testng.annotations.Test
 import java.sql.DriverManager
+import java.sql.SQLException
 import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -191,12 +193,76 @@ class G53SchemaEvolutionDrillTest {
         }
         assertEquals("ERR_MIGRATION_INVALID_SCHEMA", coreErr.code)
 
-        // Checksum tamper detection: mutate stored checksum in admin session and confirm runner fails closed.
+        // MJ-01: Verify l0_core_writer and l0_mod_writer_onboarding get SQLSTATE 42501 on INSERT/UPDATE/DELETE on onboarding.schema_migrations.
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            for (dml in listOf(
+                "INSERT INTO onboarding.schema_migrations (version, migration_id, description, checksum_sha256, execution_ms) VALUES (99, 'V099__forged', 'forged', 'sha256:0', 0)",
+                "UPDATE onboarding.schema_migrations SET description = 'tampered' WHERE version = 3",
+                "DELETE FROM onboarding.schema_migrations WHERE version = 3",
+            )) {
+                val sp = conn.setSavepoint()
+                val ex = assertFailsWith<SQLException>("l0_core_writer must fail 42501 on: $dml") {
+                    conn.createStatement().use { it.executeUpdate(dml) }
+                }
+                assertEquals("42501", ex.sqlState)
+                conn.rollback(sp)
+            }
+            conn.createStatement().use { it.execute("SET LOCAL ROLE l0_mod_writer_onboarding") }
+            for (dml in listOf(
+                "INSERT INTO onboarding.schema_migrations (version, migration_id, description, checksum_sha256, execution_ms) VALUES (98, 'V098__forged', 'forged', 'sha256:0', 0)",
+                "UPDATE onboarding.schema_migrations SET description = 'tampered' WHERE version = 3",
+                "DELETE FROM onboarding.schema_migrations WHERE version = 3",
+            )) {
+                val sp = conn.setSavepoint()
+                val ex = assertFailsWith<SQLException>("l0_mod_writer_onboarding must fail 42501 on: $dml") {
+                    conn.createStatement().use { it.executeUpdate(dml) }
+                }
+                assertEquals("42501", ex.sqlState)
+                conn.rollback(sp)
+            }
+            conn.rollback()
+        }
+
+        // MN-02: Drill helper rejects non-test/non-drill DB names and nonDestructiveSchemaMode=true.
+        assertEquals(
+            "ERR_DESTRUCTIVE_RESET_FORBIDDEN",
+            assertFailsWith<OnboardingError> {
+                OnboardingDatabaseBootstrap.executeTestEphemeralProjectionRebuildDrill(
+                    cfg = cfg.copy(database = "os_prod"),
+                    entityId = entityId,
+                )
+            }.code,
+        )
+        assertEquals(
+            "ERR_DESTRUCTIVE_SCHEMA_RESET_FORBIDDEN",
+            assertFailsWith<Layer0Error> {
+                OnboardingDatabaseBootstrap.executeTestEphemeralProjectionRebuildDrill(
+                    cfg = cfg.copy(nonDestructiveSchemaMode = true),
+                    entityId = entityId,
+                )
+            }.code,
+        )
+
+        // MJ-01 + Checksum tamper detection: fn_forbid_mutation blocks direct admin UPDATE/DELETE; simulating storage-level
+        // tamper (temporarily bypassing trigger in admin session) still trips ERR_MIGRATION_CHECKSUM_MISMATCH.
         DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
             conn.autoCommit = true
-            conn.prepareStatement(
-                "UPDATE onboarding.schema_migrations SET checksum_sha256 = 'sha256:0000000000000000000000000000000000000000000000000000000000000000' WHERE version = 3",
-            ).use { it.executeUpdate() }
+            assertFailsWith<SQLException>("trg_schema_migrations_immutable must block direct UPDATE") {
+                conn.prepareStatement(
+                    "UPDATE onboarding.schema_migrations SET checksum_sha256 = 'sha256:0000000000000000000000000000000000000000000000000000000000000000' WHERE version = 3",
+                ).use { it.executeUpdate() }
+            }
+            conn.createStatement().use { st ->
+                st.execute("ALTER TABLE onboarding.schema_migrations DISABLE TRIGGER trg_schema_migrations_immutable")
+                try {
+                    st.executeUpdate(
+                        "UPDATE onboarding.schema_migrations SET checksum_sha256 = 'sha256:0000000000000000000000000000000000000000000000000000000000000000' WHERE version = 3",
+                    )
+                } finally {
+                    st.execute("ALTER TABLE onboarding.schema_migrations ENABLE TRIGGER trg_schema_migrations_immutable")
+                }
+            }
         }
         val tamperErr = assertFailsWith<OnboardingError> {
             OnboardingDatabaseBootstrap.applyForwardMigrations(cfg)

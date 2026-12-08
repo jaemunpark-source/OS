@@ -280,9 +280,11 @@ object Sw00IntakeFirewall {
 object Sw00LocalPiiScrubber {
     val CP949: Charset = Charset.forName("x-windows-949")
 
-    // RRN (1-4) and FRN (5-8), hyphenated or horizontal-space-separated.
+    private const val PII_SEP = """(?:[\s\u00A0]*[-‐‑‒–—][\s\u00A0]*|[\s\u00A0]+)"""
+
+    // RRN (1-4) and FRN (5-8), separated by hyphen/dash (with optional spaces) or whitespace/NBSP/newline.
     private val RRN_FRN_HYPHEN_REGEX = Regex(
-        """(?<!\d)(\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))[-‐‑‒–— ]([1-8]\d{6})(?!\d)""",
+        """(?<!\d)(\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))$PII_SEP([1-8]\d{6})(?!\d)""",
     )
 
     // Unhyphenated 13-digit RRN/FRN (including Excel float-serialized `.0`), bounded by non-digits.
@@ -295,9 +297,12 @@ object Sw00LocalPiiScrubber {
         """(?<!\d)(?:(?:\+?82[- ]?0?1[016789]|01[016789])[- ]?\d{3,4}[- ]?\d{4})(?!\d)""",
     )
 
-    // Hyphenated Korean bank account numbers covering KB Kookmin (6-2-6), IBK (3-6-2-3), Shinhan/Woori/Hana/NH (11..15 digits).
+    // Hyphenated, en/em-dash, or whitespace-separated Korean bank account numbers (11..15 digits).
     private val BANK_HYPHEN_REGEX = Regex(
-        """(?<!\d)(\d{2,6}-\d{2,6}-\d{2,7}(?:-\d{1,4})?)(?!\d)""",
+        """(?<!\d)(\d{2,6}$PII_SEP\d{2,6}$PII_SEP\d{2,7}(?:$PII_SEP\d{1,4})?)(?!\d)""",
+    )
+    private val ISO_DATE_PREFIX_REGEX = Regex(
+        """^(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])[\s\u00A0]+""",
     )
 
     // Unhyphenated 11..15 digit bank account numbers when inside bank columns or labeled context.
@@ -600,6 +605,7 @@ object Sw00LocalPiiScrubber {
         val scrubbedSha256 = CanonicalJson.sha256Tagged(scrubbedBytes)
         val certId = UUID.randomUUID()
         val totalRedactions = counts.values.sum()
+        val fpSeal = computeLeakFingerprintsSeal(certId, fpKey, leakFingerprints)
         val certSha = computeCertificateSha256(
             certId = certId,
             entityId = entityId,
@@ -614,8 +620,8 @@ object Sw00LocalPiiScrubber {
             pipaBasis = "PIPA_58_2_LOCAL_ZERO_PII",
             issuedAtUtc = nowUtc,
             discoveredProfileId = effectiveDiscoveredProfileId,
+            leakFingerprintsSealSha256 = fpSeal,
         )
-        val fpSeal = computeLeakFingerprintsSeal(certId, fpKey, leakFingerprints)
         val cert = Sw00ZeroPiiCertificate(
             certId = certId,
             entityId = entityId,
@@ -687,11 +693,25 @@ object Sw00LocalPiiScrubber {
             pipaBasis = c.pipaBasis,
             issuedAtUtc = c.issuedAtUtc,
             discoveredProfileId = c.discoveredProfileId,
+            leakFingerprintsSealSha256 = c.leakFingerprintsSealSha256,
         )
         if (expectedCertSha != c.certificateSha256) {
             throw OnboardingError(
                 "ERR_SW00_CERT_TAMPER_DETECTED",
                 "ZeroPiiCertificate cryptographic digest verification failed",
+            )
+        }
+        val fingerprintBearingRedactions = (c.redactionCountsByKind["PERSON_NAME"] ?: 0) +
+            (c.redactionCountsByKind["BANK"] ?: 0) +
+            (c.redactionCountsByKind["SOLE_PROP_ID"] ?: 0) +
+            (c.redactionCountsByKind["RRN"] ?: 0) +
+            (c.redactionCountsByKind["FRN"] ?: 0)
+        if ((fingerprintBearingRedactions > 0 || c.harvestedLeakFingerprints.isNotEmpty()) &&
+            c.leakFingerprintsSealSha256.isNullOrBlank()
+        ) {
+            throw OnboardingError(
+                "ERR_SW00_CERT_TAMPER_DETECTED",
+                "ZeroPiiCertificate omitted mandatory leakFingerprintsSealSha256",
             )
         }
         if (c.leakFingerprintsSealSha256 != null) {
@@ -705,9 +725,6 @@ object Sw00LocalPiiScrubber {
                 )
             }
         }
-        val fingerprintBearingRedactions = (c.redactionCountsByKind["PERSON_NAME"] ?: 0) +
-            (c.redactionCountsByKind["BANK"] ?: 0) +
-            (c.redactionCountsByKind["SOLE_PROP_ID"] ?: 0)
         if (fingerprintBearingRedactions > 0 && (c.leakFingerprintKey.isNullOrBlank() || c.harvestedLeakFingerprints.isEmpty())) {
             throw OnboardingError(
                 "ERR_SW00_CERT_TAMPER_DETECTED",
@@ -895,6 +912,7 @@ object Sw00LocalPiiScrubber {
         pipaBasis: String,
         issuedAtUtc: Instant,
         discoveredProfileId: String? = null,
+        leakFingerprintsSealSha256: String? = null,
     ): String = CanonicalJson.sha256Tagged(
         CanonicalJson.serialize(
             linkedMapOf(
@@ -910,6 +928,7 @@ object Sw00LocalPiiScrubber {
                 "residual_leak_count" to residualLeakCount,
                 "pipa_basis" to pipaBasis,
                 "issued_at_utc" to issuedAtUtc.toString(),
+                "leak_fingerprints_seal_sha256" to leakFingerprintsSealSha256,
             ),
         ),
     )
@@ -1328,7 +1347,7 @@ object Sw00LocalPiiScrubber {
         }
         for (m in BANK_HYPHEN_REGEX.findAll(folded)) {
             val matched = m.groupValues[1]
-            if (BIZ_NO_REGEX.matches(matched)) continue
+            if (BIZ_NO_REGEX.matches(matched) || ISO_DATE_PREFIX_REGEX.containsMatchIn(matched)) continue
             val digits = matched.filter { it.isDigit() }
             if (digits.length in 11..15) {
                 harvestedBankDigits.putIfAbsent(digits, tokenize("BANK", digits, localSalt))
@@ -1434,10 +1453,10 @@ object Sw00LocalPiiScrubber {
             tokenize("EMAIL", m.value.lowercase(), localSalt)
         }
 
-        // 5. Hyphenated bank accounts (skipping 10-digit BizNo 3-2-5).
+        // 5. Hyphenated, en/em-dash, or space-separated bank accounts (skipping 10-digit BizNo and ISO date prefixes).
         text = BANK_HYPHEN_REGEX.replace(text) { m ->
             val raw = m.groupValues[1]
-            if (BIZ_NO_REGEX.matches(raw)) {
+            if (BIZ_NO_REGEX.matches(raw) || ISO_DATE_PREFIX_REGEX.containsMatchIn(raw)) {
                 raw
             } else {
                 val digits = raw.filter { it.isDigit() }
@@ -1459,7 +1478,7 @@ object Sw00LocalPiiScrubber {
         }
         if (isBankColumn) {
             val digitsOnly = text.trim().removeSuffix(".0").filter { it.isDigit() }
-            if (digitsOnly.length in 11..15 && text.trim().matches(Regex("""[\d-]+(?:\.0+)?"""))) {
+            if (digitsOnly.length in 11..15 && text.trim().matches(Regex("""[\d\s\u00A0\-‐‑‒–—]+(?:\.0+)?"""))) {
                 counts["BANK"] = (counts["BANK"] ?: 0) + 1
                 text = harvestedBankDigits[digitsOnly] ?: tokenize("BANK", digitsOnly, localSalt)
             }
@@ -2048,7 +2067,10 @@ object Sw00LocalPiiScrubber {
             if (EMAIL_REGEX.containsMatchIn(folded)) leaks.add("$loc:EMAIL")
             for (m in BANK_HYPHEN_REGEX.findAll(folded)) {
                 val candidate = m.groupValues[1]
-                if (!BIZ_NO_REGEX.matches(candidate) && candidate.filter { it.isDigit() }.length in 11..15) {
+                if (!BIZ_NO_REGEX.matches(candidate) &&
+                    !ISO_DATE_PREFIX_REGEX.containsMatchIn(candidate) &&
+                    candidate.filter { it.isDigit() }.length in 11..15
+                ) {
                     leaks.add("$loc:BANK_HYPHEN")
                     break
                 }

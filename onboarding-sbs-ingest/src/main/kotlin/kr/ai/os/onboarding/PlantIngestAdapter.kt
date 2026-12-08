@@ -11,6 +11,7 @@ import kr.ai.os.core.WriteGate
 import java.nio.charset.StandardCharsets
 import java.sql.Date
 import java.sql.Timestamp
+import java.text.Normalizer
 import java.time.Instant
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -106,12 +107,16 @@ object PlantExH04WriteControlFirewall {
     private val FORBIDDEN_WRITE_COMPACT_MARKERS = listOf(
         "writerequest", "callmethodrequest", "writenode", "writevalue",
         "writeregister", "writecoil", "writeholdingregister", "setpoint",
+        "writesingleregister", "writesinglecoil", "writemultipleregisters", "writemultiplecoils",
+        "callmethod", "methodcall",
         "plcwrite", "meswriteback", "machinecommand", "actuator",
         "startmachine", "stopmachine", "emergencystop", "overridespeed",
         "controlcmd", "controlcommand", "recipepush", "valveopen",
         "conveyorspeed", "targetrpm", "opcuawrite", "writebacktarget",
         "modbuswrite", "sftpput", "sftpwrite", "sftpupload",
         "plccommand", "plccmd", "mescommand", "writeback",
+        "설비제어", "제어명령", "쓰기명령", "긴급정지", "운전정지",
+        "밸브개방", "레시피전송", "설정값변경",
     )
 
     private val CONTROL_FIELD_KEYS_COMPACT = setOf(
@@ -124,18 +129,32 @@ object PlantExH04WriteControlFirewall {
     )
 
     private val COMPACT_SEP_REGEX = Regex("""[_\-\s]+""")
+    private val CAMEL_BOUNDARY_1 = Regex("""(?<=[a-z])(?=[A-Z])""")
+    private val CAMEL_BOUNDARY_2 = Regex("""(?<=[A-Z])(?=[A-Z][a-z])""")
     private val BARE_WRITE_VERB_WORD_REGEX = Regex("""(?<![A-Z0-9])(WRITE|COMMAND|CONTROL|EXECUTE|MUTATE)(?![A-Z0-9])""")
 
-    internal fun normalizeCompact(input: String): String =
-        CanonicalJson.normalizeNfc(input).lowercase().replace(COMPACT_SEP_REGEX, "")
+    internal fun foldAndNormalize(input: String): String =
+        CanonicalJson.normalizeNfc(Normalizer.normalize(input, Normalizer.Form.NFKC))
 
-    internal fun findBareWriteVerb(input: String): String? =
-        BARE_WRITE_VERB_WORD_REGEX.find(CanonicalJson.normalizeNfc(input).uppercase())?.groupValues?.get(1)
+    internal fun normalizeCompact(input: String): String =
+        foldAndNormalize(input).lowercase().replace(COMPACT_SEP_REGEX, "")
+
+    internal fun findBareWriteVerb(input: String): String? {
+        val folded = foldAndNormalize(input)
+        val split = folded
+            .replace(CAMEL_BOUNDARY_1, " ")
+            .replace(CAMEL_BOUNDARY_2, " ")
+            .uppercase()
+        return BARE_WRITE_VERB_WORD_REGEX.find(split)?.groupValues?.get(1)
+    }
 
     fun enforceReadOnlyEnvelope(request: PlantIngestRequest): String {
-        val verbUpper = CanonicalJson.normalizeNfc(request.transportVerb).trim().uppercase()
+        val verbUpper = foldAndNormalize(request.transportVerb).trim().uppercase()
         val verbCompact = normalizeCompact(request.transportVerb)
-        if (verbUpper in FORBIDDEN_WRITE_VERBS || FORBIDDEN_WRITE_COMPACT_MARKERS.any { verbCompact.contains(it) }) {
+        if (verbUpper in FORBIDDEN_WRITE_VERBS ||
+            FORBIDDEN_WRITE_COMPACT_MARKERS.any { verbCompact.contains(it) } ||
+            findBareWriteVerb(request.transportVerb) != null
+        ) {
             throw OnboardingError(
                 "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
                 "EX-H04 hard-blocked non-read-only plant transport verb '$verbUpper' on format ${request.inputFormat}",
@@ -149,9 +168,15 @@ object PlantExH04WriteControlFirewall {
             )
         }
 
-        val uriNorm = CanonicalJson.normalizeNfc(request.sourceUri).trim()
+        val uriNorm = foldAndNormalize(request.sourceUri).trim()
         if (uriNorm.contains("..") || uriNorm.contains("\\")) {
             throw OnboardingError("ERR_PLANT_UNSAFE_SOURCE_URI", "Unsafe path traversal in plant sourceUri: '$uriNorm'")
+        }
+        findBareWriteVerb(uriNorm)?.let { verb ->
+            throw OnboardingError(
+                "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                "EX-H04 hard-blocked bare write-control verb '$verb' in sourceUri",
+            )
         }
         val uriCompact = normalizeCompact(uriNorm)
         for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
@@ -165,11 +190,24 @@ object PlantExH04WriteControlFirewall {
         for ((k, v) in request.requestMetadata) {
             val kCompact = normalizeCompact(k)
             val vCompact = normalizeCompact(v)
-            val vUpper = CanonicalJson.normalizeNfc(v).trim().uppercase()
-            if (vUpper in FORBIDDEN_WRITE_VERBS) {
+            val kUpper = foldAndNormalize(k).trim().uppercase()
+            val vUpper = foldAndNormalize(v).trim().uppercase()
+            if (kUpper in FORBIDDEN_WRITE_VERBS || vUpper in FORBIDDEN_WRITE_VERBS) {
                 throw OnboardingError(
                     "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
                     "EX-H04 hard-blocked write-control verb '$k=$vUpper' in request metadata",
+                )
+            }
+            findBareWriteVerb(k)?.let { verb ->
+                throw OnboardingError(
+                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                    "EX-H04 hard-blocked bare write-control verb '$verb' in request metadata key '$k'",
+                )
+            }
+            findBareWriteVerb(v)?.let { verb ->
+                throw OnboardingError(
+                    "ERR_EX_H04_PLANT_WRITE_CONTROL_FORBIDDEN",
+                    "EX-H04 hard-blocked bare write-control verb '$verb' in request metadata value '$k'",
                 )
             }
             for (marker in FORBIDDEN_WRITE_COMPACT_MARKERS) {
@@ -765,7 +803,7 @@ class PlantIngestService(
 
         return writeGate.withEntityChainTx(
             entityId = request.entityId,
-            requestedNowUtc = request.ingestedAtUtc,
+            requestedNowUtc = null,
         ) { tx ->
             assertPeriodsOpenInTx(tx, request.entityId, distinctPeriods)
             val exec = tx.moduleExecutor()

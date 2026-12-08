@@ -2,6 +2,7 @@ package kr.ai.os.workbench
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import kr.ai.os.core.ActorKind
 import kr.ai.os.core.ActorRef
 import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.EntityId
@@ -10,24 +11,88 @@ import kr.ai.os.onboarding.Firm1ShadowScopeConfig
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.net.InetSocketAddress
+import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+
+/**
+ * Server-side authenticated workbench session bound to an active verified human [ActorRef]
+ * and an opaque per-session CSRF token (`BL-03`).
+ */
+data class WorkbenchSession(
+    val sessionId: String,
+    val actor: ActorRef,
+    val entityId: EntityId,
+    val csrfToken: String,
+    val expiresAtUtc: Instant,
+)
+
+class WorkbenchSessionRegistry(
+    private val clock: () -> Instant = { Instant.now() },
+) {
+    private val sessionsByToken = ConcurrentHashMap<String, WorkbenchSession>()
+    private val rng = SecureRandom()
+
+    fun issueSession(
+        actor: ActorRef,
+        entityId: EntityId,
+        ttlSeconds: Long = 3_600L,
+    ): WorkbenchSession {
+        val sessionId = randomHexToken(32)
+        val csrfToken = randomHexToken(32)
+        val session = WorkbenchSession(
+            sessionId = sessionId,
+            actor = actor,
+            entityId = entityId,
+            csrfToken = csrfToken,
+            expiresAtUtc = clock().plusSeconds(ttlSeconds),
+        )
+        sessionsByToken[sessionId] = session
+        return session
+    }
+
+    fun resolveActive(token: String?): WorkbenchSession? {
+        if (token.isNullOrBlank()) return null
+        val session = sessionsByToken[token] ?: return null
+        if (!session.expiresAtUtc.isAfter(clock())) {
+            sessionsByToken.remove(token, session)
+            return null
+        }
+        return session
+    }
+
+    fun revoke(sessionId: String) {
+        sessionsByToken.remove(sessionId)
+    }
+
+    private fun randomHexToken(numBytes: Int): String {
+        val bytes = ByteArray(numBytes)
+        rng.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+}
 
 /**
  * Thin Week-1 HTTP Workbench server built strictly on JDK built-in `com.sun.net.httpserver.HttpServer`
  * (zero external HTTP server POM dependencies, zero `.js`/`.ts`/`.py` assets).
+ * Enforces mandatory session/bearer authentication, strict same-origin `Origin`/`Sec-Fetch-Site` validation,
+ * and constant-time per-session CSRF token verification on all state-mutating endpoints (`BL-03`).
  */
 class WebWorkbenchServer(
     private val service: WebWorkbenchService,
-    private val defaultReviewerActor: ActorRef,
+    private val sessionRegistry: WorkbenchSessionRegistry,
     port: Int = 0,
     private val maxUploadBodyBytes: Long = MAX_UPLOAD_BODY_BYTES,
     private val maxFormBodyBytes: Long = MAX_FORM_BODY_BYTES,
 ) : Closeable {
     private val server: HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", port), 0)
-    private val executor = Executors.newFixedThreadPool(4)
+    private val executor = Executors.newFixedThreadPool(8)
 
     init {
         server.executor = executor
@@ -46,12 +111,24 @@ class WebWorkbenchServer(
         executor.shutdownNow()
     }
 
-    private fun routeRequest(ex: HttpExchange) {
+    private fun routeRequest(ex: HttpExchange, session: WorkbenchSession) {
         val method = ex.requestMethod.uppercase()
         val path = ex.requestURI.path.trimEnd('/').ifEmpty { "/" }
 
+        if (method != "GET" && method != "HEAD") {
+            enforceSameOrigin(ex)
+        }
+
         // Wired server-side fail-closed DISABLED_VERIFIED endpoints (`0` DB rows, `0` model calls).
         if (path.startsWith("/api/disabled/")) {
+            if (method != "GET" && method != "HEAD") {
+                val form = if (isFormUrlEncoded(ex)) {
+                    parseFormUrlEncoded(String(readBoundedBody(ex, maxFormBodyBytes), StandardCharsets.UTF_8))
+                } else {
+                    emptyMap()
+                }
+                verifyCsrfToken(ex, session, form["_csrf"])
+            }
             val branch = when (path) {
                 "/api/disabled/ocr-intake" -> DisabledBranchId.BT02_OCR_IMAGE_PDF_INTAKE
                 "/api/disabled/fixed-assets" -> DisabledBranchId.BT05_FIXED_ASSETS_20XX_8180
@@ -71,16 +148,21 @@ class WebWorkbenchServer(
                 scope = service.scopeConfig,
                 cases = service.listCases(),
                 isolatedScreens = service.listIsolatedCustomerScreens(),
+                csrfToken = session.csrfToken,
             )
             sendHtml(ex, 200, html)
             return
         }
 
         if (method == "POST" && path == "/cases/upload") {
-            val contentType = ex.requestHeaders.getFirst("Content-Type")?.lowercase().orEmpty()
+            val formEncoded = isFormUrlEncoded(ex)
+            if (!formEncoded) {
+                verifyCsrfToken(ex, session, null)
+            }
             val bodyBytes = readBoundedBody(ex, maxUploadBodyBytes)
-            val (entityIdStr, fileName, workflowCode, payloadBytes) = if (contentType.contains("application/x-www-form-urlencoded")) {
+            val (entityIdStr, fileName, workflowCode, payloadBytes) = if (formEncoded) {
                 val form = parseFormUrlEncoded(String(bodyBytes, StandardCharsets.UTF_8))
+                verifyCsrfToken(ex, session, form["_csrf"])
                 val eid = form["entity_id"]?.ifBlank { null } ?: service.scopeConfig.allowedEntityId.value
                 val fname = form["file_name"]?.ifBlank { null } ?: "upload.csv"
                 val wf = form["workflow_code"]?.ifBlank { null } ?: Firm1ShadowScopeConfig.P2P_SHADOW_WORKFLOW_CODE
@@ -98,6 +180,7 @@ class WebWorkbenchServer(
                 fileName = fileName,
                 contentBytes = payloadBytes,
                 workflowCode = workflowCode,
+                actorLabel = "${session.actor.actorId}:${session.actor.seatId ?: "NO_SEAT"}",
             )
             if (wantsJson(ex)) {
                 sendJson(ex, 201, mapOf("case_id" to created.caseId.toString(), "stage" to created.stage.name))
@@ -113,13 +196,26 @@ class WebWorkbenchServer(
             when {
                 method == "GET" && caseSegments.size == 2 -> {
                     val view = service.loadCaseOrThrow(caseId)
-                    sendHtml(ex, 200, WorkbenchHtmlRenderer.renderCaseDetail(service.scopeConfig, view))
+                    sendHtml(
+                        ex,
+                        200,
+                        WorkbenchHtmlRenderer.renderCaseDetail(
+                            scope = service.scopeConfig,
+                            c = view,
+                            csrfToken = session.csrfToken,
+                        ),
+                    )
                     return
                 }
                 method == "POST" && caseSegments.size == 3 && caseSegments[2] == "draft" -> {
                     val form = parseFormUrlEncoded(String(readBoundedBody(ex, maxFormBodyBytes), StandardCharsets.UTF_8))
+                    verifyCsrfToken(ex, session, form["_csrf"])
                     val reqLive = form["lane5a_live_autopost"].equals("true", ignoreCase = true)
-                    val updated = service.stage2GenerateDraft(caseId, requestLane5aLiveAutoPost = reqLive)
+                    val updated = service.stage2GenerateDraft(
+                        caseId = caseId,
+                        requestLane5aLiveAutoPost = reqLive,
+                        actorLabel = "${session.actor.actorId}:${session.actor.seatId ?: "NO_SEAT"}",
+                    )
                     if (wantsJson(ex)) {
                         sendJson(ex, 200, mapOf("case_id" to updated.caseId.toString(), "stage" to updated.stage.name, "lane5a_mode" to updated.lane5aMode))
                     } else {
@@ -129,8 +225,13 @@ class WebWorkbenchServer(
                 }
                 method == "POST" && caseSegments.size == 3 && caseSegments[2] == "diff" -> {
                     val form = parseFormUrlEncoded(String(readBoundedBody(ex, maxUploadBodyBytes), StandardCharsets.UTF_8))
+                    verifyCsrfToken(ex, session, form["_csrf"])
                     val incCsv = form["incumbent_csv"].orEmpty().toByteArray(StandardCharsets.UTF_8)
-                    val updated = service.stage3ComputeIncumbentDiff(caseId, incCsv)
+                    val updated = service.stage3ComputeIncumbentDiff(
+                        caseId = caseId,
+                        incumbentErpCsvBytes = incCsv,
+                        actorLabel = "${session.actor.actorId}:${session.actor.seatId ?: "NO_SEAT"}",
+                    )
                     if (wantsJson(ex)) {
                         sendJson(
                             ex,
@@ -148,6 +249,8 @@ class WebWorkbenchServer(
                 }
                 method == "POST" && caseSegments.size == 3 && caseSegments[2] == "review" -> {
                     val form = parseFormUrlEncoded(String(readBoundedBody(ex, maxFormBodyBytes), StandardCharsets.UTF_8))
+                    verifyCsrfToken(ex, session, form["_csrf"])
+                    requireVerifiedHumanReviewer(session.actor)
                     val decStr = form["decision"]?.ifBlank { null } ?: ReviewerDecisionKind.ACCEPT_OS_DRAFT.name
                     val decision = ReviewerDecisionKind.entries.firstOrNull { it.name == decStr }
                         ?: throw WebWorkbenchError("ERR_WORKBENCH_INVALID_DECISION", "Invalid reviewer decision '$decStr'", 400)
@@ -155,7 +258,7 @@ class WebWorkbenchServer(
                     val reqDouble = form["daily_double_approval"].equals("true", ignoreCase = true)
                     val updated = service.stage4SubmitReviewerDecision(
                         caseId = caseId,
-                        reviewerActor = defaultReviewerActor,
+                        reviewerActor = session.actor,
                         decision = decision,
                         rationaleNote = rationale,
                         requestDailyDoubleApproval = reqDouble,
@@ -177,6 +280,8 @@ class WebWorkbenchServer(
                     return
                 }
                 method == "POST" && caseSegments.size == 3 && caseSegments[2] == "verify-sw01" -> {
+                    val form = parseFormUrlEncoded(String(readBoundedBody(ex, maxFormBodyBytes), StandardCharsets.UTF_8))
+                    verifyCsrfToken(ex, session, form["_csrf"])
                     val (updated, report) = service.stage5VerifySw01Receipt(caseId)
                     if (wantsJson(ex)) {
                         sendJson(ex, 200, report.toCanonicalMap())
@@ -214,11 +319,137 @@ class WebWorkbenchServer(
         throw WebWorkbenchError("ERR_WORKBENCH_NOT_FOUND", "No route for $method $path", 404)
     }
 
-    private fun handleSafely(ex: HttpExchange, handler: (HttpExchange) -> Unit) {
+    private fun authenticateRequest(ex: HttpExchange): WorkbenchSession {
+        val token = extractSessionToken(ex)
+        val session = sessionRegistry.resolveActive(token)
+            ?: throw WebWorkbenchError(
+                "ERR_WORKBENCH_UNAUTHORIZED",
+                "Valid authenticated workbench session cookie or bearer token required",
+                httpStatus = 401,
+            )
+        if (session.entityId != service.scopeConfig.allowedEntityId) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_UNAUTHORIZED",
+                "Authenticated session entity '${session.entityId.value}' does not match scoped tenant",
+                httpStatus = 401,
+            )
+        }
+        return session
+    }
+
+    private fun extractSessionToken(ex: HttpExchange): String? {
+        val authHeader = ex.requestHeaders.getFirst("Authorization")?.trim()
+        if (!authHeader.isNullOrBlank() && authHeader.length > 7 && authHeader.substring(0, 7).equals("Bearer ", ignoreCase = true)) {
+            val tok = authHeader.substring(7).trim()
+            if (tok.isNotEmpty()) return tok
+        }
+        val cookieHeaders = ex.requestHeaders["Cookie"] ?: return null
+        for (rawCookieHeader in cookieHeaders) {
+            for (part in rawCookieHeader.split(';')) {
+                val eq = part.indexOf('=')
+                if (eq <= 0) continue
+                val name = part.substring(0, eq).trim()
+                if (name == SESSION_COOKIE_NAME) {
+                    val value = part.substring(eq + 1).trim()
+                    if (value.isNotEmpty()) return value
+                }
+            }
+        }
+        return null
+    }
+
+    private fun enforceSameOrigin(ex: HttpExchange) {
+        val secFetchSite = ex.requestHeaders.getFirst("Sec-Fetch-Site")?.trim()?.lowercase()
+        if (!secFetchSite.isNullOrBlank() && secFetchSite != "same-origin" && secFetchSite != "none") {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_CSRF_CROSS_SITE",
+                "Cross-site request blocked by Sec-Fetch-Site='$secFetchSite'",
+                httpStatus = 403,
+            )
+        }
+        val expectedHost = "127.0.0.1"
+        val expectedPort = boundPort()
+
+        val originHeader = ex.requestHeaders.getFirst("Origin")?.trim()
+        if (!originHeader.isNullOrBlank()) {
+            if (originHeader.equals("null", ignoreCase = true)) {
+                throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Opaque 'null' Origin rejected", 403)
+            }
+            val parsed = runCatching { URI.create(originHeader) }.getOrNull()
+                ?: throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Malformed Origin header", 403)
+            val port = if (parsed.port >= 0) parsed.port else if (parsed.scheme.equals("https", ignoreCase = true)) 443 else 80
+            val hostOk = parsed.host.equals(expectedHost, ignoreCase = true) || parsed.host.equals("localhost", ignoreCase = true)
+            if (!parsed.scheme.equals("http", ignoreCase = true) || !hostOk || port != expectedPort) {
+                throw WebWorkbenchError(
+                    "ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH",
+                    "Cross-origin Origin='$originHeader' does not match workbench origin http://$expectedHost:$expectedPort",
+                    httpStatus = 403,
+                )
+            }
+        } else {
+            val refererHeader = ex.requestHeaders.getFirst("Referer")?.trim()
+            if (!refererHeader.isNullOrBlank()) {
+                val parsed = runCatching { URI.create(refererHeader) }.getOrNull()
+                    ?: throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Malformed Referer header", 403)
+                val port = if (parsed.port >= 0) parsed.port else if (parsed.scheme.equals("https", ignoreCase = true)) 443 else 80
+                val hostOk = parsed.host.equals(expectedHost, ignoreCase = true) || parsed.host.equals("localhost", ignoreCase = true)
+                if (!parsed.scheme.equals("http", ignoreCase = true) || !hostOk || port != expectedPort) {
+                    throw WebWorkbenchError(
+                        "ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH",
+                        "Cross-origin Referer='$refererHeader' rejected",
+                        httpStatus = 403,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun verifyCsrfToken(ex: HttpExchange, session: WorkbenchSession, formCsrf: String?) {
+        val headerCsrf = ex.requestHeaders.getFirst(CSRF_HEADER_NAME)?.trim()?.ifBlank { null }
+        val provided = formCsrf?.trim()?.ifBlank { null } ?: headerCsrf
+        if (provided.isNullOrBlank()) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_CSRF_TOKEN_INVALID",
+                "Missing per-session CSRF token (_csrf form field or $CSRF_HEADER_NAME header)",
+                httpStatus = 403,
+            )
+        }
+        val expectedBytes = session.csrfToken.toByteArray(StandardCharsets.UTF_8)
+        val providedBytes = provided.toByteArray(StandardCharsets.UTF_8)
+        if (!MessageDigest.isEqual(expectedBytes, providedBytes)) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_CSRF_TOKEN_INVALID",
+                "Per-session CSRF token mismatch",
+                httpStatus = 403,
+            )
+        }
+    }
+
+    private fun requireVerifiedHumanReviewer(actor: ActorRef) {
+        if (actor.actorKind != ActorKind.HUMAN ||
+            actor.seatId.isNullOrBlank() ||
+            actor.seatId!!.uppercase().startsWith("AI_") ||
+            actor.seatId!!.uppercase().startsWith("AGENT_")
+        ) {
+            throw WebWorkbenchError("ERR_AGENT_NO_JEONGYEOL", "Authenticated human active seat required for /review", 403)
+        }
+        if (!actor.hw2faVerified) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_REVIEWER_2FA_REQUIRED",
+                "Hardware 2FA verification required for /review legal-act signing",
+                httpStatus = 403,
+            )
+        }
+    }
+
+    private fun handleSafely(ex: HttpExchange, handler: (HttpExchange, WorkbenchSession) -> Unit) {
+        var authedSession: WorkbenchSession? = null
         try {
-            handler(ex)
+            val session = authenticateRequest(ex)
+            authedSession = session
+            handler(ex, session)
         } catch (err: WebWorkbenchError) {
-            if (wantsJson(ex) || ex.requestURI.path.startsWith("/api/")) {
+            if (wantsJson(ex) || ex.requestURI.path.startsWith("/api/") || err.httpStatus == 401 || authedSession == null) {
                 return sendJson(
                     ex,
                     err.httpStatus,
@@ -235,6 +466,7 @@ class WebWorkbenchServer(
                     cases = service.listCases(),
                     isolatedScreens = service.listIsolatedCustomerScreens(),
                     bannerError = "${err.code}: ${err.message}",
+                    csrfToken = authedSession.csrfToken,
                 )
                 return sendHtml(ex, err.httpStatus, html)
             }
@@ -263,6 +495,9 @@ class WebWorkbenchServer(
             ex.close()
         }
     }
+
+    private fun isFormUrlEncoded(ex: HttpExchange): Boolean =
+        ex.requestHeaders.getFirst("Content-Type")?.lowercase()?.contains("application/x-www-form-urlencoded") == true
 
     private fun readBoundedBody(ex: HttpExchange, maxBytes: Long): ByteArray {
         val declaredLen = ex.requestHeaders.getFirst("Content-Length")?.trim()?.toLongOrNull()
@@ -350,6 +585,8 @@ class WebWorkbenchServer(
     private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
     companion object {
+        const val SESSION_COOKIE_NAME: String = "wb_session"
+        const val CSRF_HEADER_NAME: String = "X-CSRF-Token"
         const val MAX_UPLOAD_BODY_BYTES: Long = 50L * 1024L * 1024L
         const val MAX_FORM_BODY_BYTES: Long = 1L * 1024L * 1024L
     }

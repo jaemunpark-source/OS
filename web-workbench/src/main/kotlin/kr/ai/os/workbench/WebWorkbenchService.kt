@@ -200,6 +200,27 @@ class WebWorkbenchService(
                 httpStatus = 422,
             )
         }
+        val voucherBalances = linkedMapOf<String, Long>()
+        for (l in ledger.lines) {
+            val delta = Math.subtractExact(l.debitKrw, l.creditKrw)
+            voucherBalances[l.voucherNo] = Math.addExact(voucherBalances[l.voucherNo] ?: 0L, delta)
+        }
+        val unbalancedVouchers = voucherBalances.filterValues { it != 0L }
+        if (unbalancedVouchers.isNotEmpty()) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_UNBALANCED_VOUCHER",
+                "Every voucher in source doc must independently balance to ₩0; unbalanced=$unbalancedVouchers",
+                httpStatus = 422,
+            )
+        }
+        val distinctPeriods = ledger.lines.map { it.postingDate.format(periodFmt) }.distinct().sorted()
+        if (distinctPeriods.size != 1) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_MULTI_PERIOD_UPLOAD",
+                "Shadow workbench case must belong to a single attributed period; found $distinctPeriods",
+                httpStatus = 422,
+            )
+        }
 
         val normalizedDtos = ledger.lines.map { toLegDto(it) }
         val voucherCount = ledger.lines.map { it.voucherNo }.distinct().size
@@ -359,7 +380,7 @@ class WebWorkbenchService(
         for (k in allKeys) {
             val osAmt = osByKey[k] ?: 0L
             val incAmt = incByKey[k] ?: 0L
-            val delta = osAmt - incAmt
+            val delta = Math.subtractExact(osAmt, incAmt)
             val status = when {
                 k in osByKey && k in incByKey && delta == 0L -> "MATCHED"
                 k in osByKey && k !in incByKey -> "MISSING_IN_ERP"
@@ -420,7 +441,9 @@ class WebWorkbenchService(
 
     /**
      * Stage 4: Operator Diff/Exception Review (`BT-03` — zero daily double approval).
-     * Commits the real signed sample atomically through `:core-layer0` `WriteGate.submit` (zero direct core writes).
+     * Atomically enforces single-commit CAS (`WHERE stage = 'DIFF_READY'`) and commits the signed sample
+     * through `:core-layer0` `WriteGate.submitWithTx` (`BL-02`). Only `ACCEPT_OS_DRAFT` posts statutory
+     * GL legs into `public.ledger_leg`; `FLAG_EXCEPTION` and `ACCEPT_INCUMBENT_OVERRIDE` emit zero OS draft legs.
      */
     fun stage4SubmitReviewerDecision(
         caseId: UUID,
@@ -440,30 +463,68 @@ class WebWorkbenchService(
         ) {
             throw WebWorkbenchError("ERR_AGENT_NO_JEONGYEOL", "Human active seat required to sign shadow sample", 403)
         }
+        if (!reviewerActor.hw2faVerified) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_REVIEWER_2FA_REQUIRED",
+                "Verified hardware 2FA human session required to sign shadow sample",
+                403,
+            )
+        }
 
         val existing = loadCaseOrThrow(caseId)
         if (existing.stage != WorkbenchStage.DIFF_READY) {
             throw WebWorkbenchError("ERR_WORKBENCH_STAGE_ORDER", "Case must reach DIFF_READY before reviewer decision", 409)
         }
 
-        val firstDate = LocalDate.parse(existing.draftLegs.first().postingDate)
-        val period = PeriodId(firstDate.format(periodFmt))
-        val legs = existing.draftLegs.map { l ->
-            LedgerLegInput(
-                bookId = "STATUTORY",
-                compartmentId = "FINANCE",
-                resourceClass = "CURRENCY",
-                accountOrBinId = l.accountCode,
-                stockStatus = "N_A",
-                amount = MinorAmount(l.signedAmountKrw, "KRW", 0),
-                functionalCurrency = "KRW",
-                functionalAmount = l.signedAmountKrw,
-                partyId = l.counterpartyCode.ifBlank { null },
+        val parsedDates = existing.draftLegs.map { LocalDate.parse(it.postingDate) }
+        val distinctPeriods = parsedDates.map { it.format(periodFmt) }.distinct().sorted()
+        if (distinctPeriods.size != 1) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_MULTI_PERIOD_UPLOAD",
+                "Case draft legs must belong to a single attributed period; found $distinctPeriods",
+                422,
             )
+        }
+        val firstDate = parsedDates.first()
+        val period = PeriodId(distinctPeriods.single())
+
+        val (eventStatus, legs) = when (decision) {
+            ReviewerDecisionKind.ACCEPT_OS_DRAFT -> "POSTED" to existing.draftLegs.map { l ->
+                LedgerLegInput(
+                    bookId = "STATUTORY",
+                    compartmentId = "FINANCE",
+                    resourceClass = "CURRENCY",
+                    accountOrBinId = l.accountCode,
+                    stockStatus = "N_A",
+                    amount = MinorAmount(l.signedAmountKrw, "KRW", 0),
+                    functionalCurrency = "KRW",
+                    functionalAmount = l.signedAmountKrw,
+                    partyId = l.counterpartyCode.ifBlank { null },
+                )
+            }
+            ReviewerDecisionKind.FLAG_EXCEPTION -> "EXCEPTION_FLAGGED" to emptyList()
+            ReviewerDecisionKind.ACCEPT_INCUMBENT_OVERRIDE -> "INCUMBENT_OVERRIDE_RECORDED" to emptyList()
         }
 
         val normalizedRationale = CanonicalJson.normalizeNfc(rationaleNote.ifBlank { "BT-03 diff review signed" })
-        val submitResult = writeGate.submit(
+        val payloadMap = linkedMapOf<String, Any?>(
+            "case_id" to existing.caseId.toString(),
+            "source_sha256_hex" to existing.sourceSha256.removePrefix("sha256:"),
+            "reviewer_note_sha256_hex" to CanonicalJson.sha256Tagged(normalizedRationale).removePrefix("sha256:"),
+            "workflow_code" to existing.workflowCode,
+            "lane5a_mode" to existing.lane5aMode,
+            "bt03_diff_review_mode" to "DIFF_AND_EXCEPTION_ONLY",
+            "diff_exception_count" to existing.diffExceptionCount,
+            "reviewer_decision" to decision.name,
+            "total_debit_krw" to existing.totalDebitKrw,
+            "total_credit_krw" to existing.totalCreditKrw,
+            "statutory_legs_posted" to legs.size,
+        )
+        if (decision == ReviewerDecisionKind.ACCEPT_INCUMBENT_OVERRIDE) {
+            payloadMap["override_statutory_posting"] = "INCUMBENT_ERP_AUTHORITATIVE_NO_OS_LEGS"
+        }
+
+        val submitResult = writeGate.submitWithTx(
             SubmitBundle(
                 entityId = EntityId(existing.entityId),
                 actor = reviewerActor,
@@ -474,82 +535,96 @@ class WebWorkbenchService(
                 attributedPeriod = period,
                 bookId = "STATUTORY",
                 compartmentId = "FINANCE",
-                status = "POSTED",
-                payload = linkedMapOf(
-                    "case_id" to existing.caseId.toString(),
-                    "source_sha256_hex" to existing.sourceSha256.removePrefix("sha256:"),
-                    "reviewer_note_sha256_hex" to CanonicalJson.sha256Tagged(normalizedRationale).removePrefix("sha256:"),
-                    "workflow_code" to existing.workflowCode,
-                    "lane5a_mode" to existing.lane5aMode,
-                    "bt03_diff_review_mode" to "DIFF_AND_EXCEPTION_ONLY",
-                    "diff_exception_count" to existing.diffExceptionCount,
-                    "reviewer_decision" to decision.name,
-                    "total_debit_krw" to existing.totalDebitKrw,
-                    "total_credit_krw" to existing.totalCreditKrw,
-                ),
+                status = eventStatus,
+                payload = payloadMap,
                 legs = legs,
                 taint = TaintEnvelope(origin = OriginTaint.INTERNAL_TRUSTED, verified = true),
                 originSurface = OriginSurface.APPROVAL_DESK_R5,
                 uiLaneLabel = "5C",
                 nowUtc = nowUtc,
             ),
-        )
+        ) { tx, eventId ->
+            val t3Ref = tx.queryReadOnly(
+                sql = "SELECT authority_act_id FROM public.event WHERE entity_id = ? AND attributed_period = ? AND event_id = ?",
+                binder = { ps ->
+                    ps.setString(1, existing.entityId)
+                    ps.setString(2, period.value)
+                    ps.setObject(3, eventId)
+                },
+                mapper = { rs -> if (rs.next()) rs.getObject(1) as UUID else null },
+            ) ?: throw WebWorkbenchError("ERR_WORKBENCH_COMMIT_MISSING_EVENT", "WriteGate did not emit committed B1 event", 500)
 
-        val t3Ref = submitResult.t3ActId
-        val b1Ref = submitResult.eventId
-            ?: throw WebWorkbenchError("ERR_WORKBENCH_COMMIT_MISSING_EVENT", "WriteGate did not emit committed B1 event", 500)
-
-        writerPool.connection.use { conn ->
-            conn.autoCommit = false
-            try {
-                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, existing.entityId)
-                conn.prepareStatement(
-                    """
+            val exec = tx.moduleExecutor()
+            val updated = exec.executeModuleOwnedWrite(
+                allowedSchema = WebWorkbenchModule.SCHEMA_NAME,
+                sql = """
                     UPDATE web_workbench.shadow_workflow_case
                     SET stage = ?, reviewer_seat_id = ?, reviewer_decision = ?, reviewer_note = ?,
                         signed_t3_ref = ?, signed_b1_ref = ?, updated_at_utc = ?
-                    WHERE case_id = ? AND entity_id = ?
-                    """.trimIndent(),
-                ).use { ps ->
+                    WHERE case_id = ? AND entity_id = ? AND stage = 'DIFF_READY'
+                """.trimIndent(),
+                binder = { ps ->
                     ps.setString(1, WorkbenchStage.REVIEWER_SIGNED.name)
                     ps.setString(2, reviewerActor.seatId)
                     ps.setString(3, decision.name)
                     ps.setString(4, CanonicalJson.normalizeNfc(rationaleNote))
                     ps.setObject(5, t3Ref)
-                    ps.setObject(6, b1Ref)
+                    ps.setObject(6, eventId)
                     ps.setTimestamp(7, Timestamp.from(nowUtc))
                     ps.setObject(8, caseId)
                     ps.setString(9, existing.entityId)
-                    ps.executeUpdate()
-                }
-                insertStageAudit(
-                    conn = conn,
-                    caseId = caseId,
-                    entityId = existing.entityId,
-                    stage = WorkbenchStage.REVIEWER_SIGNED,
-                    actorLabel = "${reviewerActor.actorId}:${reviewerActor.seatId}",
-                    detail = mapOf(
-                        "decision" to decision.name,
-                        "signed_t3_ref" to t3Ref.toString(),
-                        "signed_b1_ref" to b1Ref.toString(),
-                    ),
-                    nowUtc = nowUtc,
+                },
+            )
+            if (updated != 1) {
+                throw WebWorkbenchError(
+                    "ERR_WORKBENCH_STAGE_ORDER",
+                    "Case '$caseId' is no longer in DIFF_READY (concurrent review conflict)",
+                    httpStatus = 409,
                 )
-                conn.commit()
-            } catch (e: Throwable) {
-                runCatching { conn.rollback() }
-                throw e
             }
+
+            exec.executeModuleOwnedWrite(
+                allowedSchema = WebWorkbenchModule.SCHEMA_NAME,
+                sql = """
+                    INSERT INTO web_workbench.shadow_stage_audit (
+                        audit_id, case_ref, entity_id, stage, actor_label, detail_json, recorded_at_utc
+                    ) VALUES (?,?,?,?,?,?::jsonb,?)
+                """.trimIndent(),
+                binder = { ps ->
+                    ps.setObject(1, UUID.randomUUID())
+                    ps.setObject(2, caseId)
+                    ps.setString(3, existing.entityId)
+                    ps.setString(4, WorkbenchStage.REVIEWER_SIGNED.name)
+                    ps.setString(5, "${reviewerActor.actorId}:${reviewerActor.seatId}")
+                    ps.setString(
+                        6,
+                        CanonicalJson.serialize(
+                            mapOf(
+                                "decision" to decision.name,
+                                "statutory_legs_posted" to legs.size,
+                                "signed_t3_ref" to t3Ref.toString(),
+                                "signed_b1_ref" to eventId.toString(),
+                            ),
+                        ),
+                    )
+                    ps.setTimestamp(7, Timestamp.from(nowUtc))
+                },
+            )
+        }
+
+        if (submitResult.eventId == null) {
+            throw WebWorkbenchError("ERR_WORKBENCH_COMMIT_MISSING_EVENT", "WriteGate did not emit committed B1 event", 500)
         }
         return loadCaseOrThrow(caseId)
     }
 
     /**
      * Stage 5: Exports real zero-PII `SW01` bundle under `l0_auditor_readonly` and runs offline `Sw01OfflineVerifier`.
+     * Derives `fiscalYear` dynamically from the case's `postingDate.year` when not explicitly specified (`MN-01`).
      */
     fun stage5VerifySw01Receipt(
         caseId: UUID,
-        fiscalYear: Int = 2026,
+        fiscalYear: Int? = null,
         actorLabel: String = "auditor:sw01_offline",
         nowUtc: Instant = Instant.now(),
     ): Pair<ShadowWorkflowCaseView, Sw01VerificationReport> {
@@ -557,6 +632,10 @@ class WebWorkbenchService(
         if (existing.signedT3Ref == null || existing.signedB1Ref == null) {
             throw WebWorkbenchError("ERR_WORKBENCH_STAGE_ORDER", "Reviewer must sign sample before SW01 verification", 409)
         }
+        val resolvedFiscalYear = fiscalYear
+            ?: existing.draftLegs.firstOrNull()?.let { LocalDate.parse(it.postingDate).year }
+            ?: existing.normalizedLines.firstOrNull()?.let { LocalDate.parse(it.postingDate).year }
+            ?: throw WebWorkbenchError("ERR_WORKBENCH_MISSING_POSTING_DATE", "Cannot derive fiscal year from case '$caseId'", 422)
 
         val entityId = EntityId(existing.entityId)
         writeGate.sealStatutoryKeyState(entityId)
@@ -569,7 +648,7 @@ class WebWorkbenchService(
                 Sw01BundleExporter.exportBundle(
                     auditorConn = aConn,
                     entityId = entityId,
-                    fiscalYear = fiscalYear,
+                    fiscalYear = resolvedFiscalYear,
                     outputDir = bundleDir,
                 )
             }
@@ -765,7 +844,7 @@ class WebWorkbenchService(
         accountCode = line.accountCode,
         accountName = line.accountName,
         counterpartyCode = line.counterpartyCode,
-        signedAmountKrw = line.debitKrw - line.creditKrw,
+        signedAmountKrw = Math.subtractExact(line.debitKrw, line.creditKrw),
         debitKrw = line.debitKrw,
         creditKrw = line.creditKrw,
         memo = line.memo,
