@@ -30,6 +30,7 @@ object ApprovalDeskSchemaBootstrap {
      * Enforces least-privilege role separation: `l0_pack_reader` gets SELECT strictly on the 5 M4 CFO views.
      */
     fun bootstrap(cfg: PgConfig, resetApprovalSchema: Boolean = false) {
+        DatabasePool.assertSchemaResetAllowed(cfg, resetApprovalSchema)
         val ddl = loadDdl()
         DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { adminConn ->
             adminConn.autoCommit = false
@@ -53,6 +54,7 @@ object ApprovalDeskSchemaBootstrap {
         st.execute("REVOKE ALL ON ALL TABLES IN SCHEMA approval_desk FROM ${cfg.writerRole}")
         st.execute("GRANT USAGE ON SCHEMA approval_desk TO ${cfg.writerRole}")
         st.execute("GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA approval_desk TO ${cfg.writerRole}")
+        st.execute("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA approval_desk TO ${cfg.writerRole}")
 
         st.execute("REVOKE ALL ON SCHEMA approval_desk FROM ${cfg.readerRole}")
         st.execute("REVOKE ALL ON ALL TABLES IN SCHEMA approval_desk FROM ${cfg.readerRole}")

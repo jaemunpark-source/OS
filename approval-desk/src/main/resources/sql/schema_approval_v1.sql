@@ -123,139 +123,139 @@ CREATE INDEX IF NOT EXISTS idx_exec_plan_parent_mandate
     ON approval_desk.execution_plan (entity_id, parent_mandate_id)
     WHERE parent_mandate_id IS NOT NULL AND status = 'ACTIVE_COMMITTED';
 
-CREATE TABLE IF NOT EXISTS approval_desk.truth_conflict_log (
-    conflict_id UUID PRIMARY KEY,
-    entity_id TEXT NOT NULL,
-    compartment_id TEXT NOT NULL,
-    contract_id TEXT NOT NULL,
-    party_id TEXT NOT NULL,
-    source_event_id UUID,
-    claim_channel TEXT NOT NULL CHECK (claim_channel IN (
-        'MANUAL_FORM', 'ESIGN_BILATERAL', 'CHAT_FORWARD', 'EMAIL_FORWARD',
-        'VOICE_NOTE', 'DOC_UPLOAD', 'PORTAL_UPLOAD'
-    )),
-    origin_taint TEXT NOT NULL CHECK (origin_taint IN ('INTERNAL_TRUSTED', 'EXTERNAL_ORACLE_VERIFIED', 'EXTERNAL_UNTRUSTED')),
-    signed_amount_minor BIGINT NOT NULL,
-    claimed_amount_minor BIGINT NOT NULL,
-    won_gap_minor BIGINT NOT NULL,
-    currency_code TEXT NOT NULL DEFAULT 'KRW',
-    minor_unit_scale SMALLINT NOT NULL DEFAULT 0 CHECK (minor_unit_scale BETWEEN 0 AND 18),
-    claim_summary_ko TEXT NOT NULL CHECK (char_length(claim_summary_ko) <= 220),
-    disposition TEXT NOT NULL CHECK (disposition IN (
-        'HONOR_AS_SIGNED_AMENDMENT', 'DISPUTE_HOLD_SETTLEMENT', 'REJECT_UNSUPPORTED_CLAIM'
-    )),
-    rationale_code TEXT NOT NULL,
-    signed_amendment_act_id UUID REFERENCES t3.sealed_act(act_id),
-    authority_act_id UUID NOT NULL REFERENCES t3.sealed_act(act_id),
-    recorded_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT chk_tc_gap_exact CHECK (won_gap_minor = claimed_amount_minor - signed_amount_minor),
-    CONSTRAINT chk_tc_honor_requires_signed CHECK (
-        disposition <> 'HONOR_AS_SIGNED_AMENDMENT' OR signed_amendment_act_id IS NOT NULL
-    ),
-    CONSTRAINT chk_tc_untrusted_no_direct_honor CHECK (
-        origin_taint <> 'EXTERNAL_UNTRUSTED' OR disposition <> 'HONOR_AS_SIGNED_AMENDMENT'
-    ),
-    CONSTRAINT chk_5t_channel_taint_binding CHECK (
-        (claim_channel = 'MANUAL_FORM' AND origin_taint = 'INTERNAL_TRUSTED')
-        OR (claim_channel = 'ESIGN_BILATERAL' AND origin_taint = 'EXTERNAL_ORACLE_VERIFIED')
-        OR (claim_channel IN ('CHAT_FORWARD', 'EMAIL_FORWARD', 'VOICE_NOTE', 'DOC_UPLOAD', 'PORTAL_UPLOAD') AND origin_taint = 'EXTERNAL_UNTRUSTED')
-    )
+-- B-02: Duplicate memory tables consolidated strictly into :memory-engine (`core_memory.card_5t_dispute`, `core_memory.b3b_playbook_card`).
+DROP TABLE IF EXISTS approval_desk.truth_conflict_log;
+DROP TABLE IF EXISTS approval_desk.team_precedent_card;
+
+-- ============================================================================
+-- 4. B-04 Shadow-Year Policy, Lane 5A Dry-Run Log, BT-03 Diff Reviews, B-05 Caps & M-07 COA Catalog
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS approval_desk.entity_shadow_policy (
+    entity_id TEXT PRIMARY KEY,
+    shadow_year_5a_simulate BOOLEAN NOT NULL DEFAULT TRUE,
+    bt03_diff_review_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    application_frozen BOOLEAN NOT NULL DEFAULT FALSE,
+    freeze_reason_code TEXT,
+    disabled_branches TEXT[] NOT NULL DEFAULT ARRAY[
+        'fixed_assets_ledger_and_depreciation_20xx_8180',
+        'multi_entity_rollup_consolidation',
+        'employee_wage_payroll_hr03',
+        'multi_stage_plant_standard_costing_tx03b',
+        'live_popbill_etax_issuance_keys'
+    ]::TEXT[],
+    coa_pack_id TEXT,
+    updated_at_utc TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS idx_tc_entity_party
-    ON approval_desk.truth_conflict_log (entity_id, party_id, recorded_at_utc DESC);
-DROP TRIGGER IF EXISTS trg_tc_immutable ON approval_desk.truth_conflict_log;
-CREATE TRIGGER trg_tc_immutable
-    BEFORE UPDATE OR DELETE ON approval_desk.truth_conflict_log
+ALTER TABLE approval_desk.entity_shadow_policy
+    ADD COLUMN IF NOT EXISTS coa_pack_id TEXT;
+
+CREATE TABLE IF NOT EXISTS approval_desk.lane_5a_simulation_log (
+    sim_id UUID PRIMARY KEY,
+    entity_id TEXT NOT NULL,
+    module_id TEXT NOT NULL,
+    record_type TEXT NOT NULL,
+    counterparty_id TEXT,
+    amount_minor BIGINT NOT NULL CHECK (amount_minor >= 0),
+    currency_code TEXT NOT NULL DEFAULT 'KRW',
+    matched_mandate_id TEXT,
+    taint_origin TEXT NOT NULL CHECK (taint_origin IN ('INTERNAL_TRUSTED', 'EXTERNAL_ORACLE_VERIFIED', 'EXTERNAL_UNTRUSTED')),
+    would_commit_5a BOOLEAN NOT NULL DEFAULT TRUE,
+    reason_code TEXT NOT NULL,
+    simulated_at_utc TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_lane5a_sim_entity
+    ON approval_desk.lane_5a_simulation_log (entity_id, simulated_at_utc DESC);
+DROP TRIGGER IF EXISTS trg_lane5a_sim_immutable ON approval_desk.lane_5a_simulation_log;
+CREATE TRIGGER trg_lane5a_sim_immutable
+    BEFORE UPDATE OR DELETE ON approval_desk.lane_5a_simulation_log
     FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
 
--- ============================================================================
--- 4. WR-01 + B-07 Fenced Team Precedents (HARD-BLOCKED on ALL accounting workflows)
--- ============================================================================
-
-CREATE TABLE IF NOT EXISTS approval_desk.team_precedent_card (
-    row_id UUID PRIMARY KEY,
-    card_id TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS approval_desk.bt03_diff_review_log (
+    review_id UUID PRIMARY KEY,
     entity_id TEXT NOT NULL,
-    workflow_category TEXT NOT NULL CHECK (workflow_category IN (
-        'NON_STATUTORY_TEAM_OPS', 'ACCOUNTING_WORKFLOW', 'TAX_STATUTORY_WORKFLOW', 'AUTHORITY_CAP_POLICY'
-    )),
-    module_id TEXT NOT NULL,
-    tier TEXT NOT NULL CHECK (tier IN ('TIER_A_STATUTORY_SAFETY', 'TIER_B_RATIFIED_PRECEDENT')),
-    lifecycle_state TEXT NOT NULL CHECK (lifecycle_state IN ('STAGED_UNVERIFIED', 'ACTIVE_RATIFIED', 'EXPIRED', 'REVOKED')),
-    ratification_channel TEXT NOT NULL DEFAULT 'FORMAL_POLICY_APPROVAL'
-        CHECK (ratification_channel IN ('FORMAL_POLICY_APPROVAL', 'APPROVAL_CARD_ONETAP')),
-    precedent_domain TEXT NOT NULL DEFAULT 'GENERAL'
-        CHECK (precedent_domain IN ('GENERAL', 'TEAM_OPERATING_PREFERENCE', 'STATUTORY_POLICY', 'AUTHORITY_MATRIX')),
-    compartment_ids TEXT[] NOT NULL,
-    scope_filter_json JSONB NOT NULL DEFAULT '{}'::jsonb,
-    contract_bound TEXT NOT NULL DEFAULT 'NONE' CHECK (contract_bound IN ('MSA_ACTIVE', 'NONE')),
-    valid_from_kst DATE NOT NULL,
-    valid_to_kst DATE,
-    taint_verified_clean BOOLEAN NOT NULL DEFAULT FALSE,
-    structured_diff_field TEXT,
-    structured_diff_value TEXT,
-    prose_rule_ko TEXT NOT NULL CHECK (char_length(prose_rule_ko) <= 220),
-    write_gate_lane TEXT NOT NULL CHECK (write_gate_lane IN ('COMMIT_5A', 'COMMIT_5B', 'STAGE_5C_DEPT', 'STAGE_5D_CFO_2FA', 'BLOCK')),
-    created_by_seat_id TEXT,
-    source_approval_act_id UUID REFERENCES t3.sealed_act(act_id),
-    source_event_id UUID,
-    revoked_by_act_id UUID REFERENCES t3.sealed_act(act_id),
-    created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
-    valid_from_seq BIGINT NOT NULL,
-    valid_to_seq BIGINT,
-    -- WR-01 + B-07: One-tap precedent saving is HARD-BLOCKED on ALL accounting/tax/statutory/authority workflows
-    -- and allowed strictly on clean non-statutory F-03 Tier-1 team preferences with <=180d bounded TTL.
-    CONSTRAINT chk_wr01_b07_onetap_fences CHECK (
-        ratification_channel <> 'APPROVAL_CARD_ONETAP'
-        OR (
-            workflow_category = 'NON_STATUTORY_TEAM_OPS'
-            AND upper(module_id) NOT LIKE 'FN-%'
-            AND upper(module_id) NOT LIKE 'TX-%'
-            AND upper(module_id) NOT LIKE 'GL-%'
-            AND upper(module_id) NOT LIKE 'AP-%'
-            AND upper(module_id) NOT LIKE 'AR-%'
-            AND upper(module_id) NOT LIKE 'VAT-%'
-            AND upper(module_id) NOT LIKE 'ACCT-%'
-            AND upper(module_id) NOT LIKE 'LG-%'
-            AND upper(module_id) NOT LIKE 'CN-%'
-            AND upper(module_id) NOT LIKE 'HR-%'
-            AND tier = 'TIER_B_RATIFIED_PRECEDENT'
-            AND precedent_domain = 'TEAM_OPERATING_PREFERENCE'
-            AND contract_bound = 'NONE'
-            AND taint_verified_clean = TRUE
-            AND cardinality(compartment_ids) = 1
-            AND lower(btrim(compartment_ids[1])) <> 'firm_public'
-            AND created_by_seat_id IS NOT NULL
-            AND btrim(created_by_seat_id) <> ''
-            AND created_by_seat_id !~* '^(AI_|AGENT_)'
-            AND source_approval_act_id IS NOT NULL
-            AND valid_to_kst IS NOT NULL
-            AND valid_to_kst >= valid_from_kst
-            AND valid_to_kst <= (valid_from_kst + 180)
-            AND write_gate_lane NOT IN ('COMMIT_5A', 'COMMIT_5B')
-            AND structured_diff_field IN ('freight_carrier_id', 'routing_seat_id', 'memo_template_code', 'ops_tag_code')
-            AND structured_diff_value IS NOT NULL
-            AND structured_diff_value ~ '^[A-Za-z0-9_:-]{2,64}$'
-            AND jsonb_typeof(scope_filter_json) = 'object'
-            AND scope_filter_json <> '{}'::jsonb
-            AND (scope_filter_json - ARRAY['party_id', 'item_id', 'sku_group', 'compartment_id']) = '{}'::jsonb
-            AND (NOT (scope_filter_json ? 'party_id')       OR (jsonb_typeof(scope_filter_json -> 'party_id') = 'string'       AND lower(btrim(scope_filter_json ->> 'party_id'))       NOT IN ('', '*', '%', 'all', 'entity_wide', 'firm_public')))
-            AND (NOT (scope_filter_json ? 'item_id')        OR (jsonb_typeof(scope_filter_json -> 'item_id') = 'string'        AND lower(btrim(scope_filter_json ->> 'item_id'))        NOT IN ('', '*', '%', 'all', 'entity_wide', 'firm_public')))
-            AND (NOT (scope_filter_json ? 'sku_group')      OR (jsonb_typeof(scope_filter_json -> 'sku_group') = 'string'      AND lower(btrim(scope_filter_json ->> 'sku_group'))      NOT IN ('', '*', '%', 'all', 'entity_wide', 'firm_public')))
-            AND (NOT (scope_filter_json ? 'compartment_id') OR (jsonb_typeof(scope_filter_json -> 'compartment_id') = 'string' AND lower(btrim(scope_filter_json ->> 'compartment_id')) NOT IN ('', '*', '%', 'all', 'entity_wide', 'firm_public')))
-        )
-    )
+    attributed_period TEXT NOT NULL,
+    review_kind TEXT NOT NULL CHECK (review_kind IN ('ERP_DIFF_REVIEW', 'SYNTHETIC_SAMPLE_REVIEW', 'CLOSE_DIFF_REVIEW')),
+    erp_reference_id TEXT NOT NULL,
+    diff_won_minor BIGINT NOT NULL,
+    exception_code TEXT,
+    reviewer_seat_id TEXT NOT NULL,
+    authority_act_id UUID NOT NULL REFERENCES t3.sealed_act(act_id),
+    reviewed_at_utc TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE UNIQUE INDEX IF NOT EXISTS uq_team_prec_open
-    ON approval_desk.team_precedent_card (entity_id, card_id)
-    WHERE valid_to_seq IS NULL;
-CREATE INDEX IF NOT EXISTS idx_team_prec_digest
-    ON approval_desk.team_precedent_card (entity_id, ratification_channel, created_at_utc DESC)
-    WHERE valid_to_seq IS NULL;
-DROP TRIGGER IF EXISTS trg_team_prec_temporal ON approval_desk.team_precedent_card;
-CREATE TRIGGER trg_team_prec_temporal
-    BEFORE UPDATE OR DELETE ON approval_desk.team_precedent_card
-    FOR EACH ROW EXECUTE FUNCTION public.fn_t1_temporal_guard();
+CREATE INDEX IF NOT EXISTS idx_bt03_diff_entity_period
+    ON approval_desk.bt03_diff_review_log (entity_id, attributed_period, reviewed_at_utc DESC);
+DROP TRIGGER IF EXISTS trg_bt03_diff_immutable ON approval_desk.bt03_diff_review_log;
+CREATE TRIGGER trg_bt03_diff_immutable
+    BEFORE UPDATE OR DELETE ON approval_desk.bt03_diff_review_log
+    FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
+
+CREATE TABLE IF NOT EXISTS approval_desk.entity_splitting_cap_policy (
+    policy_id UUID PRIMARY KEY,
+    entity_id TEXT NOT NULL,
+    counterparty_id TEXT NOT NULL,
+    contract_id TEXT NOT NULL,
+    rolling_24h_cap_minor BIGINT NOT NULL CHECK (rolling_24h_cap_minor > 0),
+    rolling_30d_cap_minor BIGINT NOT NULL CHECK (rolling_30d_cap_minor >= rolling_24h_cap_minor),
+    updated_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (entity_id, counterparty_id, contract_id)
+);
+
+CREATE TABLE IF NOT EXISTS approval_desk.pack_coa_classification (
+    pack_id TEXT NOT NULL,
+    account_pattern TEXT NOT NULL,
+    match_mode TEXT NOT NULL CHECK (match_mode IN ('EXACT', 'PREFIX')),
+    account_class TEXT NOT NULL CHECK (account_class IN (
+        'REVENUE', 'COGS', 'OPEX_SGA', 'NON_OPERATING_INCOME', 'NON_OPERATING_EXPENSE', 'CASH', 'BALANCE_SHEET'
+    )),
+    PRIMARY KEY (pack_id, account_pattern, match_mode)
+);
+
+INSERT INTO approval_desk.pack_coa_classification (pack_id, account_pattern, match_mode, account_class) VALUES
+    ('kr_kgaap_default', 'REV_', 'PREFIX', 'REVENUE'),
+    ('kr_kgaap_default', '401', 'PREFIX', 'REVENUE'),
+    ('kr_kgaap_default', '402', 'PREFIX', 'REVENUE'),
+    ('kr_kgaap_default', '404', 'PREFIX', 'REVENUE'),
+    ('kr_kgaap_default', '410', 'PREFIX', 'REVENUE'),
+    ('kr_kgaap_default', '420', 'PREFIX', 'REVENUE'),
+    ('kr_kgaap_default', 'COGS_', 'PREFIX', 'COGS'),
+    ('kr_kgaap_default', '501', 'PREFIX', 'COGS'),
+    ('kr_kgaap_default', '510', 'PREFIX', 'COGS'),
+    ('kr_kgaap_default', '520', 'PREFIX', 'COGS'),
+    ('kr_kgaap_default', 'EXP_', 'PREFIX', 'OPEX_SGA'),
+    ('kr_kgaap_default', '81', 'PREFIX', 'OPEX_SGA'),
+    ('kr_kgaap_default', '82', 'PREFIX', 'OPEX_SGA'),
+    ('kr_kgaap_default', '83', 'PREFIX', 'OPEX_SGA'),
+    ('kr_kgaap_default', '84', 'PREFIX', 'OPEX_SGA'),
+    ('kr_kgaap_default', '6', 'PREFIX', 'NON_OPERATING_EXPENSE'),
+    ('kr_kgaap_default', '7', 'PREFIX', 'NON_OPERATING_EXPENSE'),
+    ('kr_kgaap_default', '90', 'PREFIX', 'NON_OPERATING_INCOME'),
+    ('kr_kgaap_default', '91', 'PREFIX', 'NON_OPERATING_EXPENSE'),
+    ('kr_kgaap_default', '92', 'PREFIX', 'NON_OPERATING_EXPENSE'),
+    ('kr_kgaap_default', '93', 'PREFIX', 'NON_OPERATING_EXPENSE'),
+    ('kr_kgaap_default', '94', 'PREFIX', 'NON_OPERATING_EXPENSE'),
+    ('kr_kgaap_default', '95', 'PREFIX', 'NON_OPERATING_EXPENSE'),
+    ('kr_kgaap_default', '96', 'PREFIX', 'NON_OPERATING_EXPENSE'),
+    ('kr_kgaap_default', '97', 'PREFIX', 'NON_OPERATING_EXPENSE'),
+    ('kr_kgaap_default', '98', 'PREFIX', 'NON_OPERATING_EXPENSE'),
+    ('kr_kgaap_default', '99', 'PREFIX', 'NON_OPERATING_EXPENSE'),
+    ('kr_kgaap_default', 'CASH_', 'PREFIX', 'CASH'),
+    ('kr_kgaap_default', '101', 'PREFIX', 'CASH'),
+    ('kr_kgaap_default', '102', 'PREFIX', 'CASH'),
+    ('kr_kgaap_default', '103', 'PREFIX', 'CASH')
+ON CONFLICT (pack_id, account_pattern, match_mode) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS approval_desk.entity_coa_classification (
+    entity_id TEXT NOT NULL,
+    account_code TEXT NOT NULL,
+    pack_id TEXT NOT NULL DEFAULT 'kr_kgaap_default',
+    account_class TEXT NOT NULL CHECK (account_class IN (
+        'REVENUE', 'COGS', 'OPEX_SGA', 'NON_OPERATING_INCOME', 'NON_OPERATING_EXPENSE', 'CASH', 'BALANCE_SHEET'
+    )),
+    updated_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (entity_id, account_code)
+);
+
 
 -- ============================================================================
 -- 5. A-04 21-Module 15/6 Autonomy Catalog, Settled Outcomes, Blind Checks & Fallbacks
@@ -568,6 +568,8 @@ CREATE TABLE IF NOT EXISTS approval_desk.recovery_quorum_request (
     quorum_reached_at_utc TIMESTAMPTZ,
     executable_after_utc TIMESTAMPTZ,
     initiated_by_seat_id TEXT NOT NULL CHECK (initiated_by_seat_id !~* '^(AI_|AGENT_)'),
+    new_holder_person_token_id TEXT CHECK (new_holder_person_token_id IS NULL OR new_holder_person_token_id !~* '^(AI_|AGENT_)'),
+    new_holder_principal_key_id TEXT CHECK (new_holder_principal_key_id IS NULL OR new_holder_principal_key_id !~* '^(AI_|AGENT_)'),
     executed_act_id UUID REFERENCES t3.sealed_act(act_id),
     cancelled_act_id UUID REFERENCES t3.sealed_act(act_id),
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -582,8 +584,66 @@ CREATE TABLE IF NOT EXISTS approval_desk.recovery_quorum_request (
     ),
     CONSTRAINT chk_rec_executed_act CHECK (
         state <> 'EXECUTED' OR executed_act_id IS NOT NULL
+    ),
+    CONSTRAINT chk_rec_handover_target_bound CHECK (
+        (
+            recovery_action = 'EMERGENCY_SEAT_HANDOVER'
+            AND new_holder_person_token_id IS NOT NULL AND btrim(new_holder_person_token_id) <> ''
+            AND new_holder_principal_key_id IS NOT NULL AND btrim(new_holder_principal_key_id) <> ''
+        )
+        OR (
+            recovery_action <> 'EMERGENCY_SEAT_HANDOVER'
+            AND new_holder_person_token_id IS NULL
+            AND new_holder_principal_key_id IS NULL
+        )
     )
 );
+ALTER TABLE approval_desk.recovery_quorum_request
+    ADD COLUMN IF NOT EXISTS new_holder_person_token_id TEXT;
+ALTER TABLE approval_desk.recovery_quorum_request
+    ADD COLUMN IF NOT EXISTS new_holder_principal_key_id TEXT;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'chk_rec_handover_target_bound'
+          AND conrelid = 'approval_desk.recovery_quorum_request'::regclass
+    ) THEN
+        ALTER TABLE approval_desk.recovery_quorum_request
+            ADD CONSTRAINT chk_rec_handover_target_bound CHECK (
+                (
+                    recovery_action = 'EMERGENCY_SEAT_HANDOVER'
+                    AND new_holder_person_token_id IS NOT NULL AND btrim(new_holder_person_token_id) <> ''
+                    AND new_holder_principal_key_id IS NOT NULL AND btrim(new_holder_principal_key_id) <> ''
+                )
+                OR (
+                    recovery_action <> 'EMERGENCY_SEAT_HANDOVER'
+                    AND new_holder_person_token_id IS NULL
+                    AND new_holder_principal_key_id IS NULL
+                )
+            );
+    END IF;
+END
+$$;
+CREATE OR REPLACE FUNCTION approval_desk.fn_forbid_recovery_target_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.entity_id IS DISTINCT FROM OLD.entity_id
+       OR NEW.quorum_id IS DISTINCT FROM OLD.quorum_id
+       OR NEW.target_seat_id IS DISTINCT FROM OLD.target_seat_id
+       OR NEW.recovery_action IS DISTINCT FROM OLD.recovery_action
+       OR NEW.new_holder_person_token_id IS DISTINCT FROM OLD.new_holder_person_token_id
+       OR NEW.new_holder_principal_key_id IS DISTINCT FROM OLD.new_holder_principal_key_id THEN
+        RAISE EXCEPTION 'ERR_RECOVERY_TARGET_IMMUTABLE: recovery quorum target fields are immutable once opened'
+            USING ERRCODE = '22000';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_rec_req_target_immutable ON approval_desk.recovery_quorum_request;
+CREATE TRIGGER trg_rec_req_target_immutable
+    BEFORE UPDATE ON approval_desk.recovery_quorum_request
+    FOR EACH ROW EXECUTE FUNCTION approval_desk.fn_forbid_recovery_target_mutation();
 CREATE INDEX IF NOT EXISTS idx_rec_req_entity_state
     ON approval_desk.recovery_quorum_request (entity_id, state, created_at_utc DESC);
 
@@ -642,30 +702,67 @@ CREATE TRIGGER trg_r2d_unwind_immutable
 -- 11. M4 Read-Only CFO Scoreboard (5 Fixed SQL Views — ZERO LLM Digits, ZERO Person IDs)
 -- ============================================================================
 
--- View 1: Realized margin and cash timeline (pure integer minor units from canonical ledger_leg)
-CREATE OR REPLACE VIEW approval_desk.v_m4_realized_margin_cash_timeline AS
-WITH monthly AS (
+-- View 1 (M-07): Realized margin and cash timeline driven by parameterized entity/pack COA account_class
+-- (6xx/7xx/9xx non-operating accounts are explicitly classified NON_OPERATING_* and never miscategorized as COGS).
+CREATE OR REPLACE VIEW approval_desk.v_m4_realized_margin_cash_timeline
+WITH (security_barrier = true) AS
+WITH classified_legs AS (
+    SELECT
+        l.entity_id,
+        l.book_id,
+        l.attributed_period,
+        l.functional_currency,
+        l.functional_amount,
+        l.is_cash_leg,
+        COALESCE(ec.account_class, pc.account_class, 'UNCLASSIFIED') AS account_class
+    FROM public.ledger_leg l
+    LEFT JOIN approval_desk.entity_coa_classification ec
+      ON ec.entity_id = l.entity_id
+     AND ec.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+     AND ec.account_code = l.account_or_bin_id
+    LEFT JOIN approval_desk.entity_shadow_policy esp
+      ON esp.entity_id = l.entity_id
+     AND esp.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+    LEFT JOIN LATERAL (
+        SELECT p.account_class
+        FROM approval_desk.pack_coa_classification p
+        WHERE p.pack_id = COALESCE(
+            NULLIF(btrim(esp.coa_pack_id), ''),
+            (
+                SELECT pin.pack_id
+                FROM public.t1_entity_pack_pin pin
+                WHERE pin.entity_id = l.entity_id
+                  AND pin.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+                  AND pin.valid_to_seq IS NULL
+                  AND pin.status = 'ACTIVE'
+                  AND EXISTS (
+                      SELECT 1 FROM approval_desk.pack_coa_classification pc2 WHERE pc2.pack_id = pin.pack_id
+                  )
+                ORDER BY pin.valid_from_seq DESC
+                LIMIT 1
+            ),
+            'kr_kgaap_default'
+        )
+          AND (
+              (p.match_mode = 'EXACT' AND l.account_or_bin_id = p.account_pattern)
+              OR (p.match_mode = 'PREFIX' AND left(l.account_or_bin_id, char_length(p.account_pattern)) = p.account_pattern)
+          )
+        ORDER BY CASE p.match_mode WHEN 'EXACT' THEN 0 ELSE 1 END ASC, char_length(p.account_pattern) DESC
+        LIMIT 1
+    ) pc ON ec.account_class IS NULL
+    WHERE l.resource_class = 'CURRENCY'
+      AND l.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+),
+monthly AS (
     SELECT
         entity_id,
         book_id,
         attributed_period,
         functional_currency,
-        COALESCE(SUM(CASE
-            WHEN account_or_bin_id LIKE 'REV%' OR account_or_bin_id LIKE '4%' THEN -functional_amount
-            ELSE 0
-        END), 0)::BIGINT AS realized_revenue_minor,
-        COALESCE(SUM(CASE
-            WHEN account_or_bin_id LIKE 'COGS%' OR account_or_bin_id LIKE 'EXP%'
-              OR account_or_bin_id LIKE '5%' OR account_or_bin_id LIKE '8%' THEN functional_amount
-            ELSE 0
-        END), 0)::BIGINT AS realized_cost_minor,
-        COALESCE(SUM(CASE
-            WHEN is_cash_leg = TRUE OR account_or_bin_id LIKE 'CASH%'
-              OR account_or_bin_id LIKE '101%' OR account_or_bin_id LIKE '103%' THEN functional_amount
-            ELSE 0
-        END), 0)::BIGINT AS net_cash_delta_minor
-    FROM public.ledger_leg
-    WHERE resource_class = 'CURRENCY'
+        COALESCE(SUM(CASE WHEN account_class = 'REVENUE' THEN -functional_amount ELSE 0 END), 0)::BIGINT AS realized_revenue_minor,
+        COALESCE(SUM(CASE WHEN account_class IN ('COGS', 'OPEX_SGA') THEN functional_amount ELSE 0 END), 0)::BIGINT AS realized_cost_minor,
+        COALESCE(SUM(CASE WHEN is_cash_leg = TRUE OR account_class = 'CASH' THEN functional_amount ELSE 0 END), 0)::BIGINT AS net_cash_delta_minor
+    FROM classified_legs
     GROUP BY entity_id, book_id, attributed_period, functional_currency
 )
 SELECT
@@ -690,7 +787,8 @@ SELECT
 FROM monthly;
 
 -- View 2: Pending pumeui queue + aggregate ignored-card counts (exact 1:1 grain, 0 person IDs)
-CREATE OR REPLACE VIEW approval_desk.v_m4_pending_pumeui_and_ignored_queue AS
+CREATE OR REPLACE VIEW approval_desk.v_m4_pending_pumeui_and_ignored_queue
+WITH (security_barrier = true) AS
 WITH pending AS (
     SELECT
         entity_id,
@@ -705,6 +803,7 @@ WITH pending AS (
         MIN(created_at_utc) AS oldest_pending_utc
     FROM public.staged_proposal
     WHERE status = 'PENDING_APPROVAL'
+      AND entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
     GROUP BY entity_id, COALESCE(module_id, 'UNASSIGNED'), urgency_tier
 ),
 ignored AS (
@@ -716,6 +815,7 @@ ignored AS (
         COALESCE(SUM(cards_created), 0)::INTEGER AS total_cards_created,
         COALESCE(SUM(cards_cleared), 0)::INTEGER AS total_cards_cleared
     FROM approval_desk.aggregate_card_load_daily
+    WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
     GROUP BY entity_id, module_id, urgency_tier
 )
 SELECT
@@ -733,10 +833,12 @@ FROM pending p
 FULL OUTER JOIN ignored i
   ON p.entity_id = i.entity_id
  AND p.module_id = i.module_id
- AND p.urgency_tier = i.urgency_tier;
+ AND p.urgency_tier = i.urgency_tier
+WHERE COALESCE(p.entity_id, i.entity_id) = NULLIF(current_setting('app.current_entity_id', true), '');
 
 -- View 3: Object-level reversal and edit rates (strictly module/record_type level; 0 person IDs)
-CREATE OR REPLACE VIEW approval_desk.v_m4_object_reversal_edit_rates AS
+CREATE OR REPLACE VIEW approval_desk.v_m4_object_reversal_edit_rates
+WITH (security_barrier = true) AS
 SELECT
     entity_id,
     module_id,
@@ -757,10 +859,12 @@ SELECT
     END AS reversal_rate_bps,
     COALESCE(SUM(CASE WHEN intervention_tag = 'REVERSAL' THEN ABS(won_delta_minor) ELSE 0 END), 0)::BIGINT AS total_reversed_won_minor
 FROM approval_desk.object_intervention_log
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
 GROUP BY entity_id, module_id, record_type;
 
 -- View 4: Commercial Act Art. 398 related-party pending board queue
-CREATE OR REPLACE VIEW approval_desk.v_m4_comm398_pending_queue AS
+CREATE OR REPLACE VIEW approval_desk.v_m4_comm398_pending_queue
+WITH (security_barrier = true) AS
 SELECT
     r.resolution_id,
     r.entity_id,
@@ -778,11 +882,16 @@ SELECT
     sp.urgency_tier,
     sp.status AS proposal_status
 FROM approval_desk.board_398_resolution r
-JOIN public.staged_proposal sp ON sp.proposal_id = r.proposal_id
-WHERE r.status = 'PENDING_BOARD_QUORUM';
+JOIN public.staged_proposal sp
+  ON sp.proposal_id = r.proposal_id
+ AND sp.entity_id = r.entity_id
+WHERE r.status = 'PENDING_BOARD_QUORUM'
+  AND r.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND sp.entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
 
 -- View 5: A-04 module rung status & exact rolling 30d KST outcome health
-CREATE OR REPLACE VIEW approval_desk.v_m4_a04_module_rung_status AS
+CREATE OR REPLACE VIEW approval_desk.v_m4_a04_module_rung_status
+WITH (security_barrier = true) AS
 WITH latest_ent AS (
     SELECT DISTINCT ON (entity_id, module_id)
         entity_id,
@@ -797,6 +906,7 @@ WITH latest_ent AS (
         eval_passed
     FROM public.entitlement_module
     WHERE valid_to_seq IS NULL
+      AND entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
     ORDER BY entity_id, module_id, valid_from_seq DESC
 ),
 outcomes_30d AS (
@@ -807,7 +917,8 @@ outcomes_30d AS (
         COUNT(*) FILTER (WHERE had_reversal = TRUE)::INTEGER AS reversals_30d_count,
         COALESCE(SUM(reversal_won_minor), 0)::BIGINT AS reversals_30d_won_minor
     FROM approval_desk.crutch_settled_outcome
-    WHERE settled_on BETWEEN ((now() AT TIME ZONE 'Asia/Seoul')::date - 29)
+    WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+      AND settled_on BETWEEN ((now() AT TIME ZONE 'Asia/Seoul')::date - 29)
                          AND (now() AT TIME ZONE 'Asia/Seoul')::date
     GROUP BY entity_id, module_id
 ),
@@ -818,6 +929,7 @@ latest_fb AS (
         MAX(triggered_at_utc) AS latest_fallback_at_utc,
         COUNT(*)::INTEGER AS total_fallback_count
     FROM approval_desk.a04_fallback_log
+    WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
     GROUP BY entity_id, module_id
 )
 SELECT
@@ -840,3 +952,80 @@ FROM latest_ent e
 LEFT JOIN approval_desk.a04_module_catalog c ON c.module_id = e.module_id
 LEFT JOIN outcomes_30d o ON o.entity_id = e.entity_id AND o.module_id = e.module_id
 LEFT JOIN latest_fb f ON f.entity_id = e.entity_id AND f.module_id = e.module_id;
+
+-- ============================================================================
+-- 12. B-03 Mandatory ENABLE + FORCE ROW LEVEL SECURITY Across All approval_desk Tables
+-- ============================================================================
+
+DO $$
+DECLARE
+    v_tbl TEXT;
+BEGIN
+    FOREACH v_tbl IN ARRAY ARRAY[
+        'lane_5b_rollout_gate',
+        'seat_digest_preference',
+        'aggregate_card_load_daily',
+        'execution_plan',
+        'entity_shadow_policy',
+        'lane_5a_simulation_log',
+        'bt03_diff_review_log',
+        'entity_splitting_cap_policy',
+        'entity_coa_classification',
+        'crutch_blind_check',
+        'a04_fallback_log',
+        'object_intervention_log',
+        'related_party_registry',
+        'board_398_resolution',
+        'splitting_spend_ledger',
+        't1_webauthn_passkey',
+        'entity_sso_config',
+        'sso_assertion_replay_guard',
+        'recovery_quorum_request',
+        'recovery_quorum_vote',
+        'r2d_unwind_packet'
+    ] LOOP
+        EXECUTE format('ALTER TABLE approval_desk.%I ENABLE ROW LEVEL SECURITY', v_tbl);
+        EXECUTE format('ALTER TABLE approval_desk.%I FORCE ROW LEVEL SECURITY', v_tbl);
+        EXECUTE format('DROP POLICY IF EXISTS pol_%s_tenant_iso ON approval_desk.%I', v_tbl, v_tbl);
+        EXECUTE format(
+            'CREATE POLICY pol_%s_tenant_iso ON approval_desk.%I FOR ALL ' ||
+            'USING (entity_id = NULLIF(current_setting(''app.current_entity_id'', true), '''')) ' ||
+            'WITH CHECK (entity_id = NULLIF(current_setting(''app.current_entity_id'', true), ''''))',
+            v_tbl,
+            v_tbl
+        );
+    END LOOP;
+
+    -- crutch_settled_outcome: strict fail-closed ENABLE + FORCE RLS (0 rows when app.current_entity_id is unset).
+    ALTER TABLE approval_desk.crutch_settled_outcome ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE approval_desk.crutch_settled_outcome FORCE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS pol_crutch_settled_outcome_select ON approval_desk.crutch_settled_outcome;
+    CREATE POLICY pol_crutch_settled_outcome_select ON approval_desk.crutch_settled_outcome
+        FOR SELECT
+        USING (entity_id = NULLIF(current_setting('app.current_entity_id', true), ''));
+    DROP POLICY IF EXISTS pol_crutch_settled_outcome_insert ON approval_desk.crutch_settled_outcome;
+    CREATE POLICY pol_crutch_settled_outcome_insert ON approval_desk.crutch_settled_outcome
+        FOR INSERT
+        WITH CHECK (entity_id = NULLIF(current_setting('app.current_entity_id', true), ''));
+    DROP POLICY IF EXISTS pol_crutch_settled_outcome_update ON approval_desk.crutch_settled_outcome;
+    CREATE POLICY pol_crutch_settled_outcome_update ON approval_desk.crutch_settled_outcome
+        FOR UPDATE
+        USING (entity_id = NULLIF(current_setting('app.current_entity_id', true), ''))
+        WITH CHECK (entity_id = NULLIF(current_setting('app.current_entity_id', true), ''));
+    DROP POLICY IF EXISTS pol_crutch_settled_outcome_delete ON approval_desk.crutch_settled_outcome;
+    CREATE POLICY pol_crutch_settled_outcome_delete ON approval_desk.crutch_settled_outcome
+        FOR DELETE
+        USING (entity_id = NULLIF(current_setting('app.current_entity_id', true), ''));
+
+    -- Static non-tenant catalogs (read-only metadata tables without entity_id; seedable only by l0_core_writer).
+    FOREACH v_tbl IN ARRAY ARRAY['a04_module_catalog', 'pack_coa_classification'] LOOP
+        EXECUTE format('ALTER TABLE approval_desk.%I ENABLE ROW LEVEL SECURITY', v_tbl);
+        EXECUTE format('ALTER TABLE approval_desk.%I FORCE ROW LEVEL SECURITY', v_tbl);
+        EXECUTE format('DROP POLICY IF EXISTS pol_%s_catalog_read ON approval_desk.%I', v_tbl, v_tbl);
+        EXECUTE format('CREATE POLICY pol_%s_catalog_read ON approval_desk.%I FOR SELECT USING (TRUE)', v_tbl, v_tbl);
+        EXECUTE format('DROP POLICY IF EXISTS pol_%s_catalog_seed ON approval_desk.%I', v_tbl, v_tbl);
+        EXECUTE format('CREATE POLICY pol_%s_catalog_seed ON approval_desk.%I FOR INSERT WITH CHECK (current_user = ''l0_core_writer'')', v_tbl, v_tbl);
+    END LOOP;
+END
+$$;
+

@@ -6,9 +6,9 @@ import kr.ai.os.core.ActorRef
 import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
+import kr.ai.os.core.ModuleTxExecutor
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.WriteGate
-import java.sql.Connection
 import java.sql.Timestamp
 import java.time.Instant
 import java.time.LocalDate
@@ -21,7 +21,8 @@ import java.util.UUID
  * - 15 permanently locked modules (`5` RUNG_1_READ + `10` RUNG_2_DRAFT `LAW_PHYSICS_PERMANENT`).
  * - 6 outcome-gated crutch modules (`CRM-01`, `TX-04`, `SV-01`, `MF-01`, `MF-03`, `RT-02`) graduating
  *   strictly per-ActionSpec at C3 (>=200 / >=300 stratified settled outcomes over >=60d + signed CFO 5D 결재).
- * - Instant deterministic auto-fallback closing BOTH COMMIT_5A & COMMIT_5B at DB row level via temporal append.
+ * - Instant deterministic auto-fallback closing BOTH COMMIT_5A & COMMIT_5B at DB row level via typed
+ *   `:core-layer0` WriteGate temporal append APIs (zero direct `public.*` writes).
  */
 class A04AutonomyEngine(
     private val writerPool: HikariDataSource,
@@ -31,8 +32,8 @@ class A04AutonomyEngine(
     companion object {
         const val MATERIAL_REVERSAL_FLOOR_KRW = 1_000_000L
         const val CUMULATIVE_30D_REVERSAL_CAP_KRW = 3_000_000L
-        const val GRADUATION_MAX_MINOR_REVERSAL_BPS = 50L // < 0.5%
-        const val FALLBACK_REVERSAL_RATE_BPS = 100L       // > 1.0%
+        const val GRADUATION_MAX_MINOR_REVERSAL_BPS = 50L
+        const val FALLBACK_REVERSAL_RATE_BPS = 100L
         const val BLIND_CHECK_MIN_SAMPLE = 15
         const val BLIND_CHECK_MAX_AGE_DAYS = 90L
         const val TRAP_SUITE_MIN_SIZE = 50
@@ -90,6 +91,8 @@ class A04AutonomyEngine(
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
+                ApprovalDeskRls.setEntityContextInTx(conn, entityId)
+                EntityFreezeGuard.assertNotFrozen(conn, entityId)
                 val insertedId = conn.prepareStatement(
                     """
                     INSERT INTO approval_desk.crutch_settled_outcome
@@ -156,6 +159,8 @@ class A04AutonomyEngine(
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
+                ApprovalDeskRls.setEntityContextInTx(conn, entityId)
+                EntityFreezeGuard.assertNotFrozen(conn, entityId)
                 conn.prepareStatement(
                     """
                     INSERT INTO approval_desk.crutch_blind_check
@@ -189,18 +194,17 @@ class A04AutonomyEngine(
 
     /**
      * Evaluates all 4 mandatory A-04 / C3 graduation gates and temporally appends the graduated
-     * `entitlement_module` row (keeping module `eval_rung = 'RUNG_2_DRAFT'` and adding `actionSpec`
-     * to `graduated_action_specs[]`).
+     * `entitlement_module` row strictly via `WriteGateTx.appendEntitlementModuleVersion`.
      */
     fun graduateActionSpec(req: A04GraduationRequest): UUID =
         writeGate.withEntityChainTx(req.entityId, requestedNowUtc = req.nowUtc) { tx ->
-            val conn = tx.conn
+            val exec = tx.moduleExecutor()
             val effNow = tx.effNow
-            Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(conn, req.entityId, "STATUTORY", req.attributedPeriod)
+            EntityFreezeGuard.assertNotFrozen(exec, req.entityId)
+            Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(exec, req.entityId, "STATUTORY", req.attributedPeriod)
             tx.assertPeriodProvisioned(req.attributedPeriod)
 
-            // Verify A-04 21-module catalog split first.
-            val spec = loadCatalogSpec(conn, req.moduleId)
+            val spec = loadCatalogSpec(exec, req.moduleId)
             if (spec.autonomyPolicyClass == "LAW_PHYSICS_PERMANENT") {
                 throw Layer0Error(
                     "ERR_A04_LAW_PHYSICS_PERMANENT_LOCK",
@@ -214,8 +218,7 @@ class A04AutonomyEngine(
                 )
             }
 
-            // Lock entitlement_module row early (always after lockChainHead -> uniform lock order).
-            val ent = loadCurrentEntitlement(conn, req.entityId, req.moduleId)
+            val ent = loadCurrentEntitlement(exec, req.entityId, req.moduleId)
             if (ent.activationState != "LIVE" || !ent.evalPassed) {
                 throw Layer0Error("ERR_MODULE_NOT_LIVE", "Module '${req.moduleId}' must be LIVE with eval_passed=true")
             }
@@ -223,7 +226,6 @@ class A04AutonomyEngine(
                 throw Layer0Error("ERR_A04_LAW_PHYSICS_PERMANENT_LOCK", "Entitlement row '${req.moduleId}' is ${ent.autonomyPolicyClass}")
             }
 
-            // Gate 4 pre-check: Active module owner + CFO seats, distinct humans (maker != checker).
             val ownerInfo = tx.verifyActiveHumanSeatInfo(req.ownerActor)
             val cfoInfo = tx.verifyActiveHumanSeatInfo(req.cfoActor)
             val ownerPrincipal = ownerInfo.principalKeyId
@@ -250,10 +252,8 @@ class A04AutonomyEngine(
                 throw Layer0Error("ERR_A04_GRADUATION_BAR_UNMET", "12-month AS OF replay proof required before graduation (F-03)")
             }
 
-            // Gate 1: Active non-expired 5D-signed b3a_blanket_mandate strictly inside sponsor's b3a_authority_matrix caps.
-            val mandatePerTxCap = verifyActiveMandateWithinAuthority(conn, req.entityId, req.moduleId, req.mandateId, req.cfoActor.seatId!!, effNow)
+            val mandatePerTxCap = verifyActiveMandateWithinAuthority(exec, req.entityId, req.moduleId, req.mandateId, req.cfoActor.seatId!!, effNow)
 
-            // Gate 2: Verified r2d pre-close undo + mandatory pre-dispatch cutoff for SV-01 / RT-02.
             if (!req.r2dUndoReplayPassed) {
                 throw Layer0Error("ERR_A04_GRADUATION_BAR_UNMET", "Passing r2d pre-close undo replay certificate required (Gate 2)")
             }
@@ -264,12 +264,10 @@ class A04AutonomyEngine(
                 )
             }
 
-            // Gate 3: Per-ActionSpec firm-local settled outcomes (strictly after latest fallback & <= today KST)
-            // + anti-gaming diversity + multi-band exposure stratification + N=15 blind check.
             val upperBandFloor = (mandatePerTxCap + 1L) / 2L
             val asOfDateKst = effNow.atZone(KST).toLocalDate()
-            val latestFallbackDate = loadLatestFallbackDateKst(conn, req.entityId, req.moduleId, req.actionSpec)
-            val stats = loadSettledOutcomeStats(conn, req.entityId, req.moduleId, req.actionSpec, upperBandFloor, latestFallbackDate, asOfDateKst)
+            val latestFallbackDate = loadLatestFallbackDateKst(exec, req.entityId, req.moduleId, req.actionSpec)
+            val stats = loadSettledOutcomeStats(exec, req.entityId, req.moduleId, req.actionSpec, upperBandFloor, latestFallbackDate, asOfDateKst)
             val minN = spec.minSettledOutcomes!!
             val minDays = spec.minWindowDays!!
             val minDiversity = spec.minDistinctDiversity!!
@@ -282,7 +280,6 @@ class A04AutonomyEngine(
             if (stats.materialReversals > 0) {
                 throw Layer0Error("ERR_A04_GRADUATION_BAR_UNMET", "Material reversals ${stats.materialReversals} > 0 forbidden for graduation")
             }
-            // Strictly < 0.5% minor reversal rate using exact integer arithmetic (rev * 10000 < total * 50).
             if (stats.minorReversals.toLong() * 10_000L >= stats.totalCount.toLong() * GRADUATION_MAX_MINOR_REVERSAL_BPS) {
                 throw Layer0Error("ERR_A04_GRADUATION_BAR_UNMET", "Minor reversal rate >= 0.5% (${stats.minorReversals}/${stats.totalCount})")
             }
@@ -292,7 +289,6 @@ class A04AutonomyEngine(
                     "Anti-gaming diversity ${stats.distinctDiversity} < required $minDiversity distinct counterparties/SKUs/stores",
                 )
             }
-            // Multi-band exposure stratification: >= max(10, 5% of minN) settled items must reach >= 50% of per_tx_cap_minor.
             val minUpperBandCount = maxOf(10, minN / 20)
             if (stats.maxExposureMinor < upperBandFloor || stats.upperBandCount < minUpperBandCount) {
                 throw Layer0Error(
@@ -300,9 +296,8 @@ class A04AutonomyEngine(
                     "Exposure-band stratification unmet: upper-band (>= $upperBandFloor) count=${stats.upperBandCount} < required $minUpperBandCount",
                 )
             }
-            verifyPassingBlindCheck(conn, req.entityId, req.moduleId, req.actionSpec, effNow, latestFallbackDate)
+            verifyPassingBlindCheck(exec, req.entityId, req.moduleId, req.actionSpec, effNow, latestFallbackDate)
 
-            // Gate 4: CFO Passkey WYSIWYS verification (required for 5D).
             val evidenceMap = linkedMapOf<String, Any?>(
                 "action_spec" to req.actionSpec,
                 "mandate_id" to req.mandateId,
@@ -330,7 +325,7 @@ class A04AutonomyEngine(
             val wysiwysSha = CanonicalJson.sha256Tagged(wysiwysDoc)
             if (req.cfoPasskeyAssertion != null) {
                 authService.verifyWebAuthnWysiwysInTx(
-                    conn, req.entityId, req.cfoActor, cfoPrincipal, wysiwysSha, req.cfoPasskeyAssertion,
+                    exec, req.entityId, req.cfoActor, cfoPrincipal, wysiwysSha, req.cfoPasskeyAssertion,
                     req.expectedRpId, req.expectedOrigin, req.tlsVersion,
                 )
             } else if (!req.cfoActor.hw2faVerified) {
@@ -369,42 +364,23 @@ class A04AutonomyEngine(
             val actId = receipt.actId
             val seq = receipt.recordedSeq
 
-            // Temporal append on entitlement_module (close valid_to_seq on old row, insert new row; never mutate in place).
             val updatedSpecs = (ent.graduatedActionSpecs + req.actionSpec).distinct().sorted()
-            conn.prepareStatement(
-                "UPDATE public.entitlement_module SET valid_to_seq = ? WHERE row_id = ? AND valid_to_seq IS NULL",
-            ).use { ps ->
-                ps.setLong(1, seq)
-                ps.setObject(2, ent.rowId)
-                ps.executeUpdate()
-            }
-            conn.prepareStatement(
-                """
-                INSERT INTO public.entitlement_module (
-                    row_id, entity_id, module_id, pack_id, subledger_domain, owner_seat_id,
-                    activation_state, oracle_class, eval_rung, autonomy_policy_class,
-                    graduated_action_specs, graduation_evidence_json, eval_passed,
-                    ledger_mode_compatibility, valid_from_seq
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?,?,?)
-                """.trimIndent(),
-            ).use { ps ->
-                ps.setObject(1, UUID.randomUUID())
-                ps.setString(2, req.entityId.value)
-                ps.setString(3, req.moduleId)
-                ps.setString(4, ent.packId)
-                ps.setString(5, ent.subledgerDomain)
-                ps.setString(6, ent.ownerSeatId)
-                ps.setString(7, ent.activationState)
-                ps.setString(8, ent.oracleClass)
-                ps.setString(9, "RUNG_2_DRAFT") // EXPERT_SAMPLED NEVER holds RUNG_3_AUTO_STATUTORY
-                ps.setString(10, "OUTCOME_GATED_CRUTCH")
-                ps.setArray(11, conn.createArrayOf("text", updatedSpecs.toTypedArray()))
-                ps.setString(12, CanonicalJson.serialize(evidenceMap + ("graduation_act_id" to actId.toString())))
-                ps.setBoolean(13, true)
-                ps.setString(14, ent.ledgerModeCompatibility)
-                ps.setLong(15, seq)
-                ps.executeUpdate()
-            }
+            tx.appendEntitlementModuleVersion(
+                previousRowId = ent.rowId,
+                moduleId = req.moduleId,
+                packId = ent.packId,
+                subledgerDomain = ent.subledgerDomain,
+                ownerSeatId = ent.ownerSeatId,
+                activationState = ent.activationState,
+                oracleClass = ent.oracleClass,
+                evalRung = "RUNG_2_DRAFT",
+                autonomyPolicyClass = "OUTCOME_GATED_CRUTCH",
+                graduatedActionSpecs = updatedSpecs,
+                graduationEvidenceJson = CanonicalJson.serialize(evidenceMap + ("graduation_act_id" to actId.toString())),
+                evalPassed = true,
+                ledgerModeCompatibility = ent.ledgerModeCompatibility,
+                effectiveSeq = seq,
+            )
 
             tx.bumpPolicyEpoch()
             actId
@@ -412,14 +388,8 @@ class A04AutonomyEngine(
 
     /**
      * Deterministic self-braking Auto-Fallback evaluator (Spec 4C §4.3):
-     * Triggers instantly on ANY of:
-     * 1. >= 1 material reversal (>= ₩1,000,000 or statutory/safety breach),
-     * 2. Rolling 30d cumulative reversal won >= ₩3,000,000,
-     * 3. Rolling 30d reversal rate > 1.0%,
-     * 4. Failed or lapsed quarterly N=15 blind check, OR
-     * 5. Unreplayed pack/model upgrade.
      * Atomically appends temporal `entitlement_module` with `graduated_action_specs = '{}'` and closes
-     * matching `b3a_blanket_mandate` rows so BOTH `COMMIT_5A` and `COMMIT_5B` close at DB row level.
+     * matching `b3a_blanket_mandate` rows strictly through `:core-layer0` WriteGateTx APIs.
      */
     fun evaluateAndEnforceAutoFallback(
         entityId: EntityId,
@@ -429,45 +399,46 @@ class A04AutonomyEngine(
         unreplayedUpgradeDetected: Boolean = false,
         nowUtc: Instant = Instant.now(),
     ): A04FallbackOutcome = writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
-        val conn = tx.conn
+        val exec = tx.moduleExecutor()
         val effNow = tx.effNow
-        // Uniform lock order with graduateActionSpec: entity chain head already locked BEFORE entitlement FOR UPDATE.
-        val ent = loadCurrentEntitlement(conn, entityId, moduleId)
+        EntityFreezeGuard.assertNotFrozen(exec, entityId)
+        val ent = loadCurrentEntitlement(exec, entityId, moduleId)
         if (actionSpec !in ent.graduatedActionSpecs) {
             return@withEntityChainTx A04FallbackOutcome(triggered = false)
         }
 
-        val asOfDate = nowUtc.atZone(KST).toLocalDate()
+        val asOfDate = effNow.atZone(KST).toLocalDate()
         val windowStart = asOfDate.minusDays(29)
-        val rolling = conn.prepareStatement(
-            """
-            SELECT COUNT(DISTINCT event_id)::INTEGER AS total_n,
-                   COUNT(DISTINCT event_id) FILTER (WHERE had_reversal = TRUE)::INTEGER AS rev_n,
-                   COUNT(DISTINCT event_id) FILTER (WHERE is_material_reversal = TRUE OR reversal_won_minor >= ? OR is_statutory_or_safety_breach = TRUE)::INTEGER AS mat_n,
-                   COALESCE(SUM(reversal_won_minor), 0)::BIGINT AS rev_won
-            FROM approval_desk.crutch_settled_outcome
-            WHERE entity_id = ? AND module_id = ? AND action_spec = ?
-              AND settled_on BETWEEN ? AND ?
+        val rolling = exec.queryReadOnly(
+            sql = """
+                SELECT COUNT(DISTINCT event_id)::INTEGER AS total_n,
+                       COUNT(DISTINCT event_id) FILTER (WHERE had_reversal = TRUE)::INTEGER AS rev_n,
+                       COUNT(DISTINCT event_id) FILTER (WHERE is_material_reversal = TRUE OR reversal_won_minor >= ? OR is_statutory_or_safety_breach = TRUE)::INTEGER AS mat_n,
+                       COALESCE(SUM(reversal_won_minor), 0)::BIGINT AS rev_won
+                FROM approval_desk.crutch_settled_outcome
+                WHERE entity_id = ? AND module_id = ? AND action_spec = ?
+                  AND settled_on BETWEEN ? AND ?
             """.trimIndent(),
-        ).use { ps ->
-            ps.setLong(1, MATERIAL_REVERSAL_FLOOR_KRW)
-            ps.setString(2, entityId.value)
-            ps.setString(3, moduleId)
-            ps.setString(4, actionSpec)
-            ps.setObject(5, windowStart)
-            ps.setObject(6, asOfDate)
-            ps.executeQuery().use { rs ->
+            binder = { ps ->
+                ps.setLong(1, MATERIAL_REVERSAL_FLOOR_KRW)
+                ps.setString(2, entityId.value)
+                ps.setString(3, moduleId)
+                ps.setString(4, actionSpec)
+                ps.setObject(5, windowStart)
+                ps.setObject(6, asOfDate)
+            },
+            mapper = { rs ->
                 rs.next()
                 listOf(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4))
-            }
-        }
+            },
+        )
         val total30d = rolling[0].toInt()
         val rev30d = rolling[1].toInt()
         val mat30d = rolling[2].toInt()
         val revWon30d = rolling[3]
 
         val blindCheckOk = try {
-            verifyPassingBlindCheck(conn, entityId, moduleId, actionSpec, nowUtc, latestFallbackDateKst = null)
+            verifyPassingBlindCheck(exec, entityId, moduleId, actionSpec, effNow, latestFallbackDateKst = null)
             true
         } catch (_: Layer0Error) {
             false
@@ -491,7 +462,7 @@ class A04AutonomyEngine(
             )
         }
 
-        Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(conn, entityId, "STATUTORY", attributedPeriod)
+        Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(exec, entityId, "STATUTORY", attributedPeriod)
         tx.assertPeriodProvisioned(attributedPeriod)
 
         val payload = mapOf(
@@ -523,73 +494,49 @@ class A04AutonomyEngine(
         val fbActId = receipt.actId
         val seq = receipt.recordedSeq
 
-        // Temporally close old entitlement row and append clean RUNG_2_DRAFT row with graduated_action_specs = '{}'.
-        conn.prepareStatement(
-            "UPDATE public.entitlement_module SET valid_to_seq = ? WHERE row_id = ? AND valid_to_seq IS NULL",
-        ).use { ps ->
-            ps.setLong(1, seq)
-            ps.setObject(2, ent.rowId)
-            ps.executeUpdate()
-        }
-        conn.prepareStatement(
-            """
-            INSERT INTO public.entitlement_module (
-                row_id, entity_id, module_id, pack_id, subledger_domain, owner_seat_id,
-                activation_state, oracle_class, eval_rung, autonomy_policy_class,
-                graduated_action_specs, graduation_evidence_json, eval_passed,
-                ledger_mode_compatibility, valid_from_seq
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,ARRAY[]::TEXT[],NULL,?,?,?)
-            """.trimIndent(),
-        ).use { ps ->
-            ps.setObject(1, UUID.randomUUID())
-            ps.setString(2, entityId.value)
-            ps.setString(3, moduleId)
-            ps.setString(4, ent.packId)
-            ps.setString(5, ent.subledgerDomain)
-            ps.setString(6, ent.ownerSeatId)
-            ps.setString(7, ent.activationState)
-            ps.setString(8, ent.oracleClass)
-            ps.setString(9, "RUNG_2_DRAFT")
-            ps.setString(10, "OUTCOME_GATED_CRUTCH")
-            ps.setBoolean(11, ent.evalPassed)
-            ps.setString(12, ent.ledgerModeCompatibility)
-            ps.setLong(13, seq)
-            ps.executeUpdate()
-        }
+        tx.appendEntitlementModuleVersion(
+            previousRowId = ent.rowId,
+            moduleId = moduleId,
+            packId = ent.packId,
+            subledgerDomain = ent.subledgerDomain,
+            ownerSeatId = ent.ownerSeatId,
+            activationState = ent.activationState,
+            oracleClass = ent.oracleClass,
+            evalRung = "RUNG_2_DRAFT",
+            autonomyPolicyClass = "OUTCOME_GATED_CRUTCH",
+            graduatedActionSpecs = emptyList(),
+            graduationEvidenceJson = null,
+            evalPassed = ent.evalPassed,
+            ledgerModeCompatibility = ent.ledgerModeCompatibility,
+            effectiveSeq = seq,
+        )
 
-        // Suspend active b3a_blanket_mandate rows for this module via temporal valid_to_seq close.
-        val suspendedMandates = conn.prepareStatement(
-            "UPDATE public.b3a_blanket_mandate SET valid_to_seq = ? WHERE entity_id = ? AND module_id = ? AND valid_to_seq IS NULL",
-        ).use { ps ->
-            ps.setLong(1, seq)
-            ps.setString(2, entityId.value)
-            ps.setString(3, moduleId)
-            ps.executeUpdate()
-        }
+        val suspendedMandates = tx.closeActiveBlanketMandates(moduleId, seq)
 
         val notifiedSeats = listOf(ent.ownerSeatId, "SEAT_CFO").distinct()
-        conn.prepareStatement(
-            """
-            INSERT INTO approval_desk.a04_fallback_log
-                (fallback_id, entity_id, module_id, action_spec, trigger_reason,
-                 reversals_30d_count, reversals_30d_won_minor, total_30d_count,
-                 notified_seat_ids, fallback_act_id, triggered_at_utc)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        exec.executeModuleOwnedWrite(
+            allowedSchema = "approval_desk",
+            sql = """
+                INSERT INTO approval_desk.a04_fallback_log
+                    (fallback_id, entity_id, module_id, action_spec, trigger_reason,
+                     reversals_30d_count, reversals_30d_won_minor, total_30d_count,
+                     notified_seat_ids, fallback_act_id, triggered_at_utc)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)
             """.trimIndent(),
-        ).use { ps ->
-            ps.setObject(1, UUID.randomUUID())
-            ps.setString(2, entityId.value)
-            ps.setString(3, moduleId)
-            ps.setString(4, actionSpec)
-            ps.setString(5, triggerReason)
-            ps.setInt(6, rev30d)
-            ps.setLong(7, revWon30d)
-            ps.setInt(8, total30d)
-            ps.setArray(9, conn.createArrayOf("text", notifiedSeats.toTypedArray()))
-            ps.setObject(10, fbActId)
-            ps.setTimestamp(11, Timestamp.from(effNow))
-            ps.executeUpdate()
-        }
+            binder = { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, entityId.value)
+                ps.setString(3, moduleId)
+                ps.setString(4, actionSpec)
+                ps.setString(5, triggerReason)
+                ps.setInt(6, rev30d)
+                ps.setLong(7, revWon30d)
+                ps.setInt(8, total30d)
+                ps.setArray(9, exec.createArrayOf("text", notifiedSeats.toTypedArray()))
+                ps.setObject(10, fbActId)
+                ps.setTimestamp(11, Timestamp.from(effNow))
+            },
+        )
 
         tx.bumpPolicyEpoch()
         A04FallbackOutcome(
@@ -603,10 +550,11 @@ class A04AutonomyEngine(
         )
     }
 
-    private fun loadCatalogSpec(conn: Connection, moduleId: String): A04ModuleSpec =
-        conn.prepareStatement("SELECT * FROM approval_desk.a04_module_catalog WHERE module_id = ?").use { ps ->
-            ps.setString(1, moduleId)
-            ps.executeQuery().use { rs ->
+    private fun loadCatalogSpec(exec: ModuleTxExecutor, moduleId: String): A04ModuleSpec =
+        exec.queryReadOnly(
+            sql = "SELECT * FROM approval_desk.a04_module_catalog WHERE module_id = ?",
+            binder = { ps -> ps.setString(1, moduleId) },
+            mapper = { rs ->
                 if (!rs.next()) throw Layer0Error("ERR_A04_UNKNOWN_MODULE", "Module '$moduleId' not in 21-module A-04 catalog")
                 @Suppress("UNCHECKED_CAST")
                 val specs = (rs.getArray("eligible_action_specs").array as Array<String>).toSet()
@@ -623,29 +571,30 @@ class A04AutonomyEngine(
                     requiresPreDispatchCutoff = rs.getBoolean("requires_pre_dispatch_cutoff"),
                     eligibleActionSpecs = specs,
                 )
-            }
-        }
+            },
+        )
 
     private fun verifyActiveMandateWithinAuthority(
-        conn: Connection,
+        exec: ModuleTxExecutor,
         entityId: EntityId,
         moduleId: String,
         mandateId: String,
         sponsorSeatId: String,
         effNow: Instant,
     ): Long {
-        val m = conn.prepareStatement(
-            """
-            SELECT pack_id, record_type, currency_code, per_tx_cap_minor, rolling_cap_minor, valid_to_utc
-            FROM public.b3a_blanket_mandate
-            WHERE entity_id = ? AND module_id = ? AND mandate_id = ? AND valid_to_seq IS NULL
-            ORDER BY valid_from_seq DESC LIMIT 1
+        val m = exec.queryReadOnly(
+            sql = """
+                SELECT pack_id, record_type, currency_code, per_tx_cap_minor, rolling_cap_minor, valid_to_utc
+                FROM public.b3a_blanket_mandate
+                WHERE entity_id = ? AND module_id = ? AND mandate_id = ? AND valid_to_seq IS NULL
+                ORDER BY valid_from_seq DESC LIMIT 1
             """.trimIndent(),
-        ).use { ps ->
-            ps.setString(1, entityId.value)
-            ps.setString(2, moduleId)
-            ps.setString(3, mandateId)
-            ps.executeQuery().use { rs ->
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, moduleId)
+                ps.setString(3, mandateId)
+            },
+            mapper = { rs ->
                 if (!rs.next()) {
                     throw Layer0Error(
                         "ERR_A04_GRADUATION_BAR_UNMET",
@@ -662,30 +611,30 @@ class A04AutonomyEngine(
                     throw Layer0Error("ERR_A04_GRADUATION_BAR_UNMET", "Invalid mandate caps perTx=$perTx rolling=$rolling")
                 }
                 listOf(rs.getString("pack_id"), rs.getString("record_type"), rs.getString("currency_code"), perTx.toString(), rolling.toString())
-            }
-        }
+            },
+        )
         val packId = m[0]
         val recordType = m[1]
         val currencyCode = m[2]
         val perTx = m[3].toLong()
         val rolling = m[4].toLong()
 
-        // Gate 1: Sponsor seat authority matrix MUST exist and contain mandate per-tx & rolling caps (fail closed).
-        conn.prepareStatement(
-            """
-            SELECT max_amount_minor, max_24h_amount_minor
-            FROM public.b3a_authority_matrix
-            WHERE entity_id = ? AND seat_id = ? AND pack_id = ? AND record_type = ?
-              AND currency_code = ? AND valid_to_seq IS NULL
-            ORDER BY valid_from_seq DESC LIMIT 1
+        exec.queryReadOnly(
+            sql = """
+                SELECT max_amount_minor, max_24h_amount_minor
+                FROM public.b3a_authority_matrix
+                WHERE entity_id = ? AND seat_id = ? AND pack_id = ? AND record_type = ?
+                  AND currency_code = ? AND valid_to_seq IS NULL
+                ORDER BY valid_from_seq DESC LIMIT 1
             """.trimIndent(),
-        ).use { ps ->
-            ps.setString(1, entityId.value)
-            ps.setString(2, sponsorSeatId)
-            ps.setString(3, packId)
-            ps.setString(4, recordType)
-            ps.setString(5, currencyCode)
-            ps.executeQuery().use { rs ->
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, sponsorSeatId)
+                ps.setString(3, packId)
+                ps.setString(4, recordType)
+                ps.setString(5, currencyCode)
+            },
+            mapper = { rs ->
                 if (!rs.next()) {
                     throw Layer0Error(
                         "ERR_A04_GRADUATION_BAR_UNMET",
@@ -700,30 +649,31 @@ class A04AutonomyEngine(
                         "Gate 1 unmet: mandate caps (perTx=$perTx, rolling=$rolling) exceed sponsor '$sponsorSeatId' authority ($maxPerTx / $maxRolling)",
                     )
                 }
-            }
-        }
+            },
+        )
         return perTx
     }
 
     private fun loadLatestFallbackDateKst(
-        conn: Connection,
+        exec: ModuleTxExecutor,
         entityId: EntityId,
         moduleId: String,
         actionSpec: String,
-    ): LocalDate? = conn.prepareStatement(
-        """
-        SELECT MAX(triggered_at_utc)
-        FROM approval_desk.a04_fallback_log
-        WHERE entity_id = ? AND module_id = ? AND action_spec = ?
+    ): LocalDate? = exec.queryReadOnly(
+        sql = """
+            SELECT MAX(triggered_at_utc)
+            FROM approval_desk.a04_fallback_log
+            WHERE entity_id = ? AND module_id = ? AND action_spec = ?
         """.trimIndent(),
-    ).use { ps ->
-        ps.setString(1, entityId.value)
-        ps.setString(2, moduleId)
-        ps.setString(3, actionSpec)
-        ps.executeQuery().use { rs ->
+        binder = { ps ->
+            ps.setString(1, entityId.value)
+            ps.setString(2, moduleId)
+            ps.setString(3, actionSpec)
+        },
+        mapper = { rs ->
             if (rs.next()) rs.getTimestamp(1)?.toInstant()?.atZone(KST)?.toLocalDate() else null
-        }
-    }
+        },
+    )
 
     private data class OutcomeStats(
         val totalCount: Int,
@@ -736,16 +686,15 @@ class A04AutonomyEngine(
     )
 
     private fun loadSettledOutcomeStats(
-        conn: Connection,
+        exec: ModuleTxExecutor,
         entityId: EntityId,
         moduleId: String,
         actionSpec: String,
         upperBandFloorMinor: Long,
         afterFallbackDateKst: LocalDate?,
         asOfDateKst: LocalDate,
-    ): OutcomeStats =
-        conn.prepareStatement(
-            """
+    ): OutcomeStats = exec.queryReadOnly(
+        sql = """
             SELECT COUNT(DISTINCT event_id)::INTEGER AS total_n,
                    MIN(settled_on) AS min_date,
                    MAX(settled_on) AS max_date,
@@ -758,8 +707,8 @@ class A04AutonomyEngine(
             WHERE entity_id = ? AND module_id = ? AND action_spec = ?
               AND settled_on <= ?
               AND (?::DATE IS NULL OR settled_on > ?::DATE)
-            """.trimIndent(),
-        ).use { ps ->
+        """.trimIndent(),
+        binder = { ps ->
             ps.setLong(1, upperBandFloorMinor)
             ps.setLong(2, MATERIAL_REVERSAL_FLOOR_KRW)
             ps.setLong(3, MATERIAL_REVERSAL_FLOOR_KRW)
@@ -774,43 +723,45 @@ class A04AutonomyEngine(
                 ps.setNull(8, java.sql.Types.DATE)
                 ps.setNull(9, java.sql.Types.DATE)
             }
-            ps.executeQuery().use { rs ->
-                rs.next()
-                val minD = rs.getObject("min_date", LocalDate::class.java)
-                val maxD = rs.getObject("max_date", LocalDate::class.java)
-                val span = if (minD != null && maxD != null) ChronoUnit.DAYS.between(minD, maxD) else 0L
-                OutcomeStats(
-                    totalCount = rs.getInt("total_n"),
-                    spanDays = span,
-                    distinctDiversity = rs.getInt("div_n"),
-                    maxExposureMinor = rs.getLong("max_exp"),
-                    upperBandCount = rs.getInt("upper_n"),
-                    materialReversals = rs.getInt("mat_n"),
-                    minorReversals = rs.getInt("min_n"),
-                )
-            }
-        }
+        },
+        mapper = { rs ->
+            rs.next()
+            val minD = rs.getObject("min_date", LocalDate::class.java)
+            val maxD = rs.getObject("max_date", LocalDate::class.java)
+            val span = if (minD != null && maxD != null) ChronoUnit.DAYS.between(minD, maxD) else 0L
+            OutcomeStats(
+                totalCount = rs.getInt("total_n"),
+                spanDays = span,
+                distinctDiversity = rs.getInt("div_n"),
+                maxExposureMinor = rs.getLong("max_exp"),
+                upperBandCount = rs.getInt("upper_n"),
+                materialReversals = rs.getInt("mat_n"),
+                minorReversals = rs.getInt("min_n"),
+            )
+        },
+    )
 
     private fun verifyPassingBlindCheck(
-        conn: Connection,
+        exec: ModuleTxExecutor,
         entityId: EntityId,
         moduleId: String,
         actionSpec: String,
         nowUtc: Instant,
         latestFallbackDateKst: LocalDate?,
     ) {
-        conn.prepareStatement(
-            """
-            SELECT sample_size, trap_suite_size, trap_suite_passed, passed, checked_at_utc
-            FROM approval_desk.crutch_blind_check
-            WHERE entity_id = ? AND module_id = ? AND action_spec = ? AND check_kind = 'QUARTERLY_N15_EXPERT_DRIFT'
-            ORDER BY checked_at_utc DESC LIMIT 1
+        exec.queryReadOnly(
+            sql = """
+                SELECT sample_size, trap_suite_size, trap_suite_passed, passed, checked_at_utc
+                FROM approval_desk.crutch_blind_check
+                WHERE entity_id = ? AND module_id = ? AND action_spec = ? AND check_kind = 'QUARTERLY_N15_EXPERT_DRIFT'
+                ORDER BY checked_at_utc DESC LIMIT 1
             """.trimIndent(),
-        ).use { ps ->
-            ps.setString(1, entityId.value)
-            ps.setString(2, moduleId)
-            ps.setString(3, actionSpec)
-            ps.executeQuery().use { rs ->
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, moduleId)
+                ps.setString(3, actionSpec)
+            },
+            mapper = { rs ->
                 if (!rs.next()) {
                     throw Layer0Error("ERR_A04_GRADUATION_BAR_UNMET", "Missing quarterly N=15 blind expert drift check")
                 }
@@ -830,22 +781,22 @@ class A04AutonomyEngine(
                         "Quarterly blind check invalid/lapsed (passed=$passed, sample=$sample, traps=$trapSize/$trapPassed, ageDays=$ageDays, preFallback=$preFallback)",
                     )
                 }
-            }
-        }
+            },
+        )
 
-        // Also fail closed if any MONTHLY_C08_VETERAN_SPOT check exists and has failed, is future-dated, or lapsed (> 31 days).
-        conn.prepareStatement(
-            """
-            SELECT passed, checked_at_utc
-            FROM approval_desk.crutch_blind_check
-            WHERE entity_id = ? AND module_id = ? AND action_spec = ? AND check_kind = 'MONTHLY_C08_VETERAN_SPOT'
-            ORDER BY checked_at_utc DESC LIMIT 1
+        exec.queryReadOnly(
+            sql = """
+                SELECT passed, checked_at_utc
+                FROM approval_desk.crutch_blind_check
+                WHERE entity_id = ? AND module_id = ? AND action_spec = ? AND check_kind = 'MONTHLY_C08_VETERAN_SPOT'
+                ORDER BY checked_at_utc DESC LIMIT 1
             """.trimIndent(),
-        ).use { ps ->
-            ps.setString(1, entityId.value)
-            ps.setString(2, moduleId)
-            ps.setString(3, actionSpec)
-            ps.executeQuery().use { rs ->
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, moduleId)
+                ps.setString(3, actionSpec)
+            },
+            mapper = { rs ->
                 if (rs.next()) {
                     val passed = rs.getBoolean("passed")
                     val checkedAt = rs.getTimestamp("checked_at_utc").toInstant()
@@ -857,8 +808,8 @@ class A04AutonomyEngine(
                         )
                     }
                 }
-            }
-        }
+            },
+        )
     }
 
     private data class EntitlementRow(
@@ -875,20 +826,20 @@ class A04AutonomyEngine(
         val ledgerModeCompatibility: String,
     )
 
-    private fun loadCurrentEntitlement(conn: Connection, entityId: EntityId, moduleId: String): EntitlementRow =
-        conn.prepareStatement(
-            """
-            SELECT row_id, pack_id, subledger_domain, owner_seat_id, activation_state, oracle_class,
-                   eval_rung, autonomy_policy_class, graduated_action_specs, eval_passed, ledger_mode_compatibility
-            FROM public.entitlement_module
-            WHERE entity_id = ? AND module_id = ? AND valid_to_seq IS NULL
-            ORDER BY valid_from_seq DESC LIMIT 1
-            FOR UPDATE
+    private fun loadCurrentEntitlement(exec: ModuleTxExecutor, entityId: EntityId, moduleId: String): EntitlementRow =
+        exec.queryReadOnly(
+            sql = """
+                SELECT row_id, pack_id, subledger_domain, owner_seat_id, activation_state, oracle_class,
+                       eval_rung, autonomy_policy_class, graduated_action_specs, eval_passed, ledger_mode_compatibility
+                FROM public.entitlement_module
+                WHERE entity_id = ? AND module_id = ? AND valid_to_seq IS NULL
+                ORDER BY valid_from_seq DESC LIMIT 1
             """.trimIndent(),
-        ).use { ps ->
-            ps.setString(1, entityId.value)
-            ps.setString(2, moduleId)
-            ps.executeQuery().use { rs ->
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, moduleId)
+            },
+            mapper = { rs ->
                 if (!rs.next()) throw Layer0Error("ERR_MODULE_NOT_LIVE", "Module '$moduleId' not provisioned in entitlement_module")
                 @Suppress("UNCHECKED_CAST")
                 val grads = (rs.getArray("graduated_action_specs").array as Array<String>).toList()
@@ -905,6 +856,6 @@ class A04AutonomyEngine(
                     evalPassed = rs.getBoolean("eval_passed"),
                     ledgerModeCompatibility = rs.getString("ledger_mode_compatibility"),
                 )
-            }
-        }
+            },
+        )
 }

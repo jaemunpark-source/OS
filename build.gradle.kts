@@ -247,22 +247,91 @@ tasks.register("auditRepoHygiene") {
 
 tasks.register("auditSingleWriterLedger") {
     group = "verification"
-    description = "Fails build if any non-:core-layer0 src/main source writes core ledger/seal/pii_vault tables or defines duplicate T3Atomic* writers"
+    description = "Fails build if any non-owning src/main source writes tables owned by another module in contracts/module_registry.json or defines duplicate T3Atomic* writers"
     doLast {
-        val knownDefectAllowlist: Map<String, String> = emptyMap()
+        val rootDir = layout.projectDirectory.asFile
+        val registryFile = File(rootDir, "contracts/module_registry.json")
+        @Suppress("UNCHECKED_CAST")
+        val registry = groovy.json.JsonSlurper().parseText(registryFile.readText()) as Map<String, Any?>
+        @Suppress("UNCHECKED_CAST")
+        val liveModules = registry["live_modules"] as List<Map<String, Any?>>
+
+        val canonicalTableOwner = mutableMapOf<String, String>()
+        val schemaDefaultOwner = mutableMapOf<String, String>()
+        val unqualifiedCoreTables = mutableSetOf<String>()
+        for (mod in liveModules) {
+            val dir = mod["directory"] as String
+            @Suppress("UNCHECKED_CAST")
+            val ownedSchemas = (mod["owned_schemas"] as? List<*>)?.map { it.toString().lowercase() } ?: emptyList()
+            for (schema in ownedSchemas) {
+                schemaDefaultOwner[schema] = dir
+            }
+            @Suppress("UNCHECKED_CAST")
+            val ownedTables = (mod["table_write_ownership"] as? List<*>)?.map { it.toString().lowercase() } ?: emptyList()
+            for (tbl in ownedTables) {
+                // :core-layer0 is authoritative for public.*, t3.*, and pii_vault.* even while Lane (4)/(5) transitional claims exist.
+                if (dir == "core-layer0" || !canonicalTableOwner.containsKey(tbl)) {
+                    canonicalTableOwner[tbl] = dir
+                }
+                if (dir == "core-layer0" && tbl.startsWith("public.")) {
+                    unqualifiedCoreTables.add(tbl.removePrefix("public."))
+                }
+            }
+        }
+
+        // Explicit named transitional exemptions for untouched parallel Lane (4) & Lane (5) files ONLY.
+        // Removal condition:
+        //  - Lane (4) post-Serial-#2 rebase migrates KoreanAccountingCoreService & KoreanAspOutboxFirewall onto WriteGateTx helpers.
+        //  - Lane (5) post-Serial-#2 rebase migrates OnboardingSbsIngestModule onto WriteGate.upsertMirrorSyncWatermarkUtc.
+        // ZERO exemptions are permitted for :approval-desk or any other module.
+        val transitionalParallelExemptions: Map<String, Set<String>> = mapOf(
+            "layer1-accounting/src/main/kotlin/kr/ai/os/accounting/KoreanAccountingCoreService.kt" to setOf(
+                "public.record_link",
+                "public.leg_settlement_alloc",
+            ),
+            "layer1-accounting/src/main/kotlin/kr/ai/os/accounting/KoreanAspOutboxFirewall.kt" to setOf(
+                "public.outbound_dispatch_outbox",
+                "public.staged_proposal",
+                "public.leg_settlement_alloc",
+                "public.record_link",
+            ),
+            "onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/OnboardingSbsIngestModule.kt" to setOf(
+                "public.mirror_sync_watermark",
+            ),
+        )
+
         val qIdent = """(?:"?[a-zA-Z0-9_]+"?\s*\.\s*)?"?[a-zA-Z0-9_]+"?"""
         val coreTarget = """(?:"?(?:t3|pii_vault)"?\s*\.\s*"?[a-zA-Z0-9_]+"?|(?:"?public"?\s*\.\s*)?"?(?:b1_[a-zA-Z0-9_]+|ledger_[a-zA-Z0-9_]+|seal(?:ed)?_[a-zA-Z0-9_]+|event|ledger_leg|lot_genealogy|record_head|balance_current|balance_period|evidence_object|record_unique_lock)"?)"""
         val coreWriteRx = Regex(
             """\b(?:INSERT\s+INTO|UPDATE(?:\s+ONLY)?|DELETE\s+FROM(?:\s+ONLY)?|MERGE\s+INTO|TRUNCATE(?:\s+TABLE)?(?:\s+(?:ONLY\s+)?$qIdent\s*,)*(?:\s+ONLY)?)\s+$coreTarget\b|\bCOPY(?:\s+ONLY)?\s+$coreTarget(?:\s*\([^)]*\))?\s+FROM\b""",
             RegexOption.IGNORE_CASE,
         )
+        val triggerHeaderRx = Regex(
+            """\b(?:BEFORE|AFTER|INSTEAD\s+OF)\s+(?:INSERT|UPDATE|DELETE|TRUNCATE)(?:\s+OR\s+(?:INSERT|UPDATE|DELETE|TRUNCATE))*(?:\s+OF\s+[^;\n]+?)?\s+ON\s+$qIdent""",
+            RegexOption.IGNORE_CASE,
+        )
+        val onConflictDoUpdateRx = Regex(
+            """\bON\s+CONFLICT(?:\s*\([^)]*\))?(?:\s+WHERE\s+[^;\n]+?)?\s+DO\s+UPDATE\s+SET\b""",
+            RegexOption.IGNORE_CASE,
+        )
+        val policyForRx = Regex("""\bFOR\s+(?:SELECT|INSERT|UPDATE|DELETE|ALL)\b""", RegexOption.IGNORE_CASE)
+        val grantRevokeRx = Regex(
+            """\b(?:GRANT|REVOKE)\s+[^;\n]+?\s+ON\s+(?:ALL\s+TABLES\s+IN\s+SCHEMA\s+|TABLE\s+|SCHEMA\s+)?$qIdent""",
+            RegexOption.IGNORE_CASE,
+        )
+        val dmlSingleTargetRx = Regex(
+            """\b(?:INSERT\s+INTO|UPDATE(?:\s+ONLY)?|DELETE\s+FROM(?:\s+ONLY)?|MERGE\s+INTO)\s+($qIdent)\b|\bCOPY(?:\s+ONLY)?\s+($qIdent)(?:\s*\([^)]*\))?\s+FROM\b""",
+            RegexOption.IGNORE_CASE,
+        )
+        val truncateListRx = Regex(
+            """\bTRUNCATE(?:\s+TABLE)?\s+((?:(?:ONLY\s+)?$qIdent\s*,\s*)*(?:ONLY\s+)?$qIdent)\b""",
+            RegexOption.IGNORE_CASE,
+        )
         val duplicateWriterDeclRx = Regex("""\b(?:object|class|interface|typealias)\s+T3Atomic[A-Za-z0-9_]*""")
         val externalT3AtomicRefRx = Regex("""\bT3Atomic[A-Za-z0-9_]*""")
 
-        fun sha256Hex(bytes: ByteArray): String =
-            java.security.MessageDigest.getInstance("SHA-256")
-                .digest(bytes)
-                .joinToString("") { "%02x".format(it) }
+        fun normalizeSqlTarget(rawTarget: String): String =
+            rawTarget.replace("\"", "").replace(Regex("""\s+"""), "").lowercase()
 
         fun stripCommentsPreservingStrings(text: String, isSql: Boolean): String {
             val out = StringBuilder(text.length)
@@ -399,9 +468,15 @@ tasks.register("auditSingleWriterLedger") {
             return out.toString()
         }
 
-        fun detectViolations(rel: String, raw: String, isSql: Boolean): List<String> {
+        fun detectViolations(
+            modDir: String,
+            rel: String,
+            raw: String,
+            isSql: Boolean,
+            exemptedCounter: IntArray? = null,
+        ): List<String> {
             val cleaned = stripCommentsPreservingStrings(raw, isSql)
-            val sqlSurface = if (isSql) {
+            val rawSqlSurface = if (isSql) {
                 cleaned
             } else {
                 cleaned
@@ -410,31 +485,68 @@ tasks.register("auditSingleWriterLedger") {
                     .replace(Regex("""/\*.*?\*/""", setOf(RegexOption.DOT_MATCHES_ALL)), " ")
                     .replace(Regex("""--[^\n]*"""), " ")
             }
+            val sqlSurface = rawSqlSurface
+                .replace(triggerHeaderRx, " ")
+                .replace(onConflictDoUpdateRx, " ")
+                .replace(policyForRx, " ")
+                .replace(grantRevokeRx, " ")
+
             val found = mutableListOf<String>()
-            for (m in coreWriteRx.findAll(sqlSurface)) {
-                found.add("$rel:EXTERNAL_CORE_LEDGER_WRITE:${m.value.replace(Regex("""\s+"""), " ")}")
+            if (modDir != "core-layer0") {
+                for (m in coreWriteRx.findAll(sqlSurface)) {
+                    found.add("$rel:EXTERNAL_CORE_LEDGER_WRITE:${m.value.replace(Regex("""\s+"""), " ")}")
+                }
+                for (m in duplicateWriterDeclRx.findAll(cleaned)) {
+                    found.add("$rel:DUPLICATE_T3_ATOMIC_WRITER:${m.value}")
+                }
+                for (m in externalT3AtomicRefRx.findAll(cleaned)) {
+                    found.add("$rel:EXTERNAL_T3_ATOMIC_REF:${m.value}")
+                }
             }
-            for (m in duplicateWriterDeclRx.findAll(cleaned)) {
-                found.add("$rel:DUPLICATE_T3_ATOMIC_WRITER:${m.value}")
+
+            val writeTargets = mutableListOf<String>()
+            for (m in dmlSingleTargetRx.findAll(sqlSurface)) {
+                val rawTarget = m.groupValues[1].ifEmpty { m.groupValues[2] }
+                if (rawTarget.isNotBlank()) writeTargets.add(normalizeSqlTarget(rawTarget))
             }
-            for (m in externalT3AtomicRefRx.findAll(cleaned)) {
-                found.add("$rel:EXTERNAL_T3_ATOMIC_REF:${m.value}")
+            for (m in truncateListRx.findAll(sqlSurface)) {
+                val listExpr = m.groupValues[1]
+                for (part in listExpr.split(',')) {
+                    val cleanedPart = part.trim().replace(Regex("""^ONLY\s+""", RegexOption.IGNORE_CASE), "")
+                    if (cleanedPart.isNotBlank()) writeTargets.add(normalizeSqlTarget(cleanedPart))
+                }
+            }
+
+            val allowedTransitional = transitionalParallelExemptions[rel] ?: emptySet()
+            for (target in writeTargets) {
+                val qualified = when {
+                    '.' in target -> target
+                    target in unqualifiedCoreTables -> "public.$target"
+                    else -> continue
+                }
+                val schema = qualified.substringBefore('.')
+                val ownerDir = canonicalTableOwner[qualified] ?: schemaDefaultOwner[schema] ?: continue
+                if (ownerDir != modDir) {
+                    if (qualified in allowedTransitional) {
+                        if (exemptedCounter != null) exemptedCounter[0]++
+                    } else {
+                        found.add("$rel:FOREIGN_TABLE_WRITE:$qualified(owner=$ownerDir,writer=$modDir)")
+                    }
+                }
             }
             return found
         }
 
-        val rootDir = layout.projectDirectory.asFile
         val settingsText = File(rootDir, "settings.gradle.kts").readText()
-        val nonCoreModules = Regex(""":([a-zA-Z0-9_-]+)""")
+        val allModules = Regex(""":([a-zA-Z0-9_-]+)""")
             .findAll(settingsText)
             .map { it.groupValues[1] }
-            .filter { it != "core-layer0" }
             .toList()
 
         val hits = mutableListOf<String>()
         var scanned = 0
-        var allowlistedSeen = 0
-        for (mod in nonCoreModules) {
+        val transitionalHits = intArrayOf(0)
+        for (mod in allModules) {
             val mainDir = File(rootDir, "$mod/src/main")
             if (!mainDir.exists()) continue
             mainDir.walkTopDown()
@@ -442,53 +554,56 @@ tasks.register("auditSingleWriterLedger") {
                 .forEach { f ->
                     scanned++
                     val rel = f.relativeTo(rootDir).path
-                    val rawBytes = f.readBytes()
-                    val fileHits = detectViolations(rel, rawBytes.toString(Charsets.UTF_8), f.extension == "sql")
-                    if (fileHits.isNotEmpty()) {
-                        val expectedSha = knownDefectAllowlist[rel]
-                        if (expectedSha != null) {
-                            allowlistedSeen++
-                            val actualSha = sha256Hex(rawBytes)
-                            if (actualSha != expectedSha) {
-                                hits.add("$rel:ALLOWLIST_FINGERPRINT_MISMATCH:expected=$expectedSha,actual=$actualSha")
-                            }
-                        } else {
-                            hits.addAll(fileHits)
-                        }
-                    }
+                    val rawText = f.readText(Charsets.UTF_8)
+                    hits.addAll(detectViolations(mod, rel, rawText, f.extension == "sql", transitionalHits))
                 }
         }
-        if (allowlistedSeen != knownDefectAllowlist.size) {
-            hits.add("ALLOWLIST_DRIFT:expected=${knownDefectAllowlist.size},observed=$allowlistedSeen")
-        }
 
-        // Self-check negative probes proving un-allowlisted writes & comment/quote/concat bypasses fail the guard
+        // Negative self-check probes proving external core writes, foreign module writes, and :approval-desk bypasses fail immediately.
         val negativeProbes = listOf(
-            Triple("layer1-accounting/src/main/kotlin/FakeWriter.kt", """conn.prepareStatement("INSERT INTO t3.sealed_act (act_id) VALUES (?)")""", false),
-            Triple("onboarding-sbs-ingest/src/main/kotlin/FakeEvent.kt", """conn.prepareStatement("UPDATE public.event SET status = 'X'")""", false),
-            Triple("memory-engine/src/main/kotlin/FakeLedger.kt", """conn.prepareStatement("DELETE FROM ledger_leg WHERE entity_id = ?")""", false),
-            Triple("model-gateway-harness/src/main/kotlin/FakeB1.kt", """conn.prepareStatement("TRUNCATE b1_ledger")""", false),
-            Triple("cpa-verifier/src/main/kotlin/FakeSeal.kt", """conn.prepareStatement("INSERT INTO seal_log VALUES (1)")""", false),
-            Triple("approval-desk/src/main/kotlin/kr/ai/os/approval/SecondWriter.kt", "internal object T3AtomicShadowWriter { fun write() {} }", false),
-            Triple("layer1-accounting/src/main/kotlin/CommentBypass.kt", """val u = "https://x"; st.execute("INSERT INTO t3.sealed_act VALUES (1)")""", false),
-            Triple("layer1-accounting/src/main/kotlin/QuoteBypass.kt", """st.execute("INSERT INTO \"t3\".\"sealed_act\" (act_id) VALUES (?)")""", false),
-            Triple("layer1-accounting/src/main/kotlin/MergeBypass.kt", """st.execute("MERGE INTO public.event USING s ON false WHEN NOT MATCHED THEN INSERT (event_id) VALUES (1)")""", false),
-            Triple("layer1-accounting/src/main/kotlin/TruncBypass.kt", """st.execute("TRUNCATE TABLE foo, t3.entity_chain_head")""", false),
-            Triple("layer1-accounting/src/main/kotlin/CopyBypass.kt", """st.execute("COPY public.ledger_leg FROM STDIN")""", false),
-            Triple("layer1-accounting/src/main/kotlin/PiiBypass.kt", """st.execute("DELETE FROM pii_vault.dek WHERE entity_id = ?")""", false),
-            Triple("layer1-accounting/src/main/kotlin/ConcatBypass.kt", """st.execute("INSERT INTO " + "t3.sealed_act VALUES (1)")""", false),
-            Triple("layer1-accounting/src/main/resources/sql/bypass.sql", "SELECT '--x';\nINSERT INTO t3.sealed_act (act_id) VALUES ('a');", true),
+            Triple("layer1-accounting", "layer1-accounting/src/main/kotlin/FakeWriter.kt" to false, """conn.prepareStatement("INSERT INTO t3.sealed_act (act_id) VALUES (?)")"""),
+            Triple("onboarding-sbs-ingest", "onboarding-sbs-ingest/src/main/kotlin/FakeEvent.kt" to false, """conn.prepareStatement("UPDATE public.event SET status = 'X'")"""),
+            Triple("memory-engine", "memory-engine/src/main/kotlin/FakeLedger.kt" to false, """conn.prepareStatement("DELETE FROM ledger_leg WHERE entity_id = ?")"""),
+            Triple("model-gateway-harness", "model-gateway-harness/src/main/kotlin/FakeB1.kt" to false, """conn.prepareStatement("TRUNCATE b1_ledger")"""),
+            Triple("cpa-verifier", "cpa-verifier/src/main/kotlin/FakeSeal.kt" to false, """conn.prepareStatement("INSERT INTO seal_log VALUES (1)")"""),
+            Triple("approval-desk", "approval-desk/src/main/kotlin/kr/ai/os/approval/SecondWriter.kt" to false, "internal object T3AtomicShadowWriter { fun write() {} }"),
+            Triple("layer1-accounting", "layer1-accounting/src/main/kotlin/CommentBypass.kt" to false, """val u = "https://x"; st.execute("INSERT INTO t3.sealed_act VALUES (1)")"""),
+            Triple("layer1-accounting", "layer1-accounting/src/main/kotlin/QuoteBypass.kt" to false, """st.execute("INSERT INTO \"t3\".\"sealed_act\" (act_id) VALUES (?)")"""),
+            Triple("layer1-accounting", "layer1-accounting/src/main/kotlin/MergeBypass.kt" to false, """st.execute("MERGE INTO public.event USING s ON false WHEN NOT MATCHED THEN INSERT (event_id) VALUES (1)")"""),
+            Triple("layer1-accounting", "layer1-accounting/src/main/kotlin/TruncBypass.kt" to false, """st.execute("TRUNCATE TABLE foo, t3.entity_chain_head")"""),
+            Triple("layer1-accounting", "layer1-accounting/src/main/kotlin/CopyBypass.kt" to false, """st.execute("COPY public.ledger_leg FROM STDIN")"""),
+            Triple("layer1-accounting", "layer1-accounting/src/main/kotlin/PiiBypass.kt" to false, """st.execute("DELETE FROM pii_vault.dek WHERE entity_id = ?")"""),
+            Triple("layer1-accounting", "layer1-accounting/src/main/kotlin/ConcatBypass.kt" to false, """st.execute("INSERT INTO " + "t3.sealed_act VALUES (1)")"""),
+            Triple("layer1-accounting", "layer1-accounting/src/main/resources/sql/bypass.sql" to true, "SELECT '--x';\nINSERT INTO t3.sealed_act (act_id) VALUES ('a');"),
+            // B-01 :approval-desk zero-exemption negative self-check probes:
+            Triple("approval-desk", "approval-desk/src/main/kotlin/kr/ai/os/approval/ProbeStagedProposal.kt" to false, """st.execute("UPDATE public.staged_proposal SET status = 'APPROVED'")"""),
+            Triple("approval-desk", "approval-desk/src/main/kotlin/kr/ai/os/approval/ProbeQuotaPolicy.kt" to false, """st.execute("INSERT INTO public.quota_policy (policy_id) VALUES (?)")"""),
+            Triple("approval-desk", "approval-desk/src/main/kotlin/kr/ai/os/approval/ProbeEntitlement.kt" to false, """st.execute("UPDATE public.entitlement_module SET valid_to_seq = 1")"""),
+            Triple("approval-desk", "approval-desk/src/main/kotlin/kr/ai/os/approval/ProbeBlanketMandate.kt" to false, """st.execute("UPDATE b3a_blanket_mandate SET valid_to_seq = 2")"""),
+            Triple("approval-desk", "approval-desk/src/main/kotlin/kr/ai/os/approval/ProbeOutbox.kt" to false, """st.execute("UPDATE public.outbound_dispatch_outbox SET status = 'HELD_UNWIND'")"""),
+            Triple("approval-desk", "approval-desk/src/main/kotlin/kr/ai/os/approval/ProbeBrainDocs.kt" to false, """st.execute("UPDATE brain.memory_docs SET status = 'REVOKED'")"""),
         )
-        for ((probeRel, probeSrc, probeSql) in negativeProbes) {
-            val detected = detectViolations(probeRel, probeSrc, probeSql)
+        for ((probeMod, probeMeta, probeSrc) in negativeProbes) {
+            val (probeRel, probeSql) = probeMeta
+            val detected = detectViolations(probeMod, probeRel, probeSrc, probeSql)
             if (detected.isEmpty()) {
                 throw GradleException("auditSingleWriterLedger negative self-check failed to block $probeRel")
             }
         }
+        // Positive self-check verifying DDL trigger/policy/ON CONFLICT clauses do not false-positive.
+        val benignSql = """
+            CREATE TRIGGER trg_demo BEFORE UPDATE OR DELETE ON approval_desk.splitting_spend_ledger FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
+            CREATE POLICY pol_demo ON approval_desk.entity_shadow_policy FOR UPDATE USING (true);
+            INSERT INTO approval_desk.entity_shadow_policy (entity_id) VALUES ('E1') ON CONFLICT (entity_id) DO UPDATE SET application_frozen = FALSE;
+        """.trimIndent()
+        val benignViolations = detectViolations("approval-desk", "approval-desk/src/main/resources/sql/benign.sql", benignSql, true)
+        if (benignViolations.isNotEmpty()) {
+            throw GradleException("auditSingleWriterLedger positive self-check false-positived: $benignViolations")
+        }
 
-        println("SINGLE_WRITER_SCANNED=$scanned ALLOWLISTED_KNOWN_DEFECT=$allowlistedSeen VIOLATIONS=${hits.size}")
+        println("SINGLE_WRITER_SCANNED=$scanned REGISTRY_TABLES=${canonicalTableOwner.size} TRANSITIONAL_PARALLEL_EXEMPT=${transitionalHits[0]} VIOLATIONS=${hits.size}")
         if (hits.isNotEmpty()) {
-            throw GradleException("Single-writer core ledger/seal guard violations: $hits")
+            throw GradleException("Single-writer table ownership guard violations: $hits")
         }
     }
 }

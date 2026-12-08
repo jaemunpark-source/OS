@@ -9,11 +9,13 @@ import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
 import kr.ai.os.core.LedgerLegInput
+import kr.ai.os.core.MemoryDeskTestSupportLoader
 import kr.ai.os.core.MinorAmount
 import kr.ai.os.core.OriginSurface
 import kr.ai.os.core.OriginTaint
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.PgConfig
+import kr.ai.os.core.PrecedentCommitCommand
 import kr.ai.os.core.SubmitBundle
 import kr.ai.os.core.TaintEnvelope
 import kr.ai.os.core.WriteGate
@@ -90,6 +92,7 @@ class ApprovalDeskIntegrationTest {
         // Prove clean reset AND 100% idempotent DDL replay without touching :core-layer0.
         ApprovalDeskSchemaBootstrap.bootstrap(cfg, resetApprovalSchema = true)
         ApprovalDeskSchemaBootstrap.bootstrap(cfg, resetApprovalSchema = false)
+        MemoryDeskTestSupportLoader.load().bootstrapMemorySchema(cfg, resetSchemas = true)
 
         writerPool = DatabasePool.createPool(cfg, cfg.writerRole, cfg.writerPassword, "ad-writer-test", maxPoolSize = 12)
         readerPool = DatabasePool.createPool(cfg, cfg.readerRole, cfg.readerPassword, "ad-reader-test", maxPoolSize = 4, autoCommit = true)
@@ -107,17 +110,24 @@ class ApprovalDeskIntegrationTest {
         seedTenant(mainEntity)
         seedTenant(peerEntity)
 
+        val bootTs = Instant.parse("2026-10-01T00:00:00Z")
         authService.registerWebAuthnPasskey(
             mainEntity, "cred_cfo_p256", cfo.personTokenId!!, cfo.principalKeyId!!, rpId,
             Base64.getEncoder().encodeToString(cfoKeyPair.public.encoded),
+            caller = cfo,
+            nowUtc = bootTs,
         )
         authService.registerWebAuthnPasskey(
             mainEntity, "cred_ceo_p256", ceo.personTokenId!!, ceo.principalKeyId!!, rpId,
             Base64.getEncoder().encodeToString(ceoKeyPair.public.encoded),
+            caller = cfo,
+            nowUtc = bootTs.plusSeconds(1),
         )
         authService.registerWebAuthnPasskey(
             mainEntity, "cred_dir_p256", outsideDir.personTokenId!!, outsideDir.principalKeyId!!, rpId,
             Base64.getEncoder().encodeToString(dirKeyPair.public.encoded),
+            caller = cfo,
+            nowUtc = bootTs.plusSeconds(2),
         )
     }
 
@@ -267,6 +277,7 @@ class ApprovalDeskIntegrationTest {
                 listOf("SEAT_FIN_MGR", "vendor.finance.v1", "fin.ap_voucher", 50_000_000L, 150_000_000L),
                 listOf("SEAT_OPS_LEAD", "commercial.v1", "ops.freight_dispatch", 20_000_000L, 80_000_000L),
                 listOf("SEAT_OPS_LEAD", "commercial.v1", "ops.rush_freight_choice", 20_000_000L, 80_000_000L),
+                listOf("SEAT_OPS_LEAD", "commercial.v1", "ops.budget_po", 20_000_000L, 80_000_000L),
                 listOf("SEAT_CFO", "vendor.finance.v1", "fin.ap_voucher", 500_000_000L, 1_000_000_000L),
                 listOf("SEAT_CEO", "vendor.finance.v1", "fin.ap_voucher", 500_000_000L, 1_000_000_000L),
                 listOf("SEAT_CFO", "commercial.v1", "ops.credit_waiver", 100_000_000L, 500_000_000L),
@@ -374,6 +385,26 @@ class ApprovalDeskIntegrationTest {
                     ps.executeUpdate()
                 }
             }
+            ApprovalDeskRls.setEntityContextInTx(conn, entityId)
+            conn.prepareStatement(
+                """
+                INSERT INTO approval_desk.entity_shadow_policy (entity_id, shadow_year_5a_simulate, bt03_diff_review_enabled)
+                VALUES (?, FALSE, TRUE)
+                ON CONFLICT (entity_id) DO UPDATE SET
+                    shadow_year_5a_simulate = EXCLUDED.shadow_year_5a_simulate,
+                    bt03_diff_review_enabled = EXCLUDED.bt03_diff_review_enabled
+                """.trimIndent(),
+            ).use { ps -> ps.setString(1, entityId.value); ps.executeUpdate() }
+            conn.prepareStatement(
+                """
+                INSERT INTO approval_desk.entity_splitting_cap_policy (
+                    policy_id, entity_id, counterparty_id, contract_id, rolling_24h_cap_minor, rolling_30d_cap_minor
+                ) VALUES (?, ?, '__ANY__', '__ANY__', 500000000, 1500000000)
+                ON CONFLICT (entity_id, counterparty_id, contract_id) DO UPDATE SET
+                    rolling_24h_cap_minor = EXCLUDED.rolling_24h_cap_minor,
+                    rolling_30d_cap_minor = EXCLUDED.rolling_30d_cap_minor
+                """.trimIndent(),
+            ).use { ps -> ps.setObject(1, UUID.randomUUID()); ps.setString(2, entityId.value); ps.executeUpdate() }
             conn.commit()
         }
     }
@@ -396,9 +427,19 @@ class ApprovalDeskIntegrationTest {
         assertTrue(catalog.first { it.moduleId == "RT-02" }.requiresPreDispatchCutoff)
         assertTrue(catalog.first { it.moduleId == "SV-01" }.requiresPreDispatchCutoff)
 
-        // l0_pack_reader MUST be denied raw credential & precedent tables while reading M4 views cleanly.
+        // B-02: Duplicate approval_desk memory tables MUST NOT exist; consolidated into :memory-engine core_memory.*.
+        writerPool.connection.use { conn ->
+            for (dropped in listOf("approval_desk.team_precedent_card", "approval_desk.truth_conflict_log")) {
+                conn.prepareStatement("SELECT to_regclass(?) IS NULL").use { ps ->
+                    ps.setString(1, dropped)
+                    ps.executeQuery().use { rs -> assertTrue(rs.next() && rs.getBoolean(1), "$dropped must be consolidated into :memory-engine") }
+                }
+            }
+        }
+
+        // l0_pack_reader MUST be denied raw credential & config tables while reading M4 views cleanly.
         readerPool.connection.use { conn ->
-            for (table in listOf("approval_desk.t1_webauthn_passkey", "approval_desk.team_precedent_card", "public.staged_proposal")) {
+            for (table in listOf("approval_desk.t1_webauthn_passkey", "approval_desk.entity_sso_config", "public.staged_proposal")) {
                 assertFailsWith<SQLException>("l0_pack_reader must be denied direct SELECT on $table") {
                     conn.prepareStatement("SELECT COUNT(*) FROM $table").executeQuery()
                 }
@@ -1257,24 +1298,22 @@ class ApprovalDeskIntegrationTest {
             )
         }
 
-        // Direct SQL bypass into approval_desk.team_precedent_card for accounting workflow MUST fail DB CHECK!
+        // Direct SQL bypass into core_memory.b3b_playbook_card for accounting workflow MUST fail DB CHECK!
         writerPool.connection.use { conn ->
             conn.autoCommit = false
-            assertFailsWith<SQLException>("PostgreSQL chk_wr01_b07_onetap_fences must block FN-01 accounting one-tap") {
+            assertFailsWith<SQLException>("PostgreSQL chk_b07_onetap_fences must block FN-01 accounting one-tap") {
                 conn.prepareStatement(
                     """
-                    INSERT INTO approval_desk.team_precedent_card (
-                        row_id, card_id, entity_id, workflow_category, module_id, tier, lifecycle_state,
-                        ratification_channel, precedent_domain, compartment_ids, scope_filter_json,
+                    INSERT INTO core_memory.b3b_playbook_card (
+                        row_id, card_id, entity_id, rule_code, title_ko, tier, lifecycle_state,
+                        ratification_channel, precedent_domain, compartment_ids, workflow_types, scope_filter_json,
                         contract_bound, valid_from_kst, valid_to_kst, taint_verified_clean,
-                        structured_diff_field, structured_diff_value, prose_rule_ko, write_gate_lane,
-                        created_by_seat_id, source_approval_act_id, valid_from_seq
+                        prose_rule_ko, write_gate_lane, created_by_seat_id, source_approval_act_id, valid_from_seq
                     ) VALUES (
-                        ?,'prec_illegal_acct',?,'ACCOUNTING_WORKFLOW','FN-01','TIER_B_RATIFIED_PRECEDENT','ACTIVE_RATIFIED',
-                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['FINANCE'],'{"party_id":"CP1"}'::jsonb,
+                        ?,'prec_illegal_acct',?,'B07_ILLEGAL_ACCT','불법 회계 전례','TIER_B_RATIFIED_PRECEDENT','ACTIVE_RATIFIED',
+                        'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['FINANCE'],ARRAY['FN_AP_VOUCHER'],'{"party_id":"CP1"}'::jsonb,
                         'NONE','2026-11-14','2027-02-12',TRUE,
-                        'memo_template_code','TMPL_1','불법 회계 전례','STAGE_5C_DEPT',
-                        'SEAT_FIN_MGR',?,1
+                        '불법 회계 전례','STAGE_5C_DEPT','SEAT_FIN_MGR',?,1
                     )
                     """.trimIndent(),
                 ).use { ps ->
@@ -1396,11 +1435,11 @@ class ApprovalDeskIntegrationTest {
         val weeklyDigest = deskEngine.queryWeeklyPrecedentDigest(mainEntity, now.plusSeconds(30))
         assertTrue(weeklyDigest.any { it.cardId == createdCardId && it.lifecycleState == "ACTIVE_RATIFIED" })
 
-        // Direct in-place UPDATE on team_precedent_card MUST be blocked by fn_t1_temporal_guard().
+        // Direct in-place UPDATE on core_memory.b3b_playbook_card MUST be blocked by fn_t1_temporal_guard().
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             assertFailsWith<SQLException> {
-                conn.prepareStatement("UPDATE approval_desk.team_precedent_card SET lifecycle_state = 'REVOKED' WHERE card_id = ?").use { ps ->
+                conn.prepareStatement("UPDATE core_memory.b3b_playbook_card SET lifecycle_state = 'REVOKED' WHERE card_id = ?").use { ps ->
                     ps.setString(1, createdCardId)
                     ps.executeUpdate()
                 }
@@ -1556,30 +1595,6 @@ class ApprovalDeskIntegrationTest {
                 ps.setObject(6, childActId)
                 ps.executeUpdate()
             }
-            // Seed Graph C non-statutory team_precedent_card sourced from rootSub.t3ActId so r2d quarantines it!
-            conn.prepareStatement(
-                """
-                INSERT INTO approval_desk.team_precedent_card (
-                    row_id, card_id, entity_id, workflow_category, module_id, tier, lifecycle_state,
-                    ratification_channel, precedent_domain, compartment_ids, scope_filter_json,
-                    contract_bound, valid_from_kst, valid_to_kst, taint_verified_clean,
-                    structured_diff_field, structured_diff_value, prose_rule_ko, write_gate_lane,
-                    created_by_seat_id, source_approval_act_id, valid_from_seq
-                ) VALUES (
-                    ?,?,?,'NON_STATUTORY_TEAM_OPS','OPS-01','TIER_B_RATIFIED_PRECEDENT','ACTIVE_RATIFIED',
-                    'APPROVAL_CARD_ONETAP','TEAM_OPERATING_PREFERENCE',ARRAY['OPS'],'{"party_id":"CP_X"}'::jsonb,
-                    'NONE','2026-10-20','2027-01-18',TRUE,
-                    'freight_carrier_id','CARRIER_A','오염 전례 자동 격리 테스트','STAGE_5C_DEPT',
-                    'SEAT_OPS_LEAD',?,1
-                )
-                """.trimIndent(),
-            ).use { ps ->
-                ps.setObject(1, UUID.randomUUID())
-                ps.setString(2, taintedCardId)
-                ps.setString(3, mainEntity.value)
-                ps.setObject(4, rootSub.t3ActId)
-                ps.executeUpdate()
-            }
             // Hard-close 2026-10 as CLOSED_CORRECTION_WINDOW (under WR-01: zero reopening, zero CFO write into closed month!).
             conn.prepareStatement(
                 """
@@ -1588,6 +1603,30 @@ class ApprovalDeskIntegrationTest {
                 """.trimIndent(),
             ).use { ps -> ps.setObject(1, UUID.randomUUID()); ps.setString(2, mainEntity.value); ps.executeUpdate() }
             conn.commit()
+        }
+        // Seed Graph C non-statutory playbook precedent sourced from rootSub.t3ActId via :memory-engine SPI so r2d quarantines it!
+        writeGate.withEntityChainTx(mainEntity, requestedNowUtc = octTime.plusSeconds(20)) { tx ->
+            MemoryDeskTestSupportLoader.load().seedActivePrecedent(
+                tx.moduleExecutor(),
+                PrecedentCommitCommand(
+                    cardId = taintedCardId,
+                    entityId = mainEntity,
+                    workflowCategory = WorkflowCategory.NON_STATUTORY_TEAM_OPS.name,
+                    moduleId = "OPS-01",
+                    compartmentId = "OPS",
+                    scopeFilter = mapOf("party_id" to "CP_X"),
+                    validFromLocalDate = LocalDate.of(2026, 10, 20),
+                    validToLocalDate = LocalDate.of(2027, 1, 18),
+                    structuredDiffField = "freight_carrier_id",
+                    structuredDiffValue = "CARRIER_A",
+                    proseRuleText = "오염 전례 자동 격리 테스트",
+                    writeGateLane = "STAGE_5C_DEPT",
+                    createdBySeatId = "SEAT_OPS_LEAD",
+                    sourceApprovalActId = rootSub.t3ActId,
+                    sourceEventId = rootEventId,
+                    recordedSeq = 1L,
+                ),
+            )
         }
 
         // WR-01: CFO attempting to reopen closed month 2026-10 -> ERR_WR01_PERIOD_REOPEN_FORBIDDEN.
@@ -1653,7 +1692,7 @@ class ApprovalDeskIntegrationTest {
                 originalOccurredOn = LocalDate.of(2026, 10, 20), originalAttributedPeriod = periodOct,
                 reasonCode = "WRONG_UNIT_PRICE", vatAmendmentGround = VatAmendmentGround.ART70_5_MATERIAL_ERROR,
                 statutoryFilingDeadlineKst = LocalDate.of(2026, 11, 19),
-                memoryPurgeHook = { _, _, evIds -> purgedHookCaptured.addAll(evIds); evIds.size },
+                memoryPurgeHook = { _, _, evIds, _ -> purgedHookCaptured.addAll(evIds); evIds.size },
                 nowUtc = nov15,
             ),
         )
@@ -1691,8 +1730,9 @@ class ApprovalDeskIntegrationTest {
                 ps.setString(1, mainEntity.value)
                 ps.executeQuery().use { rs -> assertTrue(rs.next()); assertTrue(rs.getInt(1) >= 1, "Graph B non-cash reversal alloc must be inserted") }
             }
-            // Immutability check on r2d_unwind_packet (trg_r2d_unwind_immutable)
+            // Immutability check on r2d_unwind_packet (trg_r2d_unwind_immutable) under FORCE RLS
             conn.autoCommit = false
+            ApprovalDeskRls.setEntityContextInTx(conn, mainEntity)
             assertFailsWith<SQLException>("r2d_unwind_packet must be immutable") {
                 conn.prepareStatement("UPDATE approval_desk.r2d_unwind_packet SET card_mode = 'TAMPERED' WHERE unwind_id = ?").use { ps ->
                     ps.setObject(1, unwindRes.unwindId); ps.executeUpdate()
@@ -1868,9 +1908,10 @@ class ApprovalDeskIntegrationTest {
             sampleSize = 15, defectCount = 0, trapSuiteSize = 50, trapSuitePassed = true,
             passed = true, checkedAtUtc = now.minusSeconds(95L * 86_400L), reviewerSeatId = "SEAT_CFO",
         )
-        // Prove crutch_blind_check is immutable (trg_crutch_blind_immutable).
+        // Prove crutch_blind_check is immutable (trg_crutch_blind_immutable) under FORCE RLS.
         writerPool.connection.use { conn ->
             conn.autoCommit = false
+            ApprovalDeskRls.setEntityContextInTx(conn, mainEntity)
             assertFailsWith<SQLException>("crutch_blind_check must be immutable") {
                 conn.prepareStatement("UPDATE approval_desk.crutch_blind_check SET passed = FALSE WHERE check_id = ?").use { ps ->
                     ps.setObject(1, lapsedCheckId); ps.executeUpdate()
@@ -2170,7 +2211,7 @@ class ApprovalDeskIntegrationTest {
         val vote1 = deskEngine.castComm398BoardVote(mainEntity, resId, cfo, nowUtc = now.plusSeconds(15))
         assertFalse(vote1.quorumMet)
         assertEquals("PENDING_BOARD_QUORUM", vote1.status)
-        assertEquals(1, m4Scoreboard.queryComm398PendingQueue(mainEntity).count { it.resolutionId == resId })
+        assertEquals(1, m4Scoreboard.queryComm398PendingQueue(mainEntity, caller = cfo).count { it.resolutionId == resId })
 
         // Disinterested director #2 (Outside Director) -> 2/3 (quorum met!).
         val vote2 = deskEngine.castComm398BoardVote(mainEntity, resId, outsideDir, nowUtc = now.plusSeconds(20))
@@ -2332,6 +2373,7 @@ class ApprovalDeskIntegrationTest {
                 authService.registerWebAuthnPasskey(
                     mainEntity, "cred_cfo_p256", staffActor.personTokenId!!, staffActor.principalKeyId!!, rpId,
                     Base64.getEncoder().encodeToString(idpKeyPair.public.encoded),
+                    caller = staffActor,
                 )
             }.code,
         )
@@ -2340,6 +2382,7 @@ class ApprovalDeskIntegrationTest {
         authService.registerWebAuthnPasskey(
             mainEntity, "cred_temp_revoke", cfo.personTokenId!!, cfo.principalKeyId!!, rpId,
             Base64.getEncoder().encodeToString(tempKp.public.encoded),
+            caller = cfo,
         )
         authService.revokeWebAuthnPasskey(mainEntity, "cred_temp_revoke", cfo, now)
         assertEquals(
@@ -2647,6 +2690,42 @@ class ApprovalDeskIntegrationTest {
         )
         assertEquals(RecoveryQuorumState.EXECUTED, executed.state)
         assertNotNull(executed.executedActId)
+        // B-06: Verify CREDENTIAL_RESET concretely revoked SEAT_FIN_MGR's credential, then re-enroll fresh replacement device for test12/test13.
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                "SELECT status, valid_from_seq FROM public.t1_person_credential WHERE entity_id = ? AND person_token_id = ? AND valid_to_seq IS NULL ORDER BY valid_from_seq DESC LIMIT 1",
+            ).use { ps ->
+                ps.setString(1, mainEntity.value)
+                ps.setString(2, finMgr.personTokenId!!)
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next(), "Revoked credential version must exist after B-06 CREDENTIAL_RESET")
+                    assertEquals("REVOKED", rs.getString("status"), "B-06 CREDENTIAL_RESET must concretely revoke t1_person_credential")
+                    val revSeq = rs.getLong("valid_from_seq")
+                    val nextSeq = revSeq + 1L
+                    conn.prepareStatement(
+                        "UPDATE public.t1_person_credential SET valid_to_seq = ? WHERE entity_id = ? AND person_token_id = ? AND valid_to_seq IS NULL",
+                    ).use { u ->
+                        u.setLong(1, nextSeq)
+                        u.setString(2, mainEntity.value)
+                        u.setString(3, finMgr.personTokenId!!)
+                        u.executeUpdate()
+                    }
+                    conn.prepareStatement(
+                        "INSERT INTO public.t1_person_credential (row_id, entity_id, person_token_id, principal_key_id, hw_key_id, status, valid_from_seq) VALUES (?,?,?,?,?,'ACTIVE',?)",
+                    ).use { ins ->
+                        ins.setObject(1, UUID.randomUUID())
+                        ins.setString(2, mainEntity.value)
+                        ins.setString(3, finMgr.personTokenId!!)
+                        ins.setString(4, finMgr.principalKeyId!!)
+                        ins.setString(5, "hw_fin_mgr_reenrolled")
+                        ins.setLong(6, nextSeq)
+                        ins.executeUpdate()
+                    }
+                }
+            }
+            conn.commit()
+        }
 
         // Also prove Passkey-verified veto/cancel state transition.
         val reqCancel = authService.initiateRecoveryRequest(mainEntity, "REC_EXEC_2OF3", "SEAT_OPS_LEAD", "CREDENTIAL_RESET", "FALSE_ALARM", ceo, now.plusSeconds(26L * 3600L))
@@ -2785,30 +2864,30 @@ class ApprovalDeskIntegrationTest {
         // Record aggregate ignored-card counts (zero person IDs) for M4 View 2.
         deskEngine.recordIgnoredCardsAggregate(mainEntity, LocalDate.of(2026, 11, 20), "FN-01", UrgencyTier.ROUTINE, CardPattern.STANDARD, ignoredCount = 4, createdCount = 10)
 
-        // Query ALL 5 M4 Read-Only CFO SQL Views via l0_pack_reader!
-        val v1Margin = m4Scoreboard.queryRealizedMarginCashTimeline(mainEntity)
+        // Query ALL 5 M4 Read-Only CFO SQL Views via l0_pack_reader with DB-verified CFO caller (B-03)!
+        val v1Margin = m4Scoreboard.queryRealizedMarginCashTimeline(mainEntity, caller = cfo)
         val novMargin = v1Margin.first { it.attributedPeriod == "2026-11" }
         assertEquals(100_000_000L, novMargin.realizedRevenueMinor)
         assertTrue(novMargin.realizedCostMinor >= 65_000_000L, "COGS (60M) + K-GAAP 8100 SG&A (5M) must both be captured")
         assertEquals(35_000_000L, novMargin.netCashDeltaMinor, "Cash +100M - 60M - 5M (1030 bank) = 35M")
         assertEquals(novMargin.realizedRevenueMinor - novMargin.realizedCostMinor, novMargin.realizedMarginMinor)
 
-        val v2Pending = m4Scoreboard.queryPendingPumeuiAndIgnoredQueue(mainEntity)
+        val v2Pending = m4Scoreboard.queryPendingPumeuiAndIgnoredQueue(mainEntity, caller = cfo)
         // Exact equality proves zero 2x join double-count even when FN-01 has BOTH 5C and 5D pending cards (B-09)!
         assertEquals(4, v2Pending.sumOf { it.aggregateIgnoredCards }, "View 2 MUST NOT double-count aggregate_ignored_cards across 5C/5D")
         assertTrue(v2Pending.sumOf { it.pendingCount } >= 1)
 
-        val v3Rates = m4Scoreboard.queryObjectReversalEditRates(mainEntity)
+        val v3Rates = m4Scoreboard.queryObjectReversalEditRates(mainEntity, caller = cfo)
         assertTrue(v3Rates.any { it.humanEditedCount >= 1 }, "View 3 must report object-level human edits")
         assertTrue(v3Rates.any { it.reversalCount >= 1 }, "View 3 must report object-level reversals")
         assertTrue(v3Rates.any { it.spotOverrideCount >= 1 }, "View 3 must report un-suppressible SPOT_OVERRIDE count")
 
-        val v4Comm398 = m4Scoreboard.queryComm398PendingQueue(mainEntity)
+        val v4Comm398 = m4Scoreboard.queryComm398PendingQueue(mainEntity, caller = cfo)
         assertTrue(v4Comm398.isNotEmpty(), "View 4 must surface open Art. 398 related-party resolution")
         assertEquals(2, v4Comm398.first().requiredTwoThirdsVotes)
         assertEquals(1, v4Comm398.first().recusedDirectorCount)
 
-        val v5A04 = m4Scoreboard.queryA04ModuleRungStatus(mainEntity)
+        val v5A04 = m4Scoreboard.queryA04ModuleRungStatus(mainEntity, caller = cfo)
         val mf03Status = v5A04.first { it.moduleId == "MF-03" }
         assertEquals("RUNG_2_DRAFT", mf03Status.evalRung)
         assertEquals(0, mf03Status.graduatedActionCount, "MF-03 auto-fallback must clear graduated_action_specs")
@@ -3028,13 +3107,20 @@ class ApprovalDeskIntegrationTest {
             }.code,
         )
 
-        // 3. B-14: Descendant double-reversal block + live SQL brain.memory_docs REVOKED & brain.memory_embeddings DELETE!
+        // 3. B-14 + B-02: Descendant double-reversal block + real :memory-engine brain.memory_docs REVOKED & brain.memory_embeddings DELETE!
         val prevChildId = writerPool.connection.use { conn ->
-            conn.prepareStatement(
-                "SELECT affected_event_ids[2] FROM approval_desk.r2d_unwind_packet WHERE entity_id = ? AND cardinality(affected_event_ids) >= 2 LIMIT 1",
-            ).use { ps ->
-                ps.setString(1, mainEntity.value)
-                ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getObject(1) as UUID }
+            conn.autoCommit = false
+            ApprovalDeskRls.setEntityContextInTx(conn, mainEntity)
+            try {
+                conn.prepareStatement(
+                    "SELECT affected_event_ids[2] FROM approval_desk.r2d_unwind_packet WHERE entity_id = ? AND cardinality(affected_event_ids) >= 2 LIMIT 1",
+                ).use { ps ->
+                    ps.setString(1, mainEntity.value)
+                    ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getObject(1) as UUID }
+                }
+            } finally {
+                conn.rollback()
+                conn.autoCommit = true
             }
         }
         assertEquals(
@@ -3050,7 +3136,7 @@ class ApprovalDeskIntegrationTest {
             }.code,
         )
 
-        // Prove explicit brain.memory_docs REVOKED + DELETE FROM brain.memory_embeddings against live PG18!
+        // Prove explicit brain.memory_docs REVOKED + DELETE FROM brain.memory_embeddings via real :memory-engine MemoryDeskPort SPI!
         val memEvent = writeGate.submit(
             SubmitBundle(
                 entityId = mainEntity, actor = finMgr, packId = "vendor.finance.v1", moduleId = "FN-01",
@@ -3064,85 +3150,45 @@ class ApprovalDeskIntegrationTest {
             ),
         )
         val memDocId = UUID.randomUUID()
-        java.sql.DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { adminConn ->
-            adminConn.autoCommit = true
-            val brainPreExisted = adminConn.createStatement().use { st ->
-                st.executeQuery("SELECT to_regclass('brain.memory_docs') IS NOT NULL").use { rs ->
-                    rs.next() && rs.getBoolean(1)
-                }
-            }
-            adminConn.createStatement().use { st ->
-                if (!brainPreExisted) {
-                    st.execute("CREATE SCHEMA IF NOT EXISTS brain")
-                    st.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS brain.memory_docs (
-                            doc_id UUID PRIMARY KEY, entity_id TEXT NOT NULL, source_kind TEXT NOT NULL,
-                            source_event_id UUID, cited_event_ids UUID[] NOT NULL DEFAULT '{}', source_card_id TEXT,
-                            compartment_id TEXT NOT NULL, doc_status TEXT NOT NULL, ai_discoverable BOOLEAN NOT NULL DEFAULT TRUE,
-                            occurred_at_kst TIMESTAMPTZ NOT NULL, search_text TEXT NOT NULL
-                        )
-                        """.trimIndent(),
-                    )
-                    st.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS brain.memory_embeddings (
-                            doc_id UUID NOT NULL REFERENCES brain.memory_docs(doc_id) ON DELETE CASCADE,
-                            model_id TEXT NOT NULL, entity_id TEXT NOT NULL, embedding_dim INTEGER NOT NULL,
-                            embedding DOUBLE PRECISION[] NOT NULL, PRIMARY KEY (doc_id, model_id)
-                        )
-                        """.trimIndent(),
-                    )
-                }
-                st.execute("GRANT USAGE ON SCHEMA brain TO ${cfg.writerRole}")
-                st.execute("GRANT SELECT, UPDATE ON brain.memory_docs TO ${cfg.writerRole}")
-                st.execute("GRANT SELECT, DELETE ON brain.memory_embeddings TO ${cfg.writerRole}")
-            }
-            adminConn.prepareStatement(
-                """
-                INSERT INTO brain.memory_docs (
-                    doc_id, entity_id, source_kind, source_event_id, compartment_id,
-                    doc_status, ai_discoverable, occurred_at_kst, search_text
-                ) VALUES (?,?,'EVENT_NOTE',?,'FINANCE','ACTIVE',TRUE,now(),'synthetic B14 test doc')
-                """.trimIndent(),
-            ).use { ps -> ps.setObject(1, memDocId); ps.setString(2, mainEntity.value); ps.setObject(3, memEvent.eventId!!); ps.executeUpdate() }
-            adminConn.prepareStatement(
-                "INSERT INTO brain.memory_embeddings (doc_id, model_id, entity_id, embedding_dim, embedding) VALUES (?,'test-embed-v1',?,2,ARRAY[0.1,0.2]::DOUBLE PRECISION[])",
-            ).use { ps -> ps.setObject(1, memDocId); ps.setString(2, mainEntity.value); ps.executeUpdate() }
-            try {
-                val memUnwind = deskEngine.executeR2dUnwind(
-                    R2dUnwindRequest(
-                        entityId = mainEntity, rootEventId = memEvent.eventId!!, actor = cfo,
-                        originalOccurredOn = LocalDate.of(2026, 11, 21), originalAttributedPeriod = periodNov,
-                        reasonCode = "B14_MEM_PURGE", nowUtc = now.plusSeconds(18),
-                    ),
-                )
-                assertEquals(1, memUnwind.purgedMemoryDocCount)
-                adminConn.prepareStatement("SELECT doc_status, ai_discoverable FROM brain.memory_docs WHERE doc_id = ?").use { ps ->
-                    ps.setObject(1, memDocId)
-                    ps.executeQuery().use { rs -> assertTrue(rs.next()); assertEquals("REVOKED", rs.getString(1)); assertFalse(rs.getBoolean(2)) }
-                }
-                adminConn.prepareStatement("SELECT COUNT(*) FROM brain.memory_embeddings WHERE doc_id = ?").use { ps ->
-                    ps.setObject(1, memDocId)
-                    ps.executeQuery().use { rs -> assertTrue(rs.next()); assertEquals(0, rs.getInt(1), "Revoked embeddings MUST be physically deleted") }
-                }
-            } finally {
-                if (brainPreExisted) {
-                    adminConn.prepareStatement("DELETE FROM brain.memory_embeddings WHERE doc_id = ?").use { ps -> ps.setObject(1, memDocId); ps.executeUpdate() }
-                    adminConn.prepareStatement("DELETE FROM brain.memory_docs WHERE doc_id = ?").use { ps -> ps.setObject(1, memDocId); ps.executeUpdate() }
-                } else {
-                    adminConn.createStatement().use { st -> st.execute("DROP SCHEMA IF EXISTS brain CASCADE") }
-                }
-            }
+        val memoryTestSupport = MemoryDeskTestSupportLoader.load()
+        writeGate.withEntityChainTx(mainEntity, requestedNowUtc = now.plusSeconds(17)) { tx ->
+            memoryTestSupport.seedMemoryDocWithEmbedding(
+                exec = tx.moduleExecutor(),
+                entityId = mainEntity,
+                docId = memDocId,
+                sourceEventId = memEvent.eventId!!,
+                compartmentId = "FINANCE",
+                searchText = "synthetic B14 test doc",
+            )
         }
+        val memUnwind = deskEngine.executeR2dUnwind(
+            R2dUnwindRequest(
+                entityId = mainEntity, rootEventId = memEvent.eventId!!, actor = cfo,
+                originalOccurredOn = LocalDate.of(2026, 11, 21), originalAttributedPeriod = periodNov,
+                reasonCode = "B14_MEM_PURGE", nowUtc = now.plusSeconds(18),
+            ),
+        )
+        assertEquals(1, memUnwind.purgedMemoryDocCount)
+        val docState = memoryTestSupport.inspectMemoryDoc(writerPool, mainEntity, memDocId)
+        assertNotNull(docState)
+        assertEquals("REVOKED", docState.first)
+        assertFalse(docState.second)
+        assertEquals(0, memoryTestSupport.countEmbeddings(writerPool, mainEntity, memDocId), "Revoked embeddings MUST be physically deleted")
 
         // 4. M-07: C4 act-confusion replay — unrelated CFO 5D SIGN act or FN-01 unlock act replayed onto OPS-01 MUST fail!
         val cfoUnlockFn01Act = writerPool.connection.use { conn ->
-            conn.prepareStatement(
-                "SELECT cfo_unlock_act_id FROM approval_desk.lane_5b_rollout_gate WHERE entity_id = ? AND module_id = 'FN-01' AND valid_to_seq IS NULL LIMIT 1",
-            ).use { ps ->
-                ps.setString(1, mainEntity.value)
-                ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getObject(1) as UUID }
+            conn.autoCommit = false
+            ApprovalDeskRls.setEntityContextInTx(conn, mainEntity)
+            try {
+                conn.prepareStatement(
+                    "SELECT cfo_unlock_act_id FROM approval_desk.lane_5b_rollout_gate WHERE entity_id = ? AND module_id = 'FN-01' AND valid_to_seq IS NULL LIMIT 1",
+                ).use { ps ->
+                    ps.setString(1, mainEntity.value)
+                    ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getObject(1) as UUID }
+                }
+            } finally {
+                conn.rollback()
+                conn.autoCommit = true
             }
         }
         assertEquals(

@@ -5,6 +5,8 @@ import kr.ai.os.core.ActorRef
 import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
+import kr.ai.os.core.LedgerLegInput
+import kr.ai.os.core.ModuleTxExecutor
 import kr.ai.os.core.OriginSurface
 import kr.ai.os.core.OriginTaint
 import kr.ai.os.core.PeriodId
@@ -79,6 +81,52 @@ object Wr01ClosedPeriodGuard {
                     ps.setString(1, cand.value)
                     ps.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
                 }
+                if (provisioned) return cand
+            }
+        }
+        throw Layer0Error(
+            "ERR_NO_NEXT_OPEN_PERIOD_PROVISIONED",
+            "No OPEN pre-provisioned period found after '${closedPeriod.value}' for entity=${entityId.value} book=$bookId",
+        )
+    }
+
+    fun queryPeriodState(exec: kr.ai.os.core.ModuleTxExecutor, entityId: EntityId, bookId: String, period: PeriodId): String =
+        exec.queryReadOnly(
+            sql = """
+                SELECT state
+                FROM public.period
+                WHERE entity_id = ? AND book_id = ? AND period_id = ? AND valid_to_seq IS NULL
+                ORDER BY valid_from_seq DESC LIMIT 1
+            """.trimIndent(),
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, bookId)
+                ps.setString(3, period.value)
+            },
+            mapper = { rs -> if (rs.next()) rs.getString("state") else "OPEN" },
+        )
+
+    fun assertPeriodOpenForWrite(exec: kr.ai.os.core.ModuleTxExecutor, entityId: EntityId, bookId: String, period: PeriodId) {
+        val state = queryPeriodState(exec, entityId, bookId, period)
+        if (state != "OPEN") {
+            throw Layer0Error(
+                "ERR_CLOSED_PERIOD_LOCKED",
+                "WR-01 hard-locked closed period '${period.value}' (book=$bookId, state=$state): zero reopening; post reversing entry in next OPEN period",
+            )
+        }
+    }
+
+    fun resolveNextOpenPeriod(exec: kr.ai.os.core.ModuleTxExecutor, entityId: EntityId, bookId: String, closedPeriod: PeriodId): PeriodId {
+        val baseYm = YearMonth.parse(closedPeriod.value.substring(0, 7), PERIOD_FMT)
+        for (offset in 1..24) {
+            val cand = PeriodId(baseYm.plusMonths(offset.toLong()).format(PERIOD_FMT))
+            val state = queryPeriodState(exec, entityId, bookId, cand)
+            if (state == "OPEN") {
+                val provisioned = exec.queryReadOnly(
+                    sql = "SELECT public.fn_period_partitions_provisioned(?)",
+                    binder = { ps -> ps.setString(1, cand.value) },
+                    mapper = { rs -> rs.next() && rs.getBoolean(1) },
+                )
                 if (provisioned) return cand
             }
         }
@@ -388,6 +436,38 @@ object CommercialAct398Guard {
         return RelatedPartyInterest(seats, persons, principals)
     }
 
+    fun lookupRelatedPartyInterest(
+        exec: kr.ai.os.core.ModuleTxExecutor,
+        entityId: EntityId,
+        counterpartyId: String?,
+    ): RelatedPartyInterest {
+        if (counterpartyId.isNullOrBlank()) {
+            return RelatedPartyInterest(emptySet(), emptySet(), emptySet())
+        }
+        return exec.queryReadOnly(
+            sql = """
+                SELECT interested_seat_id, interested_person_token_id, interested_principal_key_id
+                FROM approval_desk.related_party_registry
+                WHERE entity_id = ? AND counterparty_id = ? AND valid_to_seq IS NULL
+            """.trimIndent(),
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, CanonicalJson.normalizeNfc(counterpartyId).trim())
+            },
+            mapper = { rs ->
+                val seats = linkedSetOf<String>()
+                val persons = linkedSetOf<String>()
+                val principals = linkedSetOf<String>()
+                while (rs.next()) {
+                    seats.add(rs.getString(1))
+                    persons.add(rs.getString(2))
+                    principals.add(rs.getString(3))
+                }
+                RelatedPartyInterest(seats, persons, principals)
+            },
+        )
+    }
+
     fun assertNotRecused(
         interest: RelatedPartyInterest,
         actor: ActorRef,
@@ -488,6 +568,8 @@ object StaffAiAndSplittingGuard {
     /**
      * Verifies in PostgreSQL (`t1_org_seat`, `t1_seat_holding`, `t1_agent_identity`) that the acting human
      * or sponsoring human seat holds active CFO authority so `isCfoCrossDepartmentRead` can never be caller-spoofed.
+     * Clamps seat verification time to `GREATEST(dbClockNow, entityChainLastAt, nowUtc)` so backdated `nowUtc`
+     * cannot resurrect expired acting CFO holdings.
      */
     fun verifyCfoCrossDeptReadAuthority(
         conn: Connection,
@@ -495,9 +577,23 @@ object StaffAiAndSplittingGuard {
         actor: ActorRef,
         nowUtc: Instant,
     ) {
+        val dbNow = conn.prepareStatement("SELECT clock_timestamp()").use { ps ->
+            ps.executeQuery().use { rs -> rs.next(); rs.getTimestamp(1).toInstant() }
+        }
+        val chainLastAt = conn.prepareStatement(
+            "SELECT MAX(last_recorded_at) FROM t3.entity_chain_head WHERE entity_id = ?",
+        ).use { ps ->
+            ps.setString(1, entityId.value)
+            ps.executeQuery().use { rs -> if (rs.next()) rs.getTimestamp(1)?.toInstant() else null }
+        }
+        var clampedNow = if (nowUtc.isAfter(dbNow)) nowUtc else dbNow
+        if (chainLastAt != null && chainLastAt.isAfter(clampedNow)) {
+            clampedNow = chainLastAt
+        }
+
         val targetSeatId = when (actor.actorKind) {
             ActorKind.HUMAN -> {
-                kr.ai.os.core.WriteGate.verifyActiveHumanSeat(conn, entityId, actor, nowUtc)
+                kr.ai.os.core.WriteGate.verifyActiveHumanSeat(conn, entityId, actor, clampedNow)
                 actor.seatId!!
             }
             ActorKind.AGENT -> {
@@ -580,6 +676,7 @@ object StaffAiAndSplittingGuard {
 
     /**
      * Deterministic rolling 24h & 30d `(counterparty, contract)` transaction-splitting guard (`쪼개기 결재 차단`).
+     * When `contractId == "__ANY__"` (wildcard policy), sums across ALL `contract_id`s for `(entity_id, counterparty_id)`.
      */
     fun assertNoTransactionSplitting(
         conn: Connection,
@@ -597,13 +694,14 @@ object StaffAiAndSplittingGuard {
         }
         val normCp = CanonicalJson.normalizeNfc(counterpartyId).trim()
         val normContract = CanonicalJson.normalizeNfc(contractId.orEmpty()).trim().ifEmpty { NO_CONTRACT_BUCKET }
+        val sumAllContracts = normContract == "__ANY__"
         conn.prepareStatement("SELECT pg_advisory_xact_lock(?)").use { ps ->
             ps.setLong(1, CanonicalJson.advisoryKeyInt64("AD_SPLIT_GUARD", "${entityId.value}:$normCp:$normContract"))
             ps.execute()
         }
         val effNow = clampMonotonicSpendClock(conn, entityId, nowUtc)
-        val prior24h = sumRollingSpend(conn, entityId, normCp, normContract, effNow.minusSeconds(86_400L), effNow)
-        val prior30d = sumRollingSpend(conn, entityId, normCp, normContract, effNow.minusSeconds(30L * 86_400L), effNow)
+        val prior24h = sumRollingSpend(conn, entityId, normCp, normContract, effNow.minusSeconds(86_400L), effNow, sumAllContracts)
+        val prior30d = sumRollingSpend(conn, entityId, normCp, normContract, effNow.minusSeconds(30L * 86_400L), effNow, sumAllContracts)
         val aiFlag = if (actor.actorKind == ActorKind.AGENT) " [HIGH_SEV_AI_SPLITTING_DEFECT]" else ""
         val cum24h = try {
             Math.addExact(prior24h, functionalKrwMinor)
@@ -695,7 +793,27 @@ object StaffAiAndSplittingGuard {
         contractId: String,
         fromUtc: Instant,
         toUtc: Instant,
+        sumAllContracts: Boolean,
     ): Long {
+        if (sumAllContracts) {
+            conn.prepareStatement(
+                """
+                SELECT COALESCE(SUM(functional_krw_minor), 0)
+                FROM approval_desk.splitting_spend_ledger
+                WHERE entity_id = ? AND counterparty_id = ?
+                  AND recorded_at_utc >= ? AND recorded_at_utc <= ?
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, counterpartyId)
+                ps.setTimestamp(3, Timestamp.from(fromUtc))
+                ps.setTimestamp(4, Timestamp.from(toUtc))
+                ps.executeQuery().use { rs ->
+                    rs.next()
+                    return rs.getLong(1)
+                }
+            }
+        }
         conn.prepareStatement(
             """
             SELECT COALESCE(SUM(functional_krw_minor), 0)
@@ -715,4 +833,310 @@ object StaffAiAndSplittingGuard {
             }
         }
     }
+
+    fun assertNoTransactionSplitting(
+        exec: kr.ai.os.core.ModuleTxExecutor,
+        entityId: EntityId,
+        counterpartyId: String,
+        contractId: String?,
+        functionalKrwMinor: Long,
+        rolling24hCapMinor: Long,
+        rolling30dCapMinor: Long,
+        actor: ActorRef,
+        nowUtc: Instant,
+    ) {
+        if (functionalKrwMinor <= 0L) {
+            throw Layer0Error("ERR_INVALID_AMOUNT", "Functional KRW amount must be > 0")
+        }
+        val normCp = CanonicalJson.normalizeNfc(counterpartyId).trim()
+        val normContract = CanonicalJson.normalizeNfc(contractId.orEmpty()).trim().ifEmpty { NO_CONTRACT_BUCKET }
+        val sumAllContracts = normContract == "__ANY__"
+        exec.advisoryXactLock("AD_SPLIT_GUARD", "$normCp:$normContract")
+        val maxTs = exec.queryReadOnly(
+            sql = "SELECT MAX(recorded_at_utc) FROM approval_desk.splitting_spend_ledger WHERE entity_id = ?",
+            binder = { ps -> ps.setString(1, entityId.value) },
+            mapper = { rs -> if (rs.next()) rs.getTimestamp(1)?.toInstant() else null },
+        )
+        val effNow = if (maxTs != null && nowUtc.isBefore(maxTs)) maxTs else nowUtc
+        val prior24h = sumRollingSpend(exec, entityId, normCp, normContract, effNow.minusSeconds(86_400L), effNow, sumAllContracts)
+        val prior30d = sumRollingSpend(exec, entityId, normCp, normContract, effNow.minusSeconds(30L * 86_400L), effNow, sumAllContracts)
+        val aiFlag = if (actor.actorKind == ActorKind.AGENT) " [HIGH_SEV_AI_SPLITTING_DEFECT]" else ""
+        val cum24h = try {
+            Math.addExact(prior24h, functionalKrwMinor)
+        } catch (_: ArithmeticException) {
+            throw Layer0Error(
+                "ERR_TRANSACTION_SPLITTING_BLOCKED",
+                "HARD_BLOCK (쪼개기 결재 차단)$aiFlag: 24h cumulative spend overflow for ($normCp, $normContract)",
+            )
+        }
+        val cum30d = try {
+            Math.addExact(prior30d, functionalKrwMinor)
+        } catch (_: ArithmeticException) {
+            throw Layer0Error(
+                "ERR_TRANSACTION_SPLITTING_BLOCKED",
+                "HARD_BLOCK (쪼개기 결재 차단)$aiFlag: 30d cumulative spend overflow for ($normCp, $normContract)",
+            )
+        }
+        if (cum24h > rolling24hCapMinor) {
+            throw Layer0Error(
+                "ERR_TRANSACTION_SPLITTING_BLOCKED",
+                "HARD_BLOCK (쪼개기 결재 차단)$aiFlag: 24h cumulative $cum24h KRW for ($normCp, $normContract) exceeds cap $rolling24hCapMinor KRW",
+            )
+        }
+        if (cum30d > rolling30dCapMinor) {
+            throw Layer0Error(
+                "ERR_TRANSACTION_SPLITTING_BLOCKED",
+                "HARD_BLOCK (쪼개기 결재 차단)$aiFlag: 30d cumulative $cum30d KRW for ($normCp, $normContract) exceeds cap $rolling30dCapMinor KRW",
+            )
+        }
+    }
+
+    fun recordSpendInTx(
+        exec: kr.ai.os.core.ModuleTxExecutor,
+        entityId: EntityId,
+        counterpartyId: String,
+        contractId: String?,
+        recordType: String,
+        functionalKrwMinor: Long,
+        recordedAtUtc: Instant,
+        eventId: UUID?,
+        stagedProposalId: UUID?,
+        authorityActId: UUID,
+    ): UUID {
+        val spendId = UUID.randomUUID()
+        val normCp = CanonicalJson.normalizeNfc(counterpartyId).trim()
+        val normContract = CanonicalJson.normalizeNfc(contractId.orEmpty()).trim().ifEmpty { NO_CONTRACT_BUCKET }
+        exec.executeModuleOwnedWrite(
+            allowedSchema = "approval_desk",
+            sql = """
+                INSERT INTO approval_desk.splitting_spend_ledger
+                    (spend_id, entity_id, counterparty_id, contract_id, record_type, functional_krw_minor,
+                     recorded_at_utc, event_id, staged_proposal_id, authority_act_id)
+                VALUES (?,?,?,?,?,?,?,?,?,?)
+            """.trimIndent(),
+            binder = { ps ->
+                ps.setObject(1, spendId)
+                ps.setString(2, entityId.value)
+                ps.setString(3, normCp)
+                ps.setString(4, normContract)
+                ps.setString(5, recordType)
+                ps.setLong(6, functionalKrwMinor)
+                ps.setTimestamp(7, Timestamp.from(recordedAtUtc))
+                if (eventId != null) ps.setObject(8, eventId) else ps.setNull(8, java.sql.Types.OTHER)
+                if (stagedProposalId != null) ps.setObject(9, stagedProposalId) else ps.setNull(9, java.sql.Types.OTHER)
+                ps.setObject(10, authorityActId)
+            },
+        )
+        return spendId
+    }
+
+    private fun sumRollingSpend(
+        exec: kr.ai.os.core.ModuleTxExecutor,
+        entityId: EntityId,
+        counterpartyId: String,
+        contractId: String,
+        fromUtc: Instant,
+        toUtc: Instant,
+        sumAllContracts: Boolean,
+    ): Long = if (sumAllContracts) {
+        exec.queryReadOnly(
+            sql = """
+                SELECT COALESCE(SUM(functional_krw_minor), 0)
+                FROM approval_desk.splitting_spend_ledger
+                WHERE entity_id = ? AND counterparty_id = ?
+                  AND recorded_at_utc >= ? AND recorded_at_utc <= ?
+            """.trimIndent(),
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, counterpartyId)
+                ps.setTimestamp(3, Timestamp.from(fromUtc))
+                ps.setTimestamp(4, Timestamp.from(toUtc))
+            },
+            mapper = { rs -> rs.next(); rs.getLong(1) },
+        )
+    } else {
+        exec.queryReadOnly(
+            sql = """
+                SELECT COALESCE(SUM(functional_krw_minor), 0)
+                FROM approval_desk.splitting_spend_ledger
+                WHERE entity_id = ? AND counterparty_id = ? AND contract_id = ?
+                  AND recorded_at_utc >= ? AND recorded_at_utc <= ?
+            """.trimIndent(),
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, counterpartyId)
+                ps.setString(3, contractId)
+                ps.setTimestamp(4, Timestamp.from(fromUtc))
+                ps.setTimestamp(5, Timestamp.from(toUtc))
+            },
+            mapper = { rs -> rs.next(); rs.getLong(1) },
+        )
+    }
 }
+
+/**
+ * B-06 Entity Application Freeze Guard:
+ * Enforces fail-closed `ERR_APPLICATION_FROZEN` across all primary and secondary mutating endpoints
+ * while `approval_desk.entity_shadow_policy.application_frozen = TRUE`.
+ */
+object EntityFreezeGuard {
+    fun assertNotFrozen(conn: Connection, entityId: EntityId) {
+        conn.prepareStatement(
+            "SELECT application_frozen, freeze_reason_code FROM approval_desk.entity_shadow_policy WHERE entity_id = ?",
+        ).use { ps ->
+            ps.setString(1, entityId.value)
+            ps.executeQuery().use { rs ->
+                if (rs.next() && rs.getBoolean(1)) {
+                    throw Layer0Error(
+                        "ERR_APPLICATION_FROZEN",
+                        "Entity '${entityId.value}' application is frozen (${rs.getString(2)})",
+                    )
+                }
+            }
+        }
+    }
+
+    fun assertNotFrozen(exec: ModuleTxExecutor, entityId: EntityId) {
+        val frozenReason = exec.queryReadOnly(
+            sql = "SELECT application_frozen, freeze_reason_code FROM approval_desk.entity_shadow_policy WHERE entity_id = ?",
+            binder = { ps -> ps.setString(1, entityId.value) },
+            mapper = { rs ->
+                if (rs.next() && rs.getBoolean(1)) rs.getString(2) ?: "FROZEN" else null
+            },
+        )
+        if (frozenReason != null) {
+            throw Layer0Error(
+                "ERR_APPLICATION_FROZEN",
+                "Entity '${entityId.value}' application is frozen ($frozenReason)",
+            )
+        }
+    }
+}
+
+/**
+ * B-03 transaction-scoped PostgreSQL GUC helper ensuring every standalone `:approval-desk`
+ * connection binds `app.current_entity_id` strictly within the active transaction.
+ */
+object ApprovalDeskRls {
+    fun setEntityContextInTx(conn: Connection, entityId: EntityId) {
+        conn.prepareStatement("SELECT set_config('app.current_entity_id', ?, true)").use { ps ->
+            ps.setString(1, entityId.value)
+            ps.execute()
+        }
+    }
+}
+
+/**
+ * B-04 Closed Internal-Origin Allow-List Wrapper (`UntaintedPayload<T>`):
+ * Lane 5A auto-commit eligibility requires an explicit positive allow-list match
+ * (`INTERNAL_TRUSTED`, zero security fence tags, zero external overlays), never a negative
+ * `!EXTERNAL_UNTRUSTED` check.
+ */
+class UntaintedPayload<T> private constructor(
+    val value: T,
+    val taint: TaintEnvelope,
+) {
+    companion object {
+        val CLOSED_INTERNAL_ORIGIN_ALLOWLIST: Set<OriginTaint> = setOf(OriginTaint.INTERNAL_TRUSTED)
+
+        fun isEligibleForLane5A(taint: TaintEnvelope): Boolean =
+            taint.origin in CLOSED_INTERNAL_ORIGIN_ALLOWLIST &&
+                taint.fenceTags.isEmpty() &&
+                taint.overlayIds.isEmpty()
+
+        fun <T> wrapOrThrow(value: T, taint: TaintEnvelope): UntaintedPayload<T> {
+            if (!isEligibleForLane5A(taint)) {
+                throw Layer0Error(
+                    "ERR_UNTAINTED_PAYLOAD_REQUIRED",
+                    "Lane 5A requires closed internal-origin UntaintedPayload<T> (origin=${taint.origin}, fences=${taint.fenceTags}, overlays=${taint.overlayIds})",
+                )
+            }
+            return UntaintedPayload(value, taint)
+        }
+    }
+}
+
+/**
+ * BT-02 / BT-05 Fail-Closed Refusal Guard for `DISABLED_VERIFIED` shadow-scope branches.
+ * Rejects disabled branches before any DB write or model call.
+ */
+object Bt05DisabledBranchGuard {
+    const val GATE_BT02_IMAGE_PDF_OCR_INTAKE = "BT-02_image_pdf_ocr_intake"
+    const val BRANCH_FIXED_ASSETS = "fixed_assets_ledger_and_depreciation_20xx_8180"
+    const val BRANCH_MULTI_ENTITY_CONSOLIDATION = "multi_entity_rollup_consolidation"
+    const val BRANCH_EMPLOYEE_PAYROLL_HR03 = "employee_wage_payroll_hr03"
+    const val BRANCH_PLANT_STANDARD_COSTING_TX03B = "multi_stage_plant_standard_costing_tx03b"
+    const val BRANCH_LIVE_POPBILL_ETAX_KEYS = "live_popbill_etax_issuance_keys"
+
+    val DEFAULT_DISABLED_BRANCHES: Set<String> = setOf(
+        BRANCH_FIXED_ASSETS,
+        BRANCH_MULTI_ENTITY_CONSOLIDATION,
+        BRANCH_EMPLOYEE_PAYROLL_HR03,
+        BRANCH_PLANT_STANDARD_COSTING_TX03B,
+        BRANCH_LIVE_POPBILL_ETAX_KEYS,
+    )
+
+    val ALL_DISABLED_VERIFIED_GATES: Set<String> = DEFAULT_DISABLED_BRANCHES + GATE_BT02_IMAGE_PDF_OCR_INTAKE
+
+    fun detectDisabledBranch(
+        moduleId: String,
+        recordType: String,
+        extraMetadata: Map<String, Any?> = emptyMap(),
+        disabledBranches: Set<String> = DEFAULT_DISABLED_BRANCHES,
+        legs: List<LedgerLegInput> = emptyList(),
+    ): String? {
+        val explicitGate = extraMetadata["disabled_verified_branch"]?.toString()?.trim()
+        if (!explicitGate.isNullOrEmpty() && (explicitGate == GATE_BT02_IMAGE_PDF_OCR_INTAKE || explicitGate in disabledBranches)) {
+            return explicitGate
+        }
+        val intakeMode = extraMetadata["intake_format"]?.toString()?.trim()?.uppercase()
+        if (intakeMode in setOf("IMAGE", "PDF", "OCR", "SCAN_PHOTO")) {
+            return GATE_BT02_IMAGE_PDF_OCR_INTAKE
+        }
+        val modTrim = moduleId.trim()
+        val rtTrim = recordType.trim()
+        val modUp = modTrim.uppercase()
+        val rtLow = rtTrim.lowercase()
+        val hasFixedAssetLeg = legs.any { leg ->
+            val acct = leg.accountOrBinId.trim().uppercase()
+            acct.startsWith("20") || acct.startsWith("8180")
+        }
+        val metaAcctCodes = buildList<String> {
+            extraMetadata["account_or_bin_id"]?.toString()?.let { add(it) }
+            (extraMetadata["account_codes"] as? Collection<*>)?.forEach { it?.toString()?.let { c -> add(c) } }
+        }
+        val hasFixedAssetMetaAcct = metaAcctCodes.any { code ->
+            val acct = code.trim().uppercase()
+            acct.startsWith("20") || acct.startsWith("8180")
+        }
+        return when {
+            modTrim.isNotEmpty() && modTrim in disabledBranches -> modTrim
+            rtTrim.isNotEmpty() && rtTrim in disabledBranches -> rtTrim
+            (rtLow.contains("fixed_asset") || rtLow.contains("depreciation") || modUp == "FA-01" || hasFixedAssetLeg || hasFixedAssetMetaAcct) &&
+                BRANCH_FIXED_ASSETS in disabledBranches ->
+                BRANCH_FIXED_ASSETS
+            (rtLow.contains("consolidation") || rtLow.contains("multi_entity_rollup") || modUp == "CONSOL-01") && BRANCH_MULTI_ENTITY_CONSOLIDATION in disabledBranches ->
+                BRANCH_MULTI_ENTITY_CONSOLIDATION
+            (modUp == "HR-03" || rtLow.startsWith("hr.payroll") || rtLow.contains("wage_payroll")) && BRANCH_EMPLOYEE_PAYROLL_HR03 in disabledBranches ->
+                BRANCH_EMPLOYEE_PAYROLL_HR03
+            (modUp == "TX-03B" || rtLow.contains("standard_costing")) && BRANCH_PLANT_STANDARD_COSTING_TX03B in disabledBranches ->
+                BRANCH_PLANT_STANDARD_COSTING_TX03B
+            (rtLow.contains("popbill_live") || extraMetadata["live_etax_issuance_key"] != null) && BRANCH_LIVE_POPBILL_ETAX_KEYS in disabledBranches ->
+                BRANCH_LIVE_POPBILL_ETAX_KEYS
+            else -> null
+        }
+    }
+
+    fun assertBranchEnabled(
+        branchId: String,
+        disabledBranches: Set<String> = DEFAULT_DISABLED_BRANCHES,
+    ) {
+        if (branchId == GATE_BT02_IMAGE_PDF_OCR_INTAKE || branchId in disabledBranches) {
+            throw Layer0Error(
+                "ERR_DISABLED_VERIFIED_BRANCH",
+                "Feature/branch '$branchId' is visibly switched off (DISABLED_VERIFIED); 0 DB writes and 0 model calls permitted",
+            )
+        }
+    }
+}
+

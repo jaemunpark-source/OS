@@ -393,142 +393,105 @@ class KoreanAccountingCoreService(
         val endOn = ym.atEndOfMonth()
 
         return writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
-            val conn = tx.conn
             tx.verifyActiveActor(actor)
             tx.assertPeriodProvisioned(period)
-            Layer1PeriodLockGuard.assertPeriodTransitionAllowedInTx(conn, entityId, bookId, period, targetState, actor)
 
-            data class ActivePeriodRow(
-                val rowId: UUID,
-                val startOn: LocalDate,
-                val endOn: LocalDate,
-                val state: String,
-                val closedAtSeq: Long?,
-                val validFromSeq: Long,
+            val stateOrder = mapOf(
+                "OPEN" to 0,
+                "CLOSING" to 1,
+                "CLOSED" to 2,
+                "CLOSED_CORRECTION_WINDOW" to 2,
+                "FILED_LOCKED" to 3,
             )
+            val targetOrder = stateOrder[targetState]
+                ?: throw Layer0Error("ERR_INVALID_PERIOD_STATE", "Unknown period state '$targetState'")
+            if (actor.actorKind != ActorKind.HUMAN) {
+                throw Layer0Error("ERR_AGENT_NO_JEONGYEOL", "Agents cannot transition accounting period states")
+            }
+            if (targetState in setOf("CLOSED", "CLOSED_CORRECTION_WINDOW", "FILED_LOCKED") && !actor.hw2faVerified) {
+                throw Layer0Error("ERR_HW_2FA_REQUIRED", "Transitioning period '${period.value}' to $targetState requires CFO 5D hw2fa")
+            }
 
-            val prevRow = conn.prepareStatement(
-                """
-                SELECT row_id, start_on, end_on, state, closed_at_seq, valid_from_seq
-                FROM public.period
-                WHERE entity_id = ? AND book_id = ? AND period_id = ? AND valid_to_seq IS NULL
-                FOR UPDATE
+            val currentState = tx.queryReadOnly(
+                sql = """
+                    SELECT state FROM public.period
+                    WHERE entity_id = ? AND book_id = ? AND period_id = ? AND valid_to_seq IS NULL
+                    ORDER BY valid_from_seq DESC LIMIT 1
                 """.trimIndent(),
-            ).use { ps ->
-                ps.setString(1, entityId.value)
-                ps.setString(2, bookId)
-                ps.setString(3, period.value)
-                ps.executeQuery().use { rs ->
-                    if (!rs.next()) {
-                        null
-                    } else {
-                        ActivePeriodRow(
-                            rowId = rs.getObject("row_id") as UUID,
-                            startOn = rs.getObject("start_on", LocalDate::class.java),
-                            endOn = rs.getObject("end_on", LocalDate::class.java),
-                            state = rs.getString("state"),
-                            closedAtSeq = (rs.getObject("closed_at_seq") as? Number)?.toLong(),
-                            validFromSeq = rs.getLong("valid_from_seq"),
+                binder = { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.setString(2, bookId)
+                    ps.setString(3, period.value)
+                },
+                mapper = { rs -> if (rs.next()) rs.getString(1) else "OPEN" },
+            )
+            if (currentState == "FILED_LOCKED") {
+                throw Layer0Error("ERR_PERIOD_FILED_LOCKED", "Period '${period.value}' ($bookId) is permanently FILED_LOCKED")
+            }
+            if (Layer1PeriodLockGuard.isClosedState(currentState) && targetState in setOf("OPEN", "CLOSING")) {
+                throw Layer0Error(
+                    "ERR_INVALID_PERIOD_TRANSITION",
+                    "WR-01 zero-exception closed-month lock forbids reopening closed period '${period.value}' ($bookId, state=$currentState) to '$targetState'",
+                )
+            }
+            val currentOrder = stateOrder[currentState] ?: 0
+            if (targetOrder <= currentOrder) {
+                throw Layer0Error(
+                    "ERR_INVALID_PERIOD_TRANSITION",
+                    "Period '${period.value}' ($bookId) cannot transition backward/no-op from $currentState to $targetState",
+                )
+            }
+
+            if (bookId == "STATUTORY" && targetState in setOf("CLOSING", "CLOSED_CORRECTION_WINDOW", "FILED_LOCKED")) {
+                val tbDrift = tx.queryReadOnly(
+                    sql = """
+                        SELECT COALESCE(SUM(functional_amount), 0)
+                        FROM public.ledger_leg
+                        WHERE entity_id = ? AND book_id = ? AND attributed_period = ? AND resource_class = 'CURRENCY'
+                    """.trimIndent(),
+                    binder = { ps ->
+                        ps.setString(1, entityId.value)
+                        ps.setString(2, bookId)
+                        ps.setString(3, period.value)
+                    },
+                    mapper = { rs -> rs.next(); rs.getLong(1) },
+                )
+                if (tbDrift != 0L) {
+                    throw Layer0Error("ERR_NON_ZERO_SUM_UNIT_LEGS", "Cannot close period '${period.value}' with TB drift $tbDrift")
+                }
+                if (targetState in setOf("CLOSED_CORRECTION_WINDOW", "FILED_LOCKED")) {
+                    val clearingNet = tx.queryReadOnly(
+                        sql = """
+                            SELECT COALESCE(SUM(txn_balance), 0)
+                            FROM public.balance_current
+                            WHERE entity_id = ? AND book_id = 'PHYSICAL' AND resource_class = 'INVENTORY_LOT'
+                              AND account_or_bin_id = ?
+                        """.trimIndent(),
+                        binder = { ps ->
+                            ps.setString(1, entityId.value)
+                            ps.setString(2, KoreanAccounts.PHYSICAL_VIRTUAL_CLEARING_BIN)
+                        },
+                        mapper = { rs -> rs.next(); rs.getLong(1) },
+                    )
+                    if (clearingNet != 0L) {
+                        throw Layer0Error(
+                            "ERR_UNRESOLVED_NEGATIVE_STOCK_BEFORE_CLOSE",
+                            "Cannot lock period '${period.value}' while provisional clearing bin '${KoreanAccounts.PHYSICAL_VIRTUAL_CLEARING_BIN}' has unresolved balance $clearingNet",
                         )
                     }
                 }
             }
 
-            if (prevRow != null) {
-                val closeSeq = tx.peekNextRecordedSeq()
-                conn.prepareStatement(
-                    "UPDATE public.period SET valid_to_seq = ? WHERE row_id = ? AND valid_to_seq IS NULL",
-                ).use { ps ->
-                    ps.setLong(1, closeSeq)
-                    ps.setObject(2, prevRow.rowId)
-                    ps.executeUpdate()
-                }
-                val closePayload = CanonicalJson.serialize(
-                    mapOf(
-                        "row_id" to prevRow.rowId.toString(),
-                        "book_id" to bookId,
-                        "period_id" to period.value,
-                        "start_on" to prevRow.startOn.toString(),
-                        "end_on" to prevRow.endOn.toString(),
-                        "state" to prevRow.state,
-                        "closed_at_seq" to prevRow.closedAtSeq,
-                        "valid_from_seq" to prevRow.validFromSeq,
-                        "valid_to_seq" to closeSeq,
-                    ),
-                )
-                tx.commitEventWithAct(
-                    actKind = "COMMIT:sys.period_transition",
-                    outcome = "COMMITTED",
-                    uiLaneLabel = "5D",
-                    authorityBasis = "STATUTORY_GOVERNANCE",
-                    actor = actor,
-                    occurredOn = endOn,
-                    attributedPeriod = period,
-                    bookId = bookId,
-                    packId = Layer1AccountingModule.PACK_ID_STATUTORY,
-                    recordType = "sys.period_transition",
-                    recordId = prevRow.rowId,
-                    status = "COMMITTED",
-                    compartmentId = "FINANCE",
-                    payloadJson = closePayload,
-                )
-            }
-
-            val newRowId = UUID.randomUUID()
-            val newSeq = tx.peekNextRecordedSeq()
-            val closedAtSeq = if (targetState in setOf("CLOSED_CORRECTION_WINDOW", "FILED_LOCKED")) newSeq else null
-            conn.prepareStatement(
-                """
-                INSERT INTO public.period
-                    (row_id, entity_id, book_id, period_id, start_on, end_on, state, closed_at_seq, valid_from_seq)
-                VALUES (?,?,?,?,?,?,?,?,?)
-                """.trimIndent(),
-            ).use { ps ->
-                ps.setObject(1, newRowId)
-                ps.setString(2, entityId.value)
-                ps.setString(3, bookId)
-                ps.setString(4, period.value)
-                ps.setObject(5, startOn)
-                ps.setObject(6, endOn)
-                ps.setString(7, targetState)
-                if (closedAtSeq != null) {
-                    ps.setLong(8, closedAtSeq)
-                } else {
-                    ps.setNull(8, java.sql.Types.BIGINT)
-                }
-                ps.setLong(9, newSeq)
-                ps.executeUpdate()
-            }
-            val newPayload = CanonicalJson.serialize(
-                mapOf(
-                    "row_id" to newRowId.toString(),
-                    "book_id" to bookId,
-                    "period_id" to period.value,
-                    "start_on" to startOn.toString(),
-                    "end_on" to endOn.toString(),
-                    "state" to targetState,
-                    "closed_at_seq" to closedAtSeq,
-                    "valid_from_seq" to newSeq,
-                    "valid_to_seq" to null,
-                ),
-            )
-            val committed = tx.commitEventWithAct(
-                actKind = "COMMIT:sys.period_transition",
-                outcome = "COMMITTED",
-                uiLaneLabel = "5D",
-                authorityBasis = "STATUTORY_GOVERNANCE",
-                actor = actor,
-                occurredOn = endOn,
-                attributedPeriod = period,
+            tx.transitionPeriodRow(
                 bookId = bookId,
+                period = period,
+                startOn = startOn,
+                endOn = endOn,
+                targetState = targetState,
+                actor = actor,
                 packId = Layer1AccountingModule.PACK_ID_STATUTORY,
-                recordType = "sys.period_transition",
-                recordId = newRowId,
-                status = "COMMITTED",
                 compartmentId = "FINANCE",
-                payloadJson = newPayload,
             )
-            committed.actId
         }
     }
 
@@ -538,6 +501,22 @@ class KoreanAccountingCoreService(
      * `상법 §398` related-party `>=2/3` board quorum + recusal, and exact `₩0` double-entry conservation.
      */
     fun postJournalEntry(req: JournalEntryRequest): Pair<UUID, UUID> {
+        val rtLow = req.recordType.trim().lowercase()
+        val explicitDisabledBranch = req.payload["disabled_verified_branch"]?.toString()?.trim()
+        val consolidationEntities = (req.payload["consolidation_entity_ids"] as? Collection<*>)
+            ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            ?.distinct()
+            ?: emptyList()
+        if (rtLow.contains("consolidation") ||
+            rtLow.contains("multi_entity_rollup") ||
+            explicitDisabledBranch == "multi_entity_rollup_consolidation" ||
+            consolidationEntities.size > 1
+        ) {
+            throw Layer0Error(
+                "ERR_DISABLED_VERIFIED_BRANCH",
+                "Feature/branch 'multi_entity_rollup_consolidation' is visibly switched off (DISABLED_VERIFIED); 0 DB writes permitted",
+            )
+        }
         if (req.actor.actorKind == ActorKind.AGENT) {
             throw Layer0Error("ERR_AGENT_NO_JEONGYEOL", "Agents cannot directly commit GL journal entries")
         }

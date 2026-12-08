@@ -14,11 +14,21 @@ data class PgConfig(
     val writerPassword: String = System.getenv("OS_PG_WRITER_PASSWORD") ?: "l0_core_writer_local_pw",
     val readerRole: String = "l0_pack_reader",
     val readerPassword: String = System.getenv("OS_PG_READER_PASSWORD") ?: "l0_pack_reader_local_pw",
+    val nonDestructiveSchemaMode: Boolean = System.getenv("OS_NON_DESTRUCTIVE_SCHEMA_MODE")?.equals("true", ignoreCase = true) == true,
 ) {
     fun jdbcUrl(): String = "jdbc:postgresql://$host:$port/$database"
 }
 
 object DatabasePool {
+    fun assertSchemaResetAllowed(cfg: PgConfig, resetRequested: Boolean) {
+        if (resetRequested && cfg.nonDestructiveSchemaMode) {
+            throw Layer0Error(
+                "ERR_DESTRUCTIVE_SCHEMA_RESET_FORBIDDEN",
+                "Destructive schema reset is disabled while PgConfig.nonDestructiveSchemaMode=true",
+            )
+        }
+    }
+
     fun createPool(
         cfg: PgConfig,
         username: String,
@@ -51,6 +61,7 @@ object DatabasePool {
      * - `l0_pack_reader`: strictly read-only on declared derived tables/views; zero pii_vault.*, zero t3.*.
      */
     fun bootstrapSchemaAndRoles(cfg: PgConfig, resetSchemas: Boolean = false) {
+        assertSchemaResetAllowed(cfg, resetSchemas)
         val ddl = requireNotNull(
             DatabasePool::class.java.getResourceAsStream("/sql/schema_v52.sql"),
         ) { "Missing /sql/schema_v52.sql resource" }.bufferedReader().readText()
@@ -154,7 +165,7 @@ object DatabasePool {
                     END IF;
                 END IF;
 
-                -- Grant pg_trgm extension functions strictly to $writerRole; never PUBLIC / $readerRole / $auditorRole.
+                -- Grant pg_trgm, pg_bigm, and vector extension functions strictly to $writerRole; never PUBLIC / $readerRole / $auditorRole.
                 FOR v_fn IN
                     SELECT p.oid::regprocedure AS sig
                     FROM pg_proc p
@@ -162,7 +173,7 @@ object DatabasePool {
                     JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass
                     JOIN pg_extension e ON e.oid = d.refobjid
                     WHERE n.nspname = 'public'
-                      AND e.extname = 'pg_trgm'
+                      AND e.extname IN ('pg_trgm', 'pg_bigm', 'vector')
                 LOOP
                     EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', v_fn.sig);
                     EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM $readerRole', v_fn.sig);
@@ -226,6 +237,174 @@ object DatabasePool {
                         EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM $auditorRole', v_fn.sig);
                     END IF;
                     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO $writerRole', v_fn.sig);
+                END LOOP;
+
+                -- 5. SafeModuleTxExecutor DB-layer least-privilege sandbox roles (NOLOGIN NOINHERIT;
+                --    l0_core_writer holds SET-only membership via SET LOCAL ROLE inside SAVEPOINT).
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_module_readonly') THEN
+                    CREATE ROLE l0_module_readonly NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+                END IF;
+                EXECUTE 'GRANT l0_module_readonly TO $writerRole WITH INHERIT FALSE, SET TRUE';
+                REVOKE ALL ON SCHEMA public, t3, pii_vault FROM l0_module_readonly;
+                REVOKE ALL ON ALL TABLES IN SCHEMA public, t3, pii_vault FROM l0_module_readonly;
+                REVOKE ALL ON ALL SEQUENCES IN SCHEMA public, t3, pii_vault FROM l0_module_readonly;
+                REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public, t3, pii_vault FROM l0_module_readonly;
+                IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'audit_ro') THEN
+                    REVOKE ALL ON SCHEMA audit_ro FROM l0_module_readonly;
+                    REVOKE ALL ON ALL TABLES IN SCHEMA audit_ro FROM l0_module_readonly;
+                END IF;
+                EXECUTE format('REVOKE TEMP ON DATABASE %I FROM l0_module_readonly', v_db);
+                GRANT USAGE ON SCHEMA public, t3 TO l0_module_readonly;
+                GRANT SELECT ON ALL TABLES IN SCHEMA public TO l0_module_readonly;
+                GRANT SELECT ON ALL TABLES IN SCHEMA t3 TO l0_module_readonly;
+                IF to_regprocedure('public.fn_period_partitions_provisioned(text)') IS NOT NULL THEN
+                    GRANT EXECUTE ON FUNCTION public.fn_period_partitions_provisioned(TEXT) TO l0_module_readonly;
+                END IF;
+                FOR v_schema IN
+                    SELECT nspname FROM pg_namespace
+                    WHERE nspname IN ('core_memory', 'brain', 'l1_acct', 'approval_desk', 'gateway', 'onboarding')
+                LOOP
+                    EXECUTE format('REVOKE ALL ON SCHEMA %I FROM l0_module_readonly', v_schema);
+                    EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM l0_module_readonly', v_schema);
+                    EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM l0_module_readonly', v_schema);
+                    EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA %I FROM l0_module_readonly', v_schema);
+                    EXECUTE format('GRANT USAGE ON SCHEMA %I TO l0_module_readonly', v_schema);
+                    EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO l0_module_readonly', v_schema);
+                END LOOP;
+
+                FOR v_schema IN
+                    SELECT nspname FROM pg_namespace
+                    WHERE nspname IN ('core_memory', 'brain', 'l1_acct', 'approval_desk', 'gateway', 'onboarding')
+                LOOP
+                    DECLARE
+                        v_mod_role TEXT := 'l0_mod_writer_' || v_schema;
+                        v_other TEXT;
+                    BEGIN
+                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_mod_role) THEN
+                            EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT', v_mod_role);
+                        END IF;
+                        EXECUTE format('GRANT %I TO $writerRole WITH INHERIT FALSE, SET TRUE', v_mod_role);
+                        EXECUTE format('REVOKE ALL ON SCHEMA public, t3, pii_vault FROM %I', v_mod_role);
+                        EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public, t3, pii_vault FROM %I', v_mod_role);
+                        EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public, t3, pii_vault FROM %I', v_mod_role);
+                        EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public, t3, pii_vault FROM %I', v_mod_role);
+                        IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'audit_ro') THEN
+                            EXECUTE format('REVOKE ALL ON SCHEMA audit_ro FROM %I', v_mod_role);
+                            EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA audit_ro FROM %I', v_mod_role);
+                        END IF;
+                        EXECUTE format('REVOKE TEMP ON DATABASE %I FROM %I', v_db, v_mod_role);
+                        EXECUTE format('GRANT USAGE ON SCHEMA public, t3 TO %I', v_mod_role);
+                        EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA public TO %I', v_mod_role);
+                        EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA t3 TO %I', v_mod_role);
+                        IF to_regprocedure('public.fn_forbid_mutation()') IS NOT NULL THEN
+                            EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_forbid_mutation() TO %I', v_mod_role);
+                        END IF;
+                        IF to_regprocedure('public.fn_t1_temporal_guard()') IS NOT NULL THEN
+                            EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_t1_temporal_guard() TO %I', v_mod_role);
+                        END IF;
+                        FOR v_other IN
+                            SELECT nspname FROM pg_namespace
+                            WHERE nspname IN ('core_memory', 'brain', 'l1_acct', 'approval_desk', 'gateway', 'onboarding')
+                        LOOP
+                            EXECUTE format('REVOKE ALL ON SCHEMA %I FROM %I', v_other, v_mod_role);
+                            EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM %I', v_other, v_mod_role);
+                            EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM %I', v_other, v_mod_role);
+                            EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA %I FROM %I', v_other, v_mod_role);
+                            EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', v_other, v_mod_role);
+                            EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', v_other, v_mod_role);
+                        END LOOP;
+                        EXECUTE format('GRANT INSERT, UPDATE ON ALL TABLES IN SCHEMA %I TO %I', v_schema, v_mod_role);
+                        EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', v_schema, v_mod_role);
+                        EXECUTE format('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA %I TO %I', v_schema, v_mod_role);
+                        IF v_schema = 'brain' THEN
+                            GRANT DELETE ON ALL TABLES IN SCHEMA brain TO l0_mod_writer_brain;
+                        END IF;
+                    END;
+                END LOOP;
+
+                -- 6. DB-layer pg_catalog dynamic-SQL / GUC / large-object / side-effect lockdown:
+                --    Eliminate set_config, *_to_xml*, dynamic ts_stat/ts_rewrite, lo_*/loread/lowrite,
+                --    pg_notify, pg_sleep*, advisory locks, and sequence writes from PUBLIC & sandbox roles.
+                REVOKE EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) FROM PUBLIC, l0_module_readonly;
+                IF v_has_auditor THEN
+                    EXECUTE 'REVOKE EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) FROM $auditorRole';
+                END IF;
+                FOR v_schema IN
+                    SELECT nspname FROM pg_namespace
+                    WHERE nspname IN ('core_memory', 'brain', 'l1_acct', 'approval_desk', 'gateway', 'onboarding')
+                LOOP
+                    EXECUTE format('REVOKE EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) FROM %I', 'l0_mod_writer_' || v_schema);
+                END LOOP;
+                GRANT EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) TO $writerRole, $readerRole;
+
+                FOR v_fn IN
+                    SELECT 'pg_catalog.' || p.oid::regprocedure::text AS sig
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'pg_catalog'
+                      AND (
+                          p.proname LIKE '%_to_xml%'
+                          OR p.proname LIKE 'lo\_%' ESCAPE '\'
+                          OR p.proname IN (
+                              'loread', 'lowrite', 'pg_notify',
+                              'pg_sleep', 'pg_sleep_for', 'pg_sleep_until',
+                              'pg_cancel_backend', 'pg_terminate_backend',
+                              'pg_export_snapshot', 'pg_logical_emit_message',
+                              'pg_import_system_collations'
+                          )
+                          OR (p.proname IN ('ts_stat', 'ts_rewrite') AND p.provolatile = 'v')
+                      )
+                LOOP
+                    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC, l0_module_readonly, $readerRole', v_fn.sig);
+                    IF v_has_auditor THEN
+                        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM $auditorRole', v_fn.sig);
+                    END IF;
+                    FOR v_schema IN
+                        SELECT nspname FROM pg_namespace
+                        WHERE nspname IN ('core_memory', 'brain', 'l1_acct', 'approval_desk', 'gateway', 'onboarding')
+                    LOOP
+                        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM %I', v_fn.sig, 'l0_mod_writer_' || v_schema);
+                    END LOOP;
+                END LOOP;
+
+                FOR v_fn IN
+                    SELECT 'pg_catalog.' || p.oid::regprocedure::text AS sig
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'pg_catalog'
+                      AND (p.proname LIKE 'pg_advisory\_%' ESCAPE '\' OR p.proname LIKE 'pg_try_advisory\_%' ESCAPE '\')
+                LOOP
+                    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC, l0_module_readonly, $readerRole', v_fn.sig);
+                    IF v_has_auditor THEN
+                        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM $auditorRole', v_fn.sig);
+                    END IF;
+                    FOR v_schema IN
+                        SELECT nspname FROM pg_namespace
+                        WHERE nspname IN ('core_memory', 'brain', 'l1_acct', 'approval_desk', 'gateway', 'onboarding')
+                    LOOP
+                        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM %I', v_fn.sig, 'l0_mod_writer_' || v_schema);
+                    END LOOP;
+                    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO $writerRole', v_fn.sig);
+                END LOOP;
+
+                FOR v_fn IN
+                    SELECT 'pg_catalog.' || p.oid::regprocedure::text AS sig
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'pg_catalog'
+                      AND p.proname IN ('setval', 'nextval')
+                LOOP
+                    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC, l0_module_readonly, $readerRole', v_fn.sig);
+                    IF v_has_auditor THEN
+                        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM $auditorRole', v_fn.sig);
+                    END IF;
+                    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO $writerRole', v_fn.sig);
+                    FOR v_schema IN
+                        SELECT nspname FROM pg_namespace
+                        WHERE nspname IN ('core_memory', 'brain', 'l1_acct', 'approval_desk', 'gateway', 'onboarding')
+                    LOOP
+                        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %I', v_fn.sig, 'l0_mod_writer_' || v_schema);
+                    END LOOP;
                 END LOOP;
             END
             ${'$'}${'$'};

@@ -1022,6 +1022,49 @@ tasks.register("auditContractsRegistry") {
             hits.add("MODULE_REGISTRY_DUPLICATE_GRADLE_PATH(unique=${allRegisteredGradlePaths.size},expected=$expectedTotal)")
         }
 
+        // 1b. Enforce disjoint table_write_ownership across live modules (ONLY named post-Serial-#2 parallel Lane 4/5 transitional overlaps allowed; ZERO for :approval-desk).
+        val transitionalRegistryOverlaps: Map<String, Set<String>> = mapOf(
+            "public.record_link" to setOf(":core-layer0", ":layer1-accounting"),
+            "public.leg_settlement_alloc" to setOf(":core-layer0", ":layer1-accounting"),
+            "public.outbound_dispatch_outbox" to setOf(":core-layer0", ":layer1-accounting"),
+            "public.staged_proposal" to setOf(":core-layer0", ":layer1-accounting"),
+            "public.mirror_sync_watermark" to setOf(":core-layer0", ":onboarding-sbs-ingest"),
+        )
+        fun findOwnershipOverlaps(mods: List<Map<String, Any?>>): List<String> {
+            val ownersByTable = linkedMapOf<String, MutableList<String>>()
+            val err = mutableListOf<String>()
+            for (m in mods) {
+                val gp = m["gradle_path"] as String
+                @Suppress("UNCHECKED_CAST")
+                val tbls = (m["table_write_ownership"] as? List<*>)?.map { it.toString().lowercase() } ?: emptyList()
+                for (t in tbls) {
+                    if (gp == ":approval-desk" && !t.startsWith("approval_desk.")) {
+                        err.add("APPROVAL_DESK_FOREIGN_OWNERSHIP_CLAIM:$t")
+                    }
+                    ownersByTable.computeIfAbsent(t) { mutableListOf() }.add(gp)
+                }
+            }
+            for ((tbl, owners) in ownersByTable) {
+                if (owners.size > 1) {
+                    val allowed = transitionalRegistryOverlaps[tbl]
+                    if (allowed == null || owners.toSet() != allowed) {
+                        err.add("NON_DISJOINT_TABLE_WRITE_OWNERSHIP:$tbl:owners=$owners")
+                    }
+                }
+            }
+            return err
+        }
+        hits.addAll(findOwnershipOverlaps(liveMods))
+        val ownershipSelfProbe = findOwnershipOverlaps(
+            listOf(
+                mapOf("gradle_path" to ":core-layer0", "table_write_ownership" to listOf("public.quota_policy")),
+                mapOf("gradle_path" to ":approval-desk", "table_write_ownership" to listOf("public.quota_policy", "brain.memory_docs")),
+            ),
+        )
+        if (ownershipSelfProbe.size < 2) {
+            throw GradleException("auditContractsRegistry disjoint ownership self-check failed: $ownershipSelfProbe")
+        }
+
         // 2. store3_telemetry_allowlist.json
         val store3 = parseJsonObject(File(contractsDir, "store3_telemetry_allowlist.json"))
         if (store3["opt_in_allowed"] != false) hits.add("BT08_OPT_IN_MUST_BE_FALSE")
@@ -1290,6 +1333,84 @@ tasks.register("auditContractsRegistry") {
                     else -> hits.add("BINDING_INVALID_KIND:$rel:$kind")
                 }
             }
+        }
+
+        // 3c. M-01 Runtime Refusal Off-Test Verification: EVERY DISABLED_VERIFIED gate/branch in release_profiles_60.json
+        // MUST map to at least one runtime @Test in */src/test/**/*RefusalOffTests.kt asserting Layer0Error + zero DB writes.
+        val requiredDisabledVerifiedItems = linkedSetOf<String>()
+        @Suppress("UNCHECKED_CAST")
+        val disabledGates = (rp["disabled_verified_gates"] as? Map<String, Map<String, Any?>>) ?: emptyMap()
+        for ((gateId, gateSpec) in disabledGates) {
+            if (gateSpec["status"]?.toString() != "DISABLED_VERIFIED") continue
+            @Suppress("UNCHECKED_CAST")
+            val branches = (gateSpec["disabled_branches"] as? List<*>)?.map { it.toString() } ?: emptyList()
+            if (branches.isEmpty()) {
+                requiredDisabledVerifiedItems.add(gateId)
+            } else {
+                requiredDisabledVerifiedItems.addAll(branches)
+            }
+        }
+        if (requiredDisabledVerifiedItems.isEmpty()) {
+            hits.add("RELEASE_PROFILES_EMPTY_DISABLED_VERIFIED_GATES")
+        }
+        val refusalTestFiles = parseSettingsModules(repoRoot).flatMap { mod ->
+            val testDir = File(repoRoot, "$mod/src/test")
+            if (!testDir.exists()) emptyList()
+            else testDir.walkTopDown().filter { it.isFile && it.name.endsWith("RefusalOffTests.kt") }.toList()
+        }
+        fun verifyRefusalOffCoverage(items: Set<String>, testSources: List<String>): List<String> {
+            val missing = mutableListOf<String>()
+            val failClosedRx = Regex("""assertFailsWith\s*<\s*Layer0Error\s*>|catch\s*\(\s*\w+\s*:\s*Layer0Error\s*\)|assertRefusedClosed""")
+            val zeroWriteRx = Regex("""assertZeroDbWrites|assertRefusedClosed|assertEquals\([^)]*(?:Count|Rows|0L?)""")
+            val refusalCodeAssertionRx = Regex(
+                """assertEquals\s*\(\s*(?:(?:[A-Za-z0-9_]+\.)?ERR_DISABLED_VERIFIED[A-Za-z0-9_]*|"(?:ERR_DISABLED_VERIFIED_BRANCH|ERR_HR03_PAYROLL_OUT_OF_PHASE1_SCOPE|ERR_PHASE1_TAX_INVOICE_DRAFT_ONLY|ERR_BT02_[A-Z0-9_]+|ERR_BT05_[A-Z0-9_]+)")\s*,\s*[a-zA-Z0-9_]+\.code\s*\)|assertRefusedClosed""",
+            )
+            val testBlocks = testSources.flatMap { src ->
+                val noComments = src
+                    .replace(Regex("""/\*.*?\*/""", setOf(RegexOption.DOT_MATCHES_ALL)), " ")
+                    .replace(Regex("""//[^\n]*"""), " ")
+                val parts = noComments.split(Regex("""@Test\b"""))
+                if (parts.size <= 1) emptyList() else parts.drop(1)
+            }
+            for (item in items) {
+                val matchingBlocks = testBlocks.filter { it.contains("\"$item\"") }
+                val covered = matchingBlocks.any { block ->
+                    failClosedRx.containsMatchIn(block) &&
+                        refusalCodeAssertionRx.containsMatchIn(block) &&
+                        zeroWriteRx.containsMatchIn(block)
+                }
+                if (!covered) {
+                    missing.add("DISABLED_VERIFIED_MISSING_RUNTIME_REFUSAL_OFF_TEST:$item")
+                }
+                // Reject decoy refusal-off tests that tag a DISABLED_VERIFIED branch string while asserting an unrelated error code.
+                for (block in matchingBlocks) {
+                    if (!refusalCodeAssertionRx.containsMatchIn(block) || !zeroWriteRx.containsMatchIn(block)) {
+                        missing.add("DISABLED_VERIFIED_DECOY_REFUSAL_TEST:$item")
+                    }
+                }
+            }
+            return missing
+        }
+        hits.addAll(verifyRefusalOffCoverage(requiredDisabledVerifiedItems, refusalTestFiles.map { it.readText() }))
+        val refusalSelfProbe = verifyRefusalOffCoverage(
+            setOf("synthetic_untested_disabled_branch"),
+            listOf("@Test fun unrelated() { assertEquals(1, 1) }"),
+        )
+        val refusalDecoySelfProbe = verifyRefusalOffCoverage(
+            setOf("multi_entity_rollup_consolidation"),
+            listOf(
+                """
+                @Test fun decoy() {
+                    val b = "multi_entity_rollup_consolidation"
+                    val err = assertFailsWith<Layer0Error> { op() }
+                    assertEquals("ERR_SEAT_ABOLISHED_OR_INACTIVE", err.code)
+                    assertZeroDbWrites(b)
+                }
+                """.trimIndent(),
+            ),
+        )
+        if (refusalSelfProbe.isEmpty() || refusalDecoySelfProbe.none { it.startsWith("DISABLED_VERIFIED_DECOY_REFUSAL_TEST") }) {
+            throw GradleException("auditContractsRegistry M-01 refusal-off self-check failed")
         }
 
         // 4. unwind_manifest.json cross-check against all SQL REFERENCES & tx-ID tables

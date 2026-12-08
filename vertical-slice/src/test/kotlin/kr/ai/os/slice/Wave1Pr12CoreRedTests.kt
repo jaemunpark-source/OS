@@ -206,6 +206,7 @@ class Wave1Pr12CoreRedTests {
                 cfo.principalKeyId!!,
                 "approval.os.kr",
                 Base64.getEncoder().encodeToString(cfoKp.public.encoded),
+                caller = cfo,
             )
 
             val staged = writeGate.submit(
@@ -1312,12 +1313,18 @@ class Wave1Pr12CoreRedTests {
             }
 
             val rows199 = writerPool.connection.use { conn ->
-                conn.autoCommit = true
-                conn.prepareStatement(
-                    "SELECT COUNT(*) FROM approval_desk.crutch_settled_outcome WHERE entity_id = ? AND module_id = 'MF-01'",
-                ).use { ps ->
-                    ps.setString(1, ent199Dup.value)
-                    ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
+                conn.autoCommit = false
+                try {
+                    kr.ai.os.approval.ApprovalDeskRls.setEntityContextInTx(conn, ent199Dup)
+                    conn.prepareStatement(
+                        "SELECT COUNT(*) FROM approval_desk.crutch_settled_outcome WHERE entity_id = ? AND module_id = 'MF-01'",
+                    ).use { ps ->
+                        ps.setString(1, ent199Dup.value)
+                        ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
+                    }
+                } finally {
+                    conn.rollback()
+                    conn.autoCommit = true
                 }
             }
             assertEquals(199, rows199, "Defect #5: duplicate callback retry must NOT create a 200th row")
