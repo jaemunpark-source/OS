@@ -7,6 +7,7 @@ import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.SourceChannel
+import kr.ai.os.core.WriteGate
 import java.nio.charset.StandardCharsets
 import java.sql.Date
 import java.sql.Timestamp
@@ -735,9 +736,10 @@ object PlantPayloadNormalizer {
 
 class PlantIngestService(
     private val writerPool: HikariDataSource,
-    private val watermarkPort: MirrorWatermarkPort = PgMirrorWatermarkPort,
+    private val watermarkPort: MirrorWatermarkPort = WriteGateMirrorWatermarkPort,
     private val shadowScope: Firm1ShadowScopeConfig? = null,
     private val requireExplicitOpenPeriodRow: Boolean = false,
+    private val writeGate: WriteGate = WriteGate(writerPool),
 ) {
     /**
      * Read-only IN07B plant ingest across CSV, SFTP_BATCH, REST_JSON, and OPC_UA_JSON.
@@ -761,15 +763,17 @@ class PlantIngestService(
         val distinctPeriods = rows.map { it.attributedPeriod }.distinct().sortedBy { it.value }
         val tx03aBatchRefId = "TX03A:${request.entityId.value}:${request.batchId}:${payloadSha.removePrefix("sha256:").take(16)}"
 
-        writerPool.connection.use { conn ->
-            conn.autoCommit = false
-            try {
-                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, request.entityId.value)
-                assertPeriodsOpenInTx(conn, request.entityId, distinctPeriods)
+        return writeGate.withEntityChainTx(
+            entityId = request.entityId,
+            requestedNowUtc = request.ingestedAtUtc,
+        ) { tx ->
+            assertPeriodsOpenInTx(tx, request.entityId, distinctPeriods)
+            val exec = tx.moduleExecutor()
 
-                val candidateUuid = UUID.randomUUID()
-                val insertedUuid = conn.prepareStatement(
-                    """
+            val candidateUuid = UUID.randomUUID()
+            val insertedUuid = exec.queryModuleOwnedWriteReturning(
+                allowedSchema = OnboardingDatabaseBootstrap.SCHEMA_NAME,
+                sql = """
                     INSERT INTO onboarding.plant_ingest_batch (
                         ingest_uuid, entity_id, batch_id, input_format, transport_mode,
                         source_channel, origin_taint, source_uri, payload_sha256,
@@ -777,8 +781,8 @@ class PlantIngestService(
                     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT (entity_id, batch_id) DO NOTHING
                     RETURNING ingest_uuid
-                    """.trimIndent(),
-                ).use { ps ->
+                """.trimIndent(),
+                binder = { ps ->
                     ps.setObject(1, candidateUuid)
                     ps.setString(2, request.entityId.value)
                     ps.setString(3, request.batchId)
@@ -792,97 +796,100 @@ class PlantIngestService(
                     ps.setLong(11, totalCogs)
                     ps.setString(12, tx03aBatchRefId)
                     ps.setTimestamp(13, Timestamp.from(request.ingestedAtUtc))
-                    ps.executeQuery().use { rs -> if (rs.next()) rs.getObject(1) as UUID else null }
-                }
+                },
+                mapper = { rs -> if (rs.next()) rs.getObject(1) as UUID else null },
+            )
 
-                if (insertedUuid == null) {
-                    val existing = conn.prepareStatement(
-                        """
+            if (insertedUuid == null) {
+                val existing = tx.queryReadOnly(
+                    sql = """
                         SELECT ingest_uuid, payload_sha256, ingested_at_utc, tx03a_staging_batch_ref
                         FROM onboarding.plant_ingest_batch
                         WHERE entity_id = ? AND batch_id = ?
-                        """.trimIndent(),
-                    ).use { ps ->
+                    """.trimIndent(),
+                    binder = { ps ->
                         ps.setString(1, request.entityId.value)
                         ps.setString(2, request.batchId)
-                        ps.executeQuery().use { rs ->
-                            if (rs.next()) {
-                                arrayOf(
-                                    rs.getObject("ingest_uuid") as UUID,
-                                    rs.getString("payload_sha256"),
-                                    rs.getTimestamp("ingested_at_utc").toInstant(),
-                                    rs.getString("tx03a_staging_batch_ref"),
-                                )
-                            } else {
-                                null
-                            }
+                    },
+                    mapper = { rs ->
+                        if (rs.next()) {
+                            arrayOf(
+                                rs.getObject("ingest_uuid") as UUID,
+                                rs.getString("payload_sha256"),
+                                rs.getTimestamp("ingested_at_utc").toInstant(),
+                                rs.getString("tx03a_staging_batch_ref"),
+                            )
+                        } else {
+                            null
                         }
-                    } ?: throw OnboardingError(
-                        "ERR_PLANT_BATCH_CONFLICT",
-                        "Concurrent batch '${request.batchId}' vanished after conflict",
-                    )
+                    },
+                ) ?: throw OnboardingError(
+                    "ERR_PLANT_BATCH_CONFLICT",
+                    "Concurrent batch '${request.batchId}' vanished after conflict",
+                )
 
-                    val existingUuid = existing[0] as UUID
-                    val existingSha = existing[1] as String
-                    val existingTs = existing[2] as Instant
-                    val existingTx03aRef = (existing[3] as? String)?.ifBlank { null } ?: tx03aBatchRefId
-                    if (existingSha != payloadSha) {
-                        throw OnboardingError(
-                            "ERR_PLANT_BATCH_CONFLICT",
-                            "Batch '${request.batchId}' already staged with different payload SHA-256",
-                        )
-                    }
-                    val currentWatermark = conn.prepareStatement(
-                        """
+                val existingUuid = existing[0] as UUID
+                val existingSha = existing[1] as String
+                val existingTs = existing[2] as Instant
+                val existingTx03aRef = (existing[3] as? String)?.ifBlank { null } ?: tx03aBatchRefId
+                if (existingSha != payloadSha) {
+                    throw OnboardingError(
+                        "ERR_PLANT_BATCH_CONFLICT",
+                        "Batch '${request.batchId}' already staged with different payload SHA-256",
+                    )
+                }
+                val currentWatermark = tx.queryReadOnly(
+                    sql = """
                         SELECT synced_through_ts
                         FROM public.mirror_sync_watermark
                         WHERE entity_id = ? AND subledger_domain = ?
-                        """.trimIndent(),
-                    ).use { ps ->
+                    """.trimIndent(),
+                    binder = { ps ->
                         ps.setString(1, request.entityId.value)
                         ps.setString(2, OnboardingSbsIngestModule.SUBLEDGER_IN07B_PLANT_COGS)
-                        ps.executeQuery().use { rs ->
-                            if (rs.next()) rs.getTimestamp(1).toInstant() else existingTs
-                        }
-                    }
-                    conn.commit()
-                    return PlantIngestResult(
+                    },
+                    mapper = { rs -> if (rs.next()) rs.getTimestamp(1).toInstant() else existingTs },
+                )
+                return@withEntityChainTx PlantIngestResult(
+                    ingestUuid = existingUuid,
+                    entityId = request.entityId,
+                    batchId = request.batchId,
+                    inputFormat = request.inputFormat,
+                    transportMode = transportMode,
+                    sourceChannel = sourceChannel,
+                    status = PlantIngestStatus.IDEMPOTENT_REPLAY,
+                    payloadSha256 = payloadSha,
+                    rows = rows,
+                    totalCogsKrw = totalCogs,
+                    watermarkStampedUtc = currentWatermark,
+                    tx03aStagingBatchRef = Tx03aPlantStagingBatchRef(
+                        stagingBatchRef = existingTx03aRef,
                         ingestUuid = existingUuid,
                         entityId = request.entityId,
                         batchId = request.batchId,
-                        inputFormat = request.inputFormat,
-                        transportMode = transportMode,
-                        sourceChannel = sourceChannel,
-                        status = PlantIngestStatus.IDEMPOTENT_REPLAY,
-                        payloadSha256 = payloadSha,
-                        rows = rows,
+                        attributedPeriods = distinctPeriods,
+                        rowCount = rows.size,
                         totalCogsKrw = totalCogs,
-                        watermarkStampedUtc = currentWatermark,
-                        tx03aStagingBatchRef = Tx03aPlantStagingBatchRef(
-                            stagingBatchRef = existingTx03aRef,
-                            ingestUuid = existingUuid,
-                            entityId = request.entityId,
-                            batchId = request.batchId,
-                            attributedPeriods = distinctPeriods,
-                            rowCount = rows.size,
-                            totalCogsKrw = totalCogs,
-                            payloadSha256 = payloadSha,
-                        ),
-                    )
-                }
+                        payloadSha256 = payloadSha,
+                    ),
+                )
+            }
 
-                val insRow = """
-                    INSERT INTO onboarding.plant_cogs_lot_staging (
-                        staging_id, ingest_uuid, entity_id, batch_id, work_order_no,
-                        plant_code, line_code, occurred_on, attributed_period,
-                        item_id, lot_id, parent_lot_id, movement_kind,
-                        qty_minor, unit_code, unit_scale, scrap_qty_minor,
-                        material_cost_krw, labor_cost_krw, overhead_cost_krw,
-                        total_cogs_krw, source_line_no, created_at_utc
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """.trimIndent()
-                conn.prepareStatement(insRow).use { ps ->
-                    for (r in rows) {
+            val insRow = """
+                INSERT INTO onboarding.plant_cogs_lot_staging (
+                    staging_id, ingest_uuid, entity_id, batch_id, work_order_no,
+                    plant_code, line_code, occurred_on, attributed_period,
+                    item_id, lot_id, parent_lot_id, movement_kind,
+                    qty_minor, unit_code, unit_scale, scrap_qty_minor,
+                    material_cost_krw, labor_cost_krw, overhead_cost_krw,
+                    total_cogs_krw, source_line_no, created_at_utc
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """.trimIndent()
+            for (r in rows) {
+                exec.executeModuleOwnedWrite(
+                    allowedSchema = OnboardingDatabaseBootstrap.SCHEMA_NAME,
+                    sql = insRow,
+                    binder = { ps ->
                         ps.setObject(1, r.stagingId)
                         ps.setObject(2, insertedUuid)
                         ps.setString(3, request.entityId.value)
@@ -906,70 +913,63 @@ class PlantIngestService(
                         ps.setLong(21, r.totalCogsKrw)
                         ps.setInt(22, r.sourceLineNo)
                         ps.setTimestamp(23, Timestamp.from(request.ingestedAtUtc))
-                        ps.addBatch()
-                    }
-                    ps.executeBatch()
-                }
-
-                val stampedUtc = watermarkPort.upsertMirrorSyncWatermarkUtc(
-                    conn = conn,
-                    entityId = request.entityId.value,
-                    subledgerDomain = OnboardingSbsIngestModule.SUBLEDGER_IN07B_PLANT_COGS,
-                    syncedThroughUtc = request.ingestedAtUtc,
+                    },
                 )
+            }
 
-                conn.commit()
-                return PlantIngestResult(
+            val stampedUtc = watermarkPort.upsertMirrorSyncWatermarkUtc(
+                tx = tx,
+                subledgerDomain = OnboardingSbsIngestModule.SUBLEDGER_IN07B_PLANT_COGS,
+                syncedThroughUtc = request.ingestedAtUtc,
+            )
+
+            PlantIngestResult(
+                ingestUuid = insertedUuid,
+                entityId = request.entityId,
+                batchId = request.batchId,
+                inputFormat = request.inputFormat,
+                transportMode = transportMode,
+                sourceChannel = sourceChannel,
+                status = PlantIngestStatus.STAGED,
+                payloadSha256 = payloadSha,
+                rows = rows,
+                totalCogsKrw = totalCogs,
+                watermarkStampedUtc = stampedUtc,
+                tx03aStagingBatchRef = Tx03aPlantStagingBatchRef(
+                    stagingBatchRef = tx03aBatchRefId,
                     ingestUuid = insertedUuid,
                     entityId = request.entityId,
                     batchId = request.batchId,
-                    inputFormat = request.inputFormat,
-                    transportMode = transportMode,
-                    sourceChannel = sourceChannel,
-                    status = PlantIngestStatus.STAGED,
-                    payloadSha256 = payloadSha,
-                    rows = rows,
+                    attributedPeriods = distinctPeriods,
+                    rowCount = rows.size,
                     totalCogsKrw = totalCogs,
-                    watermarkStampedUtc = stampedUtc,
-                    tx03aStagingBatchRef = Tx03aPlantStagingBatchRef(
-                        stagingBatchRef = tx03aBatchRefId,
-                        ingestUuid = insertedUuid,
-                        entityId = request.entityId,
-                        batchId = request.batchId,
-                        attributedPeriods = distinctPeriods,
-                        rowCount = rows.size,
-                        totalCogsKrw = totalCogs,
-                        payloadSha256 = payloadSha,
-                    ),
-                )
-            } catch (e: Throwable) {
-                runCatching { conn.rollback() }
-                throw e
-            }
+                    payloadSha256 = payloadSha,
+                ),
+            )
         }
     }
 
     private fun assertPeriodsOpenInTx(
-        conn: java.sql.Connection,
+        tx: WriteGate.WriteGateTx,
         entityId: EntityId,
         periods: List<PeriodId>,
     ) {
-        val entityHasExplicitCalendar = conn.prepareStatement(
-            """
-            SELECT 1 FROM public.period
-            WHERE entity_id = ? AND book_id = 'STATUTORY' AND valid_to_seq IS NULL
-            LIMIT 1
+        val entityHasExplicitCalendar = tx.queryReadOnly(
+            sql = """
+                SELECT 1 FROM public.period
+                WHERE entity_id = ? AND book_id = 'STATUTORY' AND valid_to_seq IS NULL
+                LIMIT 1
             """.trimIndent(),
-        ).use { ps ->
-            ps.setString(1, entityId.value)
-            ps.executeQuery().use { rs -> rs.next() }
-        }
+            binder = { ps -> ps.setString(1, entityId.value) },
+            mapper = { rs -> rs.next() },
+        )
 
         for (period in periods) {
-            val provisioned = conn.prepareStatement("SELECT public.fn_period_partitions_provisioned(?)").use { ps ->
-                ps.setString(1, period.value)
-                ps.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
-            }
+            val provisioned = tx.queryReadOnly(
+                sql = "SELECT public.fn_period_partitions_provisioned(?)",
+                binder = { ps -> ps.setString(1, period.value) },
+                mapper = { rs -> rs.next() && rs.getBoolean(1) },
+            )
             if (!provisioned) {
                 throw OnboardingError(
                     "ERR_WR01_PERIOD_NOT_PROVISIONED",
@@ -977,17 +977,18 @@ class PlantIngestService(
                 )
             }
 
-            val periodState = conn.prepareStatement(
-                """
-                SELECT state FROM public.period
-                WHERE entity_id = ? AND book_id = 'STATUTORY' AND period_id = ? AND valid_to_seq IS NULL
-                ORDER BY valid_from_seq DESC LIMIT 1
+            val periodState = tx.queryReadOnly(
+                sql = """
+                    SELECT state FROM public.period
+                    WHERE entity_id = ? AND book_id = 'STATUTORY' AND period_id = ? AND valid_to_seq IS NULL
+                    ORDER BY valid_from_seq DESC LIMIT 1
                 """.trimIndent(),
-            ).use { ps ->
-                ps.setString(1, entityId.value)
-                ps.setString(2, period.value)
-                ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
-            }
+                binder = { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.setString(2, period.value)
+                },
+                mapper = { rs -> if (rs.next()) rs.getString(1) else null },
+            )
 
             if (periodState != null) {
                 if (periodState != "OPEN") {

@@ -56,6 +56,11 @@
     {"table": "onboarding.sbs_export_voucher", "owner_module": ":onboarding-sbs-ingest", "reversal_mechanism": "CONTRA_REVERSAL_FR_TAG", "references": ["onboarding.sbs_export_batch"]},
     {"table": "onboarding.sbs_reconciliation_run", "owner_module": ":onboarding-sbs-ingest", "reversal_mechanism": "IMMUTABLE_AUDIT_APPEND_ONLY", "references": ["onboarding.sbs_export_batch"]},
     {"table": "onboarding.plant_ingest_batch", "owner_module": ":onboarding-sbs-ingest", "reversal_mechanism": "IMMUTABLE_STAGING_APPEND_ONLY", "references": []},
-    {"table": "onboarding.plant_cogs_lot_staging", "owner_module": ":onboarding-sbs-ingest", "reversal_mechanism": "IMMUTABLE_STAGING_APPEND_ONLY", "references": ["onboarding.plant_ingest_batch"]}
+    {"table": "onboarding.plant_cogs_lot_staging", "owner_module": ":onboarding-sbs-ingest", "reversal_mechanism": "IMMUTABLE_STAGING_APPEND_ONLY", "references": ["onboarding.plant_ingest_batch"]},
+    {"table": "onboarding.rule_reply_compilation", "owner_module": ":onboarding-sbs-ingest", "reversal_mechanism": "IMMUTABLE_AUDIT_APPEND_ONLY", "references": []},
+    {"table": "onboarding.rule_reply_voucher_transform", "owner_module": ":onboarding-sbs-ingest", "reversal_mechanism": "IMMUTABLE_AUDIT_APPEND_ONLY", "references": ["onboarding.rule_reply_compilation"]},
+    {"table": "web_workbench.shadow_workflow_case", "owner_module": ":web-workbench", "reversal_mechanism": "CONTRA_REVERSAL_ENTRY_VIA_CORE_WRITEGATE", "references": []},
+    {"table": "web_workbench.shadow_stage_audit", "owner_module": ":web-workbench", "reversal_mechanism": "IMMUTABLE_AUDIT_APPEND_ONLY", "references": ["web_workbench.shadow_workflow_case"]},
+    {"table": "web_workbench.g53_workbench_monthly_summary", "owner_module": ":web-workbench", "reversal_mechanism": "IMMUTABLE_AUDIT_APPEND_ONLY", "references": []}
   ]
 }

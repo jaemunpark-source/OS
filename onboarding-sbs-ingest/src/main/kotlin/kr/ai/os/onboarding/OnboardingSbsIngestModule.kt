@@ -1,12 +1,13 @@
 package kr.ai.os.onboarding
 
 import kr.ai.os.core.CanonicalJson
+import kr.ai.os.core.CoreSealHash
 import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.PgConfig
+import kr.ai.os.core.WriteGate
 import java.sql.Connection
 import java.sql.DriverManager
-import java.sql.Timestamp
 import java.time.Instant
 
 /**
@@ -33,46 +34,42 @@ data class ProjectionRebuildDrillReceipt(
 
 /**
  * Port for monotonic UTC updates to `public.mirror_sync_watermark` (`B-01`).
- * Allows clean post-`PR #19` swap to `WriteGate.upsertMirrorSyncWatermarkUtc` without rewriting services.
+ * Routes strictly through `:core-layer0` `WriteGate.WriteGateTx.upsertMirrorSyncWatermarkUtc`
+ * with zero direct `public.*` DML inside `:onboarding-sbs-ingest`.
  */
 interface MirrorWatermarkPort {
     fun upsertMirrorSyncWatermarkUtc(
-        conn: Connection,
-        entityId: String,
+        tx: WriteGate.WriteGateTx,
         subledgerDomain: String,
         syncedThroughUtc: Instant,
         maxStalenessSeconds: Int = 86_400,
     ): Instant
 }
 
-object PgMirrorWatermarkPort : MirrorWatermarkPort {
+object WriteGateMirrorWatermarkPort : MirrorWatermarkPort {
     override fun upsertMirrorSyncWatermarkUtc(
-        conn: Connection,
-        entityId: String,
+        tx: WriteGate.WriteGateTx,
         subledgerDomain: String,
         syncedThroughUtc: Instant,
         maxStalenessSeconds: Int,
     ): Instant {
-        val sql = """
-            INSERT INTO public.mirror_sync_watermark
-                (entity_id, subledger_domain, synced_through_ts, max_staleness_seconds)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT (entity_id, subledger_domain)
-            DO UPDATE SET
-                synced_through_ts = GREATEST(public.mirror_sync_watermark.synced_through_ts, EXCLUDED.synced_through_ts),
-                max_staleness_seconds = EXCLUDED.max_staleness_seconds
-            RETURNING synced_through_ts
-        """.trimIndent()
-        conn.prepareStatement(sql).use { ps ->
-            ps.setString(1, entityId)
-            ps.setString(2, subledgerDomain)
-            ps.setTimestamp(3, Timestamp.from(syncedThroughUtc))
-            ps.setInt(4, maxStalenessSeconds)
-            ps.executeQuery().use { rs ->
-                rs.next()
-                return rs.getTimestamp(1).toInstant()
-            }
+        val targetUtc = CoreSealHash.truncateToMicros(syncedThroughUtc)
+        val existingUtc = tx.queryReadOnly(
+            sql = "SELECT synced_through_ts FROM public.mirror_sync_watermark WHERE entity_id = ? AND subledger_domain = ?",
+            binder = { ps ->
+                ps.setString(1, tx.moduleExecutor().entityId.value)
+                ps.setString(2, subledgerDomain)
+            },
+            mapper = { rs -> if (rs.next()) CoreSealHash.truncateToMicros(rs.getTimestamp(1).toInstant()) else null },
+        )
+        if (existingUtc != null && !targetUtc.isAfter(existingUtc)) {
+            return existingUtc
         }
+        return tx.upsertMirrorSyncWatermarkUtc(
+            subledgerDomain = subledgerDomain,
+            requestedSyncedThroughUtc = targetUtc,
+            maxStalenessSeconds = maxStalenessSeconds,
+        )
     }
 }
 
@@ -323,19 +320,24 @@ object OnboardingDatabaseBootstrap {
     }
 
     /**
-     * Atomically advances `public.mirror_sync_watermark` in UTC monotonically (never regresses timestamp).
+     * Atomically advances `public.mirror_sync_watermark` in UTC monotonically (never regresses timestamp)
+     * strictly through `:core-layer0` `WriteGate.WriteGateTx.upsertMirrorSyncWatermarkUtc`.
      */
     fun upsertMirrorSyncWatermarkUtc(
-        conn: Connection,
+        writeGate: WriteGate,
         entityId: String,
         subledgerDomain: String,
         syncedThroughUtc: Instant,
         maxStalenessSeconds: Int = 86_400,
-    ): Instant = PgMirrorWatermarkPort.upsertMirrorSyncWatermarkUtc(
-        conn = conn,
-        entityId = entityId,
-        subledgerDomain = subledgerDomain,
-        syncedThroughUtc = syncedThroughUtc,
-        maxStalenessSeconds = maxStalenessSeconds,
-    )
+    ): Instant = writeGate.withEntityChainTx(
+        entityId = EntityId(entityId),
+        requestedNowUtc = syncedThroughUtc,
+    ) { tx ->
+        WriteGateMirrorWatermarkPort.upsertMirrorSyncWatermarkUtc(
+            tx = tx,
+            subledgerDomain = subledgerDomain,
+            syncedThroughUtc = syncedThroughUtc,
+            maxStalenessSeconds = maxStalenessSeconds,
+        )
+    }
 }

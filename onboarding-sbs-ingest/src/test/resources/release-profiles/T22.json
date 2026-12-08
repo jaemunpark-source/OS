@@ -1,0 +1,16 @@
+{
+  "test_id": "T22",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":onboarding-sbs-ingest",
+      "classname": "kr.ai.os.onboarding.Bt05ShadowRefusalOffTests",
+      "method": "test02Bt05FixedAssets20xxAnd8180RefusedByProductionSw00AndSbsServicesWithZeroDbRows"
+    },
+    {
+      "target_module": ":onboarding-sbs-ingest",
+      "classname": "kr.ai.os.onboarding.Bt05ShadowRefusalOffTests",
+      "method": "test03Bt05MultiEntityConsolidationTx03bPlantServiceAndHr03PayrollRefusedWithZeroDbRows"
+    }
+  ]
+}

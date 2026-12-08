@@ -10,4 +10,5 @@ include(
     ":approval-desk",
     ":model-gateway-harness",
     ":onboarding-sbs-ingest",
+    ":web-workbench",
 )

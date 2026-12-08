@@ -1017,10 +1017,8 @@ tasks.register("auditContractsRegistry") {
             hits.add("MODULE_REGISTRY_DUPLICATE_GRADLE_PATH(unique=${allRegisteredGradlePaths.size},expected=$expectedTotal)")
         }
 
-        // 1b. Enforce disjoint table_write_ownership across live modules (ONLY named post-Serial-#2 parallel Lane 5 transitional overlap allowed; ZERO for :layer1-accounting or :approval-desk).
-        val transitionalRegistryOverlaps: Map<String, Set<String>> = mapOf(
-            "public.mirror_sync_watermark" to setOf(":core-layer0", ":onboarding-sbs-ingest"),
-        )
+        // 1b. Enforce strictly disjoint table_write_ownership across all live modules (ZERO transitional overlaps remain).
+        val transitionalRegistryOverlaps: Map<String, Set<String>> = emptyMap()
         fun findOwnershipOverlaps(mods: List<Map<String, Any?>>): List<String> {
             val ownersByTable = linkedMapOf<String, MutableList<String>>()
             val err = mutableListOf<String>()

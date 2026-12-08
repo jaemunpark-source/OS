@@ -14,7 +14,6 @@ import org.testng.annotations.AfterClass
 import org.testng.annotations.BeforeClass
 import org.testng.annotations.Test
 import java.nio.charset.StandardCharsets
-import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.SQLException
 import java.sql.Timestamp
@@ -151,14 +150,13 @@ class Stage1BlockerAuditRegressionTest {
         val recordedCalls = CopyOnWriteArrayList<Triple<String, String, Instant>>()
         val spyPort = object : MirrorWatermarkPort {
             override fun upsertMirrorSyncWatermarkUtc(
-                conn: Connection,
-                entityId: String,
+                tx: WriteGate.WriteGateTx,
                 subledgerDomain: String,
                 syncedThroughUtc: Instant,
                 maxStalenessSeconds: Int,
             ): Instant {
-                recordedCalls.add(Triple(entityId, subledgerDomain, syncedThroughUtc))
-                return PgMirrorWatermarkPort.upsertMirrorSyncWatermarkUtc(conn, entityId, subledgerDomain, syncedThroughUtc, maxStalenessSeconds)
+                recordedCalls.add(Triple(tx.moduleExecutor().entityId.value, subledgerDomain, syncedThroughUtc))
+                return WriteGateMirrorWatermarkPort.upsertMirrorSyncWatermarkUtc(tx, subledgerDomain, syncedThroughUtc, maxStalenessSeconds)
             }
         }
 

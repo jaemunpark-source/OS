@@ -1061,7 +1061,7 @@ class OnboardingSbsIngestIntegrationTest {
                 }
             }
             val earlierUtc = Instant.parse("2026-12-05T07:00:00Z")
-            val keptUtc = OnboardingDatabaseBootstrap.upsertMirrorSyncWatermarkUtc(conn, entitySbs.value, OnboardingSbsIngestModule.SUBLEDGER_SBS_ERP_GL, earlierUtc)
+            val keptUtc = OnboardingDatabaseBootstrap.upsertMirrorSyncWatermarkUtc(writeGate, entitySbs.value, OnboardingSbsIngestModule.SUBLEDGER_SBS_ERP_GL, earlierUtc)
             assertEquals(t1Utc, keptUtc, "UTC mirror_sync_watermark must never regress backwards")
             conn.commit()
         }

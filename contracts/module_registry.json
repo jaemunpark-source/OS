@@ -3,8 +3,8 @@
   "canon_sync": "Canon Sync #9.1 (2026-12-07)",
   "baseline_commit": "183a9f3a17",
   "total_modules": 13,
-  "live_modules_count": 9,
-  "planned_modules_count": 4,
+  "live_modules_count": 10,
+  "planned_modules_count": 3,
   "kotlin_cross_module_constraint": "Kotlin sealed interfaces cannot span independent Gradle modules without creating coupling cycles. Cross-module polymorphic contracts (ledger writes, unwinds, taxonomy statuses) MUST be enforced via DB-catalog tables, contracts/*.json manifests, and CI verification tasks.",
   "live_modules": [
     {
@@ -22,7 +22,8 @@
         ":memory-engine",
         ":approval-desk",
         ":model-gateway-harness",
-        ":onboarding-sbs-ingest"
+        ":onboarding-sbs-ingest",
+        ":web-workbench"
       ],
       "owned_schemas": ["public", "t3", "pii_vault"],
       "table_write_ownership": [
@@ -132,7 +133,7 @@
       "status": "LIVE",
       "depends_on": [":core-layer0"],
       "test_depends_on": [],
-      "consumers": [":vertical-slice"],
+      "consumers": [":vertical-slice", ":web-workbench"],
       "owned_schemas": ["audit_ro"],
       "table_write_ownership": [],
       "capability_note": "Read-only external-auditor views (audit_ro.*), TX-05a 9-file PBC packager, and offline SW01 verifier CLI.",
@@ -228,13 +229,14 @@
     {
       "gradle_path": ":onboarding-sbs-ingest",
       "directory": "onboarding-sbs-ingest",
-      "wave": "Wave 2 (PR #10)",
+      "wave": "Wave 2 (PR #10 + Lane 5 PR #15)",
       "status": "LIVE",
       "depends_on": [":core-layer0"],
       "test_depends_on": [],
-      "consumers": [],
+      "consumers": [":web-workbench"],
       "owned_schemas": ["onboarding"],
       "table_write_ownership": [
+        "onboarding.schema_migrations",
         "onboarding.sw00_zero_pii_certificate",
         "onboarding.sw00_scan_run",
         "onboarding.sw00_diagnostic_finding",
@@ -244,28 +246,41 @@
         "onboarding.sbs_reconciliation_run",
         "onboarding.plant_ingest_batch",
         "onboarding.plant_cogs_lot_staging",
-        "public.mirror_sync_watermark"
+        "onboarding.bt17_discovered_mapper",
+        "onboarding.bt17_quarantine_log",
+        "onboarding.rule_reply_compilation",
+        "onboarding.rule_reply_voucher_transform",
+        "onboarding.convention_cluster_rule",
+        "onboarding.g53_monthly_snapshot"
       ],
       "min_total_tests": 14,
       "min_integration_tests": 13
-    }
-  ],
-  "planned_modules": [
+    },
     {
       "gradle_path": ":web-workbench",
       "directory": "web-workbench",
-      "wave": "Wave 3 / Track B Wk 1",
-      "status": "PLANNED",
-      "expected_depends_on": [
+      "wave": "Wave 2 Lane 5 (PR #15)",
+      "status": "LIVE",
+      "depends_on": [
         ":core-layer0",
-        ":layer1-accounting",
-        ":approval-desk",
-        ":memory-engine",
-        ":cpa-verifier",
-        ":onboarding-sbs-ingest"
+        ":onboarding-sbs-ingest",
+        ":cpa-verifier"
       ],
-      "role": "Thin HTTP/session API and clickable browser UI wired to source doc -> draft -> incumbent diff -> reviewer decision (BT-03) -> signed sample."
-    },
+      "test_depends_on": [],
+      "consumers": [],
+      "owned_schemas": ["web_workbench"],
+      "table_write_ownership": [
+        "web_workbench.schema_migrations",
+        "web_workbench.shadow_workflow_case",
+        "web_workbench.shadow_stage_audit",
+        "web_workbench.g53_workbench_monthly_summary"
+      ],
+      "capability_note": "Week-1 Firm #1 clickable P2P shadow workbench (JDK HttpServer, pure Kotlin HTML/CSS, BT-03 diff review, SW01 9/9 receipt, FORCE RLS, FB-Skip-Update isolation).",
+      "min_total_tests": 4,
+      "min_integration_tests": 4
+    }
+  ],
+  "planned_modules": [
     {
       "gradle_path": ":rule-factory-l15",
       "directory": "rule-factory-l15",
@@ -276,7 +291,8 @@
         ":layer1-accounting",
         ":memory-engine",
         ":model-gateway-harness",
-        ":onboarding-sbs-ingest"
+        ":onboarding-sbs-ingest",
+        ":web-workbench"
       ],
       "role": "Full ongoing declarative L1.5 rule compiler, 12-month AS OF counterfactual replay-diff, and hardware-microVM untrusted rule synthesis."
     },

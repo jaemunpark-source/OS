@@ -3,6 +3,7 @@ package kr.ai.os.onboarding
 import com.zaxxer.hikari.HikariDataSource
 import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.EntityId
+import kr.ai.os.core.Layer0Error
 import kr.ai.os.core.OutboxClaimedItem
 import kr.ai.os.core.WriteGate
 import java.nio.ByteBuffer
@@ -1308,8 +1309,8 @@ object SbsTransferProtocol {
 
 class SbsErpTransferService(
     private val writerPool: HikariDataSource,
-    @Suppress("unused") private val writeGate: WriteGate,
-    private val watermarkPort: MirrorWatermarkPort = PgMirrorWatermarkPort,
+    private val writeGate: WriteGate,
+    private val watermarkPort: MirrorWatermarkPort = WriteGateMirrorWatermarkPort,
     private val shadowScope: Firm1ShadowScopeConfig? = null,
 ) {
     private fun enforceShadowScopeOnVouchers(
@@ -1567,84 +1568,83 @@ class SbsErpTransferService(
         )
 
         var stampedWatermarkUtc: Instant? = null
-        writerPool.connection.use { conn ->
-            conn.autoCommit = false
-            try {
-                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, rawReport.entityId.value)
-                if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN && outboxClaim != null) {
-                    val outboxCheck = conn.prepareStatement(
-                        "SELECT status, entity_id, claimed_by, dispatch_attempts FROM public.outbound_dispatch_outbox WHERE outbox_id = ? FOR UPDATE",
-                    ).use { ps ->
-                        ps.setObject(1, outboxClaim.outboxId)
-                        ps.executeQuery().use { rs ->
-                            if (rs.next()) {
-                                arrayOf(
-                                    rs.getString("status"),
-                                    rs.getString("entity_id"),
-                                    rs.getString("claimed_by"),
-                                    rs.getInt("dispatch_attempts"),
-                                )
-                            } else {
-                                null
-                            }
+        writeGate.withEntityChainTx(
+            entityId = rawReport.entityId,
+            requestedNowUtc = nowUtc,
+        ) { tx ->
+            if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN && outboxClaim != null) {
+                val outboxCheck = tx.queryReadOnly(
+                    sql = "SELECT status, entity_id, claimed_by, dispatch_attempts FROM public.outbound_dispatch_outbox WHERE outbox_id = ?",
+                    binder = { ps -> ps.setObject(1, outboxClaim.outboxId) },
+                    mapper = { rs ->
+                        if (rs.next()) {
+                            arrayOf(
+                                rs.getString("status"),
+                                rs.getString("entity_id"),
+                                rs.getString("claimed_by"),
+                                rs.getInt("dispatch_attempts"),
+                            )
+                        } else {
+                            null
                         }
-                    } ?: throw OnboardingError("ERR_OUTBOX_NOT_FOUND", "Outbox row ${outboxClaim.outboxId} not found")
+                    },
+                ) ?: throw OnboardingError("ERR_OUTBOX_NOT_FOUND", "Outbox row ${outboxClaim.outboxId} not found")
 
-                    val statusDb = outboxCheck[0] as String
-                    val entityIdDb = outboxCheck[1] as String
-                    val claimedByDb = outboxCheck[2] as String?
-                    val attemptsDb = outboxCheck[3] as Int
-                    if (entityIdDb != rawReport.entityId.value) {
-                        throw OnboardingError(
-                            "ERR_OUTBOX_TENANT_MISMATCH",
-                            "Outbox ${outboxClaim.outboxId} belongs to '$entityIdDb', not '${rawReport.entityId.value}'",
-                        )
-                    }
-                    if (statusDb in setOf("HOLD_UNWIND", "CANCELLED", "HALTED")) {
-                        throw OnboardingError(
-                            "ERR_OUTBOX_HOLD_UNWIND_FROZEN",
-                            "Outbox ${outboxClaim.outboxId} is frozen/terminated (status=$statusDb); watermark not stamped",
-                        )
-                    }
-                    if (statusDb != "DISPATCHING" || claimedByDb != outboxClaim.claimedBy || attemptsDb != outboxClaim.dispatchAttempts) {
-                        throw OnboardingError(
-                            "ERR_OUTBOX_LEASE_FENCE_LOST",
-                            "Stale outbox lease for ${outboxClaim.outboxId} (worker=${outboxClaim.claimedBy}, attempt=${outboxClaim.dispatchAttempts}, status=$statusDb)",
-                        )
-                    }
-                }
-
-                if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN) {
-                    stampedWatermarkUtc = watermarkPort.upsertMirrorSyncWatermarkUtc(
-                        conn = conn,
-                        entityId = rawReport.entityId.value,
-                        subledgerDomain = OnboardingSbsIngestModule.SUBLEDGER_SBS_ERP_GL,
-                        syncedThroughUtc = nowUtc,
+                val statusDb = outboxCheck[0] as String
+                val entityIdDb = outboxCheck[1] as String
+                val claimedByDb = outboxCheck[2] as String?
+                val attemptsDb = outboxCheck[3] as Int
+                if (entityIdDb != rawReport.entityId.value) {
+                    throw OnboardingError(
+                        "ERR_OUTBOX_TENANT_MISMATCH",
+                        "Outbox ${outboxClaim.outboxId} belongs to '$entityIdDb', not '${rawReport.entityId.value}'",
                     )
                 }
+                if (statusDb in setOf("HOLD_UNWIND", "CANCELLED", "HALTED")) {
+                    throw OnboardingError(
+                        "ERR_OUTBOX_HOLD_UNWIND_FROZEN",
+                        "Outbox ${outboxClaim.outboxId} is frozen/terminated (status=$statusDb); watermark not stamped",
+                    )
+                }
+                if (statusDb != "DISPATCHING" || claimedByDb != outboxClaim.claimedBy || attemptsDb != outboxClaim.dispatchAttempts) {
+                    throw OnboardingError(
+                        "ERR_OUTBOX_LEASE_FENCE_LOST",
+                        "Stale outbox lease for ${outboxClaim.outboxId} (worker=${outboxClaim.claimedBy}, attempt=${outboxClaim.dispatchAttempts}, status=$statusDb)",
+                    )
+                }
+            }
 
-                val reportJson = CanonicalJson.serialize(
-                    linkedMapOf(
-                        "reconcile_id" to rawReport.reconcileId.toString(),
-                        "batch_id" to rawReport.batchId,
-                        "status" to rawReport.status.name,
-                        "matched_count" to rawReport.matchedCount,
-                        "missing_tags" to rawReport.missingShortRefTags,
-                        "unresolved_duplicate_tags" to rawReport.unresolvedDuplicateTags,
-                        "resolved_duplicate_count" to rawReport.resolvedDuplicateCount,
-                        "pending_unapproved_tags" to rawReport.pendingUnapprovedTags,
-                        "mismatch_count" to rawReport.fieldMismatches.size,
-                        "reversal_issues" to rawReport.reversalIssues,
-                        "out_of_band_erp_voucher_nos" to rawReport.outOfBandErpVoucherNos,
-                        "net_debit_drift_krw" to rawReport.netDebitDriftKrw,
-                        "tb_verified" to rawReport.tbVerified,
-                        "tb_account_drifts" to rawReport.tbAccountDrifts.toSortedMap(),
-                        "watermark_stamped_utc" to stampedWatermarkUtc?.toString(),
-                    ),
+            if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN) {
+                stampedWatermarkUtc = watermarkPort.upsertMirrorSyncWatermarkUtc(
+                    tx = tx,
+                    subledgerDomain = OnboardingSbsIngestModule.SUBLEDGER_SBS_ERP_GL,
+                    syncedThroughUtc = nowUtc,
                 )
+            }
 
-                conn.prepareStatement(
-                    """
+            val reportJson = CanonicalJson.serialize(
+                linkedMapOf(
+                    "reconcile_id" to rawReport.reconcileId.toString(),
+                    "batch_id" to rawReport.batchId,
+                    "status" to rawReport.status.name,
+                    "matched_count" to rawReport.matchedCount,
+                    "missing_tags" to rawReport.missingShortRefTags,
+                    "unresolved_duplicate_tags" to rawReport.unresolvedDuplicateTags,
+                    "resolved_duplicate_count" to rawReport.resolvedDuplicateCount,
+                    "pending_unapproved_tags" to rawReport.pendingUnapprovedTags,
+                    "mismatch_count" to rawReport.fieldMismatches.size,
+                    "reversal_issues" to rawReport.reversalIssues,
+                    "out_of_band_erp_voucher_nos" to rawReport.outOfBandErpVoucherNos,
+                    "net_debit_drift_krw" to rawReport.netDebitDriftKrw,
+                    "tb_verified" to rawReport.tbVerified,
+                    "tb_account_drifts" to rawReport.tbAccountDrifts.toSortedMap(),
+                    "watermark_stamped_utc" to stampedWatermarkUtc?.toString(),
+                ),
+            )
+
+            tx.moduleExecutor().executeModuleOwnedWrite(
+                allowedSchema = OnboardingDatabaseBootstrap.SCHEMA_NAME,
+                sql = """
                     INSERT INTO onboarding.sbs_reconciliation_run (
                         reconcile_id, entity_id, batch_id, status,
                         matched_count, missing_count, unresolved_duplicate_count,
@@ -1652,8 +1652,8 @@ class SbsErpTransferService(
                         net_debit_drift_krw, tb_verified, tb_account_drift_count,
                         watermark_stamped_utc, report_json, created_at_utc
                     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?)
-                    """.trimIndent(),
-                ).use { ps ->
+                """.trimIndent(),
+                binder = { ps ->
                     ps.setObject(1, rawReport.reconcileId)
                     ps.setString(2, rawReport.entityId.value)
                     ps.setString(3, rawReport.batchId)
@@ -1674,45 +1674,28 @@ class SbsErpTransferService(
                     }
                     ps.setString(15, reportJson)
                     ps.setTimestamp(16, Timestamp.from(nowUtc))
-                    ps.executeUpdate()
-                }
+                },
+            )
 
-                if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN && outboxClaim != null) {
-                    val receiptJson = CanonicalJson.serialize(
-                        linkedMapOf(
-                            "reconcile_id" to rawReport.reconcileId.toString(),
-                            "batch_id" to rawReport.batchId,
-                            "status" to "RECONCILED_CLEAN",
-                            "watermark_utc" to (stampedWatermarkUtc ?: nowUtc).toString(),
-                        ),
-                    )
-                    val updatedOutbox = conn.prepareStatement(
-                        """
-                        UPDATE public.outbound_dispatch_outbox
-                        SET status = 'DISPATCHED', vendor_receipt_json = ?::jsonb, updated_at_utc = clock_timestamp()
-                        WHERE outbox_id = ? AND entity_id = ? AND claimed_by = ? AND dispatch_attempts = ? AND status = 'DISPATCHING'
-                        """.trimIndent(),
-                    ).use { ps ->
-                        ps.setString(1, receiptJson)
-                        ps.setObject(2, outboxClaim.outboxId)
-                        ps.setString(3, rawReport.entityId.value)
-                        ps.setString(4, outboxClaim.claimedBy)
-                        ps.setInt(5, outboxClaim.dispatchAttempts)
-                        ps.executeUpdate()
-                    }
-                    if (updatedOutbox != 1) {
-                        throw OnboardingError(
-                            "ERR_OUTBOX_LEASE_FENCE_LOST",
-                            "Atomic outbox finalization lost lease for ${outboxClaim.outboxId} (worker=${outboxClaim.claimedBy}, attempt=${outboxClaim.dispatchAttempts})",
-                        )
-                    }
-                }
+            beforeCommitHook?.invoke()
+        }
 
-                beforeCommitHook?.invoke()
-                conn.commit()
-            } catch (e: Throwable) {
-                runCatching { conn.rollback() }
-                throw e
+        if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN && outboxClaim != null) {
+            try {
+                writeGate.outboxFinalize(
+                    outboxId = outboxClaim.outboxId,
+                    workerId = outboxClaim.claimedBy,
+                    dispatchAttempts = outboxClaim.dispatchAttempts,
+                    finalStatus = "DISPATCHED",
+                    vendorReceipt = linkedMapOf(
+                        "reconcile_id" to rawReport.reconcileId.toString(),
+                        "batch_id" to rawReport.batchId,
+                        "status" to "RECONCILED_CLEAN",
+                        "watermark_utc" to (stampedWatermarkUtc ?: nowUtc).toString(),
+                    ),
+                )
+            } catch (err: Layer0Error) {
+                throw OnboardingError(err.code, err.message)
             }
         }
 
