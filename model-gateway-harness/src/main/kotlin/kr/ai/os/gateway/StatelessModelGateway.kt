@@ -44,14 +44,14 @@ class StatelessModelGateway(
     private val writerPool: HikariDataSource,
     private val profile: HarnessProfile,
     private val outboundProxy: OutboundAuthStrippingProxy,
-    private val telemetryService: TwoBoxTelemetryService,
+    private val telemetryService: TelemetryPort,
     private val allowOfflineSyntheticRd: Boolean = false,
-) {
+) : ModelGatewayPort {
     // =========================================================================
     // WR-01 Quarterly Pinning, F-10 1-Day Emergency Recall & FB-1.8 Eval Receipts
     // =========================================================================
 
-    fun pinQuarterlyModelVersion(
+    override fun pinQuarterlyModelVersion(
         entityId: EntityId,
         modelSlot: ModelSlot,
         provider: CloudProvider,
@@ -61,7 +61,7 @@ class StatelessModelGateway(
         quarterTag: String,
         pinnedFromUtc: Instant,
         pinnedUntilUtc: Instant,
-        approvalActId: UUID? = null,
+        approvalActId: UUID?,
     ): ModelVersionPinRecord {
         val cleanRegion = GatewayPolicyGates.cleanToken(endpointRegion).lowercase()
         val cleanOrigin = GatewayPolicyGates.cleanToken(modelOrigin)
@@ -184,15 +184,15 @@ class StatelessModelGateway(
      * `F-10` / `WR-01` 1-day emergency model recall registry.
      * Immediately blocks all live calls targeting `modelSnapshotId` (global `entityScope = "*"` or tenant-specific).
      */
-    fun issueEmergencyRecall(
+    override fun issueEmergencyRecall(
         entityScope: String,
         modelSnapshotId: String,
         reasonCode: String,
         recalledByActor: String,
-        recalledAtUtc: Instant = Instant.now(),
-        recallDeadlineUtc: Instant = recalledAtUtc.plus(Duration.ofHours(24)),
-        replacementSnapshotId: String? = null,
-        approvalActId: UUID? = null,
+        recalledAtUtc: Instant,
+        recallDeadlineUtc: Instant,
+        replacementSnapshotId: String?,
+        approvalActId: UUID?,
     ): ModelEmergencyRecallRecord {
         val cleanScope = GatewayPolicyGates.cleanToken(entityScope)
         val cleanSnap = GatewayPolicyGates.cleanToken(modelSnapshotId)
@@ -258,7 +258,7 @@ class StatelessModelGateway(
         )
     }
 
-    fun registerEvalGateReceipt(
+    override fun registerEvalGateReceipt(
         entityId: EntityId,
         modelSnapshotId: String,
         approvedEffortLevel: ThinkingEffortLevel,
@@ -357,7 +357,7 @@ class StatelessModelGateway(
     // Stateless Single-Call Inference Execution
     // =========================================================================
 
-    fun invokeStateless(req: GatewayInferenceRequest): GatewayInferenceResponse {
+    override fun invokeStateless(req: GatewayInferenceRequest): GatewayInferenceResponse {
         if (telemetryService.isEnclaveFrozen(req.entityId)) {
             throw Layer0Error("ERR_ENCLAVE_FROZEN", "Entity '${req.entityId.value}' is halted by Application/Auto Freeze")
         }
@@ -498,11 +498,34 @@ class StatelessModelGateway(
         // 6. FB-1.8 thinking-effort guard: default HIGH; dialing down requires verified FULL_ACCOUNTING_EVAL_1 receipt.
         verifyThinkingEffortPolicy(req.entityId, targetSnapshot, req.thinkingEffort, req.evalGateReceiptId, req.nowUtc)
 
-        // 7. In-harness prefix cache routing key (preserves >=4,096-token Zone-1 cache hits without external state).
+        // 7. BT-04 prompt-cache boundary: measure uncached first; cache ONLY zero-customer-data prefixes
+        //    until AWS Bedrock Seoul ZDR contract explicitly covers ephemeral caches.
+        val normalizedStaticPrefix = CanonicalJson.normalizeNfc(req.staticZone1Prefix)
+        val kvPrefixCacheEnabled = when (req.promptCachePolicy) {
+            PromptCachePolicy.UNCACHED_BASELINE_FIRST -> false
+            PromptCachePolicy.ZERO_CUSTOMER_DATA_STATIC_PREFIX_ONLY -> {
+                if (req.zone1ContainsCustomerData || BT04_CUSTOMER_DATA_IN_PREFIX_RE.containsMatchIn(normalizedStaticPrefix)) {
+                    throw Layer0Error(
+                        "ERR_BT04_CUSTOMER_DATA_IN_KV_PREFIX_FORBIDDEN",
+                        "BT-04 forbids KV prefix caching when Zone-1 static prefix contains customer data or raw PII",
+                    )
+                }
+                true
+            }
+            PromptCachePolicy.LIVE_CUSTOMER_EPHEMERAL_ZDR_CONTRACT_VERIFIED -> {
+                if (!req.bedrockSeoulZdrCoversEphemeralCache) {
+                    throw Layer0Error(
+                        "ERR_BT04_SEOUL_ZDR_CACHE_CONTRACT_REQUIRED",
+                        "BT-04 blocks customer-data ephemeral KV prefix caching until Seoul ZDR explicitly covers ephemeral caches",
+                    )
+                }
+                true
+            }
+        }
         val (prefixSha, prefixCacheKey) = PromptPrefixRouter.computePrefixCacheKey(
             entityId = req.entityId,
             modelSnapshotId = targetSnapshot,
-            staticZone1Prefix = req.staticZone1Prefix,
+            staticZone1Prefix = normalizedStaticPrefix,
         )
 
         // Merge allow-listed extraRequestFields FIRST, then stamp immutable gateway-locked controls (B-03).
@@ -516,11 +539,13 @@ class StatelessModelGateway(
         wirePayload["zero_data_retention"] = true
         wirePayload["cache_config"] = mapOf(
             "retention_type" to "EPHEMERAL",
+            "bt04_policy" to req.promptCachePolicy.name,
+            "kv_prefix_cache_enabled" to kvPrefixCacheEnabled,
             "prefix_cache_key" to prefixCacheKey,
             "zone1_prefix_sha256" to prefixSha,
         )
         wirePayload["thinking_effort"] = req.thinkingEffort.name
-        wirePayload["zone1_static_prefix"] = CanonicalJson.normalizeNfc(req.staticZone1Prefix)
+        wirePayload["zone1_static_prefix"] = normalizedStaticPrefix
         wirePayload["zone2_dynamic_seed"] = req.dynamicZone2Body
 
         CanonicalJson.assertNoFloats(wirePayload, "$.wire_payload")
@@ -538,6 +563,7 @@ class StatelessModelGateway(
                 gatewayControlHeaders = mapOf(
                     "X-Amzn-Bedrock-Zero-Data-Retention" to "true",
                     "X-OS-Cache-Retention" to "EPHEMERAL",
+                    "X-OS-KV-Prefix-Cache" to if (kvPrefixCacheEnabled) req.promptCachePolicy.name else "DISABLED_UNCACHED_FIRST",
                     "X-OS-Endpoint-Region" to targetRegion,
                     "X-OS-Transport-Mode" to "STATELESS_SINGLE_CALL",
                     "X-OS-Prefix-Cache-Key" to prefixCacheKey,
@@ -617,6 +643,7 @@ class StatelessModelGateway(
             upstreamCacheRetentionHeader = upstreamCacheHeader,
             upstreamZdrHeader = upstreamZdrHeader,
             prefixCacheKey = prefixCacheKey,
+            kvPrefixCacheEnabled = kvPrefixCacheEnabled,
         )
     }
 
@@ -891,5 +918,9 @@ class StatelessModelGateway(
         private val QUARTER_TAG_RE = Regex("""^[0-9]{4}-Q[1-4]$""")
         private val SHA256_TAGGED_RE = Regex("""^sha256:[0-9a-f]{64}$""")
         private val MODEL_PATH_FLOATING_RE = Regex("""(?:^|[:/._-])(?:latest|auto|default|rolling)(?:$|[/;:.?])""", RegexOption.IGNORE_CASE)
+        private val BT04_CUSTOMER_DATA_IN_PREFIX_RE = Regex(
+            """\b\d{6}-[1-8]\d{6}\b|\b\d{3}-\d{2}-\d{5}\b|\b01[016789]-?\d{3,4}-?\d{4}\b|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""",
+            RegexOption.IGNORE_CASE,
+        )
     }
 }

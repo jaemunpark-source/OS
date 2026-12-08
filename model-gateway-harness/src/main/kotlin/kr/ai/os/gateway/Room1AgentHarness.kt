@@ -373,8 +373,8 @@ object StaffAiSessionScopeGuard {
 
 class Room1AgentHarness(
     private val writerPool: HikariDataSource,
-    private val gateway: StatelessModelGateway,
-    private val telemetryService: TwoBoxTelemetryService,
+    private val gateway: ModelGatewayPort,
+    private val telemetryService: TelemetryPort,
     private val room2McpProxy: OutboundAuthStrippingProxy,
     private val microVmRunner: MicroVmRunner = LocalDeterministicMicroVmRunner(),
     registeredRoom2Mcps: Map<String, McpServerRegistration> = emptyMap(),

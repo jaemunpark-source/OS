@@ -18,22 +18,77 @@ import java.time.LocalDate
 import java.time.YearMonth
 import java.util.UUID
 
-data class SmbsRate(
+/**
+ * Commercial-safe official Korean FX rate sources (`B4-Expanded` Sweep 3):
+ * - `ECOS_731Y001`: Bank of Korea ECOS 731Y001 daily spot `매매기준율`
+ * - `KOREAEXIM_3068846_AP01`: Korea Eximbank 3068846 (`oapi.koreaexim.go.kr` `AP01`)
+ * - `UNIPASS_15101230_TRIF`: Korea Customs Service UNI-PASS 15101230
+ *   (`/1220000/retrieveTrifFxrtInfo/getRetrieveTrifFxrtInfo`) — strictly weekly customs/import-VAT valuation ONLY
+ * - `IBK_15047817`: IBK 15047817 closing / monthly-average official feed
+ */
+enum class OfficialFxRateSource(val code: String) {
+    ECOS_731Y001(KoreanStatutoryConstants.FX_RATE_SOURCE_ECOS_731Y001),
+    KOREAEXIM_3068846_AP01(KoreanStatutoryConstants.FX_RATE_SOURCE_KOREAEXIM_AP01),
+    UNIPASS_15101230_TRIF(KoreanStatutoryConstants.FX_RATE_SOURCE_UNIPASS_TRIF),
+    IBK_15047817(KoreanStatutoryConstants.FX_RATE_SOURCE_IBK_15047817),
+    ;
+
+    companion object {
+        fun requireAllowed(rawCode: String): OfficialFxRateSource {
+            val clean = CanonicalJson.normalizeNfc(rawCode).trim().uppercase()
+            return entries.firstOrNull { it.code == clean }
+                ?: throw Layer0Error(
+                    "ERR_FX_RATE_SOURCE_FORBIDDEN",
+                    "FX rate source '$rawCode' is forbidden; allowed commercial-safe sources: ${entries.joinToString { it.code }}",
+                )
+        }
+    }
+}
+
+enum class FxRatePurpose {
+    SPOT_ACCOUNTING,
+    MONTH_END_CLOSING,
+    CUSTOMS_IMPORT_VAT_WEEKLY,
+}
+
+data class OfficialFxRate(
     val rateDate: LocalDate,
     val currencyCode: String,
     val rate: ScaledDecimal,
     val basisUnit: Int = 1,
     val isMonthEndClosing: Boolean = false,
+    val rateSource: OfficialFxRateSource = OfficialFxRateSource.ECOS_731Y001,
+    val ratePurpose: FxRatePurpose = when {
+        rateSource == OfficialFxRateSource.UNIPASS_15101230_TRIF -> FxRatePurpose.CUSTOMS_IMPORT_VAT_WEEKLY
+        isMonthEndClosing -> FxRatePurpose.MONTH_END_CLOSING
+        else -> FxRatePurpose.SPOT_ACCOUNTING
+    },
 ) {
     init {
         if (currencyCode == "KRW" || !Regex("^[A-Z]{3}$").matches(currencyCode)) {
-            throw Layer0Error("ERR_INVALID_FX_CURRENCY", "SMBS currency must be non-KRW ISO-4217, got '$currencyCode'")
+            throw Layer0Error("ERR_INVALID_FX_CURRENCY", "Official FX currency must be non-KRW ISO-4217, got '$currencyCode'")
         }
         if (rate.v <= 0L) {
-            throw Layer0Error("ERR_INVALID_FX_RATE", "SMBS rate must be > 0, got ${rate.v}")
+            throw Layer0Error("ERR_INVALID_FX_RATE", "Official FX rate must be > 0, got ${rate.v}")
         }
         if (basisUnit != 1 && basisUnit != 100) {
-            throw Layer0Error("ERR_INVALID_FX_BASIS_UNIT", "SMBS basisUnit must be 1 or 100, got $basisUnit")
+            throw Layer0Error("ERR_INVALID_FX_BASIS_UNIT", "Official FX basisUnit must be 1 or 100, got $basisUnit")
+        }
+        if (rateSource == OfficialFxRateSource.UNIPASS_15101230_TRIF &&
+            (ratePurpose != FxRatePurpose.CUSTOMS_IMPORT_VAT_WEEKLY || isMonthEndClosing)
+        ) {
+            throw Layer0Error(
+                "ERR_FX_RATE_PURPOSE_FORBIDDEN",
+                "UNIPASS_15101230_TRIF (${KoreanStatutoryConstants.UNIPASS_TRIF_API_PATH}) is strictly for weekly customs/import-VAT valuation and forbidden for spot/month-end accounting",
+            )
+        }
+        if (rateSource != OfficialFxRateSource.UNIPASS_15101230_TRIF &&
+            ratePurpose == FxRatePurpose.CUSTOMS_IMPORT_VAT_WEEKLY
+        ) {
+            throw Layer0Error(
+                "ERR_FX_RATE_PURPOSE_FORBIDDEN",
+                "CUSTOMS_IMPORT_VAT_WEEKLY purpose requires UNIPASS_15101230_TRIF (got ${rateSource.code})",
+            )
         }
     }
 }
@@ -57,7 +112,7 @@ data class ExportZeroRatedSaleResult(
     val invoiceId: UUID,
     val krwFunctionalAmount: Long,
     val vatAmountKrw: Long,
-    val smbsRateUsed: SmbsRate,
+    val officialRateUsed: OfficialFxRate,
 )
 
 data class ForeignApInvoiceRequest(
@@ -115,26 +170,57 @@ data class MonthEndFxRevaluationResult(
     val totalUnrealizedLossKrw: Long,
 )
 
+data class ForeignSettlementRequest(
+    val bundleId: UUID = UUID.randomUUID(),
+    val entityId: EntityId,
+    val actor: ActorRef,
+    val settlementDate: LocalDate,
+    val attributedPeriod: PeriodId,
+    val counterpartyId: String,
+    val settledForeignAmount: MinorAmount,
+    val originalBookKrw: Long,
+    val isAssetReceivable: Boolean,
+    val preferredRateSource: OfficialFxRateSource? = null,
+    val compartmentId: String = "FINANCE",
+    val nowUtc: Instant = Instant.now(),
+)
+
+data class ForeignSettlementResult(
+    val eventId: UUID,
+    val t3ActId: UUID,
+    val settledKrw: Long,
+    val originalBookKrw: Long,
+    val realizedFxGainLossKrw: Long,
+    val settlementRateUsed: OfficialFxRate,
+)
+
+data class CustomsImportVatValuationResult(
+    val customsTaxableBaseKrw: Long,
+    val importVatKrw: Long,
+    val unipassRateUsed: OfficialFxRate,
+    val apiPathReference: String = KoreanStatutoryConstants.UNIPASS_TRIF_API_PATH,
+)
+
 /**
- * Pure CS-040 Core FX math using exact integer/BigInteger rational arithmetic and SMBS rate basis.
+ * Pure CS-040 Core FX math using exact integer/BigInteger rational arithmetic and commercial-safe official rates.
  */
 object FxCalculator {
-    fun toKrw(amount: MinorAmount, smbsRate: SmbsRate): Long {
-        if (amount.unitCode != smbsRate.currencyCode) {
-            throw Layer0Error("ERR_FX_CURRENCY_MISMATCH", "Amount unit ${amount.unitCode} != rate currency ${smbsRate.currencyCode}")
+    fun toKrw(amount: MinorAmount, officialRate: OfficialFxRate): Long {
+        if (amount.unitCode != officialRate.currencyCode) {
+            throw Layer0Error("ERR_FX_CURRENCY_MISMATCH", "Amount unit ${amount.unitCode} != rate currency ${officialRate.currencyCode}")
         }
         return ExactMath.convertForeignMinorToKrw(
             txnAmountMinor = amount.amountMinor,
             txnUnitScale = amount.unitScale,
-            smbsRate = smbsRate.rate,
-            basisUnit = smbsRate.basisUnit,
+            officialRate = officialRate.rate,
+            basisUnit = officialRate.basisUnit,
         )
     }
 
     private fun exactUsdCentsRational(
         amount: MinorAmount,
-        txnRate: SmbsRate,
-        usdRate: SmbsRate,
+        txnRate: OfficialFxRate,
+        usdRate: OfficialFxRate,
     ): Pair<BigInteger, BigInteger> {
         if (usdRate.currencyCode != "USD") {
             throw Layer0Error("ERR_FX_CURRENCY_MISMATCH", "USD threshold rate must have currencyCode='USD', got '${usdRate.currencyCode}'")
@@ -163,7 +249,7 @@ object FxCalculator {
      * Converts any foreign amount to USD cents (scale=2) using ceiling on positive sub-cent remainders
      * so regulatory values strictly above $5,000.00 never truncate down to 500,000 cents.
      */
-    fun toUsdEquivCents(amount: MinorAmount, txnRate: SmbsRate, usdRate: SmbsRate): Long {
+    fun toUsdEquivCents(amount: MinorAmount, txnRate: OfficialFxRate, usdRate: OfficialFxRate): Long {
         val (num, denom) = exactUsdCentsRational(amount, txnRate, usdRate)
         return if (num >= BigInteger.ZERO) {
             ExactMath.divCeilPositive(num, denom)
@@ -175,8 +261,8 @@ object FxCalculator {
     /** 외국환거래법: exact cross-multiplied comparison strictly > $5,000.00 with zero sub-cent truncation. */
     fun exceedsForeignExchangeActThresholdExact(
         amount: MinorAmount,
-        txnRate: SmbsRate,
-        usdRate: SmbsRate,
+        txnRate: OfficialFxRate,
+        usdRate: OfficialFxRate,
     ): Boolean {
         val (num, denom) = exactUsdCentsRational(amount, txnRate, usdRate)
         val thresholdNum = BigInteger.valueOf(KoreanStatutoryConstants.FX_REGULATORY_THRESHOLD_USD_CENTS).multiply(denom)
@@ -193,9 +279,17 @@ object FxCalculator {
     fun computeRealizedFxGainLossKrw(
         settledForeignAmount: MinorAmount,
         originalBookKrw: Long,
-        settlementRate: SmbsRate,
+        settlementRate: OfficialFxRate,
         isAssetReceivable: Boolean,
     ): Long {
+        if (settlementRate.rateSource == OfficialFxRateSource.UNIPASS_15101230_TRIF ||
+            settlementRate.ratePurpose == FxRatePurpose.CUSTOMS_IMPORT_VAT_WEEKLY
+        ) {
+            throw Layer0Error(
+                "ERR_FX_RATE_PURPOSE_FORBIDDEN",
+                "Weekly customs rate (${settlementRate.rateSource.code}) cannot be used for realized FX settlement gain/loss",
+            )
+        }
         val settledKrw = toKrw(settledForeignAmount, settlementRate)
         return if (isAssetReceivable) {
             settledKrw - originalBookKrw
@@ -209,19 +303,26 @@ class FxAccountingService(
     private val writerPool: HikariDataSource,
     private val writeGate: WriteGate,
 ) {
-    fun recordSmbsRate(rate: SmbsRate, rateSource: String = KoreanStatutoryConstants.FX_RATE_SOURCE_SMBS) {
-        if (rateSource != KoreanStatutoryConstants.FX_RATE_SOURCE_SMBS) {
-            throw Layer0Error("ERR_FX_RATE_SOURCE_FORBIDDEN", "Only SMBS rate basis is permitted (got '$rateSource')")
+    fun recordOfficialFxRate(
+        rate: OfficialFxRate,
+        rateSource: String = rate.rateSource.code,
+    ) {
+        val validatedSource = OfficialFxRateSource.requireAllowed(rateSource)
+        if (validatedSource != rate.rateSource) {
+            throw Layer0Error(
+                "ERR_FX_RATE_SOURCE_FORBIDDEN",
+                "Declared rateSource '${validatedSource.code}' mismatches OfficialFxRate.rateSource '${rate.rateSource.code}'",
+            )
         }
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
                 conn.prepareStatement(
                     """
-                    INSERT INTO l1_acct.smbs_fx_rate
-                        (rate_date, currency_code, rate_source, rate_basis_unit, rate_v, rate_scale, is_month_end_closing)
-                    VALUES (?,?,'SMBS',?,?,?,?)
-                    ON CONFLICT (rate_date, currency_code, rate_source) DO UPDATE SET
+                    INSERT INTO l1_acct.official_fx_rate
+                        (rate_date, currency_code, rate_source, rate_purpose, rate_basis_unit, rate_v, rate_scale, is_month_end_closing)
+                    VALUES (?,?,?,?,?,?,?,?)
+                    ON CONFLICT (rate_date, currency_code, rate_source, rate_purpose) DO UPDATE SET
                         rate_basis_unit = EXCLUDED.rate_basis_unit,
                         rate_v = EXCLUDED.rate_v,
                         rate_scale = EXCLUDED.rate_scale,
@@ -230,10 +331,12 @@ class FxAccountingService(
                 ).use { ps ->
                     ps.setObject(1, rate.rateDate)
                     ps.setString(2, rate.currencyCode)
-                    ps.setInt(3, rate.basisUnit)
-                    ps.setLong(4, rate.rate.v)
-                    ps.setShort(5, rate.rate.scale)
-                    ps.setBoolean(6, rate.isMonthEndClosing)
+                    ps.setString(3, validatedSource.code)
+                    ps.setString(4, rate.ratePurpose.name)
+                    ps.setInt(5, rate.basisUnit)
+                    ps.setLong(6, rate.rate.v)
+                    ps.setShort(7, rate.rate.scale)
+                    ps.setBoolean(8, rate.isMonthEndClosing)
                     ps.executeUpdate()
                 }
                 conn.commit()
@@ -244,52 +347,167 @@ class FxAccountingService(
         }
     }
 
-    fun lookupSmbsRate(conn: Connection, asOfDate: LocalDate, currencyCode: String, closingOnly: Boolean = false): SmbsRate {
+    /**
+     * Looks up a commercial-safe spot or month-end closing official FX rate (`ECOS_731Y001`,
+     * `KOREAEXIM_3068846_AP01`, or `IBK_15047817`). Strictly excludes `UNIPASS_15101230_TRIF`.
+     */
+    fun lookupOfficialFxRate(
+        conn: Connection,
+        asOfDate: LocalDate,
+        currencyCode: String,
+        closingOnly: Boolean = false,
+        preferredSource: OfficialFxRateSource? = null,
+    ): OfficialFxRate {
+        if (preferredSource == OfficialFxRateSource.UNIPASS_15101230_TRIF) {
+            throw Layer0Error(
+                "ERR_FX_RATE_PURPOSE_FORBIDDEN",
+                "UNIPASS_15101230_TRIF is strictly restricted to weekly customs/import-VAT valuation and forbidden for spot/revaluation accounting",
+            )
+        }
+        val sourceFilter = if (preferredSource != null) {
+            "AND rate_source = ?"
+        } else {
+            "AND rate_source IN ('ECOS_731Y001', 'KOREAEXIM_3068846_AP01', 'IBK_15047817')"
+        }
         val sql = if (closingOnly) {
             """
-            SELECT rate_date, currency_code, rate_basis_unit, rate_v, rate_scale, is_month_end_closing
-            FROM l1_acct.smbs_fx_rate
-            WHERE currency_code = ? AND rate_source = 'SMBS'
+            SELECT rate_date, currency_code, rate_source, rate_purpose, rate_basis_unit, rate_v, rate_scale, is_month_end_closing
+            FROM l1_acct.official_fx_rate
+            WHERE currency_code = ?
+              $sourceFilter
+              AND rate_purpose IN ('SPOT_ACCOUNTING', 'MONTH_END_CLOSING')
               AND rate_date >= ? AND rate_date <= ? AND is_month_end_closing = TRUE
-            ORDER BY rate_date DESC LIMIT 1
+            ORDER BY rate_date DESC,
+                     CASE rate_source
+                         WHEN 'ECOS_731Y001' THEN 1
+                         WHEN 'KOREAEXIM_3068846_AP01' THEN 2
+                         ELSE 3
+                     END ASC
+            LIMIT 1
             """.trimIndent()
         } else {
             """
-            SELECT rate_date, currency_code, rate_basis_unit, rate_v, rate_scale, is_month_end_closing
-            FROM l1_acct.smbs_fx_rate
-            WHERE currency_code = ? AND rate_source = 'SMBS' AND rate_date <= ?
-            ORDER BY rate_date DESC LIMIT 1
+            SELECT rate_date, currency_code, rate_source, rate_purpose, rate_basis_unit, rate_v, rate_scale, is_month_end_closing
+            FROM l1_acct.official_fx_rate
+            WHERE currency_code = ?
+              $sourceFilter
+              AND rate_purpose IN ('SPOT_ACCOUNTING', 'MONTH_END_CLOSING')
+              AND rate_date <= ?
+            ORDER BY rate_date DESC,
+                     CASE rate_source
+                         WHEN 'ECOS_731Y001' THEN 1
+                         WHEN 'KOREAEXIM_3068846_AP01' THEN 2
+                         ELSE 3
+                     END ASC
+            LIMIT 1
             """.trimIndent()
         }
         conn.prepareStatement(sql).use { ps ->
-            ps.setString(1, currencyCode)
+            var idx = 1
+            ps.setString(idx++, currencyCode)
+            if (preferredSource != null) {
+                ps.setString(idx++, preferredSource.code)
+            }
             if (closingOnly) {
                 val monthStart = YearMonth.from(asOfDate).atDay(1)
-                ps.setObject(2, monthStart)
-                ps.setObject(3, asOfDate)
+                ps.setObject(idx++, monthStart)
+                ps.setObject(idx, asOfDate)
             } else {
-                ps.setObject(2, asOfDate)
+                ps.setObject(idx, asOfDate)
             }
             ps.executeQuery().use { rs ->
                 if (!rs.next()) {
                     throw Layer0Error(
-                        "ERR_SMBS_RATE_NOT_FOUND",
+                        "ERR_FX_RATE_NOT_FOUND",
                         if (closingOnly) {
-                            "No month-end closing SMBS rate for $currencyCode in ${YearMonth.from(asOfDate)}"
+                            "No month-end closing official FX rate for $currencyCode in ${YearMonth.from(asOfDate)}"
                         } else {
-                            "No SMBS rate for $currencyCode on or before $asOfDate"
+                            "No official spot FX rate for $currencyCode on or before $asOfDate"
                         },
                     )
                 }
-                return SmbsRate(
+                return OfficialFxRate(
                     rateDate = rs.getObject("rate_date", LocalDate::class.java),
                     currencyCode = rs.getString("currency_code"),
                     rate = ScaledDecimal(rs.getLong("rate_v"), rs.getShort("rate_scale")),
                     basisUnit = rs.getInt("rate_basis_unit"),
                     isMonthEndClosing = rs.getBoolean("is_month_end_closing"),
+                    rateSource = OfficialFxRateSource.requireAllowed(rs.getString("rate_source")),
+                    ratePurpose = FxRatePurpose.valueOf(rs.getString("rate_purpose")),
                 )
             }
         }
+    }
+
+    /**
+     * Looks up Korea Customs Service UNI-PASS 15101230 weekly customs valuation rate (`UNIPASS_15101230_TRIF`).
+     */
+    fun lookupCustomsWeeklyFxRate(
+        conn: Connection,
+        asOfDate: LocalDate,
+        currencyCode: String,
+    ): OfficialFxRate {
+        conn.prepareStatement(
+            """
+            SELECT rate_date, currency_code, rate_source, rate_purpose, rate_basis_unit, rate_v, rate_scale, is_month_end_closing
+            FROM l1_acct.official_fx_rate
+            WHERE currency_code = ?
+              AND rate_source = 'UNIPASS_15101230_TRIF'
+              AND rate_purpose = 'CUSTOMS_IMPORT_VAT_WEEKLY'
+              AND rate_date <= ?
+            ORDER BY rate_date DESC
+            LIMIT 1
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, currencyCode)
+            ps.setObject(2, asOfDate)
+            ps.executeQuery().use { rs ->
+                if (!rs.next()) {
+                    throw Layer0Error(
+                        "ERR_FX_RATE_NOT_FOUND",
+                        "No UNI-PASS 15101230 weekly customs rate for $currencyCode on or before $asOfDate",
+                    )
+                }
+                return OfficialFxRate(
+                    rateDate = rs.getObject("rate_date", LocalDate::class.java),
+                    currencyCode = rs.getString("currency_code"),
+                    rate = ScaledDecimal(rs.getLong("rate_v"), rs.getShort("rate_scale")),
+                    basisUnit = rs.getInt("rate_basis_unit"),
+                    isMonthEndClosing = false,
+                    rateSource = OfficialFxRateSource.UNIPASS_15101230_TRIF,
+                    ratePurpose = FxRatePurpose.CUSTOMS_IMPORT_VAT_WEEKLY,
+                )
+            }
+        }
+    }
+
+    /**
+     * Weekly customs & import-VAT taxable base valuation strictly using `UNIPASS_15101230_TRIF`
+     * (`/1220000/retrieveTrifFxrtInfo/getRetrieveTrifFxrtInfo`). Never used for spot `외화환산손익`.
+     */
+    fun computeCustomsImportVatValuationKrw(
+        customsDeclarationDate: LocalDate,
+        cifForeignAmount: MinorAmount,
+        customsDutyKrw: Long = 0L,
+    ): CustomsImportVatValuationResult {
+        if (cifForeignAmount.amountMinor <= 0L) {
+            throw Layer0Error("ERR_INVALID_AMOUNT", "CIF foreign amount must be > 0")
+        }
+        if (customsDutyKrw < 0L) {
+            throw Layer0Error("ERR_INVALID_AMOUNT", "Customs duty KRW must be >= 0")
+        }
+        val unipassRate = writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            lookupCustomsWeeklyFxRate(conn, customsDeclarationDate, cifForeignAmount.unitCode)
+        }
+        val cifKrw = FxCalculator.toKrw(cifForeignAmount, unipassRate)
+        val taxableBaseKrw = Math.addExact(cifKrw, customsDutyKrw)
+        val importVatKrw = ExactMath.applyBpsTruncWon(taxableBaseKrw, KoreanStatutoryConstants.VAT_STANDARD_RATE_BPS)
+        return CustomsImportVatValuationResult(
+            customsTaxableBaseKrw = taxableBaseKrw,
+            importVatKrw = importVatKrw,
+            unipassRateUsed = unipassRate,
+        )
     }
 
     /**
@@ -310,11 +528,11 @@ class FxAccountingService(
             )
         }
 
-        val smbsRate = writerPool.connection.use { conn ->
+        val officialRate = writerPool.connection.use { conn ->
             conn.autoCommit = true
-            lookupSmbsRate(conn, req.occurredOn, req.foreignAmount.unitCode)
+            lookupOfficialFxRate(conn, req.occurredOn, req.foreignAmount.unitCode)
         }
-        val krwEquiv = FxCalculator.toKrw(req.foreignAmount, smbsRate)
+        val krwEquiv = FxCalculator.toKrw(req.foreignAmount, officialRate)
         val fxOrderTag = fxCurrencyTag(req.foreignAmount.unitCode, req.foreignAmount.unitScale)
         val generatedInvoiceId = UUID.randomUUID()
 
@@ -335,8 +553,9 @@ class FxAccountingService(
                 "txn_currency" to req.foreignAmount.unitCode,
                 "txn_amount_minor" to req.foreignAmount.amountMinor,
                 "txn_unit_scale" to req.foreignAmount.unitScale.toInt(),
-                "smbs_rate_date" to smbsRate.rateDate.toString(),
-                "smbs_rate" to smbsRate.rate.toCanonicalMap(),
+                "official_rate_source" to officialRate.rateSource.code,
+                "official_rate_date" to officialRate.rateDate.toString(),
+                "official_rate" to officialRate.rate.toCanonicalMap(),
                 "krw_functional_amount" to krwEquiv,
                 "vat_tax_kind" to "ZERO_RATED_EXPORT",
                 "vat_amount_krw" to 0L,
@@ -416,12 +635,12 @@ class FxAccountingService(
             invoiceId = finalInvoiceId,
             krwFunctionalAmount = krwEquiv,
             vatAmountKrw = 0L,
-            smbsRateUsed = smbsRate,
+            officialRateUsed = officialRate,
         )
     }
 
     /**
-     * CS-040 Foreign-currency AP invoice using SMBS rate basis.
+     * CS-040 Foreign-currency AP invoice using commercial-safe official FX rate basis.
      * Emits unsigned 외국환거래법 compliance export pack whenever exact USD equivalent strictly exceeds $5,000.00.
      * Enforces atomic period lock, FB-1.3 `전결` & rolling 24h-30d splitting checks in KRW functional units,
      * and permanently blocks direct bank payment execution (`ERR_PAYMENT_INITIATION_FORBIDDEN`).
@@ -442,8 +661,8 @@ class FxAccountingService(
 
         val (txnRate, usdRate) = writerPool.connection.use { conn ->
             conn.autoCommit = true
-            val rTxn = lookupSmbsRate(conn, req.occurredOn, req.foreignAmount.unitCode)
-            val rUsd = if (req.foreignAmount.unitCode == "USD") rTxn else lookupSmbsRate(conn, req.occurredOn, "USD")
+            val rTxn = lookupOfficialFxRate(conn, req.occurredOn, req.foreignAmount.unitCode)
+            val rUsd = if (req.foreignAmount.unitCode == "USD") rTxn else lookupOfficialFxRate(conn, req.occurredOn, "USD")
             rTxn to rUsd
         }
 
@@ -466,8 +685,9 @@ class FxAccountingService(
                     "txn_unit_scale" to req.foreignAmount.unitScale.toInt(),
                     "usd_equiv_cents" to usdCents,
                     "krw_equiv_minor" to krwEquiv,
-                    "smbs_rate_date" to txnRate.rateDate.toString(),
-                    "smbs_rate" to txnRate.rate.toCanonicalMap(),
+                    "official_rate_source" to txnRate.rateSource.code,
+                    "official_rate_date" to txnRate.rateDate.toString(),
+                    "official_rate" to txnRate.rate.toCanonicalMap(),
                     "statute_trigger" to "FOREIGN_EXCHANGE_TRANSACTIONS_ACT_GT_5000_USD",
                 ),
             )
@@ -494,8 +714,9 @@ class FxAccountingService(
                 "txn_currency" to req.foreignAmount.unitCode,
                 "txn_amount_minor" to req.foreignAmount.amountMinor,
                 "txn_unit_scale" to req.foreignAmount.unitScale.toInt(),
-                "smbs_rate_date" to txnRate.rateDate.toString(),
-                "smbs_rate" to txnRate.rate.toCanonicalMap(),
+                "official_rate_source" to txnRate.rateSource.code,
+                "official_rate_date" to txnRate.rateDate.toString(),
+                "official_rate" to txnRate.rate.toCanonicalMap(),
                 "krw_functional_amount" to krwEquiv,
                 "usd_equiv_cents" to usdCents,
                 "fx_act_alert_gt_5000_usd" to overThreshold,
@@ -569,8 +790,8 @@ class FxAccountingService(
                     INSERT INTO l1_acct.fx_regulatory_report_pack
                         (pack_id, entity_id, linked_event_id, counterparty_id, txn_currency,
                          txn_amount_minor, txn_unit_scale, usd_equiv_cents, krw_equiv_minor,
-                         smbs_rate_date, export_format, unsigned_payload_sha256, status, authority_act_id)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,'UNSIGNED_FX_DECL_JSON',?,'UNSIGNED_EXPORT_READY',?)
+                         official_rate_date, official_rate_source, export_format, unsigned_payload_sha256, status, authority_act_id)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,'UNSIGNED_FX_DECL_JSON',?,'UNSIGNED_EXPORT_READY',?)
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setObject(1, generatedPackId)
@@ -583,8 +804,9 @@ class FxAccountingService(
                     ps.setLong(8, usdCents)
                     ps.setLong(9, krwEquiv)
                     ps.setObject(10, txnRate.rateDate)
-                    ps.setString(11, unsignedPackSha)
-                    ps.setObject(12, actId)
+                    ps.setString(11, txnRate.rateSource.code)
+                    ps.setString(12, unsignedPackSha)
+                    ps.setObject(13, actId)
                     ps.executeUpdate()
                 }
                 persistedPackId = generatedPackId
@@ -619,8 +841,186 @@ class FxAccountingService(
     }
 
     /**
+     * End-to-end foreign-currency AR/AP settlement posting realized FX gain/loss (`외환차익` / `외환차손`)
+     * directly via `FxCalculator.computeRealizedFxGainLossKrw` while preserving zero-sum multi-currency
+     * double-entry conservation per currency and clearing AR/AP carrying KRW to ₩0 (`B1` closure).
+     */
+    fun settleForeignReceivableOrPayable(req: ForeignSettlementRequest): ForeignSettlementResult {
+        if (req.settledForeignAmount.amountMinor <= 0L) {
+            throw Layer0Error("ERR_INVALID_AMOUNT", "Settled foreign amount must be > 0")
+        }
+        if (req.settledForeignAmount.unitCode == "KRW") {
+            throw Layer0Error("ERR_INVALID_FX_CURRENCY", "Foreign FX settlement requires non-KRW currency")
+        }
+        if (req.originalBookKrw <= 0L) {
+            throw Layer0Error("ERR_INVALID_AMOUNT", "originalBookKrw must be > 0")
+        }
+
+        val settlementRate = writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            lookupOfficialFxRate(
+                conn = conn,
+                asOfDate = req.settlementDate,
+                currencyCode = req.settledForeignAmount.unitCode,
+                closingOnly = false,
+                preferredSource = req.preferredRateSource,
+            )
+        }
+        val settledKrw = FxCalculator.toKrw(req.settledForeignAmount, settlementRate)
+        val realizedGainLossKrw = FxCalculator.computeRealizedFxGainLossKrw(
+            settledForeignAmount = req.settledForeignAmount,
+            originalBookKrw = req.originalBookKrw,
+            settlementRate = settlementRate,
+            isAssetReceivable = req.isAssetReceivable,
+        )
+        val fxOrderTag = fxCurrencyTag(req.settledForeignAmount.unitCode, req.settledForeignAmount.unitScale)
+        val tradeAccount = if (req.isAssetReceivable) KoreanAccounts.AR_TRADE else KoreanAccounts.AP_TRADE
+
+        val legs = mutableListOf<LedgerLegInput>()
+        if (req.isAssetReceivable) {
+            legs.add(
+                LedgerLegInput(
+                    compartmentId = req.compartmentId,
+                    accountOrBinId = KoreanAccounts.CASH_BANK,
+                    amount = req.settledForeignAmount,
+                    functionalCurrency = "KRW",
+                    functionalAmount = settledKrw,
+                    partyId = req.counterpartyId,
+                    orderOrProjectId = fxOrderTag,
+                    isCashLeg = true,
+                ),
+            )
+            legs.add(
+                LedgerLegInput(
+                    compartmentId = req.compartmentId,
+                    accountOrBinId = KoreanAccounts.AR_TRADE,
+                    amount = MinorAmount(-req.settledForeignAmount.amountMinor, req.settledForeignAmount.unitCode, req.settledForeignAmount.unitScale),
+                    functionalCurrency = "KRW",
+                    functionalAmount = -settledKrw,
+                    partyId = req.counterpartyId,
+                    orderOrProjectId = fxOrderTag,
+                ),
+            )
+        } else {
+            legs.add(
+                LedgerLegInput(
+                    compartmentId = req.compartmentId,
+                    accountOrBinId = KoreanAccounts.AP_TRADE,
+                    amount = req.settledForeignAmount,
+                    functionalCurrency = "KRW",
+                    functionalAmount = settledKrw,
+                    partyId = req.counterpartyId,
+                    orderOrProjectId = fxOrderTag,
+                ),
+            )
+            legs.add(
+                LedgerLegInput(
+                    compartmentId = req.compartmentId,
+                    accountOrBinId = KoreanAccounts.CASH_BANK,
+                    amount = MinorAmount(-req.settledForeignAmount.amountMinor, req.settledForeignAmount.unitCode, req.settledForeignAmount.unitScale),
+                    functionalCurrency = "KRW",
+                    functionalAmount = -settledKrw,
+                    partyId = req.counterpartyId,
+                    orderOrProjectId = fxOrderTag,
+                    isCashLeg = true,
+                ),
+            )
+        }
+
+        if (realizedGainLossKrw > 0L) {
+            legs.add(
+                LedgerLegInput(
+                    compartmentId = req.compartmentId,
+                    accountOrBinId = tradeAccount,
+                    amount = MinorAmount(realizedGainLossKrw, "KRW", 0),
+                    functionalCurrency = "KRW",
+                    functionalAmount = realizedGainLossKrw,
+                    partyId = req.counterpartyId,
+                    orderOrProjectId = fxOrderTag,
+                ),
+            )
+            legs.add(
+                LedgerLegInput(
+                    compartmentId = req.compartmentId,
+                    accountOrBinId = KoreanAccounts.FX_GAIN_REALIZED,
+                    amount = MinorAmount(-realizedGainLossKrw, "KRW", 0),
+                    functionalCurrency = "KRW",
+                    functionalAmount = -realizedGainLossKrw,
+                    partyId = req.counterpartyId,
+                    orderOrProjectId = fxOrderTag,
+                ),
+            )
+        } else if (realizedGainLossKrw < 0L) {
+            val lossAbs = -realizedGainLossKrw
+            legs.add(
+                LedgerLegInput(
+                    compartmentId = req.compartmentId,
+                    accountOrBinId = KoreanAccounts.FX_LOSS_REALIZED,
+                    amount = MinorAmount(lossAbs, "KRW", 0),
+                    functionalCurrency = "KRW",
+                    functionalAmount = lossAbs,
+                    partyId = req.counterpartyId,
+                    orderOrProjectId = fxOrderTag,
+                ),
+            )
+            legs.add(
+                LedgerLegInput(
+                    compartmentId = req.compartmentId,
+                    accountOrBinId = tradeAccount,
+                    amount = MinorAmount(-lossAbs, "KRW", 0),
+                    functionalCurrency = "KRW",
+                    functionalAmount = -lossAbs,
+                    partyId = req.counterpartyId,
+                    orderOrProjectId = fxOrderTag,
+                ),
+            )
+        }
+
+        val res = writeGate.submit(
+            SubmitBundle(
+                bundleId = req.bundleId,
+                entityId = req.entityId,
+                actor = req.actor,
+                packId = Layer1AccountingModule.PACK_ID_FINANCE,
+                moduleId = Layer1AccountingModule.MOD_CS040_FX,
+                recordType = if (req.isAssetReceivable) "fin.ar_foreign_settlement" else "fin.ap_foreign_settlement",
+                recordId = req.bundleId,
+                occurredOn = req.settlementDate,
+                attributedPeriod = req.attributedPeriod,
+                compartmentId = req.compartmentId,
+                uiLaneLabel = "5C",
+                payload = mapOf(
+                    "counterparty_id" to req.counterpartyId,
+                    "is_asset_receivable" to req.isAssetReceivable,
+                    "txn_currency" to req.settledForeignAmount.unitCode,
+                    "txn_amount_minor" to req.settledForeignAmount.amountMinor,
+                    "official_rate_source" to settlementRate.rateSource.code,
+                    "official_rate_date" to settlementRate.rateDate.toString(),
+                    "original_book_krw" to req.originalBookKrw,
+                    "settled_krw" to settledKrw,
+                    "realized_fx_gain_loss_krw" to realizedGainLossKrw,
+                ),
+                legs = legs,
+                nowUtc = req.nowUtc,
+            ),
+        ) { conn, _ ->
+            Layer1PeriodLockGuard.assertPeriodWritableInTx(conn, req.entityId, "STATUTORY", req.attributedPeriod, req.actor)
+        }
+
+        return ForeignSettlementResult(
+            eventId = res.eventId!!,
+            t3ActId = res.t3ActId,
+            settledKrw = settledKrw,
+            originalBookKrw = req.originalBookKrw,
+            realizedFxGainLossKrw = realizedGainLossKrw,
+            settlementRateUsed = settlementRate,
+        )
+    }
+
+    /**
      * CS-040 Month-end monetary FX revaluation (`외화환산이익` / `외화환산손실`, K-GAAP Chapter 23)
-     * across foreign-currency `AR_TRADE`, `AP_TRADE`, and `CASH_BANK` balances against closing-month SMBS rates.
+     * across foreign-currency `AR_TRADE`, `AP_TRADE`, and `CASH_BANK` balances against closing-month
+     * commercial-safe official FX rates (`ECOS_731Y001` / `KOREAEXIM_3068846_AP01` / `IBK_15047817`).
      */
     fun runMonthEndFxRevaluation(
         entityId: EntityId,
@@ -640,7 +1040,7 @@ class FxAccountingService(
         )
 
         val positions = mutableListOf<OpenPosition>()
-        val closingRates = linkedMapOf<String, SmbsRate>()
+        val closingRates = linkedMapOf<String, OfficialFxRate>()
 
         writerPool.connection.use { conn ->
             conn.autoCommit = true
@@ -686,7 +1086,7 @@ class FxAccountingService(
                 }
             }
             for (curr in positions.map { it.currencyCode }.distinct()) {
-                closingRates[curr] = lookupSmbsRate(conn, closingDate, curr, closingOnly = true)
+                closingRates[curr] = lookupOfficialFxRate(conn, closingDate, curr, closingOnly = true)
             }
         }
 
@@ -700,7 +1100,7 @@ class FxAccountingService(
             val revaluedSignedKrw = ExactMath.convertForeignMinorToKrw(
                 txnAmountMinor = pos.openTxnBalance,
                 txnUnitScale = pos.unitScale,
-                smbsRate = rate.rate,
+                officialRate = rate.rate,
                 basisUnit = rate.basisUnit,
             )
             // Under signed-balance convention (assets debit > 0, liabilities credit < 0),
@@ -777,6 +1177,7 @@ class FxAccountingService(
             return MonthEndFxRevaluationResult(null, null, results, 0L, 0L)
         }
 
+        val usedSources = closingRates.values.map { it.rateSource.code }.distinct().sorted()
         val submitRes = writeGate.submit(
             SubmitBundle(
                 entityId = entityId,
@@ -790,7 +1191,7 @@ class FxAccountingService(
                 uiLaneLabel = "5C",
                 payload = mapOf(
                     "closing_date" to closingDate.toString(),
-                    "rate_source" to KoreanStatutoryConstants.FX_RATE_SOURCE_SMBS,
+                    "rate_sources" to usedSources,
                     "position_count" to results.size,
                     "total_unrealized_gain_krw" to totalGain,
                     "total_unrealized_loss_krw" to totalLoss,

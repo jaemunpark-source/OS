@@ -837,6 +837,10 @@ data class CascadeUnwindResult(
     val etaxAction: EtaxUnwindAction,
     val amendmentEvaluation: VatAmendmentEvaluation?,
     val taxAccountantPacket: TaxAccountantReviewPacket?,
+    val reversedInventoryLayerIds: List<UUID> = emptyList(),
+    val reversedWithholdingIds: List<UUID> = emptyList(),
+    val reversedSpendLogIds: List<UUID> = emptyList(),
+    val purgedMemoryDocsCount: Int = 0,
 )
 
 data class PostCashRecoveryProposal(
@@ -874,6 +878,7 @@ class CascadeUnwindEngine(
         unwindReasonCode: String,
         amendmentGroundIfPostNts: VatAmendmentGround = VatAmendmentGround.ART70_6_NON_ERROR_CORRECTION,
         nowUtc: Instant = Instant.now(),
+        inTxMemoryPurgeHook: ((Connection, EntityId, List<UUID>) -> Int)? = null,
     ): CascadeUnwindResult {
         if (actor.actorKind == ActorKind.AGENT) {
             val staticTemplate = CardRenderSanitizer.renderHardBlockDenial("ACCESS_DENIED", "agent-unwind-block")
@@ -1129,11 +1134,16 @@ class CascadeUnwindEngine(
                 functionalAmount = -l.functionalAmount,
                 partyId = l.partyId,
                 orderOrProjectId = l.orderOrProjectId,
+                allowNegativeBin = l.resourceClass == "INVENTORY_LOT" && -l.txnAmount < 0L,
             )
         }
 
         val heldProposals = mutableListOf<UUID>()
         val heldOutboxes = mutableListOf<UUID>()
+        val reversedInventoryLayers = mutableListOf<UUID>()
+        val reversedWithholdings = mutableListOf<UUID>()
+        val reversedSpendLogs = mutableListOf<UUID>()
+        var purgedMemoryDocsCount = 0
         val lineageEventIds = lineageEvents.map { it.eventId }.toTypedArray()
         val lineageRecordIds = lineageEvents.map { it.recordId }.distinct().toTypedArray()
 
@@ -1170,6 +1180,37 @@ class CascadeUnwindEngine(
                     actor = actor,
                     allowClosing = true,
                 )
+            }
+
+            // Ensure reversing a physical inventory receipt never leaves a real warehouse bin negative.
+            for (leg in reversalLegs) {
+                if (leg.bookId == "PHYSICAL" &&
+                    leg.resourceClass == "INVENTORY_LOT" &&
+                    !leg.accountOrBinId.startsWith("V_") &&
+                    leg.accountOrBinId != KoreanAccounts.PHYSICAL_VIRTUAL_CLEARING_BIN
+                ) {
+                    val postBal = conn.prepareStatement(
+                        """
+                        SELECT txn_balance
+                        FROM public.balance_current
+                        WHERE entity_id = ? AND book_id = 'PHYSICAL' AND resource_class = 'INVENTORY_LOT'
+                          AND item_id = ? AND lot_id = ? AND account_or_bin_id = ? AND stock_status = ?
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setString(1, entityId.value)
+                        ps.setString(2, leg.itemId)
+                        ps.setString(3, leg.lotId)
+                        ps.setString(4, leg.accountOrBinId)
+                        ps.setString(5, leg.stockStatus)
+                        ps.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else 0L }
+                    }
+                    if (postBal < 0L) {
+                        throw Layer0Error(
+                            "ERR_NEGATIVE_BIN_FORBIDDEN",
+                            "Unwinding event $rootEventId would drive warehouse bin '${leg.accountOrBinId}' negative ($postBal)",
+                        )
+                    }
+                }
             }
 
             // Double-unwind check under entity chain lock: only the current reversal event may exist for target_ref.
@@ -1473,6 +1514,275 @@ class CascadeUnwindEngine(
                 }
             }
 
+            // Layer-1 Side-Table Immutable Contra-Reversals (zero orphans, preserving fn_forbid_mutation() & ₩0 net tie-outs):
+            // 1) l1_acct.inventory_cost_layer
+            data class ActiveInvLayer(
+                val layerId: UUID,
+                val itemId: String,
+                val lotId: String,
+                val qtyMinor: Long,
+                val unitCode: String,
+                val unitScale: Short,
+                val unitCostKrw: Long,
+                val totalCostKrw: Long,
+            )
+            val activeInvLayers = mutableListOf<ActiveInvLayer>()
+            conn.prepareStatement(
+                """
+                SELECT orig.layer_id, orig.item_id, orig.lot_id, orig.qty_minor,
+                       orig.unit_code, orig.unit_scale, orig.unit_cost_krw, orig.total_cost_krw
+                FROM l1_acct.inventory_cost_layer orig
+                WHERE orig.entity_id = ?
+                  AND orig.event_id = ANY(?)
+                  AND orig.is_reversal = FALSE
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM l1_acct.inventory_cost_layer rev
+                      WHERE rev.entity_id = orig.entity_id
+                        AND rev.is_reversal = TRUE
+                        AND rev.reversal_of_id = orig.layer_id
+                  )
+                ORDER BY orig.created_at_utc ASC, orig.layer_id ASC
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.setArray(2, conn.createArrayOf("uuid", lineageEventIds))
+                ps.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        activeInvLayers.add(
+                            ActiveInvLayer(
+                                layerId = rs.getObject("layer_id") as UUID,
+                                itemId = rs.getString("item_id"),
+                                lotId = rs.getString("lot_id"),
+                                qtyMinor = rs.getLong("qty_minor"),
+                                unitCode = rs.getString("unit_code"),
+                                unitScale = rs.getShort("unit_scale"),
+                                unitCostKrw = rs.getLong("unit_cost_krw"),
+                                totalCostKrw = rs.getLong("total_cost_krw"),
+                            ),
+                        )
+                    }
+                }
+            }
+            for (inv in activeInvLayers) {
+                val contraId = UUID.randomUUID()
+                conn.prepareStatement(
+                    """
+                    INSERT INTO l1_acct.inventory_cost_layer
+                        (layer_id, entity_id, attributed_period, fiscal_year, item_id, lot_id,
+                         movement_kind, occurred_on, qty_minor, unit_code, unit_scale,
+                         unit_cost_krw, total_cost_krw, event_id, authority_act_id,
+                         is_reversal, reversal_of_id, reversal_act_id)
+                    VALUES (?,?,?,?,?,?,'CONTRA_REVERSAL',?,?,?,?,?,?,?,?,TRUE,?,?)
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, contraId)
+                    ps.setString(2, entityId.value)
+                    ps.setString(3, unwindPeriod.value)
+                    ps.setShort(4, unwindOccurredDate.year.toShort())
+                    ps.setString(5, inv.itemId)
+                    ps.setString(6, inv.lotId)
+                    ps.setObject(7, unwindOccurredDate)
+                    ps.setLong(8, -inv.qtyMinor)
+                    ps.setString(9, inv.unitCode)
+                    ps.setShort(10, inv.unitScale)
+                    ps.setLong(11, inv.unitCostKrw)
+                    ps.setLong(12, -inv.totalCostKrw)
+                    ps.setObject(13, reversalEventId)
+                    ps.setObject(14, revActId)
+                    ps.setObject(15, inv.layerId)
+                    ps.setObject(16, revActId)
+                    ps.executeUpdate()
+                }
+                reversedInventoryLayers.add(contraId)
+            }
+
+            // 2) l1_acct.contractor_withholding_ledger
+            data class ActiveWithholding(
+                val withholdingId: UUID,
+                val filingDueDate: LocalDate,
+                val incomeKind: String,
+                val contractorPartyId: String,
+                val piiSubjectToken: String,
+                val grossKrw: Long,
+                val expenseKrw: Long,
+                val taxableKrw: Long,
+                val natTaxKrw: Long,
+                val localTaxKrw: Long,
+                val netPayableKrw: Long,
+                val smallAmountExempt: Boolean,
+                val exemptReason: String?,
+            )
+            val activeWithholdings = mutableListOf<ActiveWithholding>()
+            conn.prepareStatement(
+                """
+                SELECT orig.withholding_id, orig.filing_due_date, orig.income_kind,
+                       orig.contractor_party_id, orig.pii_subject_token,
+                       orig.gross_amount_krw, orig.necessary_expense_krw, orig.taxable_base_krw,
+                       orig.national_tax_krw, orig.local_tax_krw, orig.net_payable_krw,
+                       orig.small_amount_exempt, orig.exempt_reason
+                FROM l1_acct.contractor_withholding_ledger orig
+                WHERE orig.entity_id = ?
+                  AND orig.event_id = ANY(?)
+                  AND orig.is_reversal = FALSE
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM l1_acct.contractor_withholding_ledger rev
+                      WHERE rev.entity_id = orig.entity_id
+                        AND rev.is_reversal = TRUE
+                        AND rev.reversal_of_id = orig.withholding_id
+                  )
+                ORDER BY orig.created_at_utc ASC, orig.withholding_id ASC
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.setArray(2, conn.createArrayOf("uuid", lineageEventIds))
+                ps.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        activeWithholdings.add(
+                            ActiveWithholding(
+                                withholdingId = rs.getObject("withholding_id") as UUID,
+                                filingDueDate = rs.getObject("filing_due_date", LocalDate::class.java),
+                                incomeKind = rs.getString("income_kind"),
+                                contractorPartyId = rs.getString("contractor_party_id"),
+                                piiSubjectToken = rs.getString("pii_subject_token"),
+                                grossKrw = rs.getLong("gross_amount_krw"),
+                                expenseKrw = rs.getLong("necessary_expense_krw"),
+                                taxableKrw = rs.getLong("taxable_base_krw"),
+                                natTaxKrw = rs.getLong("national_tax_krw"),
+                                localTaxKrw = rs.getLong("local_tax_krw"),
+                                netPayableKrw = rs.getLong("net_payable_krw"),
+                                smallAmountExempt = rs.getBoolean("small_amount_exempt"),
+                                exemptReason = rs.getString("exempt_reason"),
+                            ),
+                        )
+                    }
+                }
+            }
+            for (wht in activeWithholdings) {
+                val contraId = UUID.randomUUID()
+                conn.prepareStatement(
+                    """
+                    INSERT INTO l1_acct.contractor_withholding_ledger
+                        (withholding_id, entity_id, attributed_period, payment_date, filing_due_date,
+                         income_kind, contractor_party_id, pii_subject_token,
+                         gross_amount_krw, necessary_expense_krw, taxable_base_krw,
+                         national_tax_krw, local_tax_krw, net_payable_krw,
+                         small_amount_exempt, exempt_reason, event_id, authority_act_id,
+                         is_reversal, reversal_of_id, reversal_act_id)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,TRUE,?,?)
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, contraId)
+                    ps.setString(2, entityId.value)
+                    ps.setString(3, unwindPeriod.value)
+                    ps.setObject(4, unwindOccurredDate)
+                    ps.setObject(5, wht.filingDueDate)
+                    ps.setString(6, wht.incomeKind)
+                    ps.setString(7, wht.contractorPartyId)
+                    ps.setString(8, wht.piiSubjectToken)
+                    ps.setLong(9, -wht.grossKrw)
+                    ps.setLong(10, -wht.expenseKrw)
+                    ps.setLong(11, -wht.taxableKrw)
+                    ps.setLong(12, -wht.natTaxKrw)
+                    ps.setLong(13, -wht.localTaxKrw)
+                    ps.setLong(14, -wht.netPayableKrw)
+                    ps.setBoolean(15, wht.smallAmountExempt)
+                    ps.setString(16, wht.exemptReason)
+                    ps.setObject(17, reversalEventId)
+                    ps.setObject(18, revActId)
+                    ps.setObject(19, wht.withholdingId)
+                    ps.setObject(20, revActId)
+                    ps.executeUpdate()
+                }
+                reversedWithholdings.add(contraId)
+            }
+
+            // 3) l1_acct.counterparty_contract_spend_log
+            data class ActiveSpendLog(
+                val spendId: UUID,
+                val counterpartyId: String,
+                val contractId: String,
+                val recordType: String,
+                val amountMinor: Long,
+                val currencyCode: String,
+                val unitScale: Short,
+                val recordedAtUtc: Instant,
+                val stagedProposalId: UUID?,
+            )
+            val activeSpendLogs = mutableListOf<ActiveSpendLog>()
+            conn.prepareStatement(
+                """
+                SELECT orig.spend_id, orig.counterparty_id, orig.contract_id, orig.record_type,
+                       orig.amount_minor, orig.currency_code, orig.unit_scale,
+                       orig.recorded_at_utc, orig.staged_proposal_id
+                FROM l1_acct.counterparty_contract_spend_log orig
+                WHERE orig.entity_id = ?
+                  AND orig.event_id = ANY(?)
+                  AND orig.is_reversal = FALSE
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM l1_acct.counterparty_contract_spend_log rev
+                      WHERE rev.entity_id = orig.entity_id
+                        AND rev.is_reversal = TRUE
+                        AND rev.reversal_of_id = orig.spend_id
+                  )
+                ORDER BY orig.recorded_at_utc ASC, orig.spend_id ASC
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.setArray(2, conn.createArrayOf("uuid", lineageEventIds))
+                ps.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        activeSpendLogs.add(
+                            ActiveSpendLog(
+                                spendId = rs.getObject("spend_id") as UUID,
+                                counterpartyId = rs.getString("counterparty_id"),
+                                contractId = rs.getString("contract_id"),
+                                recordType = rs.getString("record_type"),
+                                amountMinor = rs.getLong("amount_minor"),
+                                currencyCode = rs.getString("currency_code"),
+                                unitScale = rs.getShort("unit_scale"),
+                                recordedAtUtc = rs.getTimestamp("recorded_at_utc").toInstant(),
+                                stagedProposalId = rs.getObject("staged_proposal_id") as? UUID,
+                            ),
+                        )
+                    }
+                }
+            }
+            for (sp in activeSpendLogs) {
+                val contraId = UUID.randomUUID()
+                val contraTs = if (nowUtc.isBefore(sp.recordedAtUtc)) sp.recordedAtUtc else nowUtc
+                conn.prepareStatement(
+                    """
+                    INSERT INTO l1_acct.counterparty_contract_spend_log
+                        (spend_id, entity_id, counterparty_id, contract_id, record_type,
+                         amount_minor, currency_code, unit_scale, recorded_at_utc,
+                         event_id, staged_proposal_id, actor_seat_id, authority_act_id,
+                         is_reversal, reversal_of_id, reversal_act_id)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,TRUE,?,?)
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, contraId)
+                    ps.setString(2, entityId.value)
+                    ps.setString(3, sp.counterpartyId)
+                    ps.setString(4, sp.contractId)
+                    ps.setString(5, "${sp.recordType}.contra_reversal")
+                    ps.setLong(6, -sp.amountMinor)
+                    ps.setString(7, sp.currencyCode)
+                    ps.setShort(8, sp.unitScale)
+                    ps.setTimestamp(9, Timestamp.from(contraTs))
+                    ps.setObject(10, reversalEventId)
+                    if (sp.stagedProposalId != null) ps.setObject(11, sp.stagedProposalId) else ps.setNull(11, java.sql.Types.OTHER)
+                    ps.setString(12, actor.seatId)
+                    ps.setObject(13, revActId)
+                    ps.setObject(14, sp.spendId)
+                    ps.setObject(15, revActId)
+                    ps.executeUpdate()
+                }
+                reversedSpendLogs.add(contraId)
+            }
+
             // Atomic VAT invoice registry update keeping v_vat_quarter_summary tied ₩0 to GL VAT accounts.
             if (primaryInvoice != null) {
                 when (etaxAction) {
@@ -1571,6 +1881,10 @@ class CascadeUnwindEngine(
                     EtaxUnwindAction.NONE -> Unit
                 }
             }
+
+            if (inTxMemoryPurgeHook != null) {
+                purgedMemoryDocsCount = inTxMemoryPurgeHook.invoke(conn, entityId, lineageEvents.map { it.eventId })
+            }
         }
 
         return CascadeUnwindResult(
@@ -1582,6 +1896,10 @@ class CascadeUnwindEngine(
             etaxAction = etaxAction,
             amendmentEvaluation = amendEval,
             taxAccountantPacket = taxPacket,
+            reversedInventoryLayerIds = reversedInventoryLayers,
+            reversedWithholdingIds = reversedWithholdings,
+            reversedSpendLogIds = reversedSpendLogs,
+            purgedMemoryDocsCount = purgedMemoryDocsCount,
         )
     }
 

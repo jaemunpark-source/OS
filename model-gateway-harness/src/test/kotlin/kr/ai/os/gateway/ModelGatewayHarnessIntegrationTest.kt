@@ -1654,8 +1654,7 @@ class ModelGatewayHarnessIntegrationTest {
         assertTrue(summary.triageReadsGranted >= 1L)
         assertTrue(summary.triageReadsDenied >= 4L)
 
-        // Box 2: Clean closed-set numbers-only export succeeds over mock Store-3 HTTP endpoint.
-        TwoBoxTelemetryService.registerAllowedPackClauseCodes(listOf("KR_VAT_ART70"))
+        // Box 2: Clean closed-set BT-08 numbers-only export succeeds over mock Store-3 HTTP endpoint.
         val store3Url = "http://127.0.0.1:$mockStore3Port/store3/ingest"
         val cleanNumbersOnly = mapOf(
             "schema_version" to "Store3NumbersOnlyV1",
@@ -1680,13 +1679,13 @@ class ModelGatewayHarnessIntegrationTest {
         assertEquals(200, exportReceipt.httpStatus)
         assertEquals("Store3NumbersOnlyV1", exportReceipt.schemaVersion)
 
-        // Also validate standard Spec 4E OutboundTelemetryEnvelopeV1 through core TelemetryValidator.
+        // BT-08 aligned OutboundTelemetryEnvelopeV1 (strictly within contracts/store3_telemetry_allowlist.json 19 keys) succeeds.
         val spec4eEnvelope = mapOf(
             "schema_version" to "OutboundTelemetryEnvelopeV1",
             "tenant_opaque_hash" to "tnt_0123456789abcdef",
             "window_utc_hour" to "2026-12-06T06:00:00Z",
             "event_kind" to "STATUTORY_RULE_COVERAGE",
-            "pack_clause_code" to "KR_VAT_ART70",
+            "workflow_code" to "TX-01",
             "run_count" to 5L,
             "pass_count" to 5L,
             "fail_count" to 0L,
@@ -1695,6 +1694,19 @@ class ModelGatewayHarnessIntegrationTest {
         assertEquals(200, spec4eReceipt.httpStatus)
 
         val exportsBeforeHostile = store3CallCount.get()
+
+        // BT-08 hard-rejects pre-BT-08 pack_clause_code from Store 3 outbound envelopes.
+        assertEquals(
+            "ERR_BOX2_TELEMETRY_LEAK_BLOCKED",
+            assertFailsWith<Layer0Error> {
+                telemetryService.exportToStore3(
+                    entityMain,
+                    store3Url,
+                    spec4eEnvelope + ("pack_clause_code" to "KR_VAT_ART70"),
+                    baseNow,
+                )
+            }.code,
+        )
 
         // Hard block on US logging SaaS URLs (LangSmith Cloud, Langfuse, Datadog, Sentry, Helicone).
         for (usSaas in listOf(
@@ -1755,7 +1767,8 @@ class ModelGatewayHarnessIntegrationTest {
             assertEquals(expectedCode, err.code, "Wrong error code for $badPayload")
         }
 
-        // Q3.2 counsel gate & Q3.2 If B infra-only fallback.
+        // BT-08 (opt_in_allowed = false): AGGREGATE_MODULE_QUALITY_RATE is permanently blocked even if counselQ32Cleared=true;
+        // and Q3.2 If B infra-only fallback restricts Store 3 strictly to INFRA_HEALTH.
         val qualityPayload = mapOf(
             "schema_version" to "OutboundTelemetryEnvelopeV1",
             "tenant_opaque_hash" to "tnt_0123456789abcdef",
@@ -1776,7 +1789,7 @@ class ModelGatewayHarnessIntegrationTest {
             baseNow,
         )
         assertEquals(
-            "ERR_BOX2_TELEMETRY_LEAK_BLOCKED",
+            "ERR_Q32_IF_B_INFRA_ONLY_FALLBACK_ACTIVE",
             assertFailsWith<Layer0Error> {
                 telemetryService.exportToStore3(entityMain, store3Url, spec4eEnvelope, baseNow)
             }.code,
@@ -2362,9 +2375,10 @@ class ModelGatewayHarnessIntegrationTest {
         val hugeWon = TokenWonPricing(outputWonPerMillion = 112_500L).estimateCostWon(hugeUsage)
         assertTrue(hugeWon > 18_000_000_000_000L, "Exact BigInteger won pricing must never overflow 64-bit Long")
 
-        // M-11: k >= 5 enforced on FIRM_WIDE quality rate; alternate SaaS domains emit US_LOGGING_SAAS_BLOCKED alerts.
+        // M-11 / BT-08: AGGREGATE_MODULE_QUALITY_RATE & pre-BT-08 keys are unconditionally blocked even with counselQ32Cleared=true (opt_in_allowed=false);
+        // alternate SaaS domains emit US_LOGGING_SAAS_BLOCKED alerts.
         assertEquals(
-            "ERR_K_ANONYMITY_BELOW_5",
+            "ERR_BOX2_TELEMETRY_LEAK_BLOCKED",
             assertFailsWith<Layer0Error> {
                 TwoBoxTelemetryService.validateBox2Envelope(
                     payload = mapOf(

@@ -28,6 +28,7 @@ class MemoryEngine(
     private val embeddingProvider: EmbeddingProvider = DeterministicHashEmbeddingProvider(),
     private val harnessProfile: HarnessProfile = HarnessProfile(),
     private val pgConfig: PgConfig? = null,
+    val purgePort: MemoryPurgePort = PgMemoryPurgeAdapter(),
 ) : ContextPort {
 
     private val confidentialCompartmentRe = Regex(
@@ -193,12 +194,19 @@ class MemoryEngine(
                     }
                 }
 
+                val cardPgVectorSimByDocId = scoreCandidateDocCosineInPg(
+                    conn = conn,
+                    entityId = entityId.value,
+                    docIds = tierBCandidates.map { deterministicCardDocId(entityId.value, it.cardId) },
+                    queryVec = queryVec,
+                )
+
                 val rankedTierB = tierBCandidates
                     .sortedByDescending { card ->
                         val corpus = "${card.ruleCode} ${card.titleKo} ${card.proseRuleKo}"
                         val docCodes = ExactCodeTokenizer.extractExactCodes(corpus).toSet()
                         val (wLex, _) = ExactCodeTokenizer.proportionalLexWeight(queryCodes, docCodes)
-                        val sim = DeterministicHashEmbeddingProvider.cosineSimilarity(queryVec, embeddingProvider.embed(corpus))
+                        val sim = cardPgVectorSimByDocId[deterministicCardDocId(entityId.value, card.cardId)] ?: 0.0
                         val wfBoost = if (request.workflowType in card.workflowTypes) 0.5 else 0.0
                         wLex * 0.4 + sim + wfBoost
                     }
@@ -1402,15 +1410,17 @@ class MemoryEngine(
         todayKst: LocalDate,
         limit: Int,
     ): LinkedHashMap<UUID, Int> {
-        val tokens = CanonicalJson.normalizeNfc(expandedQuery)
+        val normExpanded = CanonicalJson.normalizeNfc(expandedQuery).trim()
+        val tokens = normExpanded
             .split(Regex("""[\s,./()\[\]{}:;'"!?]+"""))
             .map { ExactCodeTokenizer.stripTrailingParticle(it) }
             .filter { it.length >= 2 }
             .distinct()
             .take(12)
         val likePatterns = tokens.map { "%${ExactCodeTokenizer.escapeLikePattern(it)}%" }.toTypedArray()
+        val bigmTokens = tokens.toTypedArray()
 
-        // Push GIN-indexable predicates into bounded candidate CTE first; compute similarity tie-break only on bounded rows.
+        // Push pg_bigm GIN-indexable (`LIKE public.likequery(...)` and `=%`) and exact-code predicates first.
         val wallClause = if (allowedWalls != null) {
             "AND d.compartment_id = ANY(?::TEXT[]) AND (cardinality(d.derived_wall_set) = 0 OR d.derived_wall_set <@ ?::TEXT[])"
         } else {
@@ -1429,9 +1439,12 @@ class MemoryEngine(
                   AND (
                     (cardinality(?::TEXT[]) > 0 AND d.exact_codes && ?::TEXT[])
                     OR (cardinality(?::TEXT[]) > 0 AND EXISTS (
+                        SELECT 1 FROM unnest(?::TEXT[]) tok WHERE d.search_text LIKE public.likequery(tok)
+                    ))
+                    OR (cardinality(?::TEXT[]) > 0 AND EXISTS (
                         SELECT 1 FROM unnest(?::TEXT[]) pat WHERE d.search_text ILIKE pat ESCAPE '\'
                     ))
-                    OR (? OPERATOR(public.<%) d.search_text)
+                    OR (d.search_text OPERATOR(public.=%) ?)
                   )
                 LIMIT ?
             )
@@ -1439,8 +1452,8 @@ class MemoryEngine(
             FROM candidates c
             ORDER BY
               (SELECT COUNT(*) FROM unnest(c.exact_codes) ec WHERE ec = ANY(?::TEXT[])) DESC,
-              public.word_similarity(?, c.search_text) DESC,
-              public.similarity(c.search_text, ?) DESC,
+              public.bigm_similarity(c.search_text, ?) DESC,
+              public.bigm_similarity(lower(c.search_text), lower(?)) DESC,
               c.occurred_at_kst DESC
         """.trimIndent()
         val ranks = linkedMapOf<UUID, Int>()
@@ -1448,6 +1461,7 @@ class MemoryEngine(
             var idx = 1
             val fencesArr = conn.createArrayOf("text", allowedFenceTags.toTypedArray())
             val codesArr = conn.createArrayOf("text", queryCodes.toTypedArray())
+            val bigmArr = conn.createArrayOf("text", bigmTokens)
             val likesArr = conn.createArrayOf("text", likePatterns)
             ps.setString(idx++, entityId)
             if (allowedWalls != null) {
@@ -1459,13 +1473,15 @@ class MemoryEngine(
             ps.setDate(idx++, Date.valueOf(todayKst))
             ps.setArray(idx++, codesArr)
             ps.setArray(idx++, codesArr)
+            ps.setArray(idx++, bigmArr)
+            ps.setArray(idx++, bigmArr)
             ps.setArray(idx++, likesArr)
             ps.setArray(idx++, likesArr)
-            ps.setString(idx++, expandedQuery)
+            ps.setString(idx++, normExpanded)
             ps.setInt(idx++, limit)
             ps.setArray(idx++, codesArr)
-            ps.setString(idx++, expandedQuery)
-            ps.setString(idx, expandedQuery)
+            ps.setString(idx++, normExpanded)
+            ps.setString(idx, normExpanded)
             ps.executeQuery().use { rs ->
                 var rank = 1
                 while (rs.next()) {
@@ -1485,51 +1501,101 @@ class MemoryEngine(
         todayKst: LocalDate,
         limit: Int,
     ): LinkedHashMap<UUID, Int> {
+        val dim = queryVec.size
+        val queryVecLiteral = PgVectorCodec.toVectorLiteral(queryVec)
+        val usePartialHnsw = dim in PgVectorCodec.HNSW_INDEXED_DIMENSIONS
+        if (usePartialHnsw) {
+            // Enable pgvector 0.8+ iterative HNSW scan so tenant/compartment post-filters never truncate top-K recall.
+            conn.createStatement().use { st ->
+                st.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+            }
+        }
         val wallClause = if (allowedWalls != null) {
             "AND d.compartment_id = ANY(?::TEXT[]) AND (cardinality(d.derived_wall_set) = 0 OR d.derived_wall_set <@ ?::TEXT[])"
         } else {
             ""
         }
+        val distanceExpr = if (usePartialHnsw) {
+            "(e.embedding::public.vector($dim)) OPERATOR(public.<=>) (?::public.vector($dim))"
+        } else {
+            "e.embedding OPERATOR(public.<=>) (?::public.vector)"
+        }
         val sql = """
-            SELECT e.doc_id, e.embedding
+            SELECT e.doc_id
             FROM brain.memory_embeddings e
             JOIN brain.memory_docs d ON d.doc_id = e.doc_id AND d.entity_id = e.entity_id
             WHERE e.entity_id = ?
               AND e.model_id = ?
+              AND e.embedding_dim = ?
               AND d.ai_discoverable = TRUE
               AND d.doc_status <> 'REVOKED'
               $wallClause
               AND (cardinality(d.security_fence_tags) = 0 OR d.security_fence_tags <@ ?::TEXT[])
               AND (d.valid_to_kst IS NULL OR d.valid_to_kst >= ?)
+            ORDER BY $distanceExpr ASC, e.doc_id ASC
+            LIMIT ?
         """.trimIndent()
-        val scored = mutableListOf<Pair<UUID, Double>>()
+        val ranks = linkedMapOf<UUID, Int>()
         conn.prepareStatement(sql).use { ps ->
             var idx = 1
             ps.setString(idx++, entityId)
             ps.setString(idx++, embeddingProvider.modelId)
+            ps.setInt(idx++, dim)
             if (allowedWalls != null) {
                 val wallsArr = conn.createArrayOf("text", allowedWalls.toTypedArray())
                 ps.setArray(idx++, wallsArr)
                 ps.setArray(idx++, wallsArr)
             }
             ps.setArray(idx++, conn.createArrayOf("text", allowedFenceTags.toTypedArray()))
-            ps.setDate(idx, Date.valueOf(todayKst))
+            ps.setDate(idx++, Date.valueOf(todayKst))
+            ps.setString(idx++, queryVecLiteral)
+            ps.setInt(idx, limit)
             ps.executeQuery().use { rs ->
+                var rank = 1
                 while (rs.next()) {
-                    val docId = rs.getObject("doc_id") as UUID
-                    @Suppress("UNCHECKED_CAST")
-                    val rawArr = rs.getArray("embedding").array as Array<Double>
-                    val vec = DoubleArray(rawArr.size) { i -> rawArr[i] }
-                    val sim = DeterministicHashEmbeddingProvider.cosineSimilarity(queryVec, vec)
-                    scored.add(docId to sim)
+                    ranks[rs.getObject("doc_id") as UUID] = rank++
                 }
             }
         }
-        val ranks = linkedMapOf<UUID, Int>()
-        scored.sortedWith(compareByDescending<Pair<UUID, Double>> { it.second }.thenBy { it.first.toString() })
-            .take(limit)
-            .forEachIndexed { idx, (id, _) -> ranks[id] = idx + 1 }
         return ranks
+    }
+
+    private fun scoreCandidateDocCosineInPg(
+        conn: Connection,
+        entityId: String,
+        docIds: List<UUID>,
+        queryVec: DoubleArray,
+    ): Map<UUID, Double> {
+        if (docIds.isEmpty()) return emptyMap()
+        val queryVecLiteral = PgVectorCodec.toVectorLiteral(queryVec)
+        val dim = queryVec.size
+        val distanceExpr = if (dim in PgVectorCodec.HNSW_INDEXED_DIMENSIONS) {
+            "(e.embedding::public.vector($dim)) OPERATOR(public.<=>) (?::public.vector($dim))"
+        } else {
+            "e.embedding OPERATOR(public.<=>) (?::public.vector)"
+        }
+        val sql = """
+            SELECT e.doc_id, (1.0 - ($distanceExpr)) AS cosine_sim
+            FROM brain.memory_embeddings e
+            WHERE e.entity_id = ?
+              AND e.model_id = ?
+              AND e.embedding_dim = ?
+              AND e.doc_id = ANY(?::UUID[])
+        """.trimIndent()
+        val out = linkedMapOf<UUID, Double>()
+        conn.prepareStatement(sql).use { ps ->
+            ps.setString(1, queryVecLiteral)
+            ps.setString(2, entityId)
+            ps.setString(3, embeddingProvider.modelId)
+            ps.setInt(4, dim)
+            ps.setArray(5, conn.createArrayOf("uuid", docIds.distinct().toTypedArray()))
+            ps.executeQuery().use { rs ->
+                while (rs.next()) {
+                    out[rs.getObject("doc_id") as UUID] = rs.getDouble("cosine_sim")
+                }
+            }
+        }
+        return out
     }
 
     private fun findActiveContractCandidate(
@@ -1956,10 +2022,10 @@ class MemoryEngine(
         provider: EmbeddingProvider,
     ) {
         val vec = provider.embed(text)
-        val boxed = Array<Double>(vec.size) { i -> vec[i] }
+        val vecLiteral = PgVectorCodec.toVectorLiteral(vec)
         val sql = """
             INSERT INTO brain.memory_embeddings (doc_id, model_id, entity_id, embedding_dim, embedding)
-            VALUES (?,?,?,?,?)
+            VALUES (?,?,?,?,?::public.vector)
             ON CONFLICT (doc_id, model_id) DO UPDATE SET
                 embedding_dim = EXCLUDED.embedding_dim,
                 embedding = EXCLUDED.embedding,
@@ -1971,7 +2037,7 @@ class MemoryEngine(
             ps.setString(2, provider.modelId)
             ps.setString(3, entityId)
             ps.setInt(4, provider.dimension)
-            ps.setArray(5, conn.createArrayOf("float8", boxed))
+            ps.setString(5, vecLiteral)
             ps.executeUpdate()
         }
     }

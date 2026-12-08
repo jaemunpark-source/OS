@@ -54,5 +54,50 @@ object MemoryDatabaseBootstrap {
         st.execute("GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA core_memory TO ${cfg.writerRole}")
         st.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA brain TO ${cfg.writerRole}")
         DatabasePool.enforcePostExtensionPrivilegeLockdown(st, cfg)
+        lockMemoryExtensionFunctions(st, cfg)
+    }
+
+    /**
+     * Re-applies least-privilege `vector` and `pg_bigm` extension function grants strictly to `writerRole`
+     * (revoked from `PUBLIC`, `readerRole`, and `l0_auditor_readonly`) after downstream schema migrations.
+     */
+    fun reapplyMemoryExtensionLockdown(cfg: PgConfig) {
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { adminConn ->
+            adminConn.autoCommit = false
+            adminConn.createStatement().use { st ->
+                lockMemoryExtensionFunctions(st, cfg)
+            }
+            adminConn.commit()
+        }
+    }
+
+    private fun lockMemoryExtensionFunctions(st: java.sql.Statement, cfg: PgConfig) {
+        st.execute(
+            """
+            DO ${'$'}${'$'}
+            DECLARE
+                v_fn RECORD;
+                v_has_auditor BOOLEAN := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_auditor_readonly');
+            BEGIN
+                FOR v_fn IN
+                    SELECT p.oid::regprocedure AS sig
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass
+                    JOIN pg_extension e ON e.oid = d.refobjid
+                    WHERE n.nspname = 'public'
+                      AND e.extname IN ('vector', 'pg_bigm')
+                LOOP
+                    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', v_fn.sig);
+                    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM ${cfg.readerRole}', v_fn.sig);
+                    IF v_has_auditor THEN
+                        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM l0_auditor_readonly', v_fn.sig);
+                    END IF;
+                    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO ${cfg.writerRole}', v_fn.sig);
+                END LOOP;
+            END
+            ${'$'}${'$'};
+            """.trimIndent(),
+        )
     }
 }

@@ -42,34 +42,34 @@ object ExactMath {
     fun applyBpsTruncWon(amountMinor: Long, bps: Long): Long = mulDivTruncZero(amountMinor, bps, 10_000L)
 
     /**
-     * Converts a foreign-currency minor amount using an exact SMBS ScaledDecimal rate (KRW per basisUnit).
+     * Converts a foreign-currency minor amount using an exact official ScaledDecimal FX rate (KRW per basisUnit).
      * Truncates sub-won fractional KRW toward zero (원 미만 절사).
      */
     fun convertForeignMinorToKrw(
         txnAmountMinor: Long,
         txnUnitScale: Short,
-        smbsRate: ScaledDecimal,
+        officialRate: ScaledDecimal,
         basisUnit: Int = 1,
     ): Long {
-        if (smbsRate.v <= 0L) throw Layer0Error("ERR_INVALID_FX_RATE", "SMBS rate must be positive")
+        if (officialRate.v <= 0L) throw Layer0Error("ERR_INVALID_FX_RATE", "Official FX rate must be positive")
         if (basisUnit != 1 && basisUnit != 100) {
-            throw Layer0Error("ERR_INVALID_FX_BASIS_UNIT", "SMBS basis unit must be 1 or 100, got $basisUnit")
+            throw Layer0Error("ERR_INVALID_FX_BASIS_UNIT", "Official FX basis unit must be 1 or 100, got $basisUnit")
         }
-        val num = BigInteger.valueOf(txnAmountMinor).multiply(BigInteger.valueOf(smbsRate.v))
+        val num = BigInteger.valueOf(txnAmountMinor).multiply(BigInteger.valueOf(officialRate.v))
         val denom = pow10(txnUnitScale.toInt())
-            .multiply(pow10(smbsRate.scale.toInt()))
+            .multiply(pow10(officialRate.scale.toInt()))
             .multiply(BigInteger.valueOf(basisUnit.toLong()))
         return num.divide(denom).longValueExact()
     }
 
     /**
-     * Converts a KRW minor amount into USD cents (unit_scale = 2) using SMBS USD/KRW rate,
+     * Converts a KRW minor amount into USD cents (unit_scale = 2) using official USD/KRW rate,
      * supporting scale 0..18 and basisUnit 1 or 100 without overflow.
      */
     fun convertKrwToUsdCents(krwAmountMinor: Long, usdToKrwRate: ScaledDecimal, usdBasisUnit: Int = 1): Long {
-        if (usdToKrwRate.v <= 0L) throw Layer0Error("ERR_INVALID_FX_RATE", "USD SMBS rate must be positive")
+        if (usdToKrwRate.v <= 0L) throw Layer0Error("ERR_INVALID_FX_RATE", "USD official FX rate must be positive")
         if (usdBasisUnit != 1 && usdBasisUnit != 100) {
-            throw Layer0Error("ERR_INVALID_FX_BASIS_UNIT", "SMBS basis unit must be 1 or 100, got $usdBasisUnit")
+            throw Layer0Error("ERR_INVALID_FX_BASIS_UNIT", "Official FX basis unit must be 1 or 100, got $usdBasisUnit")
         }
         val num = BigInteger.valueOf(krwAmountMinor)
             .multiply(BigInteger.valueOf(100L))
@@ -122,8 +122,24 @@ object KoreanStatutoryConstants {
     const val WHT_OTHER_INCOME_MIN_TAXABLE_KRW: Long = 50_000L // 소득세법 §84(3): <= 50,000 KRW exempt
     const val WHT_FILING_DAY_OF_NEXT_MONTH: Int = 10
 
-    // Foreign Exchange Transactions Act (CS-040)
-    const val FX_RATE_SOURCE_SMBS: String = "SMBS"
+    // Foreign Exchange Transactions Act & Commercial-Safe Official FX Stack (CS-040 / B4-Expanded Sweep 3)
+    const val FX_RATE_SOURCE_ECOS_731Y001: String = "ECOS_731Y001"
+    const val FX_RATE_SOURCE_KOREAEXIM_AP01: String = "KOREAEXIM_3068846_AP01"
+    const val FX_RATE_SOURCE_UNIPASS_TRIF: String = "UNIPASS_15101230_TRIF"
+    const val FX_RATE_SOURCE_IBK_15047817: String = "IBK_15047817"
+    const val KOREAEXIM_AP01_HOST: String = "oapi.koreaexim.go.kr"
+    const val UNIPASS_TRIF_API_PATH: String = "/1220000/retrieveTrifFxrtInfo/getRetrieveTrifFxrtInfo"
+    val ALLOWED_OFFICIAL_FX_RATE_SOURCES: Set<String> = setOf(
+        FX_RATE_SOURCE_ECOS_731Y001,
+        FX_RATE_SOURCE_KOREAEXIM_AP01,
+        FX_RATE_SOURCE_UNIPASS_TRIF,
+        FX_RATE_SOURCE_IBK_15047817,
+    )
+    val SPOT_AND_CLOSING_FX_RATE_SOURCES: Set<String> = setOf(
+        FX_RATE_SOURCE_ECOS_731Y001,
+        FX_RATE_SOURCE_KOREAEXIM_AP01,
+        FX_RATE_SOURCE_IBK_15047817,
+    )
     const val FX_REGULATORY_THRESHOLD_USD_CENTS: Long = 500_000L // Strictly > $5,000.00
 
     // Commercial Act Art. 398 (상법 §398 자기거래)

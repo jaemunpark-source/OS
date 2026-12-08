@@ -1,8 +1,9 @@
--- Wave-1 Additive SQL Migration for :layer1-accounting (kr.ai.os.accounting)
+-- Wave-1/Wave-2 Additive SQL Migration for :layer1-accounting (kr.ai.os.accounting)
 -- Strictly additive in dedicated schema `l1_acct`; zero mutations to :core-layer0 41-table schema_v52.sql.
 -- Enforces D3 (NULL commercial defaults), TX-03a FY valuation method lock, CS-051 10-won withholding truncation
--- (excluding HR-03 payroll), CS-040 SMBS FX & >$5,000 threshold, Spec 11 v1.1 dual-human bank master & TLS 1.3
--- audit log, and FB-1.3 rolling 24h-30d (counterparty, contract) splitting ledger.
+-- (excluding HR-03 payroll), CS-040 commercial-safe official FX (ECOS 731Y001 / KoreaExim AP01 / UNI-PASS TRIF /
+-- IBK 15047817) & >$5,000 threshold, Spec 11 v1.1 dual-human bank master & TLS 1.3 audit log,
+-- FB-1.3 rolling 24h-30d (counterparty, contract) splitting ledger, and r2d immutable contra-reversal evolution.
 
 CREATE SCHEMA IF NOT EXISTS l1_acct;
 
@@ -104,9 +105,7 @@ CREATE TABLE IF NOT EXISTS l1_acct.inventory_cost_layer (
     fiscal_year SMALLINT NOT NULL CHECK (fiscal_year BETWEEN 2000 AND 2100),
     item_id TEXT NOT NULL,
     lot_id TEXT NOT NULL,
-    movement_kind TEXT NOT NULL CHECK (
-        movement_kind IN ('OPENING', 'RECEIPT', 'ISSUE', 'STOCK_COUNT_GAIN', 'STOCK_COUNT_LOSS', 'PRICE_ADJ_RETRO', 'CLOSING_SNAPSHOT')
-    ),
+    movement_kind TEXT NOT NULL,
     occurred_on DATE NOT NULL,
     qty_minor BIGINT NOT NULL,
     unit_code TEXT NOT NULL DEFAULT 'EA',
@@ -115,10 +114,38 @@ CREATE TABLE IF NOT EXISTS l1_acct.inventory_cost_layer (
     total_cost_krw BIGINT NOT NULL DEFAULT 0,
     event_id UUID NOT NULL,
     authority_act_id UUID NOT NULL REFERENCES t3.sealed_act(act_id),
-    created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now()
+    is_reversal BOOLEAN NOT NULL DEFAULT FALSE,
+    reversal_of_id UUID REFERENCES l1_acct.inventory_cost_layer(layer_id),
+    reversal_act_id UUID REFERENCES t3.sealed_act(act_id),
+    created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT chk_inv_layer_movement_kind CHECK (
+        movement_kind IN (
+            'OPENING', 'RECEIPT', 'ISSUE', 'STOCK_COUNT_GAIN', 'STOCK_COUNT_LOSS',
+            'PRICE_ADJ_RETRO', 'CLOSING_SNAPSHOT', 'CONTRA_REVERSAL'
+        )
+    ),
+    CONSTRAINT chk_inv_layer_signed_reversal CHECK (
+        (
+            NOT is_reversal
+            AND reversal_of_id IS NULL
+            AND reversal_act_id IS NULL
+            AND movement_kind <> 'CONTRA_REVERSAL'
+            AND qty_minor >= 0
+            AND (total_cost_krw >= 0 OR movement_kind = 'PRICE_ADJ_RETRO')
+        )
+        OR (
+            is_reversal
+            AND reversal_of_id IS NOT NULL
+            AND reversal_act_id IS NOT NULL
+            AND movement_kind = 'CONTRA_REVERSAL'
+            AND qty_minor <= 0
+        )
+    )
 );
 CREATE INDEX IF NOT EXISTS idx_l1_inv_layer_item
     ON l1_acct.inventory_cost_layer (entity_id, item_id, attributed_period, occurred_on, created_at_utc);
+CREATE INDEX IF NOT EXISTS idx_l1_inv_layer_event
+    ON l1_acct.inventory_cost_layer (entity_id, event_id);
 DROP TRIGGER IF EXISTS trg_l1_inv_layer_immutable ON l1_acct.inventory_cost_layer;
 CREATE TRIGGER trg_l1_inv_layer_immutable
     BEFORE UPDATE OR DELETE ON l1_acct.inventory_cost_layer
@@ -137,44 +164,92 @@ CREATE TABLE IF NOT EXISTS l1_acct.contractor_withholding_ledger (
     income_kind TEXT NOT NULL CHECK (income_kind IN ('BUSINESS_INCOME_3_3', 'OTHER_INCOME_8_8')),
     contractor_party_id TEXT NOT NULL,
     pii_subject_token TEXT NOT NULL,
-    gross_amount_krw BIGINT NOT NULL CHECK (gross_amount_krw > 0),
-    necessary_expense_krw BIGINT NOT NULL DEFAULT 0 CHECK (necessary_expense_krw >= 0),
-    taxable_base_krw BIGINT NOT NULL CHECK (taxable_base_krw >= 0),
-    national_tax_krw BIGINT NOT NULL CHECK (national_tax_krw >= 0 AND national_tax_krw % 10 = 0),
-    local_tax_krw BIGINT NOT NULL CHECK (local_tax_krw >= 0 AND local_tax_krw % 10 = 0),
-    net_payable_krw BIGINT NOT NULL CHECK (net_payable_krw >= 0),
+    gross_amount_krw BIGINT NOT NULL,
+    necessary_expense_krw BIGINT NOT NULL DEFAULT 0,
+    taxable_base_krw BIGINT NOT NULL,
+    national_tax_krw BIGINT NOT NULL,
+    local_tax_krw BIGINT NOT NULL,
+    net_payable_krw BIGINT NOT NULL,
     small_amount_exempt BOOLEAN NOT NULL DEFAULT FALSE,
     exempt_reason TEXT CHECK (exempt_reason IS NULL OR exempt_reason IN ('SMALL_AMOUNT_ART86', 'MIN_TAXABLE_ART84_3')),
     event_id UUID NOT NULL,
     authority_act_id UUID NOT NULL REFERENCES t3.sealed_act(act_id),
+    is_reversal BOOLEAN NOT NULL DEFAULT FALSE,
+    reversal_of_id UUID REFERENCES l1_acct.contractor_withholding_ledger(withholding_id),
+    reversal_act_id UUID REFERENCES t3.sealed_act(act_id),
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT chk_wht_ten_won_truncation CHECK (national_tax_krw % 10 = 0 AND local_tax_krw % 10 = 0),
+    CONSTRAINT chk_wht_signed_amounts CHECK (
+        (
+            NOT is_reversal
+            AND reversal_of_id IS NULL
+            AND reversal_act_id IS NULL
+            AND gross_amount_krw > 0
+            AND necessary_expense_krw >= 0
+            AND taxable_base_krw >= 0
+            AND national_tax_krw >= 0
+            AND local_tax_krw >= 0
+            AND net_payable_krw >= 0
+        )
+        OR (
+            is_reversal
+            AND reversal_of_id IS NOT NULL
+            AND reversal_act_id IS NOT NULL
+            AND gross_amount_krw < 0
+            AND necessary_expense_krw <= 0
+            AND taxable_base_krw <= 0
+            AND national_tax_krw <= 0
+            AND local_tax_krw <= 0
+            AND net_payable_krw <= 0
+        )
+    ),
     CONSTRAINT chk_wht_taxable_conservation CHECK (gross_amount_krw = necessary_expense_krw + taxable_base_krw),
     CONSTRAINT chk_wht_payout_conservation CHECK (gross_amount_krw = national_tax_krw + local_tax_krw + net_payable_krw)
 );
 CREATE INDEX IF NOT EXISTS idx_l1_wht_entity_period
     ON l1_acct.contractor_withholding_ledger (entity_id, attributed_period, income_kind);
+CREATE INDEX IF NOT EXISTS idx_l1_wht_event
+    ON l1_acct.contractor_withholding_ledger (entity_id, event_id);
 DROP TRIGGER IF EXISTS trg_l1_wht_immutable ON l1_acct.contractor_withholding_ledger;
 CREATE TRIGGER trg_l1_wht_immutable
     BEFORE UPDATE OR DELETE ON l1_acct.contractor_withholding_ledger
     FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
 
 -- ============================================================================
--- 4. CS-040 SMBS FX Rates & Foreign Exchange Transactions Act >$5,000 Packs
+-- 4. CS-040 Commercial-Safe Official FX Rates & FX Transactions Act >$5,000 Packs
 -- ============================================================================
 
-CREATE TABLE IF NOT EXISTS l1_acct.smbs_fx_rate (
+CREATE TABLE IF NOT EXISTS l1_acct.official_fx_rate (
     rate_date DATE NOT NULL,
     currency_code TEXT NOT NULL CHECK (currency_code ~ '^[A-Z]{3}$' AND currency_code <> 'KRW'),
-    rate_source TEXT NOT NULL DEFAULT 'SMBS' CHECK (rate_source = 'SMBS'),
+    rate_source TEXT NOT NULL CHECK (
+        rate_source IN (
+            'ECOS_731Y001',
+            'KOREAEXIM_3068846_AP01',
+            'UNIPASS_15101230_TRIF',
+            'IBK_15047817'
+        )
+    ),
+    rate_purpose TEXT NOT NULL DEFAULT 'SPOT_ACCOUNTING' CHECK (
+        rate_purpose IN ('SPOT_ACCOUNTING', 'MONTH_END_CLOSING', 'CUSTOMS_IMPORT_VAT_WEEKLY')
+    ),
     rate_basis_unit INTEGER NOT NULL DEFAULT 1 CHECK (rate_basis_unit IN (1, 100)),
     rate_v BIGINT NOT NULL CHECK (rate_v > 0),
     rate_scale SMALLINT NOT NULL CHECK (rate_scale BETWEEN 0 AND 18),
     is_month_end_closing BOOLEAN NOT NULL DEFAULT FALSE,
     ingested_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (rate_date, currency_code, rate_source)
+    PRIMARY KEY (rate_date, currency_code, rate_source, rate_purpose),
+    CONSTRAINT chk_unipass_customs_only CHECK (
+        rate_source <> 'UNIPASS_15101230_TRIF'
+        OR (rate_purpose = 'CUSTOMS_IMPORT_VAT_WEEKLY' AND is_month_end_closing = FALSE)
+    ),
+    CONSTRAINT chk_non_unipass_not_customs_only CHECK (
+        rate_source = 'UNIPASS_15101230_TRIF'
+        OR rate_purpose <> 'CUSTOMS_IMPORT_VAT_WEEKLY'
+    )
 );
-CREATE INDEX IF NOT EXISTS idx_l1_smbs_lookup
-    ON l1_acct.smbs_fx_rate (currency_code, rate_date DESC);
+CREATE INDEX IF NOT EXISTS idx_l1_official_fx_lookup
+    ON l1_acct.official_fx_rate (currency_code, rate_purpose, rate_date DESC);
 
 CREATE TABLE IF NOT EXISTS l1_acct.fx_regulatory_report_pack (
     pack_id UUID PRIMARY KEY,
@@ -186,7 +261,10 @@ CREATE TABLE IF NOT EXISTS l1_acct.fx_regulatory_report_pack (
     txn_unit_scale SMALLINT NOT NULL CHECK (txn_unit_scale BETWEEN 0 AND 18),
     usd_equiv_cents BIGINT NOT NULL CHECK (usd_equiv_cents > 500000),
     krw_equiv_minor BIGINT NOT NULL CHECK (krw_equiv_minor > 0),
-    smbs_rate_date DATE NOT NULL,
+    official_rate_date DATE NOT NULL,
+    official_rate_source TEXT NOT NULL DEFAULT 'ECOS_731Y001' CHECK (
+        official_rate_source IN ('ECOS_731Y001', 'KOREAEXIM_3068846_AP01', 'IBK_15047817')
+    ),
     export_format TEXT NOT NULL CHECK (export_format IN ('UNSIGNED_FX_DECL_JSON', 'UNSIGNED_BANK_UPLOAD_CSV')),
     unsigned_payload_sha256 TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'UNSIGNED_EXPORT_READY' CHECK (status IN ('UNSIGNED_EXPORT_READY', 'HUMAN_EXPORTED', 'CANCELLED')),
@@ -268,21 +346,254 @@ CREATE TABLE IF NOT EXISTS l1_acct.counterparty_contract_spend_log (
     counterparty_id TEXT NOT NULL,
     contract_id TEXT NOT NULL,
     record_type TEXT NOT NULL,
-    amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
+    amount_minor BIGINT NOT NULL,
     currency_code TEXT NOT NULL DEFAULT 'KRW',
     unit_scale SMALLINT NOT NULL DEFAULT 0 CHECK (unit_scale BETWEEN 0 AND 18),
     recorded_at_utc TIMESTAMPTZ NOT NULL,
     event_id UUID,
     staged_proposal_id UUID,
     actor_seat_id TEXT,
-    authority_act_id UUID NOT NULL REFERENCES t3.sealed_act(act_id)
+    authority_act_id UUID NOT NULL REFERENCES t3.sealed_act(act_id),
+    is_reversal BOOLEAN NOT NULL DEFAULT FALSE,
+    reversal_of_id UUID REFERENCES l1_acct.counterparty_contract_spend_log(spend_id),
+    reversal_act_id UUID REFERENCES t3.sealed_act(act_id),
+    CONSTRAINT chk_split_spend_signed CHECK (
+        (
+            NOT is_reversal
+            AND reversal_of_id IS NULL
+            AND reversal_act_id IS NULL
+            AND amount_minor > 0
+        )
+        OR (
+            is_reversal
+            AND reversal_of_id IS NOT NULL
+            AND reversal_act_id IS NOT NULL
+            AND amount_minor < 0
+        )
+    )
 );
 CREATE INDEX IF NOT EXISTS idx_l1_split_rolling
     ON l1_acct.counterparty_contract_spend_log (entity_id, counterparty_id, contract_id, currency_code, recorded_at_utc DESC);
+CREATE INDEX IF NOT EXISTS idx_l1_split_event
+    ON l1_acct.counterparty_contract_spend_log (entity_id, event_id);
 DROP TRIGGER IF EXISTS trg_l1_split_immutable ON l1_acct.counterparty_contract_spend_log;
 CREATE TRIGGER trg_l1_split_immutable
     BEFORE UPDATE OR DELETE ON l1_acct.counterparty_contract_spend_log
     FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
+
+-- ============================================================================
+-- 6B. Additive Forward-Only Migration (SQLSTATE 23514 Reversal-Safe Evolution)
+-- ============================================================================
+-- Safely upgrades existing Wave-1 l1_acct side tables in place so immutable r2d
+-- contra-reversals succeed without mutating historical rows or dropping tables.
+
+DO $$
+DECLARE
+    rec RECORD;
+BEGIN
+    -- 1. l1_acct.inventory_cost_layer additive columns & reversal-safe constraints
+    ALTER TABLE l1_acct.inventory_cost_layer
+        ADD COLUMN IF NOT EXISTS is_reversal BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS reversal_of_id UUID REFERENCES l1_acct.inventory_cost_layer(layer_id),
+        ADD COLUMN IF NOT EXISTS reversal_act_id UUID REFERENCES t3.sealed_act(act_id);
+
+    FOR rec IN
+        SELECT conname, pg_get_constraintdef(oid) AS def
+        FROM pg_constraint
+        WHERE conrelid = 'l1_acct.inventory_cost_layer'::regclass
+          AND contype = 'c'
+          AND conname NOT IN ('chk_inv_layer_movement_kind', 'chk_inv_layer_signed_reversal')
+          AND pg_get_constraintdef(oid) ILIKE '%movement_kind%'
+    LOOP
+        EXECUTE format('ALTER TABLE l1_acct.inventory_cost_layer DROP CONSTRAINT IF EXISTS %I', rec.conname);
+    END LOOP;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'l1_acct.inventory_cost_layer'::regclass AND conname = 'chk_inv_layer_movement_kind'
+    ) THEN
+        ALTER TABLE l1_acct.inventory_cost_layer ADD CONSTRAINT chk_inv_layer_movement_kind CHECK (
+            movement_kind IN (
+                'OPENING', 'RECEIPT', 'ISSUE', 'STOCK_COUNT_GAIN', 'STOCK_COUNT_LOSS',
+                'PRICE_ADJ_RETRO', 'CLOSING_SNAPSHOT', 'CONTRA_REVERSAL'
+            )
+        );
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'l1_acct.inventory_cost_layer'::regclass AND conname = 'chk_inv_layer_signed_reversal'
+    ) THEN
+        ALTER TABLE l1_acct.inventory_cost_layer ADD CONSTRAINT chk_inv_layer_signed_reversal CHECK (
+            (
+                NOT is_reversal
+                AND reversal_of_id IS NULL
+                AND reversal_act_id IS NULL
+                AND movement_kind <> 'CONTRA_REVERSAL'
+                AND qty_minor >= 0
+                AND (total_cost_krw >= 0 OR movement_kind = 'PRICE_ADJ_RETRO')
+            )
+            OR (
+                is_reversal
+                AND reversal_of_id IS NOT NULL
+                AND reversal_act_id IS NOT NULL
+                AND movement_kind = 'CONTRA_REVERSAL'
+                AND qty_minor <= 0
+            )
+        );
+    END IF;
+
+    -- 2. l1_acct.contractor_withholding_ledger additive columns & signed CHECK evolution
+    ALTER TABLE l1_acct.contractor_withholding_ledger
+        ADD COLUMN IF NOT EXISTS is_reversal BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS reversal_of_id UUID REFERENCES l1_acct.contractor_withholding_ledger(withholding_id),
+        ADD COLUMN IF NOT EXISTS reversal_act_id UUID REFERENCES t3.sealed_act(act_id);
+
+    FOR rec IN
+        SELECT conname
+        FROM pg_constraint
+        WHERE conrelid = 'l1_acct.contractor_withholding_ledger'::regclass
+          AND contype = 'c'
+          AND conname NOT IN (
+              'chk_wht_ten_won_truncation',
+              'chk_wht_signed_amounts',
+              'chk_wht_taxable_conservation',
+              'chk_wht_payout_conservation'
+          )
+          AND (
+              pg_get_constraintdef(oid) ILIKE '%gross_amount_krw%'
+              OR pg_get_constraintdef(oid) ILIKE '%necessary_expense_krw%'
+              OR pg_get_constraintdef(oid) ILIKE '%taxable_base_krw%'
+              OR pg_get_constraintdef(oid) ILIKE '%national_tax_krw%'
+              OR pg_get_constraintdef(oid) ILIKE '%local_tax_krw%'
+              OR pg_get_constraintdef(oid) ILIKE '%net_payable_krw%'
+          )
+    LOOP
+        EXECUTE format('ALTER TABLE l1_acct.contractor_withholding_ledger DROP CONSTRAINT IF EXISTS %I', rec.conname);
+    END LOOP;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'l1_acct.contractor_withholding_ledger'::regclass AND conname = 'chk_wht_ten_won_truncation'
+    ) THEN
+        ALTER TABLE l1_acct.contractor_withholding_ledger
+            ADD CONSTRAINT chk_wht_ten_won_truncation CHECK (national_tax_krw % 10 = 0 AND local_tax_krw % 10 = 0);
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'l1_acct.contractor_withholding_ledger'::regclass AND conname = 'chk_wht_signed_amounts'
+    ) THEN
+        ALTER TABLE l1_acct.contractor_withholding_ledger ADD CONSTRAINT chk_wht_signed_amounts CHECK (
+            (
+                NOT is_reversal
+                AND reversal_of_id IS NULL
+                AND reversal_act_id IS NULL
+                AND gross_amount_krw > 0
+                AND necessary_expense_krw >= 0
+                AND taxable_base_krw >= 0
+                AND national_tax_krw >= 0
+                AND local_tax_krw >= 0
+                AND net_payable_krw >= 0
+            )
+            OR (
+                is_reversal
+                AND reversal_of_id IS NOT NULL
+                AND reversal_act_id IS NOT NULL
+                AND gross_amount_krw < 0
+                AND necessary_expense_krw <= 0
+                AND taxable_base_krw <= 0
+                AND national_tax_krw <= 0
+                AND local_tax_krw <= 0
+                AND net_payable_krw <= 0
+            )
+        );
+    END IF;
+
+    -- 3. l1_acct.counterparty_contract_spend_log additive columns & signed CHECK evolution
+    ALTER TABLE l1_acct.counterparty_contract_spend_log
+        ADD COLUMN IF NOT EXISTS is_reversal BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS reversal_of_id UUID REFERENCES l1_acct.counterparty_contract_spend_log(spend_id),
+        ADD COLUMN IF NOT EXISTS reversal_act_id UUID REFERENCES t3.sealed_act(act_id);
+
+    FOR rec IN
+        SELECT conname
+        FROM pg_constraint
+        WHERE conrelid = 'l1_acct.counterparty_contract_spend_log'::regclass
+          AND contype = 'c'
+          AND conname <> 'chk_split_spend_signed'
+          AND pg_get_constraintdef(oid) ILIKE '%amount_minor%'
+    LOOP
+        EXECUTE format('ALTER TABLE l1_acct.counterparty_contract_spend_log DROP CONSTRAINT IF EXISTS %I', rec.conname);
+    END LOOP;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'l1_acct.counterparty_contract_spend_log'::regclass AND conname = 'chk_split_spend_signed'
+    ) THEN
+        ALTER TABLE l1_acct.counterparty_contract_spend_log ADD CONSTRAINT chk_split_spend_signed CHECK (
+            (
+                NOT is_reversal
+                AND reversal_of_id IS NULL
+                AND reversal_act_id IS NULL
+                AND amount_minor > 0
+            )
+            OR (
+                is_reversal
+                AND reversal_of_id IS NOT NULL
+                AND reversal_act_id IS NOT NULL
+                AND amount_minor < 0
+            )
+        );
+    END IF;
+
+    -- 4. l1_acct.fx_regulatory_report_pack additive evolution (official_rate_date + official_rate_source)
+    FOR rec IN
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'l1_acct'
+          AND table_name = 'fx_regulatory_report_pack'
+          AND column_name LIKE '%\_rate\_date' ESCAPE '\'
+          AND column_name <> 'official_rate_date'
+    LOOP
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'l1_acct'
+              AND table_name = 'fx_regulatory_report_pack'
+              AND column_name = 'official_rate_date'
+        ) THEN
+            EXECUTE format(
+                'ALTER TABLE l1_acct.fx_regulatory_report_pack RENAME COLUMN %I TO official_rate_date',
+                rec.column_name
+            );
+        END IF;
+    END LOOP;
+
+    ALTER TABLE l1_acct.fx_regulatory_report_pack
+        ADD COLUMN IF NOT EXISTS official_rate_source TEXT NOT NULL DEFAULT 'ECOS_731Y001';
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'l1_acct.fx_regulatory_report_pack'::regclass
+          AND conname = 'chk_fx_pack_official_rate_source'
+    ) THEN
+        ALTER TABLE l1_acct.fx_regulatory_report_pack
+            ADD CONSTRAINT chk_fx_pack_official_rate_source CHECK (
+                official_rate_source IN ('ECOS_731Y001', 'KOREAEXIM_3068846_AP01', 'IBK_15047817')
+            );
+    END IF;
+END
+$$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_l1_inv_layer_reversal_of
+    ON l1_acct.inventory_cost_layer (entity_id, reversal_of_id)
+    WHERE is_reversal = TRUE;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_l1_wht_reversal_of
+    ON l1_acct.contractor_withholding_ledger (entity_id, reversal_of_id)
+    WHERE is_reversal = TRUE;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_l1_split_reversal_of
+    ON l1_acct.counterparty_contract_spend_log (entity_id, reversal_of_id)
+    WHERE is_reversal = TRUE;
 
 -- ============================================================================
 -- 7. Spec 11 v1.1 ASP Custody Audit, 2-Human Bank Master & Hometax Readiness
@@ -380,7 +691,7 @@ SELECT
     entity_id,
     attributed_period,
     income_kind,
-    COUNT(*)::INTEGER AS payout_count,
+    SUM(CASE WHEN is_reversal THEN -1 ELSE 1 END)::INTEGER AS payout_count,
     SUM(gross_amount_krw)::BIGINT AS total_gross_krw,
     SUM(necessary_expense_krw)::BIGINT AS total_necessary_expense_krw,
     SUM(taxable_base_krw)::BIGINT AS total_taxable_base_krw,

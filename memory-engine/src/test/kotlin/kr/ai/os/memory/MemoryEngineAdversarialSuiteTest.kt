@@ -257,12 +257,19 @@ class MemoryEngineAdversarialSuiteTest {
             }
             assertEquals(0, badFks, "Band 1 must have ZERO foreign keys pointing into brain.*")
 
-            val trgmIdx = conn.prepareStatement(
-                "SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'brain' AND tablename = 'memory_docs' AND indexname IN ('idx_brain_docs_trgm', 'idx_brain_docs_exact_codes')",
+            val bigmIdx = conn.prepareStatement(
+                "SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'brain' AND tablename = 'memory_docs' AND indexname IN ('idx_brain_docs_bigm', 'idx_brain_docs_exact_codes')",
             ).use { ps ->
                 ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
             }
-            assertEquals(2, trgmIdx)
+            assertEquals(2, bigmIdx)
+
+            val hnswIdx = conn.prepareStatement(
+                "SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'brain' AND tablename = 'memory_embeddings' AND indexname = 'idx_brain_emb_hnsw_64'",
+            ).use { ps ->
+                ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
+            }
+            assertEquals(1, hnswIdx, "pgvector HNSW index idx_brain_emb_hnsw_64 must exist on brain.memory_embeddings")
         }
 
         // Verify least-privilege l0_pack_reader is denied all core_memory.* and brain.* tables (SQLSTATE 42501).

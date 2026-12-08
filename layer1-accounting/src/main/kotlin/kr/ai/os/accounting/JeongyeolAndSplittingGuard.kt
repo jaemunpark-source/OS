@@ -359,9 +359,18 @@ object JeongyeolAndSplittingGuard {
         conn.prepareStatement(
             """
             SELECT rate_basis_unit, rate_v, rate_scale
-            FROM l1_acct.smbs_fx_rate
-            WHERE currency_code = ? AND rate_source = 'SMBS' AND rate_date <= ?
-            ORDER BY rate_date DESC LIMIT 1
+            FROM l1_acct.official_fx_rate
+            WHERE currency_code = ?
+              AND rate_source IN ('ECOS_731Y001', 'KOREAEXIM_3068846_AP01', 'IBK_15047817')
+              AND rate_purpose IN ('SPOT_ACCOUNTING', 'MONTH_END_CLOSING')
+              AND rate_date <= ?
+            ORDER BY rate_date DESC,
+                     CASE rate_source
+                         WHEN 'ECOS_731Y001' THEN 1
+                         WHEN 'KOREAEXIM_3068846_AP01' THEN 2
+                         ELSE 3
+                     END ASC
+            LIMIT 1
             """.trimIndent(),
         ).use { ps ->
             ps.setString(1, req.amount.unitCode)
@@ -369,14 +378,14 @@ object JeongyeolAndSplittingGuard {
             ps.executeQuery().use { rs ->
                 if (!rs.next()) {
                     throw Layer0Error(
-                        "ERR_SMBS_RATE_NOT_FOUND",
-                        "Cannot normalize ${req.amount.unitCode} against KRW 전결 caps without SMBS rate on/before $asOf",
+                        "ERR_FX_RATE_NOT_FOUND",
+                        "Cannot normalize ${req.amount.unitCode} against KRW 전결 caps without official spot FX rate on/before $asOf",
                     )
                 }
                 return ExactMath.convertForeignMinorToKrw(
                     txnAmountMinor = req.amount.amountMinor,
                     txnUnitScale = req.amount.unitScale,
-                    smbsRate = ScaledDecimal(rs.getLong("rate_v"), rs.getShort("rate_scale")),
+                    officialRate = ScaledDecimal(rs.getLong("rate_v"), rs.getShort("rate_scale")),
                     basisUnit = rs.getInt("rate_basis_unit"),
                 )
             }
@@ -467,10 +476,22 @@ object JeongyeolAndSplittingGuard {
     ): Long {
         conn.prepareStatement(
             """
-            SELECT COALESCE(SUM(amount_minor), 0)
-            FROM l1_acct.counterparty_contract_spend_log
-            WHERE entity_id = ? AND counterparty_id = ? AND contract_id = ? AND currency_code = 'KRW'
-              AND recorded_at_utc >= ? AND recorded_at_utc <= ?
+            SELECT COALESCE(SUM(orig.amount_minor), 0)::BIGINT
+            FROM l1_acct.counterparty_contract_spend_log orig
+            WHERE orig.entity_id = ?
+              AND orig.counterparty_id = ?
+              AND orig.contract_id = ?
+              AND orig.currency_code = 'KRW'
+              AND orig.is_reversal = FALSE
+              AND orig.recorded_at_utc >= ?
+              AND orig.recorded_at_utc <= ?
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM l1_acct.counterparty_contract_spend_log rev
+                  WHERE rev.entity_id = orig.entity_id
+                    AND rev.is_reversal = TRUE
+                    AND rev.reversal_of_id = orig.spend_id
+              )
             """.trimIndent(),
         ).use { ps ->
             ps.setString(1, entityId.value)
