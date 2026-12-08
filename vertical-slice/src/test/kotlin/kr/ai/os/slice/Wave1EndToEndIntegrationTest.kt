@@ -18,8 +18,8 @@ import kr.ai.os.accounting.KoreanAccounts
 import kr.ai.os.accounting.Layer1AccountingModule
 import kr.ai.os.accounting.Layer1AccountingSchema
 import kr.ai.os.accounting.Layer1PolicyStore
+import kr.ai.os.accounting.OfficialFxRate
 import kr.ai.os.accounting.PhysicalInventoryMovementRequest
-import kr.ai.os.accounting.SmbsRate
 import kr.ai.os.accounting.ThreeWayMatchInput
 import kr.ai.os.accounting.WithholdingService
 import kr.ai.os.core.ActorKind
@@ -700,7 +700,7 @@ class Wave1EndToEndIntegrationTest {
         assertEquals(3_000L, whtPost.calculation.localTaxKrw)
         assertEquals(967_000L, whtPost.calculation.netPayableKrw)
 
-        fxService.recordSmbsRate(SmbsRate(LocalDate.of(2026, 10, 14), "USD", ScaledDecimal(140_000L, 2)))
+        fxService.recordOfficialFxRate(OfficialFxRate(LocalDate.of(2026, 10, 14), "USD", ScaledDecimal(140_000L, 2)))
         val fxApPost = fxService.postForeignApInvoice(
             ForeignApInvoiceRequest(
                 entityId = e2eEntity,

@@ -5,7 +5,6 @@ import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
 import kr.ai.os.core.OriginTaint
-import kr.ai.os.core.TelemetryValidator
 import java.math.BigDecimal
 import java.net.URI
 import java.sql.Connection
@@ -37,11 +36,12 @@ data class MonthlyAccessLogSummary(
 )
 
 /**
- * `FB-1.8` 5-Bucket Telemetry + `FB-1.2/2.6` Two-Box Trace Boundary + `WR-05` 100% In-House Monitoring.
+ * `FB-1.8` 5-Bucket Telemetry + `FB-1.2/2.6` Two-Box Trace Boundary + `BT-08` Store 3 Numbers-Only + `WR-05` Monitoring.
  * - **Box 1 (Customer Seoul PG18):** Stores full detailed traces strictly inside Seoul PG18, gated by time-bound
  *   (`<=24h`) customer-granted triage access checked atomically (`FOR SHARE`) with immutable access auditing.
- * - **Box 2 (Central Vendor Store 3):** Closed-set numbers-only metadata envelope; hard-blocks US logging SaaS
- *   (`LangSmith Cloud`, Datadog, Sentry, etc.), prompts, invoice text, file contents, person IDs, and surveillance keys.
+ * - **Box 2 (Central Vendor Store 3):** Closed-set numbers-only metadata envelope aligned strictly to
+ *   `contracts/store3_telemetry_allowlist.json` (`opt_in_allowed = false`); hard-blocks US logging SaaS
+ *   (`LangSmith Cloud`, Datadog, Sentry, etc.), prompts, invoice text, file shapes, rule fingerprints, person IDs, and surveillance keys.
  */
 class TwoBoxTelemetryService(
     private val writerPool: HikariDataSource,
@@ -51,7 +51,7 @@ class TwoBoxTelemetryService(
     private val allowLoopbackStore3ForTest: Boolean = false,
     private val phantomReasoningRatioThreshold: Long = 10L,
     private val phantomReasoningMinTokens: Long = 1_000L,
-) {
+) : TelemetryPort {
     private val normalizedEnclaveRegion: String = GatewayPolicyGates.cleanToken(enclaveRegion).lowercase()
 
     init {
@@ -77,13 +77,13 @@ class TwoBoxTelemetryService(
     // Box 1: Customer Seoul PG18 Full Traces + 5-Bucket Spend + Canaries
     // =========================================================================
 
-    fun persistBox1TraceAndSpend(
+    override fun persistBox1TraceAndSpend(
         req: GatewayInferenceRequest,
         resp: GatewayInferenceResponse,
         detailedTracePayload: Map<String, Any?>,
-        errorCode: String = "NONE",
-        reservationId: UUID? = null,
-        updateRunBreakerSpend: Boolean = false,
+        errorCode: String,
+        reservationId: UUID?,
+        updateRunBreakerSpend: Boolean,
     ): UUID {
         GatewayPolicyGates.assertNoProviderManagedStateFields(detailedTracePayload, "$.detailed_trace")
         CanonicalJson.assertNoFloats(detailedTracePayload, "$.detailed_trace")
@@ -234,7 +234,7 @@ class TwoBoxTelemetryService(
      * Records a forensic Box 1 trace row when an inference call fails mid-flight (HTTP 5xx, timeout, drift)
      * while releasing any active daily budget reservation (`M-08`).
      */
-    fun persistFailedBox1Trace(
+    override fun persistFailedBox1Trace(
         req: GatewayInferenceRequest,
         modelOrigin: String,
         modelSnapshotId: String,
@@ -242,7 +242,7 @@ class TwoBoxTelemetryService(
         httpStatus: Int,
         errorCode: String,
         errorSummary: String,
-        reservationId: UUID? = null,
+        reservationId: UUID?,
     ): UUID {
         val traceId = UUID.randomUUID()
         val safeRegion = if (endpointRegion.lowercase() in GatewayPolicyGates.ALLOWED_SEOUL_REGIONS) {
@@ -433,11 +433,11 @@ class TwoBoxTelemetryService(
         }
     }
 
-    fun queryFiveBucketRollup(
+    override fun queryFiveBucketRollup(
         entityId: EntityId,
-        workUnitId: String? = null,
-        workflowId: String? = null,
-        triggerKind: TriggerKind? = null,
+        workUnitId: String?,
+        workflowId: String?,
+        triggerKind: TriggerKind?,
     ): List<FiveBucketRollup> {
         val sql = StringBuilder(
             """
@@ -502,14 +502,14 @@ class TwoBoxTelemetryService(
     // Box 1: Time-Bound Customer-Granted Triage Access (Zero Standing DB Access)
     // =========================================================================
 
-    fun grantTriageAccess(
+    override fun grantTriageAccess(
         entityId: EntityId,
         granteeEngineerId: String,
         grantedByCustomerSeatId: String,
         purposeCode: String,
         customerApprovalActId: UUID,
         duration: Duration,
-        nowUtc: Instant = Instant.now(),
+        nowUtc: Instant,
     ): Box1TriageGrant {
         if (granteeEngineerId.isBlank() || purposeCode.isBlank() || grantedByCustomerSeatId.isBlank()) {
             throw Layer0Error("ERR_TRIAGE_GRANT_INVALID", "granteeEngineerId, grantedByCustomerSeatId, and purposeCode must not be blank")
@@ -591,11 +591,11 @@ class TwoBoxTelemetryService(
         )
     }
 
-    fun revokeTriageAccess(
+    override fun revokeTriageAccess(
         entityId: EntityId,
         grantId: UUID,
         revokedBySeatId: String,
-        nowUtc: Instant = Instant.now(),
+        nowUtc: Instant,
     ) {
         if (revokedBySeatId.isBlank()) {
             throw Layer0Error("ERR_TRIAGE_GRANT_INVALID", "revokedBySeatId must not be blank")
@@ -634,12 +634,12 @@ class TwoBoxTelemetryService(
     /**
      * Atomic single-transaction (`FOR SHARE`) verification + Box 1 trace read + immutable access audit (`M-07`).
      */
-    fun readDetailedBox1Trace(
+    override fun readDetailedBox1Trace(
         entityId: EntityId,
         traceId: UUID,
         accessorEngineerId: String,
         grantId: UUID?,
-        nowUtc: Instant = Instant.now(),
+        nowUtc: Instant,
     ): Box1TraceRecord {
         if (grantId == null) {
             recordTriageAuditAndAlert(entityId, null, accessorEngineerId, traceId, "DENIED", "NO_ACTIVE_GRANT", nowUtc)
@@ -862,11 +862,11 @@ class TwoBoxTelemetryService(
     // Box 2: Central Vendor Store 3 Closed-Set Numbers-Only Exporter
     // =========================================================================
 
-    fun exportToStore3(
+    override fun exportToStore3(
         entityId: EntityId,
         destinationUrl: String,
         envelope: Map<String, Any?>,
-        nowUtc: Instant = Instant.now(),
+        nowUtc: Instant,
     ): Box2ExportReceipt {
         if (isEnclaveFrozen(entityId)) {
             throw Layer0Error("ERR_ENCLAVE_FROZEN", "Entity '${entityId.value}' is halted by Application/Auto Freeze")
@@ -1007,7 +1007,7 @@ class TwoBoxTelemetryService(
     // WR-05 In-House Monitoring, Auto-Freeze & Monthly Access-Log Summary
     // =========================================================================
 
-    fun triggerEnclaveFreeze(entityId: EntityId, reasonCode: String, actor: String, nowUtc: Instant = Instant.now()) {
+    override fun triggerEnclaveFreeze(entityId: EntityId, reasonCode: String, actor: String, nowUtc: Instant) {
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
@@ -1048,7 +1048,7 @@ class TwoBoxTelemetryService(
         }
     }
 
-    fun isEnclaveFrozen(entityId: EntityId): Boolean {
+    override fun isEnclaveFrozen(entityId: EntityId): Boolean {
         writerPool.connection.use { conn ->
             conn.prepareStatement(
                 "SELECT frozen FROM gateway.enclave_freeze_state WHERE entity_id = ?",
@@ -1119,14 +1119,14 @@ class TwoBoxTelemetryService(
         )
     }
 
-    fun recordStandaloneAlert(
+    override fun recordStandaloneAlert(
         entityId: EntityId,
         alertKind: String,
         severity: String,
         workflowId: String?,
         errorCode: String,
         metadata: Map<String, Any?>,
-        nowUtc: Instant = Instant.now(),
+        nowUtc: Instant,
     ) {
         writerPool.connection.use { conn ->
             conn.autoCommit = false
@@ -1140,7 +1140,7 @@ class TwoBoxTelemetryService(
         }
     }
 
-    fun upsertEntityPolicy(policy: GatewayEntityPolicy, nowUtc: Instant = Instant.now()) {
+    override fun upsertEntityPolicy(policy: GatewayEntityPolicy, nowUtc: Instant) {
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
@@ -1182,7 +1182,7 @@ class TwoBoxTelemetryService(
         }
     }
 
-    fun loadEntityPolicy(entityId: EntityId): GatewayEntityPolicy {
+    override fun loadEntityPolicy(entityId: EntityId): GatewayEntityPolicy {
         writerPool.connection.use { conn ->
             conn.prepareStatement(
                 "SELECT * FROM gateway.gateway_entity_policy WHERE entity_id = ?",
@@ -1242,6 +1242,11 @@ class TwoBoxTelemetryService(
             "skshieldus", "shieldus", "ahnlab", "megazone",
         )
 
+        /**
+         * Exact 19-key closed allow-list locked by `contracts/store3_telemetry_allowlist.json` (`BT-08`).
+         * Pre-BT-08 keys (`pack_clause_code`, `bucket_scope`, `distinct_approver_bucket`,
+         * `aggregate_edit_rate_bps`) are permanently stripped (`opt_in_allowed = false`).
+         */
         private val ALLOWED_BOX2_KEYS: Set<String> = setOf(
             "schema_version",
             "tenant_opaque_hash",
@@ -1249,7 +1254,6 @@ class TwoBoxTelemetryService(
             "event_kind",
             "workflow_code",
             "trigger_kind",
-            "pack_clause_code",
             "error_code",
             "run_count",
             "pass_count",
@@ -1263,12 +1267,11 @@ class TwoBoxTelemetryService(
             "cache_write_tokens",
             "reasoning_tokens",
             "firm_daily_card_count",
-            "bucket_scope",
-            "distinct_approver_bucket",
-            "aggregate_edit_rate_bps",
         )
 
         private val FORBIDDEN_BOX2_KEY_SUBSTRINGS: List<String> = listOf(
+            "file_shape", "layout_shape", "shape_", "rule_fingerprint", "error_fingerprint",
+            "stack_trace", "screenshot", "dom_snapshot", "private_verdict", "test_verdict", "sealed_eval",
             "prompt", "invoice", "file", "content", "body", "message", "response", "text",
             "prose", "memo", "note", "name", "person", "user", "seat", "employee", "party",
             "vendor", "customer", "counterparty", "owner", "ceo", "rrn", "frn", "biz_reg",
@@ -1279,7 +1282,7 @@ class TwoBoxTelemetryService(
             "hours_saved", "time_saved",
         )
 
-        private val ALLOWED_EVENT_KINDS_DAY1: Set<String> = setOf(
+        private val ALLOWED_EVENT_KINDS_BT08: Set<String> = setOf(
             "INFRA_HEALTH",
             "STATUTORY_RULE_COVERAGE",
             "UNMAPPED_STATUTORY_CLASS",
@@ -1288,7 +1291,6 @@ class TwoBoxTelemetryService(
         )
 
         private val ALLOWED_TRIGGER_KINDS: Set<String> = TriggerKind.entries.map { it.name }.toSet()
-        private val ALLOWED_BUCKET_SCOPES: Set<String> = setOf("FIRM_WIDE", "TEAM_K5")
 
         private val REGISTERED_ERROR_CODES: MutableSet<String> = ConcurrentHashMap.newKeySet<String>().apply {
             addAll(
@@ -1310,6 +1312,7 @@ class TwoBoxTelemetryService(
                     "ERR_UPSTREAM_TIMEOUT",
                     "ERR_UPSTREAM_5XX",
                     "ERR_UPSTREAM_RATE_LIMITED",
+                    "ERR_MODEL_REFUSAL",
                     "WARN_PHANTOM_REASONING_DETECTED",
                 ),
             )
@@ -1327,13 +1330,9 @@ class TwoBoxTelemetryService(
             )
         }
 
-        private val REGISTERED_CLAUSE_CODES: MutableSet<String> = ConcurrentHashMap.newKeySet<String>().apply {
-            addAll(listOf("KR_VAT_ART70", "KR_SUBCONTRACT_ART13", "KR_COMM_ART398", "KR_WHT_ART129"))
-        }
-
         fun registerAllowedWorkflowCodes(codes: Collection<String>) {
             for (c in codes) {
-                if (!WORKFLOW_CODE_RE.matches(c)) {
+                if (!WORKFLOW_CODE_RE.matches(c) || c.uppercase().startsWith("SHAPE_")) {
                     throw Layer0Error("ERR_INVALID_WORKFLOW_CODE", "Invalid Box 2 workflow_code format: '$c'")
                 }
                 REGISTERED_WORKFLOW_CODES.add(c)
@@ -1349,13 +1348,9 @@ class TwoBoxTelemetryService(
             }
         }
 
-        fun registerAllowedPackClauseCodes(codes: Collection<String>) {
-            TelemetryValidator.registerPackClauseCodes(codes)
-            REGISTERED_CLAUSE_CODES.addAll(codes)
-        }
-
         /**
-         * Fail-closed validator for Box 2 (`Store 3`) closed-set numbers-only telemetry envelopes.
+         * Fail-closed validator for Box 2 (`Store 3`) closed-set numbers-only telemetry envelopes,
+         * enforcing `contracts/store3_telemetry_allowlist.json` (`BT-08`, `opt_in_allowed = false`) directly.
          */
         fun validateBox2Envelope(
             payload: Map<String, Any?>,
@@ -1392,13 +1387,13 @@ class TwoBoxTelemetryService(
                 if (FORBIDDEN_BOX2_KEY_SUBSTRINGS.any { kl.contains(it) }) {
                     throw Layer0Error(
                         "ERR_BOX2_TELEMETRY_LEAK_BLOCKED",
-                        "Forbidden content/PII/commercial key '$k' rejected from Box 2 Store 3 export",
+                        "Forbidden content/PII/shape/commercial key '$k' rejected from Box 2 Store 3 export",
                     )
                 }
                 if (k !in ALLOWED_BOX2_KEYS) {
                     throw Layer0Error(
                         "ERR_BOX2_TELEMETRY_LEAK_BLOCKED",
-                        "Key '$k' is not in closed Box 2 numbers-only allow-list",
+                        "Key '$k' is not in closed BT-08 Store 3 numbers-only allow-list",
                     )
                 }
                 if (value == null) {
@@ -1423,26 +1418,15 @@ class TwoBoxTelemetryService(
                     if (PII_OR_SECRET_VALUE_RE.containsMatchIn(value)) {
                         throw Layer0Error("ERR_BOX2_TELEMETRY_LEAK_BLOCKED", "PII/identifier pattern detected in Box 2 key '$k'")
                     }
+                    if (value.trim().uppercase().startsWith("SHAPE_")) {
+                        throw Layer0Error("ERR_BOX2_TELEMETRY_LEAK_BLOCKED", "File/layout shape pattern '$value' forbidden by BT-08")
+                    }
                 }
             }
 
             val schemaVersion = payload["schema_version"] as? String
             if (schemaVersion != "Store3NumbersOnlyV1" && schemaVersion != "OutboundTelemetryEnvelopeV1") {
                 throw Layer0Error("ERR_BOX2_TELEMETRY_LEAK_BLOCKED", "Unsupported Box 2 schema_version: '$schemaVersion'")
-            }
-
-            if (schemaVersion == "OutboundTelemetryEnvelopeV1") {
-                val coreErrors = TelemetryValidator.validate(
-                    payload = payload,
-                    counselQ32Cleared = counselQ32Cleared,
-                    q32InfraOnlyFallback = q32InfraOnlyFallback,
-                )
-                if (coreErrors.isNotEmpty()) {
-                    throw Layer0Error(
-                        "ERR_BOX2_TELEMETRY_LEAK_BLOCKED",
-                        "OutboundTelemetryEnvelopeV1 rejected: ${coreErrors.joinToString(", ")}",
-                    )
-                }
             }
 
             val tenantHash = payload["tenant_opaque_hash"] as? String
@@ -1462,39 +1446,24 @@ class TwoBoxTelemetryService(
 
             val eventKind = payload["event_kind"] as? String
                 ?: throw Layer0Error("ERR_BOX2_TELEMETRY_LEAK_BLOCKED", "Missing event_kind")
+            if (eventKind == "AGGREGATE_MODULE_QUALITY_RATE" || eventKind.uppercase().startsWith("SHAPE_")) {
+                // BT-08 (opt_in_allowed = false): permanently stripped from Store 3 even if counselQ32Cleared is true.
+                val unusedFlag = counselQ32Cleared
+                throw Layer0Error(
+                    "ERR_BOX2_TELEMETRY_LEAK_BLOCKED",
+                    "BT-08 (opt_in_allowed=false) permanently blocks event_kind='$eventKind' from Store 3 (counselCleared=$unusedFlag)",
+                )
+            }
             if (q32InfraOnlyFallback && eventKind != "INFRA_HEALTH") {
                 throw Layer0Error(
                     "ERR_Q32_IF_B_INFRA_ONLY_FALLBACK_ACTIVE",
                     "Q3.2 If B fallback restricts Box 2 telemetry strictly to INFRA_HEALTH",
                 )
             }
-            if (eventKind == "AGGREGATE_MODULE_QUALITY_RATE") {
-                if (!counselQ32Cleared) {
-                    throw Layer0Error(
-                        "ERR_COUNSEL_Q32_REQUIRED_FOR_QUALITY_RATE",
-                        "AGGREGATE_MODULE_QUALITY_RATE remains customer-local until Privacy Counsel Q3.2 clears",
-                    )
-                }
-                val scope = payload["bucket_scope"] as? String
-                val approvers = (payload["distinct_approver_bucket"] as? Number)?.toLong() ?: 0L
-                val bps = (payload["aggregate_edit_rate_bps"] as? Number)?.toLong() ?: -1L
-                // Enforce k >= 5 unconditionally across BOTH FIRM_WIDE and TEAM_K5 (`M-11`).
-                if (scope !in ALLOWED_BUCKET_SCOPES || approvers < 5L) {
-                    throw Layer0Error("ERR_K_ANONYMITY_BELOW_5", "Quality rate requires valid bucket_scope with >=5 distinct approvers")
-                }
-                if (bps !in 0L..10_000L) {
-                    throw Layer0Error("ERR_BOX2_TELEMETRY_LEAK_BLOCKED", "aggregate_edit_rate_bps must be 0..10000")
-                }
-            } else if (eventKind !in ALLOWED_EVENT_KINDS_DAY1) {
+            if (eventKind !in ALLOWED_EVENT_KINDS_BT08) {
                 throw Layer0Error("ERR_BOX2_TELEMETRY_LEAK_BLOCKED", "Unknown Box 2 event_kind: '$eventKind'")
             }
 
-            payload["bucket_scope"]?.let { bs ->
-                val bss = bs as? String
-                if (bss == null || bss !in ALLOWED_BUCKET_SCOPES) {
-                    throw Layer0Error("ERR_BOX2_TELEMETRY_LEAK_BLOCKED", "bucket_scope must be FIRM_WIDE or TEAM_K5")
-                }
-            }
             payload["workflow_code"]?.let { wf ->
                 val wfs = wf as? String
                 if (wfs == null || wfs !in REGISTERED_WORKFLOW_CODES) {
@@ -1519,21 +1488,12 @@ class TwoBoxTelemetryService(
                     )
                 }
             }
-            payload["pack_clause_code"]?.let { pc ->
-                val pcs = pc as? String
-                if (pcs == null || pcs !in REGISTERED_CLAUSE_CODES) {
-                    throw Layer0Error(
-                        "ERR_BOX2_TELEMETRY_LEAK_BLOCKED",
-                        "Unregistered pack_clause_code '$pc' forbidden in Box 2 telemetry",
-                    )
-                }
-            }
 
             val numericKeys = listOf(
                 "run_count", "pass_count", "fail_count", "retry_count",
                 "step_latency_ms", "p95_latency_ms",
                 "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens",
-                "firm_daily_card_count", "distinct_approver_bucket", "aggregate_edit_rate_bps",
+                "firm_daily_card_count",
             )
             for (nk in numericKeys) {
                 if (payload.containsKey(nk) && payload[nk] !is Int && payload[nk] !is Long) {

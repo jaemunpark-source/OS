@@ -1,0 +1,16 @@
+{
+  "test_id": "T47",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":memory-engine",
+      "classname": "kr.ai.os.memory.Wave2PgvectorBigmAndRemoteEmbedTest",
+      "method": "test01 pgvector HNSW and pg_bigm Korean 2-char shorthand recall with privilege lockdown"
+    },
+    {
+      "target_module": ":memory-engine",
+      "classname": "kr.ai.os.memory.Wave2PgvectorBigmAndRemoteEmbedTest",
+      "method": "test02 offline remote embedding client wire replay enforces residency, PII, and provenance"
+    }
+  ]
+}

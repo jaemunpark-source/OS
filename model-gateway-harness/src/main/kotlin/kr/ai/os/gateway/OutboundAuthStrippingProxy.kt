@@ -80,6 +80,7 @@ class OutboundAuthStrippingProxy(
     private val credentialVault: TenantCredentialVault,
     private val allowLoopbackHttpForTest: Boolean = false,
     private val maxResponseBytes: Int = 10 * 1024 * 1024,
+    private val wireTransport: HttpWireTransport? = null,
 ) {
     private val allowedHostPorts: Set<Pair<String, Int>> = allowedHosts.map { raw ->
         val norm = raw.trim().lowercase().trimEnd('.')
@@ -150,6 +151,59 @@ class OutboundAuthStrippingProxy(
             sanitizedByLower[cleanKey.lowercase()] = cleanKey to v
         }
 
+        val methodUpper = req.method.uppercase()
+        if (methodUpper != "GET" && methodUpper != "POST") {
+            throw Layer0Error(
+                "ERR_PROXY_METHOD_FORBIDDEN",
+                "Outbound proxy supports strictly GET/POST, got '${req.method}'",
+            )
+        }
+
+        val tlsLabel = if (uri.scheme.equals("https", ignoreCase = true)) "TLSv1.3" else "LOOPBACK_TEST_HTTP"
+
+        if (wireTransport != null) {
+            val outgoingHeaders = linkedMapOf<String, String>()
+            for ((_, pair) in sanitizedByLower) {
+                outgoingHeaders[pair.first] = pair.second
+            }
+            outgoingHeaders[credential.headerName] = credential.headerValue
+            if (req.bodyJson != null) {
+                outgoingHeaders["Content-Type"] = "application/json; charset=utf-8"
+            }
+            val wireResp = wireTransport.send(
+                WireHttpRequest(
+                    method = methodUpper,
+                    url = uri.toString(),
+                    headers = outgoingHeaders,
+                    bodyJson = req.bodyJson,
+                    timeout = req.timeout,
+                ),
+            )
+            if (wireResp.body.toByteArray(StandardCharsets.UTF_8).size > maxResponseBytes) {
+                throw Layer0Error("ERR_PROXY_RESPONSE_TOO_LARGE", "Payload exceeded strict limit of $maxResponseBytes bytes")
+            }
+            if (wireResp.statusCode in 300..399) {
+                throw Layer0Error(
+                    "ERR_PROXY_REDIRECT_FORBIDDEN",
+                    "Outbound proxy blocks HTTP redirects (status=${wireResp.statusCode})",
+                )
+            }
+            val receipt = ProxyAuditReceipt(
+                targetHost = host,
+                targetPath = uri.rawPath.orEmpty(),
+                strippedHeaderNames = strippedHeaders.distinct().sorted(),
+                injectedVaultKeyRef = credential.vaultKeyRef,
+                tlsVersionEnforced = tlsLabel,
+                httpStatus = wireResp.statusCode,
+            )
+            return ProxyHttpResponse(
+                statusCode = wireResp.statusCode,
+                body = wireResp.body,
+                responseHeaders = wireResp.headers,
+                auditReceipt = receipt,
+            )
+        }
+
         val builder = HttpRequest.newBuilder()
             .uri(uri)
             .timeout(req.timeout)
@@ -166,13 +220,9 @@ class OutboundAuthStrippingProxy(
             HttpRequest.BodyPublishers.noBody()
         }
 
-        when (req.method.uppercase()) {
+        when (methodUpper) {
             "GET" -> builder.GET()
             "POST" -> builder.POST(bodyPublisher)
-            else -> throw Layer0Error(
-                "ERR_PROXY_METHOD_FORBIDDEN",
-                "Outbound proxy supports strictly GET/POST, got '${req.method}'",
-            )
         }
 
         val response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream())
@@ -185,7 +235,6 @@ class OutboundAuthStrippingProxy(
             )
         }
 
-        val tlsLabel = if (uri.scheme.equals("https", ignoreCase = true)) "TLSv1.3" else "LOOPBACK_TEST_HTTP"
         val receipt = ProxyAuditReceipt(
             targetHost = host,
             targetPath = uri.rawPath.orEmpty(),

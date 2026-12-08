@@ -737,11 +737,19 @@ class InventoryCostingService(
             val list = mutableListOf<InventoryMovementRow>()
             conn.prepareStatement(
                 """
-                SELECT movement_kind, occurred_on, lot_id, qty_minor, total_cost_krw
-                FROM l1_acct.inventory_cost_layer
-                WHERE entity_id = ? AND item_id = ? AND attributed_period = ?
-                  AND movement_kind IN ('OPENING', 'RECEIPT', 'ISSUE')
-                ORDER BY occurred_on ASC, created_at_utc ASC, layer_id ASC
+                SELECT orig.movement_kind, orig.occurred_on, orig.lot_id, orig.qty_minor, orig.total_cost_krw
+                FROM l1_acct.inventory_cost_layer orig
+                WHERE orig.entity_id = ? AND orig.item_id = ? AND orig.attributed_period = ?
+                  AND orig.movement_kind IN ('OPENING', 'RECEIPT', 'ISSUE')
+                  AND orig.is_reversal = FALSE
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM l1_acct.inventory_cost_layer rev
+                      WHERE rev.entity_id = orig.entity_id
+                        AND rev.is_reversal = TRUE
+                        AND rev.reversal_of_id = orig.layer_id
+                  )
+                ORDER BY orig.occurred_on ASC, orig.created_at_utc ASC, orig.layer_id ASC
                 """.trimIndent(),
             ).use { ps ->
                 ps.setString(1, entityId.value)
@@ -951,8 +959,18 @@ class InventoryCostingService(
 
             val alreadyClosed = conn.prepareStatement(
                 """
-                SELECT 1 FROM l1_acct.inventory_cost_layer
-                WHERE entity_id = ? AND item_id = ? AND attributed_period = ? AND movement_kind = 'CLOSING_SNAPSHOT'
+                SELECT 1
+                FROM l1_acct.inventory_cost_layer orig
+                WHERE orig.entity_id = ? AND orig.item_id = ? AND orig.attributed_period = ?
+                  AND orig.movement_kind = 'CLOSING_SNAPSHOT'
+                  AND orig.is_reversal = FALSE
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM l1_acct.inventory_cost_layer rev
+                      WHERE rev.entity_id = orig.entity_id
+                        AND rev.is_reversal = TRUE
+                        AND rev.reversal_of_id = orig.layer_id
+                  )
                 LIMIT 1
                 """.trimIndent(),
             ).use { ps ->

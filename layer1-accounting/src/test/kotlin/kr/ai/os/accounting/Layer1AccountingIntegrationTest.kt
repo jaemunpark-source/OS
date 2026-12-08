@@ -1251,23 +1251,25 @@ class Layer1AccountingIntegrationTest {
 
     @Test(dependsOnMethods = ["test04Cs051ContractorWithholdingExactTruncationAndHr03Exclusion"])
     fun test05Cs040CoreFxSmbsZeroRatedVatThreshold5000UsdUnsignedPackAndRevaluation() {
-        // Non-SMBS rate source rejected.
-        assertEquals(
-            "ERR_FX_RATE_SOURCE_FORBIDDEN",
-            assertFailsWith<Layer0Error> {
-                fxService.recordSmbsRate(
-                    SmbsRate(LocalDate.of(2026, 11, 10), "USD", ScaledDecimal(138_550L, 2)),
-                    rateSource = "RANDOM_WEB_SCRAPER",
-                )
-            }.code,
-        )
+        // Non-official and banned SMBS rate sources fail closed.
+        for (bannedSource in listOf("RANDOM_WEB_SCRAPER", "SMBS")) {
+            assertEquals(
+                "ERR_FX_RATE_SOURCE_FORBIDDEN",
+                assertFailsWith<Layer0Error> {
+                    fxService.recordOfficialFxRate(
+                        OfficialFxRate(LocalDate.of(2026, 11, 10), "USD", ScaledDecimal(138_550L, 2)),
+                        rateSource = bannedSource,
+                    )
+                }.code,
+            )
+        }
 
-        // Register official SMBS daily rates and month-end closing rate.
-        fxService.recordSmbsRate(SmbsRate(LocalDate.of(2026, 11, 10), "USD", ScaledDecimal(138_550L, 2), basisUnit = 1))
-        fxService.recordSmbsRate(SmbsRate(LocalDate.of(2026, 11, 10), "EUR", ScaledDecimal(151_025L, 2), basisUnit = 1))
-        fxService.recordSmbsRate(SmbsRate(LocalDate.of(2026, 11, 10), "JPY", ScaledDecimal(91_540L, 2), basisUnit = 100))
-        fxService.recordSmbsRate(SmbsRate(LocalDate.of(2026, 11, 30), "USD", ScaledDecimal(141_000L, 2), basisUnit = 1, isMonthEndClosing = true))
-        fxService.recordSmbsRate(SmbsRate(LocalDate.of(2026, 11, 30), "EUR", ScaledDecimal(151_025L, 2), basisUnit = 1, isMonthEndClosing = true))
+        // Register commercial-safe official daily rates (ECOS 731Y001 / KoreaExim AP01) and month-end closing rates.
+        fxService.recordOfficialFxRate(OfficialFxRate(LocalDate.of(2026, 11, 10), "USD", ScaledDecimal(138_550L, 2), basisUnit = 1))
+        fxService.recordOfficialFxRate(OfficialFxRate(LocalDate.of(2026, 11, 10), "EUR", ScaledDecimal(151_025L, 2), basisUnit = 1))
+        fxService.recordOfficialFxRate(OfficialFxRate(LocalDate.of(2026, 11, 10), "JPY", ScaledDecimal(91_540L, 2), basisUnit = 100))
+        fxService.recordOfficialFxRate(OfficialFxRate(LocalDate.of(2026, 11, 30), "USD", ScaledDecimal(141_000L, 2), basisUnit = 1, isMonthEndClosing = true))
+        fxService.recordOfficialFxRate(OfficialFxRate(LocalDate.of(2026, 11, 30), "EUR", ScaledDecimal(151_025L, 2), basisUnit = 1, isMonthEndClosing = true))
 
         // Hostile: zero-rated export without 수출신고필증 / 내국신용장 ref fails closed.
         assertEquals(
@@ -1792,6 +1794,15 @@ class Layer1AccountingIntegrationTest {
                 payload = mapOf("note_ref" to "downstream_amend_draft"),
             ),
         )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement("UPDATE public.staged_proposal SET linked_event_id = ? WHERE proposal_id = ?").use { ps ->
+                ps.setObject(1, sl03UnwindTarget.eventId)
+                ps.setObject(2, downstreamProposal.stagedProposalId!!)
+                ps.executeUpdate()
+            }
+            conn.commit()
+        }
 
         val kst10Am = ZonedDateTime.of(2026, 11, 23, 10, 0, 0, 0, ZoneId.of("Asia/Seoul")).toInstant()
         val unwindRes = unwindEngine.executePreVatCascadeUnwind(
@@ -2254,7 +2265,7 @@ class Layer1AccountingIntegrationTest {
                 )
             }.code,
         )
-        fxService.recordSmbsRate(SmbsRate(LocalDate.of(2026, 9, 20), "USD", ScaledDecimal(138_550L, 2)))
+        fxService.recordOfficialFxRate(OfficialFxRate(LocalDate.of(2026, 9, 20), "USD", ScaledDecimal(138_550L, 2)))
         assertEquals(
             "ERR_PERIOD_FILED_LOCKED",
             assertFailsWith<Layer0Error> {
@@ -2571,9 +2582,9 @@ class Layer1AccountingIntegrationTest {
         assertTrue(jpyOver.triggeredForeignExchangeActAlert)
         assertNotNull(jpyOver.unsignedExportPack)
 
-        // Missing Dec closing rate MUST fail closed (ERR_SMBS_RATE_NOT_FOUND) instead of falling back to Nov closing rate!
+        // Missing Dec closing rate MUST fail closed (ERR_FX_RATE_NOT_FOUND) instead of falling back to Nov closing rate!
         assertEquals(
-            "ERR_SMBS_RATE_NOT_FOUND",
+            "ERR_FX_RATE_NOT_FOUND",
             assertFailsWith<Layer0Error> {
                 fxService.runMonthEndFxRevaluation(
                     entityId = mainEntity,
@@ -2585,7 +2596,7 @@ class Layer1AccountingIntegrationTest {
             }.code,
         )
         // Register Nov JPY closing rate (940.00/100 JPY -> 7,144,000 KRW -> AP loss 186,960 KRW) -> revalue -> opening-day reverse!
-        fxService.recordSmbsRate(SmbsRate(LocalDate.of(2026, 11, 30), "JPY", ScaledDecimal(94_000L, 2), basisUnit = 100, isMonthEndClosing = true))
+        fxService.recordOfficialFxRate(OfficialFxRate(LocalDate.of(2026, 11, 30), "JPY", ScaledDecimal(94_000L, 2), basisUnit = 100, isMonthEndClosing = true))
         val revalWithJpy = fxService.runMonthEndFxRevaluation(
             entityId = mainEntity,
             actor = finMgr,

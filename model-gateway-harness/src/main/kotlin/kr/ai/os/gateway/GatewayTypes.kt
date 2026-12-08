@@ -86,6 +86,19 @@ enum class StaffSessionMode {
 }
 
 /**
+ * `BT-04` prompt-cache execution policy:
+ * - `UNCACHED_BASELINE_FIRST`: default; measures uncached latency & cost first before any KV prefix caching.
+ * - `ZERO_CUSTOMER_DATA_STATIC_PREFIX_ONLY`: allows KV prefix caching strictly for static prefixes with zero customer data.
+ * - `LIVE_CUSTOMER_EPHEMERAL_ZDR_CONTRACT_VERIFIED`: allows customer-data ephemeral KV prefix caching only when
+ *   AWS Bedrock Seoul ZDR explicitly covers ephemeral caches (`bedrockSeoulZdrCoversEphemeralCache == true`).
+ */
+enum class PromptCachePolicy {
+    UNCACHED_BASELINE_FIRST,
+    ZERO_CUSTOMER_DATA_STATIC_PREFIX_ONLY,
+    LIVE_CUSTOMER_EPHEMERAL_ZDR_CONTRACT_VERIFIED,
+}
+
+/**
  * Exact 5-bucket token usage counters (`FB-1.8`). Overflow-checked integer counts only; zero floats.
  */
 data class TokenUsageBuckets(
@@ -306,6 +319,9 @@ data class GatewayInferenceRequest(
     val securityFenceTags: Set<String> = emptySet(),
     val projectedCostWon: Long = 100L,
     val nowUtc: Instant = Instant.now(),
+    val promptCachePolicy: PromptCachePolicy = PromptCachePolicy.UNCACHED_BASELINE_FIRST,
+    val zone1ContainsCustomerData: Boolean = false,
+    val bedrockSeoulZdrCoversEphemeralCache: Boolean = false,
 ) {
     init {
         if (workUnitId.isBlank() || workflowId.isBlank()) {
@@ -330,6 +346,7 @@ data class GatewayInferenceResponse(
     val upstreamCacheRetentionHeader: String,
     val upstreamZdrHeader: String,
     val prefixCacheKey: String,
+    val kvPrefixCacheEnabled: Boolean = false,
 )
 
 data class ProxyAuditReceipt(

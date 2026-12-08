@@ -1,0 +1,16 @@
+{
+  "test_id": "T55",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":model-gateway-harness",
+      "classname": "kr.ai.os.gateway.ModelGatewayHarnessIntegrationTest",
+      "method": "test10 enforces Two-Box Trace Boundary Box 1 time-bound triage grants and Box 2 numbers-only Store 3 export"
+    },
+    {
+      "target_module": ":model-gateway-harness",
+      "classname": "kr.ai.os.gateway.Wave2OfflineGatewayAndBt04Bt08Test",
+      "method": "test03 BT-08 Store 3 allowlist enforces 19-key ceiling, ERR_MODEL_REFUSAL, and blocks SHAPE and fingerprint leaks"
+    }
+  ]
+}

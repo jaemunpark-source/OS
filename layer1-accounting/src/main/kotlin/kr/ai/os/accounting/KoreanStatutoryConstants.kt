@@ -5,6 +5,7 @@ import kr.ai.os.core.ActorRef
 import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
+import kr.ai.os.core.ModuleTxExecutor
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.ScaledDecimal
 import java.math.BigInteger
@@ -42,34 +43,34 @@ object ExactMath {
     fun applyBpsTruncWon(amountMinor: Long, bps: Long): Long = mulDivTruncZero(amountMinor, bps, 10_000L)
 
     /**
-     * Converts a foreign-currency minor amount using an exact SMBS ScaledDecimal rate (KRW per basisUnit).
+     * Converts a foreign-currency minor amount using an exact official ScaledDecimal FX rate (KRW per basisUnit).
      * Truncates sub-won fractional KRW toward zero (원 미만 절사).
      */
     fun convertForeignMinorToKrw(
         txnAmountMinor: Long,
         txnUnitScale: Short,
-        smbsRate: ScaledDecimal,
+        officialRate: ScaledDecimal,
         basisUnit: Int = 1,
     ): Long {
-        if (smbsRate.v <= 0L) throw Layer0Error("ERR_INVALID_FX_RATE", "SMBS rate must be positive")
+        if (officialRate.v <= 0L) throw Layer0Error("ERR_INVALID_FX_RATE", "Official FX rate must be positive")
         if (basisUnit != 1 && basisUnit != 100) {
-            throw Layer0Error("ERR_INVALID_FX_BASIS_UNIT", "SMBS basis unit must be 1 or 100, got $basisUnit")
+            throw Layer0Error("ERR_INVALID_FX_BASIS_UNIT", "Official FX basis unit must be 1 or 100, got $basisUnit")
         }
-        val num = BigInteger.valueOf(txnAmountMinor).multiply(BigInteger.valueOf(smbsRate.v))
+        val num = BigInteger.valueOf(txnAmountMinor).multiply(BigInteger.valueOf(officialRate.v))
         val denom = pow10(txnUnitScale.toInt())
-            .multiply(pow10(smbsRate.scale.toInt()))
+            .multiply(pow10(officialRate.scale.toInt()))
             .multiply(BigInteger.valueOf(basisUnit.toLong()))
         return num.divide(denom).longValueExact()
     }
 
     /**
-     * Converts a KRW minor amount into USD cents (unit_scale = 2) using SMBS USD/KRW rate,
+     * Converts a KRW minor amount into USD cents (unit_scale = 2) using official USD/KRW rate,
      * supporting scale 0..18 and basisUnit 1 or 100 without overflow.
      */
     fun convertKrwToUsdCents(krwAmountMinor: Long, usdToKrwRate: ScaledDecimal, usdBasisUnit: Int = 1): Long {
-        if (usdToKrwRate.v <= 0L) throw Layer0Error("ERR_INVALID_FX_RATE", "USD SMBS rate must be positive")
+        if (usdToKrwRate.v <= 0L) throw Layer0Error("ERR_INVALID_FX_RATE", "USD official FX rate must be positive")
         if (usdBasisUnit != 1 && usdBasisUnit != 100) {
-            throw Layer0Error("ERR_INVALID_FX_BASIS_UNIT", "SMBS basis unit must be 1 or 100, got $usdBasisUnit")
+            throw Layer0Error("ERR_INVALID_FX_BASIS_UNIT", "Official FX basis unit must be 1 or 100, got $usdBasisUnit")
         }
         val num = BigInteger.valueOf(krwAmountMinor)
             .multiply(BigInteger.valueOf(100L))
@@ -122,8 +123,24 @@ object KoreanStatutoryConstants {
     const val WHT_OTHER_INCOME_MIN_TAXABLE_KRW: Long = 50_000L // 소득세법 §84(3): <= 50,000 KRW exempt
     const val WHT_FILING_DAY_OF_NEXT_MONTH: Int = 10
 
-    // Foreign Exchange Transactions Act (CS-040)
-    const val FX_RATE_SOURCE_SMBS: String = "SMBS"
+    // Foreign Exchange Transactions Act & Commercial-Safe Official FX Stack (CS-040 / B4-Expanded Sweep 3)
+    const val FX_RATE_SOURCE_ECOS_731Y001: String = "ECOS_731Y001"
+    const val FX_RATE_SOURCE_KOREAEXIM_AP01: String = "KOREAEXIM_3068846_AP01"
+    const val FX_RATE_SOURCE_UNIPASS_TRIF: String = "UNIPASS_15101230_TRIF"
+    const val FX_RATE_SOURCE_IBK_15047817: String = "IBK_15047817"
+    const val KOREAEXIM_AP01_HOST: String = "oapi.koreaexim.go.kr"
+    const val UNIPASS_TRIF_API_PATH: String = "/1220000/retrieveTrifFxrtInfo/getRetrieveTrifFxrtInfo"
+    val ALLOWED_OFFICIAL_FX_RATE_SOURCES: Set<String> = setOf(
+        FX_RATE_SOURCE_ECOS_731Y001,
+        FX_RATE_SOURCE_KOREAEXIM_AP01,
+        FX_RATE_SOURCE_UNIPASS_TRIF,
+        FX_RATE_SOURCE_IBK_15047817,
+    )
+    val SPOT_AND_CLOSING_FX_RATE_SOURCES: Set<String> = setOf(
+        FX_RATE_SOURCE_ECOS_731Y001,
+        FX_RATE_SOURCE_KOREAEXIM_AP01,
+        FX_RATE_SOURCE_IBK_15047817,
+    )
     const val FX_REGULATORY_THRESHOLD_USD_CENTS: Long = 500_000L // Strictly > $5,000.00
 
     // Commercial Act Art. 398 (상법 §398 자기거래)
@@ -411,6 +428,38 @@ object Layer1PolicyStore {
         return fieldNode.asLong()
     }
 
+    fun getEntityParamJsonOrNull(exec: ModuleTxExecutor, entityId: EntityId, paramKey: CommercialParamKey): String? =
+        exec.queryReadOnly(
+            sql = """
+                SELECT value_json::text
+                FROM l1_acct.entity_commercial_param
+                WHERE entity_id = ? AND param_key = ? AND valid_to_seq IS NULL
+                ORDER BY valid_from_seq DESC LIMIT 1
+            """.trimIndent(),
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, paramKey.key)
+            },
+            mapper = { rs -> if (rs.next()) rs.getString(1) else null },
+        )
+
+    fun requireLongParam(exec: ModuleTxExecutor, entityId: EntityId, paramKey: CommercialParamKey, field: String): Long {
+        val raw = getEntityParamJsonOrNull(exec, entityId, paramKey)
+            ?: throw Layer0Error(
+                "ERR_POLICY_UNCONFIGURED",
+                "Commercial parameter '${paramKey.key}' is NULL/unconfigured for entity '${entityId.value}' (D3)",
+            )
+        val node = CanonicalJson.mapper.readTree(raw)
+        val fieldNode = node.get(field)
+        if (fieldNode == null || !fieldNode.isIntegralNumber) {
+            throw Layer0Error(
+                "ERR_POLICY_UNCONFIGURED",
+                "Commercial parameter '${paramKey.key}.$field' missing integer value for entity '${entityId.value}'",
+            )
+        }
+        return fieldNode.asLong()
+    }
+
     fun assertModuleReadyForLiveActivation(conn: Connection, entityId: EntityId, moduleId: String) {
         val required = REQUIRED_MODULE_PARAMS[moduleId].orEmpty()
         val missing = required.filter { getEntityParamJsonOrNull(conn, entityId, it) == null }
@@ -648,6 +697,67 @@ object Layer1PeriodLockGuard {
             }
         }
     }
+
+    fun lookupPeriodState(exec: ModuleTxExecutor, entityId: EntityId, bookId: String, period: PeriodId): String =
+        exec.queryReadOnly(
+            sql = """
+                SELECT state FROM public.period
+                WHERE entity_id = ? AND book_id = ? AND period_id = ? AND valid_to_seq IS NULL
+                ORDER BY valid_from_seq DESC LIMIT 1
+            """.trimIndent(),
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, bookId)
+                ps.setString(3, period.value)
+            },
+            mapper = { rs -> if (rs.next()) rs.getString(1) else "OPEN" },
+        )
+
+    fun assertPeriodWritableInTx(
+        exec: ModuleTxExecutor,
+        entityId: EntityId,
+        bookId: String,
+        period: PeriodId,
+        actor: ActorRef,
+        allowClosing: Boolean = false,
+    ): String {
+        val state = lookupPeriodState(exec, entityId, bookId, period)
+        when (state) {
+            "FILED_LOCKED" -> throw Layer0Error(
+                "ERR_PERIOD_FILED_LOCKED",
+                "WR-01 hard-locked closed period '${period.value}' ($bookId) is permanently FILED_LOCKED; post adjustments in next OPEN period (actor=${actor.seatId})",
+            )
+            "CLOSED", "CLOSED_CORRECTION_WINDOW" -> throw Layer0Error(
+                "ERR_PERIOD_CLOSED_FOR_ROUTINE_POST",
+                "WR-01 hard-locked closed period '${period.value}' ($bookId, state=$state) forbids direct posting (even with CFO 2FA); post reversing/adjusting entry in next OPEN period",
+            )
+            "CLOSING" -> {
+                if (!allowClosing) {
+                    throw Layer0Error(
+                        "ERR_PERIOD_CLOSING_ROUTINE_BLOCKED",
+                        "Routine operational posting forbidden while period '${period.value}' ($bookId) is CLOSING",
+                    )
+                }
+            }
+        }
+        return state
+    }
+
+    fun lookupEventRecordedAt(exec: ModuleTxExecutor, entityId: EntityId, period: PeriodId, eventId: UUID): Instant =
+        exec.queryReadOnly(
+            sql = "SELECT recorded_at FROM public.event WHERE entity_id = ? AND attributed_period = ? AND event_id = ?",
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, period.value)
+                ps.setObject(3, eventId)
+            },
+            mapper = { rs ->
+                if (!rs.next()) {
+                    throw Layer0Error("ERR_EVENT_NOT_FOUND", "Event $eventId not found in period '${period.value}'")
+                }
+                rs.getTimestamp(1).toInstant()
+            },
+        )
 
     fun lookupEventRecordedAt(conn: Connection, entityId: EntityId, period: PeriodId, eventId: UUID): Instant {
         conn.prepareStatement(

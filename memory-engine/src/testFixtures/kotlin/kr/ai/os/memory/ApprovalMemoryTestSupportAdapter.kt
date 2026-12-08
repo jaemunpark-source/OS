@@ -51,7 +51,7 @@ class ApprovalMemoryTestSupportAdapter : MemoryDeskTestSupport {
             allowedSchema = "brain",
             sql = """
                 INSERT INTO brain.memory_embeddings (doc_id, model_id, entity_id, embedding_dim, embedding)
-                VALUES (?,'test-embed-v1',?,2,ARRAY[1,0]::DOUBLE PRECISION[])
+                VALUES (?,'test-embed-v1',?,2,'[1,0]'::public.vector)
             """.trimIndent(),
             binder = { ps ->
                 ps.setObject(1, docId)

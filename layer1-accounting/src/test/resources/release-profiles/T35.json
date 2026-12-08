@@ -1,0 +1,26 @@
+{
+  "test_id": "T35",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":layer1-accounting",
+      "classname": "kr.ai.os.accounting.Layer1AccountingIntegrationTest",
+      "method": "test06Spec11CustodyFirewallCrashLeaseUnsignedBankExportAndR2dPreVatUnwind"
+    },
+    {
+      "target_module": ":layer1-accounting",
+      "classname": "kr.ai.os.accounting.Wave2FxAndR2dSideTableUnwindTest",
+      "method": "test02 r2d CascadeUnwindEngine emits immutable contra-reversals across all 3 Layer-1 side tables with zero drift and preserved triggers"
+    },
+    {
+      "target_module": ":layer1-accounting",
+      "classname": "kr.ai.os.accounting.Wave2FxAndR2dSideTableUnwindTest",
+      "method": "test04 B-03 month-end COGS excludes unwound receipts and shipments and allows re-close after CLOSING_SNAPSHOT unwind"
+    },
+    {
+      "target_module": ":layer1-accounting",
+      "classname": "kr.ai.os.accounting.Wave2FxAndR2dSideTableUnwindTest",
+      "method": "test05 m-03 unlinked staged_proposal transitions to SUPERSEDED_INVALIDATED on cascade unwind"
+    }
+  ]
+}

@@ -21,7 +21,10 @@ import java.util.UUID
 import kotlin.math.sqrt
 
 object RawPiiGuard {
-    private val RAW_CLASS0_PII_RE = Regex("""\b\d{6}-[1-4]\d{6}\b|\b01[016789]-\d{3,4}-\d{4}\b""")
+    private val RAW_CLASS0_PII_RE = Regex("""\b\d{6}-[1-8]\d{6}\b|\b01[016789]-?\d{3,4}-?\d{4}\b""")
+    private val RAW_OFFLINE_CUSTOMER_PII_RE = Regex(
+        """\b\d{6}-[1-8]\d{6}\b|\b\d{3}-\d{2}-\d{5}\b|\b01[016789]-?\d{3,4}-?\d{4}\b|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""",
+    )
 
     fun assertNoRawClass0Pii(text: String, field: String) {
         val norm = CanonicalJson.normalizeNfc(text)
@@ -29,6 +32,16 @@ object RawPiiGuard {
             throw Layer0Error(
                 "ERR_RAW_PII_IN_MEMORY_FORBIDDEN",
                 "Raw Class-0 personal identifier forbidden in memory field '$field' (Spec 4B §1.2)",
+            )
+        }
+    }
+
+    fun assertNoOfflineCustomerPii(text: String, field: String) {
+        val norm = CanonicalJson.normalizeNfc(text)
+        if (RAW_OFFLINE_CUSTOMER_PII_RE.containsMatchIn(norm)) {
+            throw Layer0Error(
+                "ERR_RAW_PII_IN_MEMORY_FORBIDDEN",
+                "Raw customer identifier (RRN/FRN/BizNo/mobile/email) forbidden in offline R&D field '$field'",
             )
         }
     }

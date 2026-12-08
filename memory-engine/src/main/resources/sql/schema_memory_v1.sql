@@ -6,10 +6,12 @@
 --   2. `brain` schema (Band 2 persistent vendor Model System — rebuildable projections only):
 --      100% derived search & embedding projections (brain.memory_docs, brain.memory_embeddings).
 --      Survives `DROP SCHEMA brain CASCADE; rebuildFromCore()`.
--- CI Portability: Uses built-in PostgreSQL 18 `pg_trgm` + exact-code GIN arrays and portable
--- `DOUBLE PRECISION[]` embeddings with `(doc_id, model_id)` composite PK (zero external API keys/extensions).
+-- Retrieval: PostgreSQL 18 native `pg_bigm` (`gin_bigm_ops`) Korean bigram index + exact-code GIN arrays
+-- and `pgvector` (`public.vector`) partial expression HNSW cosine indexes with `(doc_id, model_id)` composite PK.
 
 CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public;
+CREATE EXTENSION IF NOT EXISTS vector SCHEMA public;
+CREATE EXTENSION IF NOT EXISTS pg_bigm SCHEMA public;
 
 CREATE SCHEMA IF NOT EXISTS core_memory;
 CREATE SCHEMA IF NOT EXISTS brain;
@@ -309,8 +311,9 @@ CREATE TABLE IF NOT EXISTS brain.memory_docs (
     )
 );
 
-CREATE INDEX IF NOT EXISTS idx_brain_docs_trgm
-    ON brain.memory_docs USING gin (search_text public.gin_trgm_ops);
+DROP INDEX IF EXISTS brain.idx_brain_docs_trgm;
+CREATE INDEX IF NOT EXISTS idx_brain_docs_bigm
+    ON brain.memory_docs USING gin (search_text public.gin_bigm_ops);
 CREATE INDEX IF NOT EXISTS idx_brain_docs_exact_codes
     ON brain.memory_docs USING gin (exact_codes);
 CREATE INDEX IF NOT EXISTS idx_brain_docs_wall
@@ -345,12 +348,101 @@ CREATE TABLE IF NOT EXISTS brain.memory_embeddings (
     doc_id         UUID NOT NULL REFERENCES brain.memory_docs(doc_id) ON DELETE CASCADE,
     model_id       TEXT NOT NULL,
     entity_id      TEXT NOT NULL,
-    embedding_dim  INTEGER NOT NULL CHECK (embedding_dim > 0),
-    embedding      DOUBLE PRECISION[] NOT NULL,
+    embedding_dim  INTEGER NOT NULL CHECK (embedding_dim > 0 AND embedding_dim <= 2000),
+    embedding      public.vector NOT NULL,
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (doc_id, model_id),
-    CHECK (cardinality(embedding) = embedding_dim)
+    CONSTRAINT chk_brain_emb_dim_match CHECK (public.vector_dims(embedding) = embedding_dim)
 );
+
+-- Idempotent forward migration for existing DBs upgrading from array-backed embeddings to pgvector.
+DO $$
+DECLARE
+    v_udt TEXT;
+    v_con RECORD;
+BEGIN
+    SELECT a.atttypid::regtype::text
+      INTO v_udt
+      FROM pg_attribute a
+      JOIN pg_class c ON c.oid = a.attrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'brain'
+       AND c.relname = 'memory_embeddings'
+       AND a.attname = 'embedding'
+       AND NOT a.attisdropped;
+
+    IF v_udt IS NULL THEN
+        EXECUTE 'DROP TABLE brain.memory_embeddings CASCADE';
+        EXECUTE $ddl$
+            CREATE TABLE brain.memory_embeddings (
+                doc_id         UUID NOT NULL REFERENCES brain.memory_docs(doc_id) ON DELETE CASCADE,
+                model_id       TEXT NOT NULL,
+                entity_id      TEXT NOT NULL,
+                embedding_dim  INTEGER NOT NULL CHECK (embedding_dim > 0 AND embedding_dim <= 2000),
+                embedding      public.vector NOT NULL,
+                created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+                PRIMARY KEY (doc_id, model_id),
+                CONSTRAINT chk_brain_emb_dim_match CHECK (public.vector_dims(embedding) = embedding_dim)
+            )
+        $ddl$;
+    ELSIF v_udt <> 'vector' AND v_udt <> 'public.vector' THEN
+        FOR v_con IN
+            SELECT conname
+              FROM pg_constraint
+             WHERE conrelid = 'brain.memory_embeddings'::regclass
+               AND contype = 'c'
+               AND pg_get_constraintdef(oid) ILIKE '%cardinality%'
+        LOOP
+            EXECUTE format('ALTER TABLE brain.memory_embeddings DROP CONSTRAINT IF EXISTS %I', v_con.conname);
+        END LOOP;
+        EXECUTE 'ALTER TABLE brain.memory_embeddings ALTER COLUMN embedding TYPE public.vector USING (embedding::public.vector)';
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+             WHERE conrelid = 'brain.memory_embeddings'::regclass
+               AND conname = 'chk_brain_emb_dim_match'
+        ) THEN
+            EXECUTE 'ALTER TABLE brain.memory_embeddings ADD CONSTRAINT chk_brain_emb_dim_match CHECK (public.vector_dims(embedding) = embedding_dim)';
+        END IF;
+    END IF;
+END
+$$;
 
 CREATE INDEX IF NOT EXISTS idx_brain_emb_entity_model
     ON brain.memory_embeddings (entity_id, model_id);
+
+-- Partial expression HNSW cosine indexes supporting D9-04 multi-model composite PK across standard dimensions.
+CREATE INDEX IF NOT EXISTS idx_brain_emb_hnsw_32
+    ON brain.memory_embeddings
+    USING hnsw ((embedding::public.vector(32)) public.vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64)
+    WHERE embedding_dim = 32;
+CREATE INDEX IF NOT EXISTS idx_brain_emb_hnsw_64
+    ON brain.memory_embeddings
+    USING hnsw ((embedding::public.vector(64)) public.vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64)
+    WHERE embedding_dim = 64;
+CREATE INDEX IF NOT EXISTS idx_brain_emb_hnsw_256
+    ON brain.memory_embeddings
+    USING hnsw ((embedding::public.vector(256)) public.vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64)
+    WHERE embedding_dim = 256;
+CREATE INDEX IF NOT EXISTS idx_brain_emb_hnsw_512
+    ON brain.memory_embeddings
+    USING hnsw ((embedding::public.vector(512)) public.vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64)
+    WHERE embedding_dim = 512;
+CREATE INDEX IF NOT EXISTS idx_brain_emb_hnsw_768
+    ON brain.memory_embeddings
+    USING hnsw ((embedding::public.vector(768)) public.vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64)
+    WHERE embedding_dim = 768;
+CREATE INDEX IF NOT EXISTS idx_brain_emb_hnsw_1024
+    ON brain.memory_embeddings
+    USING hnsw ((embedding::public.vector(1024)) public.vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64)
+    WHERE embedding_dim = 1024;
+CREATE INDEX IF NOT EXISTS idx_brain_emb_hnsw_1536
+    ON brain.memory_embeddings
+    USING hnsw ((embedding::public.vector(1536)) public.vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64)
+    WHERE embedding_dim = 1536;

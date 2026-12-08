@@ -1,0 +1,11 @@
+{
+  "test_id": "T53",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":model-gateway-harness",
+      "classname": "kr.ai.os.gateway.Wave2OfflineGatewayAndBt04Bt08Test",
+      "method": "test02 StatelessModelGateway enforces BT-04 uncached-first and zero-customer-data KV prefix rules via WireReplayTransport"
+    }
+  ]
+}
