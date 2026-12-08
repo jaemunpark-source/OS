@@ -12,6 +12,7 @@ import kr.ai.os.core.ActorRef
 import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.MinorAmount
+import kr.ai.os.core.ModuleTxExecutor
 import kr.ai.os.core.OriginTaint
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.PgConfig
@@ -144,6 +145,20 @@ class Wave2Bt12MemoryStubResetRehearsalTest {
             taintedCardIds: List<String>,
         ): Int {
             conn.createStatement().use { st -> st.executeQuery("SELECT 1").use { rs -> rs.next() } }
+            return revokeMatchingNotes(impactedEventIds)
+        }
+
+        override fun purgeForUnwindInTx(
+            exec: ModuleTxExecutor,
+            entityId: EntityId,
+            impactedEventIds: List<UUID>,
+            taintedCardIds: List<String>,
+        ): Int {
+            exec.queryReadOnly("SELECT 1") { rs -> rs.next() }
+            return revokeMatchingNotes(impactedEventIds)
+        }
+
+        private fun revokeMatchingNotes(impactedEventIds: List<UUID>): Int {
             var purged = 0
             for (n in notes) {
                 if (!n.revoked && n.sourceEventId in impactedEventIds) {

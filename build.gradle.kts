@@ -279,22 +279,11 @@ tasks.register("auditSingleWriterLedger") {
             }
         }
 
-        // Explicit named transitional exemptions for untouched parallel Lane (4) & Lane (5) files ONLY.
+        // Explicit named transitional exemption for untouched parallel Lane (5) file ONLY.
         // Removal condition:
-        //  - Lane (4) post-Serial-#2 rebase migrates KoreanAccountingCoreService & KoreanAspOutboxFirewall onto WriteGateTx helpers.
         //  - Lane (5) post-Serial-#2 rebase migrates OnboardingSbsIngestModule onto WriteGate.upsertMirrorSyncWatermarkUtc.
-        // ZERO exemptions are permitted for :approval-desk or any other module.
+        // ZERO exemptions are permitted for :layer1-accounting, :approval-desk, or any other module.
         val transitionalParallelExemptions: Map<String, Set<String>> = mapOf(
-            "layer1-accounting/src/main/kotlin/kr/ai/os/accounting/KoreanAccountingCoreService.kt" to setOf(
-                "public.record_link",
-                "public.leg_settlement_alloc",
-            ),
-            "layer1-accounting/src/main/kotlin/kr/ai/os/accounting/KoreanAspOutboxFirewall.kt" to setOf(
-                "public.outbound_dispatch_outbox",
-                "public.staged_proposal",
-                "public.leg_settlement_alloc",
-                "public.record_link",
-            ),
             "onboarding-sbs-ingest/src/main/kotlin/kr/ai/os/onboarding/OnboardingSbsIngestModule.kt" to setOf(
                 "public.mirror_sync_watermark",
             ),

@@ -88,14 +88,14 @@
     {
       "gradle_path": ":vertical-slice",
       "directory": "vertical-slice",
-      "wave": "Wave 0 + Wave 1 E2E",
+      "wave": "Wave 0 + Wave 1 E2E + Wave 2 VS-08",
       "status": "LIVE",
-      "depends_on": [":core-layer0", ":adapter-kr-docs"],
-      "test_depends_on": [":memory-engine", ":layer1-accounting", ":cpa-verifier"],
+      "depends_on": [":core-layer0", ":adapter-kr-docs", ":memory-engine", ":layer1-accounting", ":cpa-verifier", ":model-gateway-harness"],
+      "test_depends_on": [":approval-desk"],
       "consumers": [],
       "owned_schemas": [],
       "table_write_ownership": [],
-      "capability_note": "Commits strictly via :core-layer0 WriteGate; runs 4-schema cross-module integration & SIGKILL crash tests.",
+      "capability_note": "Commits strictly via :core-layer0 WriteGate; runs 5-schema cross-module integration, BT-11/BT-12, VS-08 & SIGKILL crash tests.",
       "min_total_tests": 7,
       "min_integration_tests": 7
     },
@@ -114,17 +114,13 @@
         "l1_acct.entity_fy_valuation_method",
         "l1_acct.inventory_cost_layer",
         "l1_acct.contractor_withholding_ledger",
-        "l1_acct.smbs_fx_rate",
+        "l1_acct.official_fx_rate",
         "l1_acct.fx_regulatory_report_pack",
         "l1_acct.vat_invoice_registry",
         "l1_acct.counterparty_contract_spend_log",
         "l1_acct.asp_bank_master_verification",
         "l1_acct.asp_hometax_tenant_readiness",
-        "l1_acct.asp_connector_audit_log",
-        "public.record_link",
-        "public.leg_settlement_alloc",
-        "public.outbound_dispatch_outbox",
-        "public.staged_proposal"
+        "l1_acct.asp_connector_audit_log"
       ],
       "min_total_tests": 9,
       "min_integration_tests": 8
@@ -170,7 +166,7 @@
       "status": "LIVE",
       "depends_on": [":core-layer0"],
       "test_depends_on": [":memory-engine"],
-      "consumers": [],
+      "consumers": [":vertical-slice"],
       "owned_schemas": ["approval_desk"],
       "table_write_ownership": [
         "approval_desk.lane_5b_rollout_gate",
@@ -208,7 +204,7 @@
       "status": "LIVE",
       "depends_on": [":core-layer0"],
       "test_depends_on": [],
-      "consumers": [],
+      "consumers": [":vertical-slice"],
       "owned_schemas": ["gateway"],
       "table_write_ownership": [
         "gateway.model_version_pin",

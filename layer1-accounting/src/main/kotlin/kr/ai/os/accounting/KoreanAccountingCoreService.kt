@@ -8,7 +8,9 @@ import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
 import kr.ai.os.core.LedgerLegInput
 import kr.ai.os.core.MinorAmount
+import kr.ai.os.core.ModuleTxExecutor
 import kr.ai.os.core.PeriodId
+import kr.ai.os.core.SettlementAllocInput
 import kr.ai.os.core.SubmitBundle
 import kr.ai.os.core.WriteGate
 import java.math.BigInteger
@@ -890,7 +892,7 @@ class KoreanAccountingCoreService(
         var apLegId: UUID? = null
         var persistedInvoiceId: UUID? = null
 
-        val res = writeGate.submit(
+        val res = writeGate.submitWithTx(
             SubmitBundle(
                 bundleId = bundleId,
                 entityId = entityId,
@@ -936,14 +938,15 @@ class KoreanAccountingCoreService(
                 ),
                 nowUtc = nowUtc,
             ),
-        ) { conn, eventId ->
-            Layer1PeriodLockGuard.assertPeriodWritableInTx(conn, entityId, "STATUTORY", attributedPeriod, actor)
-            val seq = lookupEventRecordedSeq(conn, entityId, attributedPeriod, eventId)
-            val actId = lookupAuthorityActId(conn, entityId, attributedPeriod, eventId)
-            val recordedAtUtc = Layer1PeriodLockGuard.lookupEventRecordedAt(conn, entityId, attributedPeriod, eventId)
+        ) { tx, eventId ->
+            val exec = tx.moduleExecutor()
+            Layer1PeriodLockGuard.assertPeriodWritableInTx(exec, entityId, "STATUTORY", attributedPeriod, actor)
+            val seq = lookupEventRecordedSeq(exec, entityId, attributedPeriod, eventId)
+            val actId = lookupAuthorityActId(exec, entityId, attributedPeriod, eventId)
+            val recordedAtUtc = Layer1PeriodLockGuard.lookupEventRecordedAt(exec, entityId, attributedPeriod, eventId)
 
             JeongyeolAndSplittingGuard.assertAuthorityAndNoSplitting(
-                conn = conn,
+                exec = exec,
                 req = JeongyeolCheckRequest(
                     entityId = entityId,
                     actor = actor,
@@ -959,7 +962,7 @@ class KoreanAccountingCoreService(
                 ),
             )
             JeongyeolAndSplittingGuard.recordCounterpartyContractSpendInTx(
-                conn = conn,
+                exec = exec,
                 entityId = entityId,
                 counterpartyId = counterpartyId,
                 contractId = contractId,
@@ -973,50 +976,43 @@ class KoreanAccountingCoreService(
             )
 
             for (delivId in deliveryRecordIds) {
-                conn.prepareStatement(
-                    """
-                    INSERT INTO public.record_link
-                        (link_id, entity_id, recorded_seq, occurred_on, attributed_period, event_id,
-                         from_record_type, from_record_id, to_record_type, to_record_id, link_kind,
-                         compartment_id, authority_act_id)
-                    VALUES (?,?,?,?,?,?,'fin.ap_wolhap_consolidated',?,'inv.physical_receipt',?,'MONTHLY_CONSOLIDATION_WOLHAP',?,?)
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setObject(1, UUID.randomUUID())
-                    ps.setString(2, entityId.value)
-                    ps.setLong(3, seq)
-                    ps.setObject(4, consolidationDate)
-                    ps.setString(5, attributedPeriod.value)
-                    ps.setObject(6, eventId)
-                    ps.setObject(7, consolidatedRecordId)
-                    ps.setObject(8, delivId)
-                    ps.setString(9, compartmentId)
-                    ps.setObject(10, actId)
-                    ps.executeUpdate()
-                }
+                tx.insertRecordLink(
+                    recordedSeq = seq,
+                    occurredOn = consolidationDate,
+                    attributedPeriod = attributedPeriod,
+                    eventId = eventId,
+                    fromRecordType = "fin.ap_wolhap_consolidated",
+                    fromRecordId = consolidatedRecordId,
+                    toRecordType = "inv.physical_receipt",
+                    toRecordId = delivId,
+                    linkKind = "MONTHLY_CONSOLIDATION_WOLHAP",
+                    compartmentId = compartmentId,
+                    authorityActId = actId,
+                )
             }
-            conn.prepareStatement(
-                """
-                INSERT INTO l1_acct.vat_invoice_registry
-                    (invoice_id, entity_id, attributed_period, vat_quarter, direction, tax_kind,
-                     counterparty_id, write_date, supply_amount_krw, vat_amount_krw, nts_state, event_id, authority_act_id)
-                VALUES (?,?,?,?,'PURCHASE_INPUT','TAXABLE_10',?,?,?,?,'TRANSMITTED_NTS',?,?)
+            exec.executeModuleOwnedWrite(
+                allowedSchema = "l1_acct",
+                sql = """
+                    INSERT INTO l1_acct.vat_invoice_registry
+                        (invoice_id, entity_id, attributed_period, vat_quarter, direction, tax_kind,
+                         counterparty_id, write_date, supply_amount_krw, vat_amount_krw, nts_state, event_id, authority_act_id)
+                    VALUES (?,?,?,?,'PURCHASE_INPUT','TAXABLE_10',?,?,?,?,'TRANSMITTED_NTS',?,?)
                 """.trimIndent(),
-            ).use { ps ->
-                ps.setObject(1, generatedInvoiceId)
-                ps.setString(2, entityId.value)
-                ps.setString(3, attributedPeriod.value)
-                ps.setString(4, KoreanHolidayCalendar.vatQuarterLabel(consolidationDate))
-                ps.setString(5, counterpartyId)
-                ps.setObject(6, consolidationDate)
-                ps.setLong(7, consolidatedSupplyKrw)
-                ps.setLong(8, vatKrw)
-                ps.setObject(9, eventId)
-                ps.setObject(10, actId)
-                ps.executeUpdate()
-            }
+                binder = { ps ->
+                    ps.setObject(1, generatedInvoiceId)
+                    ps.setString(2, entityId.value)
+                    ps.setString(3, attributedPeriod.value)
+                    ps.setString(4, KoreanHolidayCalendar.vatQuarterLabel(consolidationDate))
+                    ps.setString(5, counterpartyId)
+                    ps.setObject(6, consolidationDate)
+                    ps.setLong(7, consolidatedSupplyKrw)
+                    ps.setLong(8, vatKrw)
+                    ps.setObject(9, eventId)
+                    ps.setObject(10, actId)
+                },
+            )
             persistedInvoiceId = generatedInvoiceId
-            apLegId = lookupLegIdForAccount(conn, entityId, attributedPeriod, eventId, KoreanAccounts.AP_TRADE)
+            apLegId = lookupLegIdForAccount(exec, entityId, attributedPeriod, eventId, KoreanAccounts.AP_TRADE)
         }
 
         val eventId = res.eventId!!
@@ -1372,7 +1368,7 @@ class KoreanAccountingCoreService(
         var cashLegId: UUID? = null
         val allocIds = mutableListOf<UUID>()
 
-        val res = writeGate.submit(
+        val res = writeGate.submitWithTx(
             SubmitBundle(
                 bundleId = bundleId,
                 entityId = entityId,
@@ -1394,17 +1390,18 @@ class KoreanAccountingCoreService(
                 legs = legs,
                 nowUtc = nowUtc,
             ),
-        ) { conn, eventId ->
-            Layer1PeriodLockGuard.assertPeriodWritableInTx(conn, entityId, "STATUTORY", attributedPeriod, actor)
-            Layer1PolicyStore.requireLongParam(conn, entityId, CommercialParamKey.AR_CREDIT_LIMIT_MINOR, "amount_minor")
-            val seq = lookupEventRecordedSeq(conn, entityId, attributedPeriod, eventId)
-            val actId = lookupAuthorityActId(conn, entityId, attributedPeriod, eventId)
-            val settlingArLegId = lookupLegIdForAccount(conn, entityId, attributedPeriod, eventId, KoreanAccounts.AR_TRADE)
-            cashLegId = lookupLegIdForAccount(conn, entityId, attributedPeriod, eventId, KoreanAccounts.CASH_BANK)
+        ) { tx, eventId ->
+            val exec = tx.moduleExecutor()
+            Layer1PeriodLockGuard.assertPeriodWritableInTx(exec, entityId, "STATUTORY", attributedPeriod, actor)
+            Layer1PolicyStore.requireLongParam(exec, entityId, CommercialParamKey.AR_CREDIT_LIMIT_MINOR, "amount_minor")
+            val seq = lookupEventRecordedSeq(exec, entityId, attributedPeriod, eventId)
+            val actId = lookupAuthorityActId(exec, entityId, attributedPeriod, eventId)
+            val settlingArLegId = lookupLegIdForAccount(exec, entityId, attributedPeriod, eventId, KoreanAccounts.AR_TRADE)
+            cashLegId = lookupLegIdForAccount(exec, entityId, attributedPeriod, eventId, KoreanAccounts.CASH_BANK)
 
             for (target in allocations) {
                 val aid = insertVerifiedSettlementAlloc(
-                    conn = conn,
+                    tx = tx,
                     entityId = entityId,
                     recordedSeq = seq,
                     occurredOn = occurredOn,
@@ -1457,7 +1454,7 @@ class KoreanAccountingCoreService(
         var cashLegId: UUID? = null
         val allocIds = mutableListOf<UUID>()
 
-        val res = writeGate.submit(
+        val res = writeGate.submitWithTx(
             SubmitBundle(
                 bundleId = bundleId,
                 entityId = entityId,
@@ -1491,14 +1488,15 @@ class KoreanAccountingCoreService(
                 ),
                 nowUtc = nowUtc,
             ),
-        ) { conn, eventId ->
-            Layer1PeriodLockGuard.assertPeriodWritableInTx(conn, entityId, "STATUTORY", attributedPeriod, actor)
-            val seq = lookupEventRecordedSeq(conn, entityId, attributedPeriod, eventId)
-            val actId = lookupAuthorityActId(conn, entityId, attributedPeriod, eventId)
-            val settlingApLegId = lookupLegIdForAccount(conn, entityId, attributedPeriod, eventId, KoreanAccounts.AP_TRADE)
-            cashLegId = lookupLegIdForAccount(conn, entityId, attributedPeriod, eventId, KoreanAccounts.CASH_BANK)
+        ) { tx, eventId ->
+            val exec = tx.moduleExecutor()
+            Layer1PeriodLockGuard.assertPeriodWritableInTx(exec, entityId, "STATUTORY", attributedPeriod, actor)
+            val seq = lookupEventRecordedSeq(exec, entityId, attributedPeriod, eventId)
+            val actId = lookupAuthorityActId(exec, entityId, attributedPeriod, eventId)
+            val settlingApLegId = lookupLegIdForAccount(exec, entityId, attributedPeriod, eventId, KoreanAccounts.AP_TRADE)
+            cashLegId = lookupLegIdForAccount(exec, entityId, attributedPeriod, eventId, KoreanAccounts.CASH_BANK)
             val aid = insertVerifiedSettlementAlloc(
-                conn = conn,
+                tx = tx,
                 entityId = entityId,
                 recordedSeq = seq,
                 occurredOn = occurredOn,
@@ -1553,7 +1551,7 @@ class KoreanAccountingCoreService(
         if (nettingAgreementRef.isBlank()) throw Layer0Error("ERR_NETTING_AGREEMENT_REQUIRED", "상계 requires bilateral agreement ref")
 
         val allocIds = mutableListOf<UUID>()
-        val res = writeGate.submit(
+        val res = writeGate.submitWithTx(
             SubmitBundle(
                 bundleId = bundleId,
                 entityId = entityId,
@@ -1587,15 +1585,16 @@ class KoreanAccountingCoreService(
                 ),
                 nowUtc = nowUtc,
             ),
-        ) { conn, eventId ->
-            Layer1PeriodLockGuard.assertPeriodWritableInTx(conn, entityId, "STATUTORY", attributedPeriod, actor)
-            val seq = lookupEventRecordedSeq(conn, entityId, attributedPeriod, eventId)
-            val actId = lookupAuthorityActId(conn, entityId, attributedPeriod, eventId)
-            val settleApLeg = lookupLegIdForAccount(conn, entityId, attributedPeriod, eventId, KoreanAccounts.AP_TRADE)
-            val settleArLeg = lookupLegIdForAccount(conn, entityId, attributedPeriod, eventId, KoreanAccounts.AR_TRADE)
+        ) { tx, eventId ->
+            val exec = tx.moduleExecutor()
+            Layer1PeriodLockGuard.assertPeriodWritableInTx(exec, entityId, "STATUTORY", attributedPeriod, actor)
+            val seq = lookupEventRecordedSeq(exec, entityId, attributedPeriod, eventId)
+            val actId = lookupAuthorityActId(exec, entityId, attributedPeriod, eventId)
+            val settleApLeg = lookupLegIdForAccount(exec, entityId, attributedPeriod, eventId, KoreanAccounts.AP_TRADE)
+            val settleArLeg = lookupLegIdForAccount(exec, entityId, attributedPeriod, eventId, KoreanAccounts.AR_TRADE)
             allocIds.add(
                 insertVerifiedSettlementAlloc(
-                    conn, entityId, seq, occurredOn, attributedPeriod, eventId,
+                    tx, entityId, seq, occurredOn, attributedPeriod, eventId,
                     attributedPeriod, settleApLeg, apLegPeriod, apLegId,
                     KoreanAccounts.AP_TRADE, counterpartyId,
                     "KRW", 0, netAmountKrw, netAmountKrw, 0L, isCashSettlement = false, authorityActId = actId,
@@ -1603,7 +1602,7 @@ class KoreanAccountingCoreService(
             )
             allocIds.add(
                 insertVerifiedSettlementAlloc(
-                    conn, entityId, seq, occurredOn, attributedPeriod, eventId,
+                    tx, entityId, seq, occurredOn, attributedPeriod, eventId,
                     attributedPeriod, settleArLeg, arLegPeriod, arLegId,
                     KoreanAccounts.AR_TRADE, counterpartyId,
                     "KRW", 0, netAmountKrw, netAmountKrw, 0L, isCashSettlement = false, authorityActId = actId,
@@ -1736,7 +1735,7 @@ class KoreanAccountingCoreService(
     }
 
     private fun insertVerifiedSettlementAlloc(
-        conn: Connection,
+        tx: WriteGate.WriteGateTx,
         entityId: EntityId,
         recordedSeq: Long,
         occurredOn: LocalDate,
@@ -1757,9 +1756,10 @@ class KoreanAccountingCoreService(
         authorityActId: UUID,
     ): UUID {
         if (allocatedTxn <= 0L) throw Layer0Error("ERR_INVALID_AMOUNT", "Allocation must be > 0, got $allocatedTxn")
+        val exec = tx.moduleExecutor()
 
-        val settled = loadLegMeta(conn, entityId, settledPeriod, settledLegId)
-        val settling = loadLegMeta(conn, entityId, settlingPeriod, settlingLegId)
+        val settled = loadLegMeta(exec, entityId, settledPeriod, settledLegId)
+        val settling = loadLegMeta(exec, entityId, settlingPeriod, settlingLegId)
         if (settled.accountOrBinId != expectedSettledAccount || settling.accountOrBinId != expectedSettledAccount) {
             throw Layer0Error(
                 "ERR_SETTLEMENT_ACCOUNT_MISMATCH",
@@ -1789,14 +1789,14 @@ class KoreanAccountingCoreService(
             )
         }
 
-        val priorSettled = sumAllocatedForSettledLeg(conn, entityId, settledPeriod, settledLegId)
+        val priorSettled = sumAllocatedForSettledLeg(exec, entityId, settledPeriod, settledLegId)
         if (priorSettled + allocatedTxn > settled.absTxnAmount) {
             throw Layer0Error(
                 "ERR_SETTLEMENT_OVER_ALLOCATED",
                 "Settled leg $settledLegId over-allocated: ${priorSettled + allocatedTxn} > ${settled.absTxnAmount}",
             )
         }
-        val priorSettling = sumAllocatedForSettlingLeg(conn, entityId, settlingPeriod, settlingLegId)
+        val priorSettling = sumAllocatedForSettlingLeg(exec, entityId, settlingPeriod, settlingLegId)
         if (priorSettling + allocatedTxn > settling.absTxnAmount) {
             throw Layer0Error(
                 "ERR_SETTLING_LEG_OVER_ALLOCATED",
@@ -1804,101 +1804,131 @@ class KoreanAccountingCoreService(
             )
         }
 
-        val allocId = UUID.randomUUID()
-        conn.prepareStatement(
-            """
-            INSERT INTO public.leg_settlement_alloc
-                (alloc_id, entity_id, recorded_seq, occurred_on, attributed_period, event_id,
-                 settling_leg_period, settling_leg_id, settled_leg_period, settled_leg_id,
-                 unit_code, unit_scale, functional_currency, allocated_txn_amount,
-                 allocated_functional_amount, realized_fx_gain_loss_minor, is_cash_settlement,
-                 is_reversal, authority_act_id)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'KRW',?,?,?,?,FALSE,?)
-            """.trimIndent(),
-        ).use { ps ->
-            ps.setObject(1, allocId)
-            ps.setString(2, entityId.value)
-            ps.setLong(3, recordedSeq)
-            ps.setObject(4, occurredOn)
-            ps.setString(5, attributedPeriod.value)
-            ps.setObject(6, eventId)
-            ps.setString(7, settlingPeriod.value)
-            ps.setObject(8, settlingLegId)
-            ps.setString(9, settledPeriod.value)
-            ps.setObject(10, settledLegId)
-            ps.setString(11, unitCode)
-            ps.setShort(12, unitScale)
-            ps.setLong(13, allocatedTxn)
-            ps.setLong(14, allocatedFunc)
-            ps.setLong(15, realizedFx)
-            ps.setBoolean(16, isCashSettlement)
-            ps.setObject(17, authorityActId)
-            ps.executeUpdate()
-        }
-        return allocId
+        return tx.insertSettlementAlloc(
+            recordedSeq = recordedSeq,
+            occurredOn = occurredOn,
+            attributedPeriod = attributedPeriod,
+            eventId = eventId,
+            alloc = SettlementAllocInput(
+                settlingLegPeriod = settlingPeriod.value,
+                settlingLegId = settlingLegId,
+                settledLegPeriod = settledPeriod.value,
+                settledLegId = settledLegId,
+                unitCode = unitCode,
+                unitScale = unitScale,
+                functionalCurrency = "KRW",
+                allocatedTxnAmount = allocatedTxn,
+                allocatedFunctionalAmount = allocatedFunc,
+                realizedFxGainLossMinor = realizedFx,
+                isCashSettlement = isCashSettlement,
+                isReversal = false,
+            ),
+            authorityActId = authorityActId,
+        )
     }
 
     private fun loadLegMeta(
-        conn: Connection,
+        exec: ModuleTxExecutor,
         entityId: EntityId,
         period: PeriodId,
         legId: UUID,
-    ): SettlementLegMeta {
-        conn.prepareStatement(
-            """
+    ): SettlementLegMeta = exec.queryReadOnly(
+        sql = """
             SELECT account_or_bin_id, party_id, unit_code, unit_scale, txn_amount
             FROM public.ledger_leg
             WHERE entity_id = ? AND attributed_period = ? AND leg_id = ?
-            """.trimIndent(),
-        ).use { ps ->
+        """.trimIndent(),
+        binder = { ps ->
             ps.setString(1, entityId.value)
             ps.setString(2, period.value)
             ps.setObject(3, legId)
-            ps.executeQuery().use { rs ->
-                if (!rs.next()) throw Layer0Error("ERR_SETTLEMENT_LEG_NOT_FOUND", "Ledger leg $legId not found in $period")
-                return SettlementLegMeta(
-                    accountOrBinId = rs.getString("account_or_bin_id"),
-                    partyId = rs.getString("party_id"),
-                    unitCode = rs.getString("unit_code"),
-                    unitScale = rs.getShort("unit_scale"),
-                    signedTxnAmount = rs.getLong("txn_amount"),
-                )
-            }
-        }
-    }
+        },
+        mapper = { rs ->
+            if (!rs.next()) throw Layer0Error("ERR_SETTLEMENT_LEG_NOT_FOUND", "Ledger leg $legId not found in $period")
+            SettlementLegMeta(
+                accountOrBinId = rs.getString("account_or_bin_id"),
+                partyId = rs.getString("party_id"),
+                unitCode = rs.getString("unit_code"),
+                unitScale = rs.getShort("unit_scale"),
+                signedTxnAmount = rs.getLong("txn_amount"),
+            )
+        },
+    )
 
-    private fun sumAllocatedForSettledLeg(conn: Connection, entityId: EntityId, period: PeriodId, legId: UUID): Long {
-        conn.prepareStatement(
-            """
-            SELECT COALESCE(SUM(CASE WHEN is_reversal AND allocated_txn_amount > 0 THEN -allocated_txn_amount ELSE allocated_txn_amount END), 0)
-            FROM public.leg_settlement_alloc
-            WHERE entity_id = ? AND settled_leg_period = ? AND settled_leg_id = ?
+    private fun sumAllocatedForSettledLeg(exec: ModuleTxExecutor, entityId: EntityId, period: PeriodId, legId: UUID): Long =
+        exec.queryReadOnly(
+            sql = """
+                SELECT COALESCE(SUM(CASE WHEN is_reversal AND allocated_txn_amount > 0 THEN -allocated_txn_amount ELSE allocated_txn_amount END), 0)
+                FROM public.leg_settlement_alloc
+                WHERE entity_id = ? AND settled_leg_period = ? AND settled_leg_id = ?
             """.trimIndent(),
-        ).use { ps ->
-            ps.setString(1, entityId.value)
-            ps.setString(2, period.value)
-            ps.setObject(3, legId)
-            ps.executeQuery().use { rs -> rs.next(); return rs.getLong(1) }
-        }
-    }
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, period.value)
+                ps.setObject(3, legId)
+            },
+            mapper = { rs -> rs.next(); rs.getLong(1) },
+        )
 
-    private fun sumAllocatedForSettlingLeg(conn: Connection, entityId: EntityId, period: PeriodId, legId: UUID): Long {
-        conn.prepareStatement(
-            """
-            SELECT COALESCE(SUM(CASE WHEN is_reversal AND allocated_txn_amount > 0 THEN -allocated_txn_amount ELSE allocated_txn_amount END), 0)
-            FROM public.leg_settlement_alloc
-            WHERE entity_id = ? AND settling_leg_period = ? AND settling_leg_id = ?
+    private fun sumAllocatedForSettlingLeg(exec: ModuleTxExecutor, entityId: EntityId, period: PeriodId, legId: UUID): Long =
+        exec.queryReadOnly(
+            sql = """
+                SELECT COALESCE(SUM(CASE WHEN is_reversal AND allocated_txn_amount > 0 THEN -allocated_txn_amount ELSE allocated_txn_amount END), 0)
+                FROM public.leg_settlement_alloc
+                WHERE entity_id = ? AND settling_leg_period = ? AND settling_leg_id = ?
             """.trimIndent(),
-        ).use { ps ->
-            ps.setString(1, entityId.value)
-            ps.setString(2, period.value)
-            ps.setObject(3, legId)
-            ps.executeQuery().use { rs -> rs.next(); return rs.getLong(1) }
-        }
-    }
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, period.value)
+                ps.setObject(3, legId)
+            },
+            mapper = { rs -> rs.next(); rs.getLong(1) },
+        )
 
     fun lookupPeriodState(conn: Connection, entityId: EntityId, bookId: String, period: PeriodId): String =
         Layer1PeriodLockGuard.lookupPeriodState(conn, entityId, bookId, period)
+
+    private fun lookupAuthorityActId(exec: ModuleTxExecutor, entityId: EntityId, period: PeriodId, eventId: UUID): UUID =
+        exec.queryReadOnly(
+            sql = "SELECT authority_act_id FROM public.event WHERE entity_id = ? AND attributed_period = ? AND event_id = ?",
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, period.value)
+                ps.setObject(3, eventId)
+            },
+            mapper = { rs -> rs.next(); rs.getObject(1) as UUID },
+        )
+
+    private fun lookupEventRecordedSeq(exec: ModuleTxExecutor, entityId: EntityId, period: PeriodId, eventId: UUID): Long =
+        exec.queryReadOnly(
+            sql = "SELECT recorded_seq FROM public.event WHERE entity_id = ? AND attributed_period = ? AND event_id = ?",
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, period.value)
+                ps.setObject(3, eventId)
+            },
+            mapper = { rs -> rs.next(); rs.getLong(1) },
+        )
+
+    private fun lookupLegIdForAccount(
+        exec: ModuleTxExecutor,
+        entityId: EntityId,
+        period: PeriodId,
+        eventId: UUID,
+        accountId: String,
+    ): UUID = exec.queryReadOnly(
+        sql = "SELECT leg_id FROM public.ledger_leg WHERE entity_id = ? AND attributed_period = ? AND event_id = ? AND account_or_bin_id = ? LIMIT 1",
+        binder = { ps ->
+            ps.setString(1, entityId.value)
+            ps.setString(2, period.value)
+            ps.setObject(3, eventId)
+            ps.setString(4, accountId)
+        },
+        mapper = { rs ->
+            if (!rs.next()) throw Layer0Error("ERR_LEG_NOT_FOUND", "Leg for $accountId on event $eventId not found")
+            rs.getObject(1) as UUID
+        },
+    )
 
     private fun lookupAuthorityActId(conn: Connection, entityId: EntityId, period: PeriodId, eventId: UUID): UUID {
         conn.prepareStatement(
@@ -1908,17 +1938,6 @@ class KoreanAccountingCoreService(
             ps.setString(2, period.value)
             ps.setObject(3, eventId)
             ps.executeQuery().use { rs -> rs.next(); return rs.getObject(1) as UUID }
-        }
-    }
-
-    private fun lookupEventRecordedSeq(conn: Connection, entityId: EntityId, period: PeriodId, eventId: UUID): Long {
-        conn.prepareStatement(
-            "SELECT recorded_seq FROM public.event WHERE entity_id = ? AND attributed_period = ? AND event_id = ?",
-        ).use { ps ->
-            ps.setString(1, entityId.value)
-            ps.setString(2, period.value)
-            ps.setObject(3, eventId)
-            ps.executeQuery().use { rs -> rs.next(); return rs.getLong(1) }
         }
     }
 

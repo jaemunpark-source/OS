@@ -1794,6 +1794,15 @@ class Layer1AccountingIntegrationTest {
                 payload = mapOf("note_ref" to "downstream_amend_draft"),
             ),
         )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement("UPDATE public.staged_proposal SET linked_event_id = ? WHERE proposal_id = ?").use { ps ->
+                ps.setObject(1, sl03UnwindTarget.eventId)
+                ps.setObject(2, downstreamProposal.stagedProposalId!!)
+                ps.executeUpdate()
+            }
+            conn.commit()
+        }
 
         val kst10Am = ZonedDateTime.of(2026, 11, 23, 10, 0, 0, 0, ZoneId.of("Asia/Seoul")).toInstant()
         val unwindRes = unwindEngine.executePreVatCascadeUnwind(

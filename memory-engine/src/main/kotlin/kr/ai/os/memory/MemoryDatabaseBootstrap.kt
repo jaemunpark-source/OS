@@ -78,9 +78,11 @@ object MemoryDatabaseBootstrap {
             DECLARE
                 v_fn RECORD;
                 v_has_auditor BOOLEAN := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_auditor_readonly');
+                v_has_brain_writer BOOLEAN := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_mod_writer_brain');
+                v_has_mod_readonly BOOLEAN := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'l0_module_readonly');
             BEGIN
                 FOR v_fn IN
-                    SELECT p.oid::regprocedure AS sig
+                    SELECT p.oid::regprocedure AS sig, e.extname AS extname
                     FROM pg_proc p
                     JOIN pg_namespace n ON n.oid = p.pronamespace
                     JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass
@@ -93,7 +95,13 @@ object MemoryDatabaseBootstrap {
                     IF v_has_auditor THEN
                         EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM l0_auditor_readonly', v_fn.sig);
                     END IF;
+                    IF v_has_mod_readonly THEN
+                        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM l0_module_readonly', v_fn.sig);
+                    END IF;
                     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO ${cfg.writerRole}', v_fn.sig);
+                    IF v_has_brain_writer AND v_fn.extname IN ('vector', 'pg_bigm') THEN
+                        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO l0_mod_writer_brain', v_fn.sig);
+                    END IF;
                 END LOOP;
             END
             ${'$'}${'$'};

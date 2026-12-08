@@ -5,6 +5,7 @@ import kr.ai.os.core.ActorRef
 import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
+import kr.ai.os.core.ModuleTxExecutor
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.ScaledDecimal
 import java.math.BigInteger
@@ -427,6 +428,38 @@ object Layer1PolicyStore {
         return fieldNode.asLong()
     }
 
+    fun getEntityParamJsonOrNull(exec: ModuleTxExecutor, entityId: EntityId, paramKey: CommercialParamKey): String? =
+        exec.queryReadOnly(
+            sql = """
+                SELECT value_json::text
+                FROM l1_acct.entity_commercial_param
+                WHERE entity_id = ? AND param_key = ? AND valid_to_seq IS NULL
+                ORDER BY valid_from_seq DESC LIMIT 1
+            """.trimIndent(),
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, paramKey.key)
+            },
+            mapper = { rs -> if (rs.next()) rs.getString(1) else null },
+        )
+
+    fun requireLongParam(exec: ModuleTxExecutor, entityId: EntityId, paramKey: CommercialParamKey, field: String): Long {
+        val raw = getEntityParamJsonOrNull(exec, entityId, paramKey)
+            ?: throw Layer0Error(
+                "ERR_POLICY_UNCONFIGURED",
+                "Commercial parameter '${paramKey.key}' is NULL/unconfigured for entity '${entityId.value}' (D3)",
+            )
+        val node = CanonicalJson.mapper.readTree(raw)
+        val fieldNode = node.get(field)
+        if (fieldNode == null || !fieldNode.isIntegralNumber) {
+            throw Layer0Error(
+                "ERR_POLICY_UNCONFIGURED",
+                "Commercial parameter '${paramKey.key}.$field' missing integer value for entity '${entityId.value}'",
+            )
+        }
+        return fieldNode.asLong()
+    }
+
     fun assertModuleReadyForLiveActivation(conn: Connection, entityId: EntityId, moduleId: String) {
         val required = REQUIRED_MODULE_PARAMS[moduleId].orEmpty()
         val missing = required.filter { getEntityParamJsonOrNull(conn, entityId, it) == null }
@@ -664,6 +697,67 @@ object Layer1PeriodLockGuard {
             }
         }
     }
+
+    fun lookupPeriodState(exec: ModuleTxExecutor, entityId: EntityId, bookId: String, period: PeriodId): String =
+        exec.queryReadOnly(
+            sql = """
+                SELECT state FROM public.period
+                WHERE entity_id = ? AND book_id = ? AND period_id = ? AND valid_to_seq IS NULL
+                ORDER BY valid_from_seq DESC LIMIT 1
+            """.trimIndent(),
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, bookId)
+                ps.setString(3, period.value)
+            },
+            mapper = { rs -> if (rs.next()) rs.getString(1) else "OPEN" },
+        )
+
+    fun assertPeriodWritableInTx(
+        exec: ModuleTxExecutor,
+        entityId: EntityId,
+        bookId: String,
+        period: PeriodId,
+        actor: ActorRef,
+        allowClosing: Boolean = false,
+    ): String {
+        val state = lookupPeriodState(exec, entityId, bookId, period)
+        when (state) {
+            "FILED_LOCKED" -> throw Layer0Error(
+                "ERR_PERIOD_FILED_LOCKED",
+                "WR-01 hard-locked closed period '${period.value}' ($bookId) is permanently FILED_LOCKED; post adjustments in next OPEN period (actor=${actor.seatId})",
+            )
+            "CLOSED", "CLOSED_CORRECTION_WINDOW" -> throw Layer0Error(
+                "ERR_PERIOD_CLOSED_FOR_ROUTINE_POST",
+                "WR-01 hard-locked closed period '${period.value}' ($bookId, state=$state) forbids direct posting (even with CFO 2FA); post reversing/adjusting entry in next OPEN period",
+            )
+            "CLOSING" -> {
+                if (!allowClosing) {
+                    throw Layer0Error(
+                        "ERR_PERIOD_CLOSING_ROUTINE_BLOCKED",
+                        "Routine operational posting forbidden while period '${period.value}' ($bookId) is CLOSING",
+                    )
+                }
+            }
+        }
+        return state
+    }
+
+    fun lookupEventRecordedAt(exec: ModuleTxExecutor, entityId: EntityId, period: PeriodId, eventId: UUID): Instant =
+        exec.queryReadOnly(
+            sql = "SELECT recorded_at FROM public.event WHERE entity_id = ? AND attributed_period = ? AND event_id = ?",
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, period.value)
+                ps.setObject(3, eventId)
+            },
+            mapper = { rs ->
+                if (!rs.next()) {
+                    throw Layer0Error("ERR_EVENT_NOT_FOUND", "Event $eventId not found in period '${period.value}'")
+                }
+                rs.getTimestamp(1).toInstant()
+            },
+        )
 
     fun lookupEventRecordedAt(conn: Connection, entityId: EntityId, period: PeriodId, eventId: UUID): Instant {
         conn.prepareStatement(

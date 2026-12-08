@@ -264,14 +264,8 @@ class Wave2GoldenThreadComposite(
             unwindPeriod = unwindPeriod,
             unwindReasonCode = unwindReasonCode,
             nowUtc = nowUtc,
-            inTxMemoryPurgeHook = { conn, entId, lineageEventIds ->
-                memoryPurgePort.purgeForUnwindInTx(
-                    conn = conn,
-                    entityId = entId,
-                    impactedEventIds = lineageEventIds,
-                    taintedCardIds = taintedCardIds,
-                )
-            },
+            taintedCardIds = taintedCardIds,
+            inTxMemoryPurgeHook = memoryPurgePort.asModuleUnwindPurgeHook(),
         )
         return GoldenThreadUnwindOutcome(cascadeResult = cascade, purgedMemoryDocs = cascade.purgedMemoryDocsCount)
     }

@@ -404,11 +404,6 @@ fun findSqlFloatColumnViolations(rel: String, sqlText: String): List<String> {
         val cleanBody = maskSqlCommentsAndStrings(body)
         for (line in cleanBody.lines()) {
             if (colFloatRx.containsMatchIn(line)) {
-                if (rel == "memory-engine/src/main/resources/sql/schema_memory_v1.sql" &&
-                    line.contains("embedding") && line.contains("DOUBLE PRECISION[]")
-                ) {
-                    continue
-                }
                 hits.add("$rel:$tbl:FLOAT_COLUMN")
             }
         }
@@ -1022,12 +1017,8 @@ tasks.register("auditContractsRegistry") {
             hits.add("MODULE_REGISTRY_DUPLICATE_GRADLE_PATH(unique=${allRegisteredGradlePaths.size},expected=$expectedTotal)")
         }
 
-        // 1b. Enforce disjoint table_write_ownership across live modules (ONLY named post-Serial-#2 parallel Lane 4/5 transitional overlaps allowed; ZERO for :approval-desk).
+        // 1b. Enforce disjoint table_write_ownership across live modules (ONLY named post-Serial-#2 parallel Lane 5 transitional overlap allowed; ZERO for :layer1-accounting or :approval-desk).
         val transitionalRegistryOverlaps: Map<String, Set<String>> = mapOf(
-            "public.record_link" to setOf(":core-layer0", ":layer1-accounting"),
-            "public.leg_settlement_alloc" to setOf(":core-layer0", ":layer1-accounting"),
-            "public.outbound_dispatch_outbox" to setOf(":core-layer0", ":layer1-accounting"),
-            "public.staged_proposal" to setOf(":core-layer0", ":layer1-accounting"),
             "public.mirror_sync_watermark" to setOf(":core-layer0", ":onboarding-sbs-ingest"),
         )
         fun findOwnershipOverlaps(mods: List<Map<String, Any?>>): List<String> {
