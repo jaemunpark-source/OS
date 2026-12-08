@@ -109,10 +109,14 @@ def parse_breaker_json(raw: str) -> dict:
             val = f.get(key)
             if not isinstance(val, str) or not val.strip():
                 raise RuntimeError(f"Breaker finding #{idx} missing non-empty field '{key}'.")
-        if f["severity"].strip().upper() not in VALID_SEVERITIES:
+        sev_norm = f["severity"].strip().upper()
+        cls_norm = f["attack_class"].strip().lower()
+        if sev_norm not in VALID_SEVERITIES:
             raise RuntimeError(f"Breaker finding #{idx} has invalid severity '{f['severity']}'.")
-        if f["attack_class"].strip().lower() not in VALID_ATTACK_CLASSES:
+        if cls_norm not in VALID_ATTACK_CLASSES:
             raise RuntimeError(f"Breaker finding #{idx} has invalid attack_class '{f['attack_class']}'.")
+        f["severity"] = sev_norm
+        f["attack_class"] = cls_norm
     return parsed
 
 

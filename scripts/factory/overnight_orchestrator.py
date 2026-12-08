@@ -213,8 +213,11 @@ def load_and_validate_queue(queue_path: Path, repo_root: Path) -> list[TaskSpec]
             extract_acceptance_rows(repo_root, acc_ids)
 
         runner = str(item.get("builder", default_runner)).strip()
-        if runner not in ("agy-local", "agy-remote"):
-            raise ValueError(f"Task '{tid}' unsupported builder runner: {runner}")
+        if runner != "agy-local":
+            raise ValueError(
+                f"Task '{tid}' builder '{runner}' is not executable yet "
+                "(agy --remote-agent does not support --print in v1.5.25); use 'agy-local'."
+            )
 
         tasks.append(
             TaskSpec(
@@ -1003,6 +1006,10 @@ def execute_task(
             )
 
             ci_ok, ci_msg = wait_for_ci_check(repo, pr_num, head_sha)
+            # Disarm auto-merge BEFORE posting review status whenever task or local diff is RED
+            if task.expected_zone == "RED" or not local_zone.auto_merge_allowed:
+                disarm_auto_merge_if_armed(repo, pr_num)
+
             verdict: ReviewVerdict
             verdict, pr_zone, pr_ctx = review_pr(
                 repo=repo,
@@ -1065,6 +1072,15 @@ def execute_task(
                     # Disarm auto-merge BEFORE re-reviewing a moved head so a RED update can never release
                     disarm_auto_merge_if_armed(repo, pr_num)
                     current_sha = m_detail
+                    # Re-verify locked acceptance test blobs on the replacement commit SHA
+                    if locked_test_hashes:
+                        with GIT_LOCK:
+                            run_cmd(["git", "fetch", "origin", task.branch, "--quiet"], cwd=worktree_dir, timeout=40)
+                        re_lock_errs = verify_locked_blobs_at_commit(worktree_dir, current_sha, locked_test_hashes)
+                        if re_lock_errs:
+                            raise RuntimeError(
+                                f"Replacement commit {current_sha[:8]} tampered with locked tests: {re_lock_errs}"
+                            )
                     update_task_state(
                         summary=f"PR #{pr_num} updated to {current_sha[:8]} behind main; re-verifying CI + review"
                     )

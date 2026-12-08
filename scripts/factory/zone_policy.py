@@ -144,18 +144,20 @@ def _is_test_tree_file(path: str) -> bool:
 
 
 def _is_fast_scope_path(path: str) -> bool:
-    """Only non-executable docs and task cards/queues qualify for fast hygiene-only CI."""
-    if path.startswith("tasks/cards/"):
+    """Only non-executable Markdown docs and JSON task queues qualify for fast hygiene-only CI."""
+    if path.startswith("tasks/cards/") and path.endswith(".md"):
         return True
     if fnmatch(path, "tasks/queue*.json"):
         return True
-    if path.startswith("docs/") and not path.startswith("docs/specs/"):
+    if path.startswith("docs/") and not path.startswith("docs/specs/") and path.endswith(".md"):
         return True
     return False
 
 
 def _is_explicit_green_path(path: str) -> bool:
     if _is_fast_scope_path(path):
+        return True
+    if path.startswith("tasks/cards/") or (path.startswith("docs/") and not path.startswith("docs/specs/")):
         return True
     return any(path.startswith(p) for p in GREEN_MODULE_PREFIXES)
 
@@ -232,15 +234,17 @@ def classify_changes(changes: Iterable[FileChange]) -> ZoneDecision:
 
 
 def infer_builder_family(model: str | None) -> str:
-    """Infer model vendor family so the reviewer never shares the builder's family."""
-    if not model:
+    """Infer model vendor family; fail closed on unknown non-empty model strings."""
+    if not model or not model.strip():
         return "google"
     low = model.strip().lower()
+    if "gemini" in low or "google" in low or "neon" in low or low in ("flash", "flash_lite", "pro"):
+        return "google"
     if "claude" in low or "anthropic" in low:
         return "anthropic"
-    if any(tok in low for tok in ("gpt", "openai", "codex", "o3", "o4")):
+    if any(tok in low for tok in ("gpt", "openai", "codex", "o1", "o3", "o4")):
         return "openai"
-    return "google"
+    raise ValueError(f"Unknown model vendor family for '{model}'; add explicit mapping before running.")
 
 
 def strip_metered_api_keys(base_env: dict[str, str]) -> dict[str, str]:

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import re
 import shutil
@@ -81,11 +82,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    branch = f"docs/canon-sync-{stamp}"
-    wt_dir = repo_root.parent / ".os-factory-worktrees" / f"canon-sync-{stamp}"
+    branch = f"docs/canon-sync-{stamp}-{os.getpid()}"
+    wt_dir = repo_root.parent / ".os-factory-worktrees" / f"canon-sync-{stamp}-{os.getpid()}"
     wt_dir.parent.mkdir(parents=True, exist_ok=True)
 
-    add = run_cmd(["git", "worktree", "add", "-B", branch, str(wt_dir), "origin/main"], cwd=repo_root, timeout=60)
+    add = run_cmd(["git", "worktree", "add", "-b", branch, str(wt_dir), "origin/main"], cwd=repo_root, timeout=60)
     if add.returncode != 0:
         print(f"ERROR: git worktree add failed: {add.stderr.strip()}", file=sys.stderr)
         return 1

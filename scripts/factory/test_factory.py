@@ -150,6 +150,9 @@ class ZonePolicyTests(unittest.TestCase):
         self.assertEqual(infer_builder_family(None), "google")
         self.assertEqual(infer_builder_family("claude-opus-5-5-high"), "anthropic")
         self.assertEqual(infer_builder_family("gpt-6.2-astra"), "openai")
+        self.assertEqual(infer_builder_family("o1"), "openai")
+        with self.assertRaises(ValueError):
+            infer_builder_family("mystery-vendor-9")
         self.assertTrue(detect_rate_limit("HTTP 429 Too Many Requests: usage limit reached"))
         self.assertFalse(detect_rate_limit("BUILD SUCCESSFUL in 12s"))
         self.assertTrue(detect_auth_failure("Failed to authenticate: OAuth session expired"))

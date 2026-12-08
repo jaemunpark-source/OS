@@ -755,8 +755,13 @@ def review_pr(
     timeout: int,
 ) -> tuple[ReviewVerdict, ZoneDecision, dict[str, Any]]:
     pr = fetch_pr_context(repo, pr_number)
-    effective_family = pr.get("declared_builder_family") or builder_family
-    chosen_cli = pick_reviewer(reviewer, effective_family)
+    declared = pr.get("declared_builder_family")
+    if declared and declared != builder_family:
+        raise RuntimeError(
+            f"PR #{pr_number} declared builder family '{declared}' conflicts with operator "
+            f"--builder-family '{builder_family}'; resolve explicitly before reviewing."
+        )
+    chosen_cli = pick_reviewer(reviewer, builder_family)
     zone = classify_changes(pr["changes"])
     pair_tag = f"{pr['base_sha'][:10]}..{pr['head_sha'][:10]}"
 

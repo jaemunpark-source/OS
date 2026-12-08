@@ -12,7 +12,7 @@ This guide explains how to operate the two-speed merge conveyor, independent sec
 | **Green Zone (Explicit Allowlist)** | Isolated product modules behind off-switches (`adapter-kr-docs/`, `layer1-accounting/`, `memory-engine/`, `model-gateway-harness/`, `approval-desk/`, `onboarding-sbs-ingest/`, `cpa-verifier/`, `vertical-slice/`, `web-workbench/`, `dark-packs/` excluding `build.gradle.kts`), `tasks/cards/`, `tasks/queue*.json`, `docs/` (excluding `docs/specs/`), and **brand-new** (`status = A`) test files. | **Hands-free auto-merge** only after BOTH GitHub Actions `check` AND independent `second-model-review` pass on the exact same commit SHA. |
 
 - **Fast path-scoped CI:** Only non-executable docs and task files (`docs/` outside `docs/specs/`, `tasks/cards/`, `tasks/queue*.json`) run the fast hygiene-only check; all executable Kotlin changes (including `dark-packs/`) run full compilation and tests.
-- **Immutable Dockerfile-hashed PG18 image:** `.github/workflows/build-pg18-image.yml` publishes `ghcr.io/<owner>/os-pg18-extensions:18-<dockerfile_sha12>` from `main` only (smoke-tested over TCP), and `ci.yml` pulls that exact matching hash.
+- **Immutable Dockerfile-hashed PG18 image:** `.github/workflows/build-pg18-image.yml` publishes `ghcr.io/<owner>/<repo>/os-pg18-extensions:18-<dockerfile_sha12>` from `main` only (smoke-tested over TCP), and `ci.yml` pulls that exact matching hash.
 - **Explicit-queue branch conveyor:** Both `.github/workflows/auto-update-pr.yml` (with optional `PR_CONVEYOR_TOKEN`) and local `second_model_review.py watch` update ONLY behind-`main` PRs explicitly opted in via `auto_merge` or the `auto-update` label.
 
 ---

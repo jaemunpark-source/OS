@@ -45,8 +45,9 @@ jobs:
             if [[ ",$PR_LABELS," != *",$label_name,"* ]]; then
               return 1
             fi
+            local head_sha="${{ github.event.pull_request.head.sha }}"
             local head_ts
-            head_ts="$(git show -s --format=%cI HEAD)"
+            head_ts="$(git show -s --format=%cI "$head_sha")"
             python3 - "$REPO" "$PR_NUMBER" "$REPO_OWNER" "$label_name" "$head_ts" <<'PY'
           import datetime, json, os, sys, urllib.request
           repo, pr_num, owner, label, head_ts_raw = sys.argv[1:6]
@@ -128,9 +129,9 @@ jobs:
             esac
             # Only explicitly allowlisted Green-Zone paths stay GREEN; everything else defaults to RED
             case "$f" in
-              tasks/cards/*|tasks/queue*.json|docs/*)
+              tasks/cards/*.md|tasks/queue*.json|docs/*.md|docs/*/*.md|docs/*/*/*.md)
                 ;;
-              adapter-kr-docs/*|approval-desk/*|cpa-verifier/*|layer1-accounting/*|memory-engine/*|model-gateway-harness/*|onboarding-sbs-ingest/*|vertical-slice/*|web-workbench/*|dark-packs/*)
+              adapter-kr-docs/*|approval-desk/*|cpa-verifier/*|layer1-accounting/*|memory-engine/*|model-gateway-harness/*|onboarding-sbs-ingest/*|vertical-slice/*|web-workbench/*|dark-packs/*|tasks/cards/*|docs/*)
                 FAST_SCOPE="false"
                 ;;
               *)
