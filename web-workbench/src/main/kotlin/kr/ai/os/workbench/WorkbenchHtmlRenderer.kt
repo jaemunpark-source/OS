@@ -90,6 +90,8 @@ object WorkbenchHtmlRenderer {
         c: ShadowWorkflowCaseView,
         bannerError: String? = null,
         csrfToken: String = "",
+        activeChallenge: StepUpChallenge? = null,
+        activeStepUp: StepUpChallengeToken? = null,
     ): String = renderLayout(
         title = "Case ${c.caseId} — ${c.stage.name}",
         scope = scope,
@@ -107,6 +109,7 @@ object WorkbenchHtmlRenderer {
                     <li><strong>Case ID:</strong> <code>${escapeHtml(c.caseId.toString())}</code></li>
                     <li><strong>Entity:</strong> ${escapeHtml(c.entityId)} | <strong>Workflow:</strong> ${escapeHtml(c.workflowCode)} | <strong>Format:</strong> ${escapeHtml(c.sourceFormat.name)}</li>
                     <li><strong>Source File:</strong> ${escapeHtml(c.sourceFileName)} (<code>${escapeHtml(c.sourceSha256)}</code>)</li>
+                    <li><strong>Maker Seat:</strong> <code data-testid="maker-seat-id">${escapeHtml(c.makerSeatId ?: "")}</code></li>
                     <li><strong>Lane 5A Auto-Post:</strong> <span data-testid="lane5a-mode">${escapeHtml(c.lane5aMode)}</span> (BT-01)</li>
                     <li><strong>Staff AI (M4):</strong> <span data-testid="staff-ai-state">${if (c.staffAiEnabled) "ON" else "OFF_PRE_R1"}</span></li>
                     <li><strong>Daily Double Approval (BT-03):</strong> <span data-testid="double-approval-state">${if (c.dailyDoubleApprovalEnabled) "ON" else "DISABLED_SHADOW_DIFF_ONLY"}</span></li>
@@ -153,10 +156,10 @@ object WorkbenchHtmlRenderer {
                     """.trimIndent(),
                 )
             } else if (c.incumbentDiffRows.isNotEmpty()) {
-                append("""<p>Computed ${c.incumbentDiffRows.size} comparison rows · Exceptions requiring review: <strong data-testid="diff-exception-count">${c.diffExceptionCount}</strong></p>""")
-                append("""<table><thead><tr><th>Voucher</th><th>Account</th><th>Counterparty</th><th>OS Net</th><th>Incumbent Net</th><th>Delta</th><th>Status</th></tr></thead><tbody>""")
+                append("""<p>Computed ${c.incumbentDiffRows.size} comparison rows · Revision: <strong data-testid="diff-revision">${c.diffRevision}</strong> · Diff SHA-256: <code data-testid="diff-sha256">${escapeHtml(c.diffSha256 ?: "")}</code> · Exceptions requiring review: <strong data-testid="diff-exception-count">${c.diffExceptionCount}</strong></p>""")
+                append("""<table><thead><tr><th>Date</th><th>Voucher</th><th>Account</th><th>Counterparty</th><th>OS Net</th><th>Incumbent Net</th><th>Delta</th><th>Status</th></tr></thead><tbody>""")
                 for (d in c.incumbentDiffRows) {
-                    append("<tr><td>${escapeHtml(d.voucherNo)}</td><td>${escapeHtml(d.accountCode)}</td><td>${escapeHtml(d.counterpartyCode)}</td><td>₩${d.osNetKrw}</td><td>₩${d.incumbentNetKrw}</td><td>₩${d.deltaKrw}</td><td><span class=\"badge\">${escapeHtml(d.status)}</span></td></tr>")
+                    append("<tr><td>${escapeHtml(d.postingDate)}</td><td>${escapeHtml(d.voucherNo)}</td><td>${escapeHtml(d.accountCode)}</td><td>${escapeHtml(d.counterpartyCode)}</td><td>₩${d.osNetKrw}</td><td>₩${d.incumbentNetKrw}</td><td>₩${d.deltaKrw}</td><td><span class=\"badge\">${escapeHtml(d.status)}</span></td></tr>")
                 }
                 append("</tbody></table>")
             }
@@ -165,22 +168,85 @@ object WorkbenchHtmlRenderer {
             // Stage 4 action
             append("""<section class="card" data-testid="stage4-review-section"><h2>Stage 4: Reviewer Decision (BT-03 Diff/Exception Review — Zero Daily Double Approval)</h2>""")
             if (c.stage == WorkbenchStage.DIFF_READY) {
-                append(
-                    """
-                    <form method="POST" action="/cases/${escapeHtml(c.caseId.toString())}/review" data-testid="form-stage4-review">
-                      <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}" />
-                      <label>Decision:
-                        <select name="decision">
-                          <option value="ACCEPT_OS_DRAFT">ACCEPT_OS_DRAFT</option>
-                          <option value="ACCEPT_INCUMBENT_OVERRIDE">ACCEPT_INCUMBENT_OVERRIDE</option>
-                          <option value="FLAG_EXCEPTION">FLAG_EXCEPTION</option>
-                        </select>
-                      </label>
-                      <label>Reviewer Rationale:<input type="text" name="rationale" value="BT-03 close diff reviewed and signed" required /></label>
-                      <button type="submit" data-testid="btn-stage4-review">Sign Shadow Sample via WriteGate</button>
-                    </form>
-                    """.trimIndent(),
-                )
+                val diffSha = c.diffSha256.orEmpty()
+                val diffRev = c.diffRevision.toString()
+                if (activeStepUp != null && activeStepUp.caseId == c.caseId && activeStepUp.diffSha256 == diffSha && activeStepUp.diffRevision == c.diffRevision) {
+                    append(
+                        """
+                        <form method="POST" action="/cases/${escapeHtml(c.caseId.toString())}/review" data-testid="form-stage4-review">
+                          <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}" />
+                          <input type="hidden" name="step_up_token" value="${escapeHtml(activeStepUp.token)}" />
+                          <input type="hidden" name="diff_sha256" value="${escapeHtml(activeStepUp.diffSha256)}" />
+                          <input type="hidden" name="diff_revision" value="${escapeHtml(activeStepUp.diffRevision.toString())}" />
+                          <input type="hidden" name="decision" value="${escapeHtml(activeStepUp.decision.name)}" />
+                          <p>Step 4b — Single-use 2FA step-up verified for <strong>${escapeHtml(activeStepUp.decision.name)}</strong> (rev ${activeStepUp.diffRevision}, expires <code>${escapeHtml(activeStepUp.expiresAtUtc.toString())}</code>).</p>
+                          <label>Reviewer Rationale:<input type="text" name="rationale" value="BT-03 close diff reviewed and signed" required /></label>
+                          <button type="submit" data-testid="btn-stage4-review">Sign Shadow Sample via WriteGate</button>
+                        </form>
+                        """.trimIndent(),
+                    )
+                } else {
+                    val selectedDecision = activeChallenge?.decision ?: ReviewerDecisionKind.ACCEPT_OS_DRAFT
+                    val decisionOptionsHtml = ReviewerDecisionKind.entries.joinToString("\n") { kind ->
+                        val selectedAttr = if (kind == selectedDecision) """ selected="selected"""" else ""
+                        """<option value="${escapeHtml(kind.name)}"$selectedAttr>${escapeHtml(kind.name)}</option>"""
+                    }
+                    // PR28-R2-M03: Pure-HTML (0 JS) Step 4a-1 lets reviewer lock ANY of the 3 decisions and
+                    // re-render the exact matching canonical challenge payload before signing in Step 4a-2.
+                    append(
+                        """
+                        <form method="POST" action="/cases/${escapeHtml(c.caseId.toString())}/step-up/challenge" data-testid="form-stage4-challenge">
+                          <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}" />
+                          <input type="hidden" name="diff_sha256" value="${escapeHtml(diffSha)}" />
+                          <input type="hidden" name="diff_revision" value="${escapeHtml(diffRev)}" />
+                          <p>Step 4a-1 — Select target decision to issue a fresh single-use hardware 2FA challenge bound to that decision:</p>
+                          <label>Target Reviewer Decision:
+                            <select name="decision" data-testid="select-challenge-decision">
+                              $decisionOptionsHtml
+                            </select>
+                          </label>
+                          <button type="submit" data-testid="btn-stage4-issue-challenge">Issue Challenge for Selected Decision</button>
+                        </form>
+                        """.trimIndent(),
+                    )
+                    if (activeChallenge != null) {
+                        val chNonce = activeChallenge.challengeNonce
+                        val chExpires = activeChallenge.expiresAtUtc.toString()
+                        val chPayloadPreview = activeChallenge.canonicalMessagePreview
+                        val lockedDecision = activeChallenge.decision.name
+                        append(
+                            """
+                            <form method="POST" action="/cases/${escapeHtml(c.caseId.toString())}/step-up" data-testid="form-stage4-step-up">
+                              <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}" />
+                              <input type="hidden" name="diff_sha256" value="${escapeHtml(diffSha)}" />
+                              <input type="hidden" name="diff_revision" value="${escapeHtml(diffRev)}" />
+                              <input type="hidden" name="decision" value="${escapeHtml(lockedDecision)}" />
+                              <input type="hidden" name="challenge_nonce" value="${escapeHtml(chNonce)}" />
+                              <input type="hidden" name="challenge_expires_at_utc" value="${escapeHtml(chExpires)}" />
+                              <p>Step 4a-2 — Locked Decision: <strong data-testid="step-up-challenge-decision">${escapeHtml(lockedDecision)}</strong> · Single-Use Challenge Nonce: <code data-testid="step-up-challenge-nonce">${escapeHtml(chNonce)}</code> (expires <code>${escapeHtml(chExpires)}</code>)</p>
+                              <pre data-testid="step-up-challenge-payload">${escapeHtml(chPayloadPreview)}</pre>
+                              <label>Hardware Key Signed Assertion (Base64 ECDSA P-256 / Ed25519 over exact canonical challenge payload above):
+                                <input type="text" name="step_up_assertion" data-testid="input-step-up-assertion" required />
+                              </label>
+                              <button type="submit" data-testid="btn-stage4-step-up">Verify Fresh 2FA Step-Up</button>
+                            </form>
+                            """.trimIndent(),
+                        )
+                    } else {
+                        append("""<p data-testid="step-up-challenge-unavailable">Sign in as a distinct human reviewer with a registered hardware key to issue a Step 4a challenge.</p>""")
+                    }
+                    append(
+                        """
+                        <form method="POST" action="/cases/${escapeHtml(c.caseId.toString())}/review" data-testid="form-stage4-review">
+                          <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}" />
+                          <input type="hidden" name="diff_sha256" value="${escapeHtml(diffSha)}" />
+                          <input type="hidden" name="diff_revision" value="${escapeHtml(diffRev)}" />
+                          <p>Complete Step 4a cryptographic hardware 2FA step-up above before signing.</p>
+                          <button type="submit" disabled="disabled" data-testid="btn-stage4-review">Sign Shadow Sample via WriteGate</button>
+                        </form>
+                        """.trimIndent(),
+                    )
+                }
             } else if (c.signedT3Ref != null) {
                 append(
                     """
@@ -228,9 +294,11 @@ object WorkbenchHtmlRenderer {
                 <li><strong>Case ID:</strong> <code>${escapeHtml(c.caseId.toString())}</code></li>
                 <li><strong>T3 Sealed Act:</strong> <code>${escapeHtml(c.signedT3Ref?.toString() ?: "")}</code></li>
                 <li><strong>B1 Event:</strong> <code>${escapeHtml(c.signedB1Ref?.toString() ?: "")}</code></li>
+                <li><strong>Diff Revision / SHA-256:</strong> #${c.diffRevision} (<code>${escapeHtml(c.diffSha256 ?: "")}</code>)</li>
                 <li><strong>SW01 Offline Verdict:</strong> <strong data-testid="receipt-verdict">${escapeHtml(c.sw01Verdict ?: "UNVERIFIED")}</strong></li>
                 <li><strong>Checks Passed:</strong> ${c.sw01ChecksPassed ?: 0} / ${c.sw01ChecksTotal ?: 0}</li>
                 <li><strong>Manifest SHA-256:</strong> <code>${escapeHtml(c.sw01ManifestSha256 ?: "")}</code></li>
+                <li><strong>Verified At (UTC):</strong> <code>${escapeHtml(c.sw01VerifiedAtUtc?.toString() ?: "")}</code></li>
               </ul>
             </section>
         """.trimIndent(),

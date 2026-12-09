@@ -91,6 +91,12 @@ object WebWorkbenchDatabaseBootstrap {
             description = "Monotonic case stage check constraint and immutable signed B1/T3 trigger",
             resourcePath = "/sql/migrations/V004__web_workbench_stage_monotonicity.sql",
         ),
+        SqlMigrationSpec(
+            version = 5,
+            migrationId = "V005__web_workbench_cg4_hardening",
+            description = "CG4 hardening: maker/reviewer SoD columns, diff_sha256/diff_revision CAS, BEFORE INSERT guard, and immutable SW01 receipt trigger",
+            resourcePath = "/sql/migrations/V005__web_workbench_cg4_hardening.sql",
+        ),
     )
 
     /**
@@ -159,6 +165,18 @@ object WebWorkbenchDatabaseBootstrap {
                             source_sha256 TEXT NOT NULL,
                             PRIMARY KEY (entity_id, period_ym)
                         )
+                        """.trimIndent(),
+                    )
+                    st.execute("ALTER TABLE $projectionSchema.workbench_monthly_rollup ENABLE ROW LEVEL SECURITY")
+                    st.execute("ALTER TABLE $projectionSchema.workbench_monthly_rollup FORCE ROW LEVEL SECURITY")
+                    st.execute("DROP POLICY IF EXISTS p_rls_tenant_workbench_monthly_rollup ON $projectionSchema.workbench_monthly_rollup")
+                    st.execute(
+                        """
+                        CREATE POLICY p_rls_tenant_workbench_monthly_rollup
+                            ON $projectionSchema.workbench_monthly_rollup
+                            AS PERMISSIVE FOR ALL
+                            USING (entity_id = NULLIF(current_setting('app.current_entity_id', true), ''))
+                            WITH CHECK (entity_id = NULLIF(current_setting('app.current_entity_id', true), ''))
                         """.trimIndent(),
                     )
                     st.execute("REVOKE ALL ON SCHEMA $projectionSchema FROM PUBLIC")
@@ -324,6 +342,9 @@ object WebWorkbenchDatabaseBootstrap {
                 EXECUTE format('GRANT UPDATE ON web_workbench.shadow_workflow_case TO %I', v_mod_role);
                 IF to_regprocedure('web_workbench.fn_enforce_case_stage_monotonicity()') IS NOT NULL THEN
                     EXECUTE format('GRANT EXECUTE ON FUNCTION web_workbench.fn_enforce_case_stage_monotonicity() TO %I, %I', '${cfg.writerRole}', v_mod_role);
+                END IF;
+                IF to_regprocedure('web_workbench.fn_enforce_case_insert_initial_stage()') IS NOT NULL THEN
+                    EXECUTE format('GRANT EXECUTE ON FUNCTION web_workbench.fn_enforce_case_insert_initial_stage() TO %I, %I', '${cfg.writerRole}', v_mod_role);
                 END IF;
 
                 EXECUTE format('REVOKE EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) FROM %I', v_mod_role);

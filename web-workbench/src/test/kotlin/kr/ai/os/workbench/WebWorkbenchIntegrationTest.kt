@@ -30,11 +30,16 @@ import java.net.http.HttpResponse
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
 import java.sql.DriverManager
 import java.sql.SQLException
 import java.sql.Timestamp
 import java.time.Instant
 import java.time.LocalDate
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -62,7 +67,10 @@ class WebWorkbenchIntegrationTest {
     private lateinit var writeGate: WriteGate
     private lateinit var service: WebWorkbenchService
     private lateinit var sessionRegistry: WorkbenchSessionRegistry
+    private lateinit var makerSession: WorkbenchSession
     private lateinit var acctMgrSession: WorkbenchSession
+    private lateinit var auditorSession: WorkbenchSession
+    private lateinit var acctMgrKeyPair: KeyPair
     private lateinit var server: WebWorkbenchServer
     private lateinit var http: HttpClient
     private lateinit var sw01Dir: Path
@@ -73,12 +81,30 @@ class WebWorkbenchIntegrationTest {
     private val modelCallSpy = AtomicInteger(0)
     private var baseUrl: String = ""
 
+    private val makerActor = ActorRef(
+        actorKind = ActorKind.HUMAN,
+        actorId = "human:p2p_maker_firm1",
+        seatId = "SEAT_P2P_MAKER",
+        personTokenId = "pers_p2p_maker_firm1",
+        principalKeyId = "pkey_p2p_maker_firm1",
+        hw2faVerified = true,
+    )
+
     private val acctMgrActor = ActorRef(
         actorKind = ActorKind.HUMAN,
         actorId = "human:acct_mgr_firm1",
         seatId = "SEAT_ACCT_MGR",
         personTokenId = "pers_acct_mgr_firm1",
         principalKeyId = "pkey_acct_mgr_firm1",
+        hw2faVerified = true,
+    )
+
+    private val auditorActor = ActorRef(
+        actorKind = ActorKind.HUMAN,
+        actorId = "human:sw01_auditor_firm1",
+        seatId = "SEAT_SW01_AUDITOR",
+        personTokenId = "pers_sw01_auditor_firm1",
+        principalKeyId = "pkey_sw01_auditor_firm1",
         hw2faVerified = true,
     )
 
@@ -124,8 +150,14 @@ class WebWorkbenchIntegrationTest {
             modelCallCounter = modelCallSpy,
         )
         sessionRegistry = WorkbenchSessionRegistry()
+        makerSession = sessionRegistry.issueSession(makerActor, firm1Entity)
         acctMgrSession = sessionRegistry.issueSession(acctMgrActor, firm1Entity)
+        auditorSession = sessionRegistry.issueSession(auditorActor, firm1Entity)
+        acctMgrKeyPair = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }.generateKeyPair()
         server = WebWorkbenchServer(service, sessionRegistry = sessionRegistry, port = 0)
+        server.stepUpRegistry.registerPrincipalPublicKey(acctMgrActor.principalKeyId!!, acctMgrKeyPair.public)
         val port = server.start()
         baseUrl = "http://127.0.0.1:$port"
         http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build()
@@ -163,8 +195,13 @@ class WebWorkbenchIntegrationTest {
         val leAttr = mapOf("company_name_ko" to "(주)퍼스트섀도우")
         val reqPacks = listOf("vendor.onboarding.v1")
         val seatRowId = UUID.randomUUID()
+        val makerSeatRowId = UUID.randomUUID()
+        val auditorSeatRowId = UUID.randomUUID()
         val seatCompartments = listOf("FINANCE", "GOV")
+        val auditorRoleTags = listOf("SW01_AUDITOR")
         val holdRowId = UUID.randomUUID()
+        val makerHoldRowId = UUID.randomUUID()
+        val auditorHoldRowId = UUID.randomUUID()
         val holdIso = "$fiscalYear-01-01T00:00:00Z"
         val cpRowId = UUID.randomUUID()
         val cpExt = mapOf("biz_reg_no" to "220-81-55002")
@@ -223,7 +260,38 @@ class WebWorkbenchIntegrationTest {
                 ps.executeUpdate()
             }
             conn.prepareStatement(
+                "INSERT INTO t1_org_seat (row_id, seat_id, entity_id, seat_code, seat_kind, compartment_ids, role_tags, status, valid_from_seq) VALUES (?, 'SEAT_P2P_MAKER', ?, 'P2P_MAKER', 'INDIVIDUAL_SEAT', ?, ARRAY[]::TEXT[], 'ACTIVE', 0)",
+            ).use { ps ->
+                ps.setObject(1, makerSeatRowId)
+                ps.setString(2, eid)
+                ps.setArray(3, conn.createArrayOf("text", seatCompartments.toTypedArray()))
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO t1_org_seat (row_id, seat_id, entity_id, seat_code, seat_kind, compartment_ids, role_tags, status, valid_from_seq) VALUES (?, 'SEAT_SW01_AUDITOR', ?, 'SW01_AUDITOR', 'INDIVIDUAL_SEAT', ?, ?, 'ACTIVE', 0)",
+            ).use { ps ->
+                ps.setObject(1, auditorSeatRowId)
+                ps.setString(2, eid)
+                ps.setArray(3, conn.createArrayOf("text", seatCompartments.toTypedArray()))
+                ps.setArray(4, conn.createArrayOf("text", auditorRoleTags.toTypedArray()))
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
                 "INSERT INTO t1_person_credential (row_id, entity_id, person_token_id, principal_key_id, hw_key_id, status, valid_from_seq) VALUES (?, ?, 'pers_acct_mgr_firm1', 'pkey_acct_mgr_firm1', 'hw_acct_mgr_firm1', 'ACTIVE', 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, eid)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO t1_person_credential (row_id, entity_id, person_token_id, principal_key_id, hw_key_id, status, valid_from_seq) VALUES (?, ?, 'pers_p2p_maker_firm1', 'pkey_p2p_maker_firm1', 'hw_p2p_maker_firm1', 'ACTIVE', 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, eid)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO t1_person_credential (row_id, entity_id, person_token_id, principal_key_id, hw_key_id, status, valid_from_seq) VALUES (?, ?, 'pers_sw01_auditor_firm1', 'pkey_sw01_auditor_firm1', 'hw_sw01_auditor_firm1', 'ACTIVE', 0)",
             ).use { ps ->
                 ps.setObject(1, UUID.randomUUID())
                 ps.setString(2, eid)
@@ -233,6 +301,22 @@ class WebWorkbenchIntegrationTest {
                 "INSERT INTO t1_seat_holding (row_id, holding_id, entity_id, seat_id, person_token_id, principal_key_id, holding_type, effective_from_utc, valid_from_seq) VALUES (?, 'hold_acct_mgr', ?, 'SEAT_ACCT_MGR', 'pers_acct_mgr_firm1', 'pkey_acct_mgr_firm1', 'PRIMARY', ?, 0)",
             ).use { ps ->
                 ps.setObject(1, holdRowId)
+                ps.setString(2, eid)
+                ps.setTimestamp(3, Timestamp.from(Instant.parse(holdIso)))
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO t1_seat_holding (row_id, holding_id, entity_id, seat_id, person_token_id, principal_key_id, holding_type, effective_from_utc, valid_from_seq) VALUES (?, 'hold_p2p_maker', ?, 'SEAT_P2P_MAKER', 'pers_p2p_maker_firm1', 'pkey_p2p_maker_firm1', 'PRIMARY', ?, 0)",
+            ).use { ps ->
+                ps.setObject(1, makerHoldRowId)
+                ps.setString(2, eid)
+                ps.setTimestamp(3, Timestamp.from(Instant.parse(holdIso)))
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO t1_seat_holding (row_id, holding_id, entity_id, seat_id, person_token_id, principal_key_id, holding_type, effective_from_utc, valid_from_seq) VALUES (?, 'hold_sw01_auditor', ?, 'SEAT_SW01_AUDITOR', 'pers_sw01_auditor_firm1', 'pkey_sw01_auditor_firm1', 'PRIMARY', ?, 0)",
+            ).use { ps ->
+                ps.setObject(1, auditorHoldRowId)
                 ps.setString(2, eid)
                 ps.setTimestamp(3, Timestamp.from(Instant.parse(holdIso)))
                 ps.executeUpdate()
@@ -337,6 +421,64 @@ class WebWorkbenchIntegrationTest {
                 "seat_id" to "SEAT_ACCT_MGR",
                 "person_token_id" to "pers_acct_mgr_firm1",
                 "principal_key_id" to "pkey_acct_mgr_firm1",
+                "holding_type" to "PRIMARY",
+                "effective_from_utc" to holdIso,
+                "valid_to_utc" to null,
+                "valid_from_seq" to 0L,
+                "valid_to_seq" to null,
+            ),
+        )
+        commitGov(
+            "sys.org_seat",
+            mapOf(
+                "row_id" to makerSeatRowId.toString(),
+                "seat_id" to "SEAT_P2P_MAKER",
+                "seat_code" to "P2P_MAKER",
+                "seat_kind" to "INDIVIDUAL_SEAT",
+                "compartment_ids" to seatCompartments,
+                "role_tags" to emptyList<String>(),
+                "status" to "ACTIVE",
+                "valid_from_seq" to 0L,
+                "valid_to_seq" to null,
+            ),
+        )
+        commitGov(
+            "sys.org_seat_holding",
+            mapOf(
+                "row_id" to makerHoldRowId.toString(),
+                "holding_id" to "hold_p2p_maker",
+                "seat_id" to "SEAT_P2P_MAKER",
+                "person_token_id" to "pers_p2p_maker_firm1",
+                "principal_key_id" to "pkey_p2p_maker_firm1",
+                "holding_type" to "PRIMARY",
+                "effective_from_utc" to holdIso,
+                "valid_to_utc" to null,
+                "valid_from_seq" to 0L,
+                "valid_to_seq" to null,
+            ),
+        )
+        commitGov(
+            "sys.org_seat",
+            mapOf(
+                "row_id" to auditorSeatRowId.toString(),
+                "seat_id" to "SEAT_SW01_AUDITOR",
+                "seat_code" to "SW01_AUDITOR",
+                "seat_kind" to "INDIVIDUAL_SEAT",
+                "compartment_ids" to seatCompartments,
+                "role_tags" to auditorRoleTags,
+                "status" to "ACTIVE",
+                "valid_from_seq" to 0L,
+                "valid_to_seq" to null,
+            ),
+        )
+        commitGov(
+            "sys.org_seat_holding",
+            mapOf(
+                "row_id" to auditorHoldRowId.toString(),
+                "holding_id" to "hold_sw01_auditor",
+                "seat_id" to "SEAT_SW01_AUDITOR",
+                "person_token_id" to "pers_sw01_auditor_firm1",
+                "principal_key_id" to "pkey_sw01_auditor_firm1",
                 "holding_type" to "PRIMARY",
                 "effective_from_utc" to holdIso,
                 "valid_to_utc" to null,
@@ -502,6 +644,94 @@ class WebWorkbenchIntegrationTest {
         return http.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
     }
 
+    private fun extractHiddenInputValue(html: String, name: String): String {
+        val rx = Regex("""<input\s+type="hidden"\s+name="${Regex.escape(name)}"\s+value="([^"]*)"\s*/>""")
+        return rx.find(html)?.groupValues?.get(1)
+            ?: error("Missing hidden input '$name' in HTML")
+    }
+
+    private fun signStepUpAssertion(
+        session: WorkbenchSession,
+        caseId: UUID,
+        diffSha256: String,
+        diffRevision: Int,
+        decision: ReviewerDecisionKind,
+        challengeNonce: String,
+        challengeExpiresAtUtc: Instant,
+    ): String {
+        val msg = server.stepUpRegistry.canonicalAssertionMessage(
+            session = session,
+            caseId = caseId,
+            diffSha256 = diffSha256,
+            diffRevision = diffRevision,
+            decision = decision,
+            challengeNonce = challengeNonce,
+            challengeExpiresAtUtc = challengeExpiresAtUtc,
+        )
+        val sig = Signature.getInstance("SHA256withECDSA")
+        sig.initSign(acctMgrKeyPair.private)
+        sig.update(msg)
+        return Base64.getEncoder().encodeToString(sig.sign())
+    }
+
+    private fun issueSignedStepUpToken(
+        caseId: UUID,
+        diffSha256: String,
+        diffRevision: Int,
+        decision: ReviewerDecisionKind,
+        session: WorkbenchSession = acctMgrSession,
+    ): String {
+        val challenge = server.stepUpRegistry.issueChallenge(
+            session = session,
+            caseId = caseId,
+            diffSha256 = diffSha256,
+            diffRevision = diffRevision,
+            decision = decision,
+        )
+        val assertion = signStepUpAssertion(
+            session = session,
+            caseId = caseId,
+            diffSha256 = diffSha256,
+            diffRevision = diffRevision,
+            decision = decision,
+            challengeNonce = challenge.challengeNonce,
+            challengeExpiresAtUtc = challenge.expiresAtUtc,
+        )
+        return server.stepUpRegistry.issueStepUp(
+            session = session,
+            caseId = caseId,
+            diffSha256 = diffSha256,
+            diffRevision = diffRevision,
+            decision = decision,
+            challengeNonce = challenge.challengeNonce,
+            assertionSignatureBase64 = assertion,
+        ).token
+    }
+
+    private fun issueConsumedStepUpProof(
+        caseId: UUID,
+        diffSha256: String,
+        diffRevision: Int,
+        decision: ReviewerDecisionKind,
+        session: WorkbenchSession = acctMgrSession,
+    ): WorkbenchStepUpProof {
+        val rawToken = issueSignedStepUpToken(
+            caseId = caseId,
+            diffSha256 = diffSha256,
+            diffRevision = diffRevision,
+            decision = decision,
+            session = session,
+        )
+        return server.stepUpRegistry.verifyAndConsume(
+            rawToken = rawToken,
+            session = session,
+            caseId = caseId,
+            diffSha256 = diffSha256,
+            diffRevision = diffRevision,
+            decision = decision,
+        )
+    }
+
     private fun countWorkbenchAndCoreRows(): Long {
         var total = 0L
         DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
@@ -542,7 +772,7 @@ class WebWorkbenchIntegrationTest {
             2026-11-15,P2P-WB-001,25100,외상매입금,V-HANBIT-01,0,2200000,부품 매입 외상,TAX_INVOICE
         """.trimIndent()
 
-        // Stage 1 click: Upload flat CSV Source Doc -> redirects to /cases/{caseId}
+        // Stage 1 click: Upload flat CSV Source Doc as Maker -> redirects to /cases/{caseId}
         val uploadResp = postForm(
             "/cases/upload",
             mapOf(
@@ -551,20 +781,21 @@ class WebWorkbenchIntegrationTest {
                 "file_name" to "firm1_p2p_202611.csv",
                 "csv_payload" to sourceCsv,
             ),
+            session = makerSession,
         )
         assertEquals(303, uploadResp.statusCode())
         val casePath = uploadResp.headers().firstValue("Location").orElseThrow()
         assertTrue(casePath.startsWith("/cases/"))
-        val caseHtml1 = getPage(casePath).body()
+        val caseHtml1 = getPage(casePath, session = makerSession).body()
         assertTrue(caseHtml1.contains("btn-stage2-draft"))
         assertTrue(caseHtml1.contains("SIMULATED_ONLY"))
         assertTrue(caseHtml1.contains("OFF_PRE_R1"))
         assertTrue(caseHtml1.contains("DISABLED_SHADOW_DIFF_ONLY"))
 
         // Stage 2 click: Generate deterministic Draft (Lane 5A simulated only)
-        val draftResp = postForm("$casePath/draft", emptyMap())
+        val draftResp = postForm("$casePath/draft", emptyMap(), session = makerSession)
         assertEquals(303, draftResp.statusCode())
-        val caseHtml2 = getPage(casePath).body()
+        val caseHtml2 = getPage(casePath, session = makerSession).body()
         assertTrue(caseHtml2.contains("btn-stage3-diff"))
         assertTrue(caseHtml2.contains("P2P-WB-001"))
 
@@ -575,28 +806,61 @@ class WebWorkbenchIntegrationTest {
             2026-11-15,P2P-WB-001,13500,부가세대급금,V-HANBIT-01,200000,0,기존ERP 부가세
             2026-11-15,P2P-WB-001,25100,외상매입금,V-HANBIT-01,0,2150000,기존ERP 외상
         """.trimIndent()
-        val diffResp = postForm("$casePath/diff", mapOf("incumbent_csv" to incumbentCsv))
+        val diffResp = postForm("$casePath/diff", mapOf("incumbent_csv" to incumbentCsv), session = makerSession)
         assertEquals(303, diffResp.statusCode())
-        val caseHtml3 = getPage(casePath).body()
+        val caseHtml3 = getPage(casePath, session = acctMgrSession).body()
         assertTrue(caseHtml3.contains("AMOUNT_DRIFT"))
         assertTrue(caseHtml3.contains("btn-stage4-review"))
 
-        // Stage 4 click: Operator Diff/Exception Review (BT-03) -> commits real signed sample through WriteGate!
+        // Stage 4a click (0 JS pure HTML): Fresh single-use 2FA challenge + ECDSA P-256 hardware assertion bound to (caseId, diff_sha256, diff_revision, decision)
+        val caseUuid = UUID.fromString(casePath.removePrefix("/cases/"))
+        val diffShaHtml = extractHiddenInputValue(caseHtml3, "diff_sha256")
+        val diffRevHtml = extractHiddenInputValue(caseHtml3, "diff_revision")
+        val challengeNonceHtml = extractHiddenInputValue(caseHtml3, "challenge_nonce")
+        val challengeExpiresHtml = extractHiddenInputValue(caseHtml3, "challenge_expires_at_utc")
+        val stepUpAssertion = signStepUpAssertion(
+            session = acctMgrSession,
+            caseId = caseUuid,
+            diffSha256 = diffShaHtml,
+            diffRevision = diffRevHtml.toInt(),
+            decision = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
+            challengeNonce = challengeNonceHtml,
+            challengeExpiresAtUtc = Instant.parse(challengeExpiresHtml),
+        )
+        val stepUpResp = postForm(
+            "$casePath/step-up",
+            mapOf(
+                "decision" to "ACCEPT_OS_DRAFT",
+                "diff_sha256" to diffShaHtml,
+                "diff_revision" to diffRevHtml,
+                "challenge_nonce" to challengeNonceHtml,
+                "step_up_assertion" to stepUpAssertion,
+            ),
+            session = acctMgrSession,
+        )
+        assertEquals(200, stepUpResp.statusCode(), "Stage 4a step-up failed: ${stepUpResp.body()}")
+        val stepUpTokenHtml = extractHiddenInputValue(stepUpResp.body(), "step_up_token")
+
+        // Stage 4b click: Reviewer Decision (distinct checker != maker, BT-03) -> commits real signed sample through WriteGate!
         val reviewResp = postForm(
             "$casePath/review",
             mapOf(
                 "decision" to "ACCEPT_OS_DRAFT",
                 "rationale" to "Confirmed 50,000 KRW incumbent ERP omission on 50100; OS draft accurate",
+                "diff_sha256" to diffShaHtml,
+                "diff_revision" to diffRevHtml,
+                "step_up_token" to stepUpTokenHtml,
             ),
+            session = acctMgrSession,
         )
         assertEquals(303, reviewResp.statusCode(), "Stage 4 review failed: ${reviewResp.body()}")
-        val caseHtml4 = getPage(casePath).body()
+        val caseHtml4 = getPage(casePath, session = auditorSession).body()
         assertTrue(caseHtml4.contains("ACCEPT_OS_DRAFT"))
         assertTrue(caseHtml4.contains("signed-t3-ref"))
         assertTrue(caseHtml4.contains("btn-stage5-sw01"))
 
-        // Stage 5 click: Export zero-PII SW01 bundle under l0_auditor_readonly & run real Sw01OfflineVerifier!
-        val sw01Resp = postForm("$casePath/verify-sw01", emptyMap())
+        // Stage 5 click: Export zero-PII SW01 bundle under entity-scoped auditor session & run real Sw01OfflineVerifier!
+        val sw01Resp = postForm("$casePath/verify-sw01", emptyMap(), session = auditorSession)
         assertEquals(303, sw01Resp.statusCode(), "Stage 5 SW01 verify failed: ${sw01Resp.body()}")
         val caseHtml5 = getPage(casePath).body()
         val sw01ReceiptDb = writerPool.connection.use { conn ->
@@ -760,12 +1024,13 @@ class WebWorkbenchIntegrationTest {
                 }
             }
 
-            // Forward v1 -> v2 + V003 FORCE RLS + V004 monotonic stage evolution without data loss + idempotent replay + deterministic projection rebuild.
+            // Forward v1 -> v2 + V003 FORCE RLS + V004 monotonic stage + V005 CG4 hardening evolution without data loss + idempotent replay + deterministic projection rebuild.
             val v2Rep = WebWorkbenchDatabaseBootstrap.applyForwardMigrations(drillCfg)
-            assertEquals(3, v2Rep.newlyApplied.size)
+            assertEquals(4, v2Rep.newlyApplied.size)
             assertEquals("V002__web_workbench_v2_evolution", v2Rep.newlyApplied[0].migrationId)
             assertEquals("V003__web_workbench_force_rls_and_fks", v2Rep.newlyApplied[1].migrationId)
             assertEquals("V004__web_workbench_stage_monotonicity", v2Rep.newlyApplied[2].migrationId)
+            assertEquals("V005__web_workbench_cg4_hardening", v2Rep.newlyApplied[3].migrationId)
             assertEquals(0, WebWorkbenchDatabaseBootstrap.applyForwardMigrations(drillCfg).newlyApplied.size)
 
             val proj1 = WebWorkbenchDatabaseBootstrap.executeTestEphemeralProjectionRebuildDrill(drillCfg, firm1Entity)
@@ -821,16 +1086,26 @@ class WebWorkbenchIntegrationTest {
             2026-11-18,P2P-GATE-1,50100,상품매입,V-HANBIT-01,1000000,0,게이트 검증,TAX_INVOICE
             2026-11-18,P2P-GATE-1,25100,외상매입금,V-HANBIT-01,0,1000000,게이트 검증,TAX_INVOICE
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
-        val created = service.stage1UploadSourceDoc(firm1Entity, "gate_test.csv", sampleCsv)
-        val drafted = service.stage2GenerateDraft(created.caseId)
+        val created = service.stage1UploadSourceDoc(firm1Entity, "gate_test.csv", sampleCsv, makerActor = makerActor)
+        val drafted = service.stage2GenerateDraft(created.caseId, actor = makerActor)
         assertEquals(WorkbenchStage.DRAFT_READY, drafted.stage)
 
+        val dummyDiffSha = "sha256:" + "0".repeat(64)
+        val skipDiffProof = issueConsumedStepUpProof(
+            caseId = drafted.caseId,
+            diffSha256 = dummyDiffSha,
+            diffRevision = 1,
+            decision = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
+        )
         val skipDiffErr = assertFailsWith<WebWorkbenchError> {
             service.stage4SubmitReviewerDecision(
                 caseId = drafted.caseId,
                 reviewerActor = acctMgrActor,
                 decision = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
                 rationaleNote = "Attempting to skip Stage 3 diff",
+                expectedDiffSha256 = dummyDiffSha,
+                expectedDiffRevision = 1,
+                stepUpProof = skipDiffProof,
             )
         }
         assertEquals("ERR_WORKBENCH_STAGE_ORDER", skipDiffErr.code)
@@ -974,18 +1249,22 @@ class WebWorkbenchIntegrationTest {
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
 
         fun prepareDiffReadyCase(fileTag: String): ShadowWorkflowCaseView {
-            val c1 = service.stage1UploadSourceDoc(firm1Entity, "$fileTag.csv", sampleCsv)
-            service.stage2GenerateDraft(c1.caseId)
-            return service.stage3ComputeIncumbentDiff(c1.caseId, sampleCsv)
+            val c1 = service.stage1UploadSourceDoc(firm1Entity, "$fileTag.csv", sampleCsv, makerActor = makerActor)
+            service.stage2GenerateDraft(c1.caseId, actor = makerActor)
+            return service.stage3ComputeIncumbentDiff(c1.caseId, sampleCsv, actor = makerActor)
         }
 
         // (a) FLAG_EXCEPTION MUST post 0 rows into STATUTORY public.ledger_leg and mark event status EXCEPTION_FLAGGED.
         val flagCase = prepareDiffReadyCase("bl02_flag")
+        val flagDiffSha = assertNotNull(flagCase.diffSha256)
         val flagged = service.stage4SubmitReviewerDecision(
             caseId = flagCase.caseId,
             reviewerActor = acctMgrActor,
             decision = ReviewerDecisionKind.FLAG_EXCEPTION,
             rationaleNote = "Flagged discrepancy for accounting manager investigation",
+            expectedDiffSha256 = flagDiffSha,
+            expectedDiffRevision = flagCase.diffRevision,
+            stepUpProof = issueConsumedStepUpProof(flagCase.caseId, flagDiffSha, flagCase.diffRevision, ReviewerDecisionKind.FLAG_EXCEPTION),
         )
         assertNotNull(flagged.signedB1Ref)
         writerPool.connection.use { conn ->
@@ -1009,11 +1288,15 @@ class WebWorkbenchIntegrationTest {
 
         // (b) ACCEPT_INCUMBENT_OVERRIDE MUST post 0 rejected OS draft legs into STATUTORY public.ledger_leg.
         val overrideCase = prepareDiffReadyCase("bl02_override")
+        val overrideDiffSha = assertNotNull(overrideCase.diffSha256)
         val overridden = service.stage4SubmitReviewerDecision(
             caseId = overrideCase.caseId,
             reviewerActor = acctMgrActor,
             decision = ReviewerDecisionKind.ACCEPT_INCUMBENT_OVERRIDE,
             rationaleNote = "Incumbent ERP journal entry is authoritative; do not post rejected OS draft",
+            expectedDiffSha256 = overrideDiffSha,
+            expectedDiffRevision = overrideCase.diffRevision,
+            stepUpProof = issueConsumedStepUpProof(overrideCase.caseId, overrideDiffSha, overrideCase.diffRevision, ReviewerDecisionKind.ACCEPT_INCUMBENT_OVERRIDE),
         )
         assertNotNull(overridden.signedB1Ref)
         writerPool.connection.use { conn ->
@@ -1037,6 +1320,15 @@ class WebWorkbenchIntegrationTest {
 
         // (c) CountDownLatch concurrent double-POST /cases/{id}/review -> strictly ONE 200, ONE 409, ONE B1 event, 3 legs!
         val raceCase = prepareDiffReadyCase("bl02_race")
+        val raceDiffSha = assertNotNull(raceCase.diffSha256)
+        val raceStepUpTokens = (1..2).map {
+            issueSignedStepUpToken(
+                caseId = raceCase.caseId,
+                diffSha256 = raceDiffSha,
+                diffRevision = raceCase.diffRevision,
+                decision = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
+            )
+        }
         val startLatch = CountDownLatch(1)
         val readyLatch = CountDownLatch(2)
         val pool = Executors.newFixedThreadPool(2)
@@ -1047,7 +1339,13 @@ class WebWorkbenchIntegrationTest {
                     startLatch.await()
                     val resp = postForm(
                         "/cases/${raceCase.caseId}/review",
-                        mapOf("decision" to "ACCEPT_OS_DRAFT", "rationale" to "Concurrent race attempt #$idx"),
+                        mapOf(
+                            "decision" to "ACCEPT_OS_DRAFT",
+                            "rationale" to "Concurrent race attempt #$idx",
+                            "diff_sha256" to raceDiffSha,
+                            "diff_revision" to raceCase.diffRevision.toString(),
+                            "step_up_token" to raceStepUpTokens[idx - 1],
+                        ),
                         acceptJson = true,
                     )
                     resp.statusCode()
@@ -1091,9 +1389,9 @@ class WebWorkbenchIntegrationTest {
             2026-11-20,P2P-BL03-1,50100,상품매입,V-HANBIT-01,500000,0,보안 검증,TAX_INVOICE
             2026-11-20,P2P-BL03-1,25100,외상매입금,V-HANBIT-01,0,500000,보안 검증,TAX_INVOICE
         """.trimIndent()
-        val seededCase = service.stage1UploadSourceDoc(firm1Entity, "bl03_seed.csv", sampleCsv.toByteArray(StandardCharsets.UTF_8))
-        service.stage2GenerateDraft(seededCase.caseId)
-        service.stage3ComputeIncumbentDiff(seededCase.caseId, sampleCsv.toByteArray(StandardCharsets.UTF_8))
+        val seededCase = service.stage1UploadSourceDoc(firm1Entity, "bl03_seed.csv", sampleCsv.toByteArray(StandardCharsets.UTF_8), makerActor = makerActor)
+        service.stage2GenerateDraft(seededCase.caseId, actor = makerActor)
+        service.stage3ComputeIncumbentDiff(seededCase.caseId, sampleCsv.toByteArray(StandardCharsets.UTF_8), actor = makerActor)
 
         val beforeRows = countWorkbenchAndCoreRows()
 
@@ -1220,7 +1518,7 @@ class WebWorkbenchIntegrationTest {
             2026-11-15,V-BAD-2,25100,외상매입금,V-HANBIT-01,0,1000000,대변만 있는 전표2
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
         val unbalErr = assertFailsWith<WebWorkbenchError> {
-            service.stage1UploadSourceDoc(firm1Entity, "imbalanced_vouchers.csv", multiVoucherImbalancedCsv)
+            service.stage1UploadSourceDoc(firm1Entity, "imbalanced_vouchers.csv", multiVoucherImbalancedCsv, makerActor = makerActor)
         }
         assertEquals("ERR_WORKBENCH_UNBALANCED_VOUCHER", unbalErr.code)
         assertEquals(422, unbalErr.httpStatus)
@@ -1234,7 +1532,7 @@ class WebWorkbenchIntegrationTest {
             2026-11-15,V-P2,25100,외상매입금,V-HANBIT-01,0,200000,11월 전표
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
         val multiPeriodErr = assertFailsWith<WebWorkbenchError> {
-            service.stage1UploadSourceDoc(firm1Entity, "multi_period.csv", multiPeriodCsv)
+            service.stage1UploadSourceDoc(firm1Entity, "multi_period.csv", multiPeriodCsv, makerActor = makerActor)
         }
         assertEquals("ERR_WORKBENCH_MULTI_PERIOD_UPLOAD", multiPeriodErr.code)
         assertEquals(422, multiPeriodErr.httpStatus)
@@ -1255,11 +1553,21 @@ class WebWorkbenchIntegrationTest {
             2025-11-15,P2P-FY2025-1,50100,상품매입,V-HANBIT-01,800000,0,2025년 매입,TAX_INVOICE
             2025-11-15,P2P-FY2025-1,25100,외상매입금,V-HANBIT-01,0,800000,2025년 외상,TAX_INVOICE
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
-        val c2025 = fy2025Service.stage1UploadSourceDoc(fy2025Entity, "fy2025.csv", fy2025Csv)
-        fy2025Service.stage2GenerateDraft(c2025.caseId)
-        fy2025Service.stage3ComputeIncumbentDiff(c2025.caseId, fy2025Csv)
-        fy2025Service.stage4SubmitReviewerDecision(c2025.caseId, acctMgrActor, ReviewerDecisionKind.ACCEPT_OS_DRAFT, "FY2025 signed")
-        val (verified2025, sw01Report2025) = fy2025Service.stage5VerifySw01Receipt(c2025.caseId)
+        val c2025 = fy2025Service.stage1UploadSourceDoc(fy2025Entity, "fy2025.csv", fy2025Csv, makerActor = makerActor)
+        fy2025Service.stage2GenerateDraft(c2025.caseId, actor = makerActor)
+        val c2025Diff = fy2025Service.stage3ComputeIncumbentDiff(c2025.caseId, fy2025Csv, actor = makerActor)
+        val fy2025ReviewerSession = sessionRegistry.issueSession(acctMgrActor, fy2025Entity)
+        val fy2025DiffSha = assertNotNull(c2025Diff.diffSha256)
+        fy2025Service.stage4SubmitReviewerDecision(
+            caseId = c2025.caseId,
+            reviewerActor = acctMgrActor,
+            decision = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
+            rationaleNote = "FY2025 signed",
+            expectedDiffSha256 = fy2025DiffSha,
+            expectedDiffRevision = c2025Diff.diffRevision,
+            stepUpProof = issueConsumedStepUpProof(c2025.caseId, fy2025DiffSha, c2025Diff.diffRevision, ReviewerDecisionKind.ACCEPT_OS_DRAFT, session = fy2025ReviewerSession),
+        )
+        val (verified2025, sw01Report2025) = fy2025Service.stage5VerifySw01Receipt(c2025.caseId, auditorActor = auditorActor)
         assertEquals("PASS", verified2025.sw01Verdict, "FY2025 SW01 failed: ${sw01Report2025.defects}")
         assertEquals(sw01Report2025.checksTotal, sw01Report2025.checksPassed)
         val manifest2025 = CanonicalJson.mapper.readTree(Path.of(sw01Report2025.bundleDir).resolve("exit_manifest_v1.json").toFile())
@@ -1298,14 +1606,24 @@ class WebWorkbenchIntegrationTest {
         // =========================================================================
         // BLOCKER-1: Stage rewind (/diff & /draft after REVIEWER_SIGNED / SW01_VERIFIED) -> HTTP 409 + DB trigger block!
         // =========================================================================
-        val c1 = service.stage1UploadSourceDoc(firm1Entity, "r2_bl1.csv", sampleCsv.toByteArray(StandardCharsets.UTF_8))
-        service.stage2GenerateDraft(c1.caseId)
-        service.stage3ComputeIncumbentDiff(c1.caseId, sampleCsv.toByteArray(StandardCharsets.UTF_8))
+        val c1 = service.stage1UploadSourceDoc(firm1Entity, "r2_bl1.csv", sampleCsv.toByteArray(StandardCharsets.UTF_8), makerActor = makerActor)
+        service.stage2GenerateDraft(c1.caseId, actor = makerActor)
+        val c1Diff = service.stage3ComputeIncumbentDiff(c1.caseId, sampleCsv.toByteArray(StandardCharsets.UTF_8), actor = makerActor)
+        val c1DiffSha = assertNotNull(c1Diff.diffSha256)
+        val duplicateStepUpToken = issueSignedStepUpToken(
+            caseId = c1.caseId,
+            diffSha256 = c1DiffSha,
+            diffRevision = c1Diff.diffRevision,
+            decision = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
+        )
         val signed = service.stage4SubmitReviewerDecision(
             caseId = c1.caseId,
             reviewerActor = acctMgrActor,
             decision = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
             rationaleNote = "Initial single statutory posting",
+            expectedDiffSha256 = c1DiffSha,
+            expectedDiffRevision = c1Diff.diffRevision,
+            stepUpProof = issueConsumedStepUpProof(c1.caseId, c1DiffSha, c1Diff.diffRevision, ReviewerDecisionKind.ACCEPT_OS_DRAFT),
         )
         assertEquals(WorkbenchStage.REVIEWER_SIGNED, signed.stage)
         val initialB1 = assertNotNull(signed.signedB1Ref)
@@ -1322,7 +1640,13 @@ class WebWorkbenchIntegrationTest {
         // Second POST /review MUST also fail 409 and leave strictly 1 B1 event & 3 legs!
         val secondReviewResp = postForm(
             "/cases/${c1.caseId}/review",
-            mapOf("decision" to "ACCEPT_OS_DRAFT", "rationale" to "Duplicate attempt"),
+            mapOf(
+                "decision" to "ACCEPT_OS_DRAFT",
+                "rationale" to "Duplicate attempt",
+                "diff_sha256" to c1DiffSha,
+                "diff_revision" to c1Diff.diffRevision.toString(),
+                "step_up_token" to duplicateStepUpToken,
+            ),
             acceptJson = true,
         )
         assertEquals(409, secondReviewResp.statusCode())
@@ -1332,7 +1656,7 @@ class WebWorkbenchIntegrationTest {
         assertEquals(409, rewindDraftResp1.statusCode(), "BLOCKER-1: POST /draft after REVIEWER_SIGNED must return 409")
 
         // Advance to SW01_VERIFIED, then verify BOTH /draft and /diff return 409!
-        val (verified, sw01Report) = service.stage5VerifySw01Receipt(c1.caseId)
+        val (verified, sw01Report) = service.stage5VerifySw01Receipt(c1.caseId, auditorActor = auditorActor)
         assertEquals(WorkbenchStage.SW01_VERIFIED, verified.stage)
         assertEquals("PASS", sw01Report.verdict)
         assertEquals(409, postForm("/cases/${c1.caseId}/draft", emptyMap(), acceptJson = true).statusCode())
@@ -1550,11 +1874,20 @@ class WebWorkbenchIntegrationTest {
         // MAJOR-1 (R3): Signed shadow_workflow_case columns MUST be immutable via SQL UPDATE under l0_mod_writer_web_workbench,
         // while Stage 5 SW01_VERIFIED update still succeeds!
         // =========================================================================
-        val c1 = service.stage1UploadSourceDoc(firm1Entity, "r3_mj1.csv", sampleCsv.toByteArray(StandardCharsets.UTF_8))
-        service.stage2GenerateDraft(c1.caseId)
-        service.stage3ComputeIncumbentDiff(c1.caseId, sampleCsv.toByteArray(StandardCharsets.UTF_8))
-        service.stage4SubmitReviewerDecision(c1.caseId, acctMgrActor, ReviewerDecisionKind.ACCEPT_OS_DRAFT, "Signed cleanly")
-        val (verified, report1) = service.stage5VerifySw01Receipt(c1.caseId)
+        val c1 = service.stage1UploadSourceDoc(firm1Entity, "r3_mj1.csv", sampleCsv.toByteArray(StandardCharsets.UTF_8), makerActor = makerActor)
+        service.stage2GenerateDraft(c1.caseId, actor = makerActor)
+        val c1Diff = service.stage3ComputeIncumbentDiff(c1.caseId, sampleCsv.toByteArray(StandardCharsets.UTF_8), actor = makerActor)
+        val c1DiffSha = assertNotNull(c1Diff.diffSha256)
+        service.stage4SubmitReviewerDecision(
+            caseId = c1.caseId,
+            reviewerActor = acctMgrActor,
+            decision = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
+            rationaleNote = "Signed cleanly",
+            expectedDiffSha256 = c1DiffSha,
+            expectedDiffRevision = c1Diff.diffRevision,
+            stepUpProof = issueConsumedStepUpProof(c1.caseId, c1DiffSha, c1Diff.diffRevision, ReviewerDecisionKind.ACCEPT_OS_DRAFT),
+        )
+        val (verified, report1) = service.stage5VerifySw01Receipt(c1.caseId, auditorActor = auditorActor)
         assertEquals(WorkbenchStage.SW01_VERIFIED, verified.stage)
         assertEquals("PASS", report1.verdict)
 
@@ -1587,8 +1920,8 @@ class WebWorkbenchIntegrationTest {
             conn.rollback()
         }
 
-        // Re-running Stage 5 SW01 verification on SW01_VERIFIED case MUST still succeed cleanly!
-        val (reVerified, report2) = service.stage5VerifySw01Receipt(c1.caseId)
+        // Re-running Stage 5 SW01 verification on SW01_VERIFIED case MUST still succeed cleanly (append-only audit, immutable original receipt)!
+        val (reVerified, report2) = service.stage5VerifySw01Receipt(c1.caseId, auditorActor = auditorActor)
         assertEquals(WorkbenchStage.SW01_VERIFIED, reVerified.stage)
         assertEquals("PASS", report2.verdict)
 
