@@ -974,21 +974,21 @@ class TwoBoxTelemetryService(
             )
             throw Layer0Error(
                 "ERR_US_LOGGING_SAAS_FORBIDDEN",
-                "FB-1.2/2.6 permanently bans exporting telemetry/traces to third-party US logging SaaS '$host'",
+                "FB-1.2/2.6 permanently bans exporting telemetry/traces to third-party US logging SaaS destinations",
             )
         }
 
         if (BANNED_OUTSOURCED_SOC_TOKENS.any { host.contains(it) || fullLower.contains(it) }) {
             throw Layer0Error(
                 "ERR_OUTSOURCED_SOC_FORBIDDEN",
-                "WR-05 bans outsourced third-party SOC destinations ('$host'); run 100% in-house monitoring",
+                "WR-05 bans outsourced third-party SOC destinations; run 100% in-house monitoring",
             )
         }
 
         val scheme = uri.scheme?.lowercase() ?: ""
         val isLoopback = host == "127.0.0.1" || host == "localhost"
         if (scheme != "https" && !(allowLoopbackStore3ForTest && scheme == "http" && isLoopback)) {
-            throw Layer0Error("ERR_TLS_1_3_REQUIRED", "Store 3 export requires TLS 1.3 HTTPS, got scheme='$scheme' host='$host'")
+            throw Layer0Error("ERR_TLS_1_3_REQUIRED", "Store 3 export requires TLS 1.3 HTTPS")
         }
 
         val effectivePort = if (uri.port > 0) uri.port else if (scheme == "https") 443 else 80
@@ -1004,7 +1004,7 @@ class TwoBoxTelemetryService(
             )
             throw Layer0Error(
                 "ERR_US_LOGGING_SAAS_FORBIDDEN",
-                "Store 3 destination '$host:$effectivePort' is not on the approved Seoul Store 3 allow-list",
+                "Store 3 destination is not on the approved Seoul Store 3 allow-list",
             )
         }
 

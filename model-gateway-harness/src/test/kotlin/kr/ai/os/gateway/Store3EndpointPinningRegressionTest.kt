@@ -346,6 +346,76 @@ class Store3EndpointPinningRegressionTest {
         assertEquals(rowsBefore, countExportRows(entityMain), "Zero export rows may be logged on malformed or missing-host URLs")
     }
 
+    @Test
+    fun `test05 allowlist scheme and banned destination rejections use fixed error text without echoing caller hostname`() {
+        val envelope = validBox2Envelope()
+        val callsBefore = httpCallCount.get()
+        val rowsBefore = countExportRows(entityMain)
+
+        for (unapprovedUrl in listOf(
+            "https://customer-123.example.invalid/store3/ingest",
+            "https://customer-123.example.invalid:8443/store3/ingest",
+        )) {
+            val err = assertFailsWith<Layer0Error>("Unapproved Store 3 URL must fail: $unapprovedUrl") {
+                telemetryService.exportToStore3(entityMain, unapprovedUrl, envelope, baseNow)
+            }
+            assertEquals("ERR_US_LOGGING_SAAS_FORBIDDEN", err.code)
+            assertEquals("Store 3 destination is not on the approved Seoul Store 3 allow-list", err.message)
+            assertFalse(err.message.orEmpty().contains("customer-123"))
+            assertFalse(err.message.orEmpty().contains("example.invalid"))
+            assertFalse(err.message.orEmpty().contains("8443"))
+        }
+
+        val usSaasErr = assertFailsWith<Layer0Error> {
+            telemetryService.exportToStore3(
+                entityMain,
+                "https://customer-123.datadoghq.com/store3/ingest",
+                envelope,
+                baseNow,
+            )
+        }
+        assertEquals("ERR_US_LOGGING_SAAS_FORBIDDEN", usSaasErr.code)
+        assertEquals(
+            "FB-1.2/2.6 permanently bans exporting telemetry/traces to third-party US logging SaaS destinations",
+            usSaasErr.message,
+        )
+        assertFalse(usSaasErr.message.orEmpty().contains("customer-123"))
+        assertFalse(usSaasErr.message.orEmpty().contains("datadoghq.com"))
+
+        val socErr = assertFailsWith<Layer0Error> {
+            telemetryService.exportToStore3(
+                entityMain,
+                "https://customer-123.ahnlab.com/store3/ingest",
+                envelope,
+                baseNow,
+            )
+        }
+        assertEquals("ERR_OUTSOURCED_SOC_FORBIDDEN", socErr.code)
+        assertEquals(
+            "WR-05 bans outsourced third-party SOC destinations; run 100% in-house monitoring",
+            socErr.message,
+        )
+        assertFalse(socErr.message.orEmpty().contains("customer-123"))
+        assertFalse(socErr.message.orEmpty().contains("ahnlab.com"))
+
+        for (nonTlsUrl in listOf(
+            "http://customer-123.example.invalid/store3/ingest",
+            "ftp://customer-123.example.invalid/store3/ingest",
+        )) {
+            val tlsErr = assertFailsWith<Layer0Error>("Non-HTTPS Store 3 URL must fail: $nonTlsUrl") {
+                telemetryService.exportToStore3(entityMain, nonTlsUrl, envelope, baseNow)
+            }
+            assertEquals("ERR_TLS_1_3_REQUIRED", tlsErr.code)
+            assertEquals("Store 3 export requires TLS 1.3 HTTPS", tlsErr.message)
+            assertFalse(tlsErr.message.orEmpty().contains("customer-123"))
+            assertFalse(tlsErr.message.orEmpty().contains("example.invalid"))
+            assertFalse(tlsErr.message.orEmpty().contains("ftp"))
+        }
+
+        assertEquals(callsBefore, httpCallCount.get(), "Zero live HTTP requests may leave on rejected Store 3 destinations")
+        assertEquals(rowsBefore, countExportRows(entityMain), "Zero export rows may be logged on rejected Store 3 destinations")
+    }
+
     private fun validBox2Envelope(): Map<String, Any?> = mapOf(
         "schema_version" to "Store3NumbersOnlyV1",
         "tenant_opaque_hash" to "tnt_0123456789abcdef",
