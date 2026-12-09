@@ -1,8 +1,10 @@
 package kr.ai.os.onboarding
 
 import com.zaxxer.hikari.HikariDataSource
+import kr.ai.os.core.ActorRef
 import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.EntityId
+import kr.ai.os.core.WriteGate
 import java.sql.Timestamp
 import java.time.Instant
 import java.util.UUID
@@ -75,8 +77,16 @@ object ConventionClusterDeduplicator {
     }
 
     fun buildClusterKey(category: ConventionCategory, finding: Sw00DiagnosticFinding): String {
-        val explicit = finding.brakeBClusterKey?.takeIf { it.isNotBlank() }
-        if (explicit != null) return explicit
+        val explicit = finding.brakeBClusterKey?.trim()?.takeIf { it.isNotEmpty() }
+        // CG4 Major #10: Always scope explicit brakeBClusterKey to `category.name` so one category can NEVER
+        // inherit or suppress findings from a different convention category.
+        if (explicit != null) {
+            return if (explicit == category.name || explicit.startsWith("${category.name}:")) {
+                explicit
+            } else {
+                "${category.name}:$explicit"
+            }
+        }
         val acct = finding.detail["account_code"]?.toString().orEmpty()
         val pattern = finding.detail["pattern_key"]?.toString()
             ?: finding.detail["counterparty_code"]?.toString().orEmpty()
@@ -193,8 +203,16 @@ object ConventionClusterDeduplicator {
         if (AI_SEAT_PREFIX_REGEX.containsMatchIn(seat)) {
             throw OnboardingError("ERR_AGENT_NO_JEONGYEOL", "AI/AGENT seat '$seat' cannot ratify convention cluster rules")
         }
-        if (resolution.clusterKey.isBlank()) {
+        val key = resolution.clusterKey.trim()
+        if (key.isEmpty()) {
             throw OnboardingError("ERR_CONV_CLUSTER_INVALID_KEY", "clusterKey must not be blank")
+        }
+        // CG4 Major #10: Enforce category scoping on persisted cluster keys.
+        if (key != resolution.category.name && !key.startsWith("${resolution.category.name}:")) {
+            throw OnboardingError(
+                "ERR_CONV_CLUSTER_INVALID_KEY",
+                "clusterKey '$key' must be scoped to category '${resolution.category.name}'",
+            )
         }
         if (resolution.collapsedRowCount < 1) {
             throw OnboardingError("ERR_CONV_CLUSTER_EMPTY", "collapsedRowCount must be >= 1")
@@ -202,8 +220,19 @@ object ConventionClusterDeduplicator {
     }
 }
 
-class ConventionClusterService(private val writerPool: HikariDataSource) {
-    fun persistClusterResolution(resolution: RatifiedClusterResolution): String {
+class ConventionClusterService(
+    private val writerPool: HikariDataSource,
+    private val writeGate: WriteGate = WriteGate(writerPool),
+) {
+    /**
+     * Persists a ratified convention cluster resolution under verified tenant-bound human finance seat
+     * authority (`CG4-OB-B11`). On `(entity_id, cluster_key)` conflict, verifies category/disposition
+     * compatibility and returns the winning persisted `rule_sha256` (`CG4` Major #10).
+     */
+    fun persistClusterResolution(
+        resolution: RatifiedClusterResolution,
+        actor: ActorRef,
+    ): String {
         ConventionClusterDeduplicator.validateResolution(resolution)
         val ruleSha = CanonicalJson.sha256Tagged(
             CanonicalJson.serialize(
@@ -217,20 +246,28 @@ class ConventionClusterService(private val writerPool: HikariDataSource) {
                 ),
             ),
         )
-        writerPool.connection.use { conn ->
-            conn.autoCommit = false
-            try {
-                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, resolution.entityId.value)
-                conn.prepareStatement(
-                    """
+        return writeGate.withEntityChainTx(
+            entityId = resolution.entityId,
+            requestedNowUtc = null,
+        ) { tx ->
+            verifyOnboardingFinanceSeat(
+                tx = tx,
+                actor = actor,
+                claimedSeatIds = listOf(resolution.resolvedBySeatId),
+            )
+            val exec = tx.moduleExecutor()
+            val insertedSha = exec.queryModuleOwnedWriteReturning(
+                allowedSchema = "onboarding",
+                sql = """
                     INSERT INTO onboarding.convention_cluster_rule (
                         cluster_rule_id, entity_id, cluster_key, convention_category,
                         resolution_disposition, resolved_by_seat_id, collapsed_row_count,
                         sample_doc_ids, rule_sha256, resolved_at_utc
                     ) VALUES (?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT (entity_id, cluster_key) DO NOTHING
-                    """.trimIndent(),
-                ).use { ps ->
+                    RETURNING rule_sha256
+                """.trimIndent(),
+                binder = { ps ->
                     ps.setObject(1, resolution.clusterRuleId)
                     ps.setString(2, resolution.entityId.value)
                     ps.setString(3, resolution.clusterKey)
@@ -238,18 +275,48 @@ class ConventionClusterService(private val writerPool: HikariDataSource) {
                     ps.setString(5, resolution.disposition.name)
                     ps.setString(6, resolution.resolvedBySeatId)
                     ps.setInt(7, resolution.collapsedRowCount)
-                    ps.setArray(8, conn.createArrayOf("text", resolution.sampleDocIds.toTypedArray()))
+                    ps.setArray(8, exec.createArrayOf("text", resolution.sampleDocIds.toTypedArray()))
                     ps.setString(9, ruleSha)
                     ps.setTimestamp(10, Timestamp.from(resolution.resolvedAtUtc))
-                    ps.executeUpdate()
-                }
-                conn.commit()
-            } catch (e: Throwable) {
-                runCatching { conn.rollback() }
-                throw e
+                },
+                mapper = { rs -> if (rs.next()) rs.getString("rule_sha256") else null },
+            )
+            if (insertedSha != null) {
+                return@withEntityChainTx insertedSha
             }
+            // Conflict on (entity_id, cluster_key): query winning row and reject conflicting category/disposition.
+            val existing = tx.queryReadOnly(
+                sql = """
+                    SELECT convention_category, resolution_disposition, rule_sha256
+                    FROM onboarding.convention_cluster_rule
+                    WHERE entity_id = ? AND cluster_key = ?
+                """.trimIndent(),
+                binder = { ps ->
+                    ps.setString(1, resolution.entityId.value)
+                    ps.setString(2, resolution.clusterKey)
+                },
+                mapper = { rs ->
+                    if (!rs.next()) null
+                    else Triple(
+                        rs.getString("convention_category"),
+                        rs.getString("resolution_disposition"),
+                        rs.getString("rule_sha256"),
+                    )
+                },
+            ) ?: throw OnboardingError(
+                "ERR_CONV_CLUSTER_CONFLICT",
+                "Cluster key '${resolution.clusterKey}' conflicted on insert but winning row was unreadable",
+            )
+            val (existingCategory, existingDisposition, winningRuleSha) = existing
+            if (existingCategory != resolution.category.name || existingDisposition != resolution.disposition.name) {
+                throw OnboardingError(
+                    "ERR_CONV_CLUSTER_CONFLICT",
+                    "Cluster key '${resolution.clusterKey}' already persisted with category=$existingCategory " +
+                        "disposition=$existingDisposition (cannot overwrite with ${resolution.category.name}/${resolution.disposition.name})",
+                )
+            }
+            winningRuleSha
         }
-        return ruleSha
     }
 
     fun loadResolvedClusterKeys(entityId: EntityId): Set<String> {

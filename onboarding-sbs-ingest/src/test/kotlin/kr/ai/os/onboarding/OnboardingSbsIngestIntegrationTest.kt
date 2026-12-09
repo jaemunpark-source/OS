@@ -61,11 +61,32 @@ class OnboardingSbsIngestIntegrationTest {
         writerPool = DatabasePool.createPool(cfg, cfg.writerRole, cfg.writerPassword, "onb-writer-test", maxPoolSize = 8)
         readerPool = DatabasePool.createPool(cfg, cfg.readerRole, cfg.readerPassword, "onb-reader-test", maxPoolSize = 2, autoCommit = true)
         writeGate = WriteGate(writerPool)
-        sw00Service = Sw00FreeScanService(writerPool)
+        sw00Service = Sw00FreeScanService(writerPool, executionMode = Sw00ExecutionMode.NON_SHADOW_FREE_SCAN)
         sbsService = SbsErpTransferService(writerPool, writeGate)
         plantService = PlantIngestService(writerPool)
 
         seedTenant(entitySbs)
+        seedTenant(entitySw00)
+        seedOpenPeriod(entityPlant, "2026-11")
+        seedOpenPeriod(EntityId("ENT_PLANT_QA_REG"), "2026-11")
+    }
+
+    private fun seedOpenPeriod(entityId: EntityId, periodYm: String) {
+        val ym = java.time.YearMonth.parse(periodYm)
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                "INSERT INTO public.period (row_id, entity_id, book_id, period_id, start_on, end_on, state, valid_from_seq) VALUES (?, ?, 'STATUTORY', ?, ?, ?, 'OPEN', 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, entityId.value)
+                ps.setString(3, periodYm)
+                ps.setDate(4, java.sql.Date.valueOf(ym.atDay(1)))
+                ps.setDate(5, java.sql.Date.valueOf(ym.atEndOfMonth()))
+                ps.executeUpdate()
+            }
+            conn.commit()
+        }
     }
 
     @AfterClass(alwaysRun = true)
@@ -533,7 +554,7 @@ class OnboardingSbsIngestIntegrationTest {
             localSalt,
             entitySw00,
         )
-        val yellowRes = sw00Service.executeAndPersistScan(yellowArt)
+        val yellowRes = sw00Service.executeAndPersistScan(yellowArt, actor = cfoActor)
         assertEquals(BouncerTier.YELLOW, yellowRes.bouncer.tier)
         assertFalse(yellowRes.bouncer.abstainedForLumpedBooks)
         assertEquals(9000, yellowRes.bouncer.joinableRateBps)
@@ -544,7 +565,7 @@ class OnboardingSbsIngestIntegrationTest {
             localSalt,
             entitySw00,
         )
-        val redLumpedRes = sw00Service.executeAndPersistScan(redLumpedArt)
+        val redLumpedRes = sw00Service.executeAndPersistScan(redLumpedArt, actor = cfoActor)
         assertEquals(BouncerTier.RED, redLumpedRes.bouncer.tier)
         assertTrue(redLumpedRes.bouncer.abstainedForLumpedBooks)
         assertEquals(3000, redLumpedRes.bouncer.lumpedSummaryRateBps)
@@ -554,7 +575,7 @@ class OnboardingSbsIngestIntegrationTest {
             localSalt,
             entitySw00,
         )
-        val redTbRes = sw00Service.executeAndPersistScan(redTbBreakArt)
+        val redTbRes = sw00Service.executeAndPersistScan(redTbBreakArt, actor = cfoActor)
         assertEquals(BouncerTier.RED, redTbRes.bouncer.tier)
         assertEquals(3_500_000L, redTbRes.financialBridge.trialBalanceDriftKrw)
         assertTrue(redTbRes.tier4StatementBridgeKrw >= 3_500_000L)
@@ -659,6 +680,7 @@ class OnboardingSbsIngestIntegrationTest {
         )
         val result = sw00Service.executeAndPersistScan(
             artifact = artifact,
+            actor = cfoActor,
             bankStatements = bankRows,
             asOfDate = LocalDate.of(2026, 12, 5),
         )
@@ -695,10 +717,11 @@ class OnboardingSbsIngestIntegrationTest {
         assertEquals(12, result.brakeBClusters[0].collapsedCount)
         assertTrue(result.findings.filter { it.workflowCode == "WF32_CORP_CARD_POLICY_ANOMALY" }.all { !it.collapsedByBrakeB })
 
-        // Verify exact unblended integer KRW sums across all 4 reporting tiers (zero cross-tier double-counting).
-        assertEquals(4_200_000L, result.tier1SettledHardWonKrw, "Tier 1 = WF04(3M) + WF05(50k) + WF32(450k+600k) + WF36_deemed(100k)")
+        // Verify exact unblended integer KRW sums across all 4 reporting tiers (zero cross-tier double-counting;
+        // CG4 Major #8(d) reports statutory deemed-VAT gap WF36_deemed(100k) strictly in Tier 3, never Tier 1 settled cash).
+        assertEquals(4_100_000L, result.tier1SettledHardWonKrw, "Tier 1 = WF04(3M) + WF05(50k) + WF32(450k+600k)")
         assertEquals(24_000_000L, result.tier2WorkingCapitalKrw, "Tier 2 = WF14(20M) + WF15(4M)")
-        assertEquals(13_029_000L, result.tier3ControlExposureKrw, "Tier 3 = WF06(20k) + WF13(5k) + WF22(4k) + WF29(5M) + WF36_398(8M)")
+        assertEquals(13_129_000L, result.tier3ControlExposureKrw, "Tier 3 = WF06(20k) + WF13(5k) + WF22(4k) + WF29(5M) + WF36_398(8M) + WF36_deemed(100k)")
         assertEquals(600_000L, result.financialBridge.bankReconVarianceKrw)
         assertEquals(600_000L, result.tier4StatementBridgeKrw, "Tier 4 = WF16 orphan bank outflow (600k)")
 
@@ -1935,8 +1958,8 @@ class OnboardingSbsIngestIntegrationTest {
                 )
             }.code,
         )
-        // Persist genericBundle, freeze claimedOutbox via HOLD_UNWIND, verify reconcile aborts and watermark does NOT advance to 2026-12-07T23:00:00Z.
-        sbsService.persistExportBundle(genericBundle)
+        // Persist genericBundle bound to claimedOutbox, freeze claimedOutbox via HOLD_UNWIND, verify reconcile aborts and watermark does NOT advance to 2026-12-07T23:00:00Z.
+        sbsService.persistExportBundle(genericBundle, outboxId = submitRes.outboxId)
         assertTrue(writeGate.outboxHoldUnwind(claimedOutbox.outboxId))
         val futureTs = Instant.parse("2026-12-07T23:00:00Z")
         assertEquals(

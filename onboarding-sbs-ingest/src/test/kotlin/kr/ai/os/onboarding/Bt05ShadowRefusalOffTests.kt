@@ -1,6 +1,8 @@
 package kr.ai.os.onboarding
 
 import com.zaxxer.hikari.HikariDataSource
+import kr.ai.os.core.ActorKind
+import kr.ai.os.core.ActorRef
 import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.PeriodId
@@ -36,6 +38,13 @@ class Bt05ShadowRefusalOffTests {
 
     private val testDbName = "os_bt05_shadow_refusal_test"
     private val firm1Entity = EntityId("FIRM1_KR_P2P_SHADOW")
+    private val cfoActor = ActorRef(
+        actorId = "human_cfo_firm1",
+        actorKind = ActorKind.HUMAN,
+        seatId = "SEAT_CFO",
+        personTokenId = "pers_cfo_firm1",
+        principalKeyId = "pkey_cfo_firm1",
+    )
     private val localSalt = "firm1-local-scrubber-salt-2026-offtests"
     private val scope = Firm1ShadowScopeConfig(
         allowedEntityId = firm1Entity,
@@ -56,6 +65,7 @@ class Bt05ShadowRefusalOffTests {
         DatabasePool.bootstrapSchemaAndRoles(cfg, resetSchemas = false)
         DatabasePool.preProvisionPeriods(cfg, listOf(PeriodId("2026-11"), PeriodId("2026-12")))
         OnboardingDatabaseBootstrap.applyForwardMigrations(cfg)
+        seedActiveCfoSeat(firm1Entity)
         writerPool = DatabasePool.createPool(cfg, cfg.writerRole, cfg.writerPassword, "bt05-off-writer", maxPoolSize = 4)
         writeGate = WriteGate(writerPool)
         sw00Service = Sw00FreeScanService(writerPool, shadowScope = scope)
@@ -75,6 +85,28 @@ class Bt05ShadowRefusalOffTests {
                     }
                 }
             }
+        }
+    }
+
+    private fun seedActiveCfoSeat(entityId: EntityId) {
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                "INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?, 'default') ON CONFLICT DO NOTHING",
+            ).use { ps -> ps.setString(1, entityId.value); ps.executeUpdate() }
+            conn.prepareStatement(
+                "INSERT INTO t1_legal_entity (row_id, entity_id, jurisdiction_code, functional_currency, required_packs, valid_from_seq) VALUES (?, ?, 'KR', 'KRW', ARRAY['vendor.onboarding.v1'], 0)",
+            ).use { ps -> ps.setObject(1, UUID.randomUUID()); ps.setString(2, entityId.value); ps.executeUpdate() }
+            conn.prepareStatement(
+                "INSERT INTO t1_org_seat (row_id, seat_id, entity_id, seat_code, seat_kind, compartment_ids, role_tags, status, valid_from_seq) VALUES (?, 'SEAT_CFO', ?, 'CFO', 'INDIVIDUAL_SEAT', ARRAY['FINANCE']::TEXT[], ARRAY['CFO']::TEXT[], 'ACTIVE', 0)",
+            ).use { ps -> ps.setObject(1, UUID.randomUUID()); ps.setString(2, entityId.value); ps.executeUpdate() }
+            conn.prepareStatement(
+                "INSERT INTO t1_seat_holding (row_id, holding_id, entity_id, seat_id, person_token_id, principal_key_id, effective_from_utc, valid_from_seq) VALUES (?, 'hold_cfo_firm1', ?, 'SEAT_CFO', 'pers_cfo_firm1', 'pkey_cfo_firm1', '2026-01-01T00:00:00Z'::timestamptz, 0)",
+            ).use { ps -> ps.setObject(1, UUID.randomUUID()); ps.setString(2, entityId.value); ps.executeUpdate() }
+            conn.prepareStatement(
+                "INSERT INTO t1_person_credential (row_id, entity_id, person_token_id, principal_key_id, hw_key_id, status, valid_from_seq) VALUES (?, ?, 'pers_cfo_firm1', 'pkey_cfo_firm1', 'hw_cfo_firm1', 'ACTIVE', 0)",
+            ).use { ps -> ps.setObject(1, UUID.randomUUID()); ps.setString(2, entityId.value); ps.executeUpdate() }
+            conn.commit()
         }
     }
 
@@ -127,6 +159,7 @@ class Bt05ShadowRefusalOffTests {
         )
         val result = sw00Service.executeAndPersistScan(
             artifact = scrubbed,
+            actor = cfoActor,
             workflowCode = workflowCode,
         )
         modelCalls.incrementAndGet()
@@ -182,7 +215,7 @@ class Bt05ShadowRefusalOffTests {
                 firm1Entity,
             )
             val err = assertFailsWith<OnboardingError> {
-                sw00Service.executeAndPersistScan(scrubbed)
+                sw00Service.executeAndPersistScan(scrubbed, actor = cfoActor)
             }
             assertEquals("ERR_BT05_FIXED_ASSETS_DISABLED_VERIFIED", err.code)
         }
@@ -287,7 +320,7 @@ class Bt05ShadowRefusalOffTests {
         )
         assertEquals(
             "ERR_BT05_HR03_PAYROLL_DISABLED_VERIFIED",
-            assertFailsWith<OnboardingError> { sw00Service.executeAndPersistScan(scrubbedPayroll) }.code,
+            assertFailsWith<OnboardingError> { sw00Service.executeAndPersistScan(scrubbedPayroll, actor = cfoActor) }.code,
         )
 
         assertEquals(0, modelCalls.get(), "Unsupported BT-05 branch refusals must execute 0 model calls")

@@ -110,6 +110,13 @@ data class Firm1ShadowScopeConfig(
                 "BT-03 prohibits daily double approval in shadow mode (use ERP diffs + exception review only)",
             )
         }
+        val missingMandatory = DisabledBranchId.entries.toSet() - disabledBranches
+        if (missingMandatory.isNotEmpty()) {
+            throw OnboardingError(
+                "ERR_BT05_MANDATORY_DISABLED_BRANCH_OVERRIDE_FORBIDDEN",
+                "Mandatory Firm #1 DISABLED_VERIFIED branches cannot be overridden or omitted: ${missingMandatory.map { it.code }}",
+            )
+        }
     }
 
     fun disabledCapabilityMatrix(): List<DisabledCapabilityStatus> =
@@ -148,7 +155,8 @@ object Bt05ShadowScopeGate {
     )
 
     fun assertBranchNotDisabled(scope: Firm1ShadowScopeConfig, branch: DisabledBranchId, context: String = "") {
-        if (branch in scope.disabledBranches) {
+        val effectiveDisabled = scope.disabledBranches + DisabledBranchId.entries
+        if (branch in effectiveDisabled) {
             val detail = if (context.isBlank()) "" else " ($context)"
             throw OnboardingError(
                 branch.errorCode,
@@ -196,11 +204,13 @@ object Bt05ShadowScopeGate {
                 assertBranchNotDisabled(scope, DisabledBranchId.BT01_LANE5A_LIVE_AUTOPOST, "workflow=$workflowCode")
             wfNorm.contains("DOUBLE_APPROVAL") ->
                 assertBranchNotDisabled(scope, DisabledBranchId.BT03_DAILY_DOUBLE_APPROVAL, "workflow=$workflowCode")
-            wfNorm != scope.allowedWorkflowCode ->
-                throw OnboardingError(
-                    "ERR_BT05_WORKFLOW_NOT_IN_SHADOW_SCOPE",
-                    "Firm #1 shadow scope allows strictly '${scope.allowedWorkflowCode}'; rejected '$workflowCode'",
-                )
+        }
+        // Always enforce exact P2P shadow allowlist unconditionally after disabled-branch classification.
+        if (wfNorm != scope.allowedWorkflowCode) {
+            throw OnboardingError(
+                "ERR_BT05_WORKFLOW_NOT_IN_SHADOW_SCOPE",
+                "Firm #1 shadow scope allows strictly '${scope.allowedWorkflowCode}'; rejected '$workflowCode'",
+            )
         }
     }
 
@@ -279,8 +289,27 @@ object Bt05ShadowScopeGate {
                     "voucher=${line.voucherNo}",
                 )
             }
+            // CG4-OB-B01: Enforce positive P2P AP allowlist unconditionally AFTER disabled-branch classification.
+            val acctClass = KoreanAccountClassifier.classify(code, line.accountName)
+            if (acctClass !in ALLOWED_P2P_SHADOW_ACCOUNT_CLASSES) {
+                throw OnboardingError(
+                    "ERR_BT05_NON_P2P_LEDGER_OUT_OF_SHADOW_SCOPE",
+                    "Account '$code' (${line.accountName}, class=$acctClass) on voucher '${line.voucherNo}' " +
+                        "is outside Firm #1 narrowed P2P AP shadow allowlist",
+                )
+            }
         }
     }
+
+    private val ALLOWED_P2P_SHADOW_ACCOUNT_CLASSES = setOf(
+        CanonicalKoreanAccountClass.COGS,
+        CanonicalKoreanAccountClass.INVENTORY,
+        CanonicalKoreanAccountClass.SGA_EXPENSE,
+        CanonicalKoreanAccountClass.VAT_INPUT,
+        CanonicalKoreanAccountClass.ACCOUNTS_PAYABLE,
+        CanonicalKoreanAccountClass.OTHER_PAYABLE,
+        CanonicalKoreanAccountClass.CASH_AND_BANK,
+    )
 
     fun assertLane5aSimulatedOnly(scope: Firm1ShadowScopeConfig, requestedLiveAutoPost: Boolean) {
         if (requestedLiveAutoPost) {

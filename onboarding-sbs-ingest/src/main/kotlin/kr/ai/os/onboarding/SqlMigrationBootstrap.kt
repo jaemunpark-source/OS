@@ -19,6 +19,13 @@ data class SqlMigrationSpec(
         if (!MIGRATION_ID_REGEX.matches(migrationId)) {
             throw OnboardingError("ERR_MIGRATION_INVALID_ID", "Invalid migrationId '$migrationId'")
         }
+        val expectedPrefix = "V%03d__".format(version)
+        if (!migrationId.startsWith(expectedPrefix)) {
+            throw OnboardingError(
+                "ERR_MIGRATION_INVALID_ID",
+                "Migration version $version does not match migrationId prefix '$migrationId' (expected '$expectedPrefix*')",
+            )
+        }
         if (description.isBlank()) {
             throw OnboardingError("ERR_MIGRATION_INVALID_DESCRIPTION", "Blank description for migration $migrationId")
         }
@@ -84,6 +91,14 @@ object SqlMigrationBootstrap {
                     throw OnboardingError(
                         "ERR_MIGRATION_VERSION_REGRESSION",
                         "Target max version $maxTargetVersion is lower than applied DB version $maxExistingVersion in schema '$schemaName'",
+                    )
+                }
+                val suppliedVersions = migrations.map { it.version }.toSet()
+                val missingApplied = existing.keys.filter { it !in suppliedVersions }.sorted()
+                if (missingApplied.isNotEmpty()) {
+                    throw OnboardingError(
+                        "ERR_MIGRATION_MISSING_APPLIED_HISTORY",
+                        "Previously applied migration version(s) $missingApplied in '$schemaName' are missing from supplied migration manifest",
                     )
                 }
 

@@ -49,6 +49,17 @@ class UnicodeEdgeCasePolishTest {
         DatabasePool.bootstrapSchemaAndRoles(testCfg, resetSchemas = false)
         DatabasePool.preProvisionPeriods(testCfg, listOf(PeriodId("2026-11"), PeriodId("2026-12")))
         OnboardingDatabaseBootstrap.applyForwardMigrations(testCfg)
+        DriverManager.getConnection(testCfg.jdbcUrl(), testCfg.superUser, testCfg.superPassword).use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                "INSERT INTO public.period (row_id, entity_id, book_id, period_id, start_on, end_on, state, valid_from_seq) VALUES (?, ?, 'STATUTORY', '2026-11', DATE '2026-11-01', DATE '2026-11-30', 'OPEN', 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, plantEntity.value)
+                ps.executeUpdate()
+            }
+            conn.commit()
+        }
         writerPool = DatabasePool.createPool(testCfg, testCfg.writerRole, testCfg.writerPassword, "g4-mn-r3-writer", maxPoolSize = 4)
         writeGate = WriteGate(writerPool)
         plantService = PlantIngestService(writerPool, writeGate = writeGate)

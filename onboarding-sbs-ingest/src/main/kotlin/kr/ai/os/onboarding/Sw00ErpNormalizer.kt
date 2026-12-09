@@ -8,7 +8,6 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.time.format.ResolverStyle
 import java.util.zip.ZipInputStream
-import kotlin.math.abs
 
 data class NormalizedJournalLine(
     val sourceLineNo: Int,
@@ -37,7 +36,8 @@ data class NormalizedJournalLine(
     val isSubcontract: Boolean = false,
     val isDeemedVatEligible: Boolean = false,
     val isRelatedParty: Boolean = false,
-    val boardApproved398: Boolean = true,
+    // CG4-OB-B02: Commercial Act §398 board approval MUST fail closed unless affirmatively proved ("Y"/"TRUE").
+    val boardApproved398: Boolean = false,
     val isLumpedSummary: Boolean = false,
     val isJoinable: Boolean = true,
 )
@@ -141,10 +141,16 @@ object KoreanAccountClassifier {
         classify(line.accountCode, line.accountName) == CanonicalKoreanAccountClass.CASH_AND_BANK
 
     fun isBankDepositAccount(line: NormalizedJournalLine): Boolean {
+        // CG4 Major #8(b): Account-name classification takes precedence so custom firm COAs using `102x` for payables
+        // are NEVER misclassified as bank deposits, and `정기예금` / `예금` deposit accounts are recognized.
+        if (classify(line.accountCode, line.accountName) != CanonicalKoreanAccountClass.CASH_AND_BANK) {
+            return false
+        }
         val nameNorm = CanonicalJson.normalizeNfc(line.accountName).trim().replace(" ", "").uppercase()
         val codeDigits = CanonicalJson.normalizeNfc(line.accountCode).trim().filter { it.isDigit() }
-        if (nameNorm.contains("보통예금") || nameNorm.contains("당좌예금") || nameNorm.contains("외화예금") ||
-            nameNorm.contains("제예금") || nameNorm.contains("BANK")
+        if (nameNorm.contains("보통예금") || nameNorm.contains("당좌예금") || nameNorm.contains("정기예금") ||
+            nameNorm.contains("외화예금") || nameNorm.contains("제예금") || nameNorm.contains("예금") ||
+            nameNorm.contains("BANK")
         ) {
             return true
         }
@@ -184,48 +190,91 @@ object Sw00ErpNormalizer {
         "월간일괄", "LUMPED_MONTHLY", "TAX_AGENT_SUMMARY",
     )
 
-    private val INT_REGEX = Regex("""^[+-]?\d+$""")
+    private val PLAIN_UINT_REGEX = Regex("""^\d+$""")
+    private val GROUPED_UINT_REGEX = Regex("""^\d{1,3}(?:,\d{3})+$""")
+    private const val MAX_XLSX_COLS = 256
+    private const val MAX_XLSX_ROWS = 200_000
+    private const val MAX_XLSX_CELLS = 2_000_000
+
+    private fun stripOuterCurrencyDecorations(s: String): String {
+        var cur = s.trim()
+        cur = when {
+            cur.startsWith("￦") -> cur.substring(1).trim()
+            cur.startsWith("₩") -> cur.substring(1).trim()
+            cur.startsWith("KRW", ignoreCase = true) -> cur.substring(3).trim()
+            else -> cur
+        }
+        cur = when {
+            cur.endsWith("원") -> cur.dropLast(1).trim()
+            cur.endsWith("KRW", ignoreCase = true) -> cur.dropLast(3).trim()
+            else -> cur
+        }
+        return cur
+    }
 
     /**
-     * Strict integer KRW won parser (`M-09`).
-     * Supports Korean triangle negatives (`△`/`▲`) and accounting parentheses `(...)`, and rejects any
-     * floating-point / decimal representation with `ERR_FLOAT_FORBIDDEN`.
+     * Strict integer KRW won parser (`M-09`, `CG4-OB-B10`, `CG4` Major #7).
+     * Supports Korean triangle negatives (`△`/`▲`), accounting parentheses `(...)`, prefix/suffix currency markers
+     * (`₩`, `￦`, `원`, `KRW`), and full-width ASCII digits/commas/signs; rejects double signs (`(-100)`, `△-100`),
+     * embedded currency (`1원2`), malformed comma groups (`1,2,3`), floats (`ERR_FLOAT_FORBIDDEN`), and
+     * `Long.MIN_VALUE` / Int64 overflow (`ERR_AMOUNT_OVERFLOW`).
      */
     fun parseStrictIntegerKrw(raw: String, fieldName: String = "amount"): Long {
-        val baseCleaned = CanonicalJson.normalizeNfc(raw)
-            .replace("￦", "")
-            .replace("₩", "")
-            .replace("원", "")
-            .replace(",", "")
-            .trim()
-        val cleaned = if (baseCleaned.startsWith("'") && baseCleaned.length > 1 && baseCleaned[1] in setOf('+', '-', '△', '▲')) {
-            baseCleaned.substring(1).trim()
+        val folded = Sw00LocalPiiScrubber.foldFullWidthAscii(raw).trim()
+        val unquoted = if (folded.startsWith("'") && folded.length > 1) {
+            folded.substring(1).trim()
         } else {
-            baseCleaned
+            folded
         }
-        if (cleaned.isEmpty() || cleaned == "-") return 0L
-        val accountingNeg = cleaned.startsWith("(") && cleaned.endsWith(")")
-        val triangleNeg = !accountingNeg && (cleaned.startsWith("△") || cleaned.startsWith("▲"))
-        val core = when {
-            accountingNeg -> cleaned.substring(1, cleaned.length - 1).trim()
-            triangleNeg -> cleaned.substring(1).trim()
-            else -> cleaned
+        if (unquoted.isEmpty() || unquoted == "-") return 0L
+
+        val outerClean = stripOuterCurrencyDecorations(unquoted)
+        if (outerClean.isEmpty() || outerClean == "-") return 0L
+
+        val accountingNeg = outerClean.startsWith("(") && outerClean.endsWith(")")
+        val triangleNeg = !accountingNeg && (outerClean.startsWith("△") || outerClean.startsWith("▲"))
+        val signedMinus = !accountingNeg && !triangleNeg && outerClean.startsWith("-")
+        val signedPlus = !accountingNeg && !triangleNeg && outerClean.startsWith("+")
+        val isNeg = accountingNeg || triangleNeg || signedMinus
+
+        val unwrapped = when {
+            accountingNeg -> outerClean.substring(1, outerClean.length - 1).trim()
+            triangleNeg -> outerClean.substring(1).trim()
+            signedMinus || signedPlus -> outerClean.substring(1).trim()
+            else -> outerClean
         }
-        if (core.contains('.') || core.contains('e', ignoreCase = true)) {
+        val innerClean = stripOuterCurrencyDecorations(unwrapped)
+        if (innerClean.isEmpty()) {
+            throw OnboardingError("ERR_INVALID_INTEGER_AMOUNT", "Empty numeric magnitude in $fieldName: '$raw'")
+        }
+        // CG4-OB-B10: Reject ANY ambiguous double sign (`(-100)`, `(+100)`, `((100))`, `△-100`, `--100`, `+-100`).
+        if (innerClean.startsWith("-") || innerClean.startsWith("+") ||
+            innerClean.startsWith("△") || innerClean.startsWith("▲") ||
+            innerClean.startsWith("(") || innerClean.endsWith(")")
+        ) {
+            throw OnboardingError("ERR_INVALID_INTEGER_AMOUNT", "Ambiguous double sign in $fieldName: '$raw'")
+        }
+        if (innerClean.contains('.') || innerClean.contains('e', ignoreCase = true)) {
             throw OnboardingError(
                 "ERR_FLOAT_FORBIDDEN",
                 "Floating-point or fractional value forbidden in $fieldName: '$raw'",
             )
         }
-        if (triangleNeg && (core.startsWith("-") || core.startsWith("+") || core.startsWith("△") || core.startsWith("▲"))) {
-            throw OnboardingError("ERR_INVALID_INTEGER_AMOUNT", "Ambiguous double sign in $fieldName: '$raw'")
+        // CG4 Major #7: Enforce strict comma grouping (`1,250,000`) and reject malformed groups (`1,2,3`) or embedded currency (`1원2`).
+        val digitsOnly = if (innerClean.contains(',')) {
+            if (!GROUPED_UINT_REGEX.matches(innerClean)) {
+                throw OnboardingError("ERR_INVALID_INTEGER_AMOUNT", "Malformed comma grouping in $fieldName: '$raw'")
+            }
+            innerClean.replace(",", "")
+        } else {
+            if (!PLAIN_UINT_REGEX.matches(innerClean)) {
+                throw OnboardingError("ERR_INVALID_INTEGER_AMOUNT", "Non-integer amount in $fieldName: '$raw'")
+            }
+            innerClean
         }
-        if (!INT_REGEX.matches(core)) {
-            throw OnboardingError("ERR_INVALID_INTEGER_AMOUNT", "Non-integer amount in $fieldName: '$raw'")
-        }
-        val parsed = core.toLongOrNull()
+        val magnitude = digitsOnly.toLongOrNull()
             ?: throw OnboardingError("ERR_AMOUNT_OVERFLOW", "Int64 overflow in $fieldName: '$raw'")
-        return if (accountingNeg || triangleNeg) -parsed else parsed
+        return if (isNeg) negateExactKrw(magnitude, fieldName) else magnitude
     }
 
     fun parseFlexibleDate(raw: String): LocalDate? {
@@ -248,24 +297,38 @@ object Sw00ErpNormalizer {
     }
 
     fun detectProfileFromScrubbedOrNull(bytes: ByteArray, format: Sw00InputFormat): Sw00ErpProfile? {
-        val probe = when (format) {
+        return when (format) {
             Sw00InputFormat.CSV, Sw00InputFormat.TSV -> {
                 val (txt, _, _) = Sw00LocalPiiScrubber.decodeFlatTextStrict(bytes)
-                val delim = if (format == Sw00InputFormat.TSV) '\t' else ','
-                Sw00LocalPiiScrubber.parseDelimitedRecords(txt, delim)
-                    .take(20)
-                    .joinToString(" ") { it.second.joinToString(" ") }
+                val delim = if (format == Sw00InputFormat.TSV) '\t' else Sw00LocalPiiScrubber.sniffDelimiter(txt)
+                val rows = Sw00LocalPiiScrubber.parseDelimitedRecords(txt, delim).map { it.second }
+                // CG4 Major #7: Probe ONLY the detected header row (never 20 rows of preamble/memo text).
+                val hdrIdx = rows.indexOfFirst { cols ->
+                    val trimmed = cols.map { CanonicalJson.normalizeNfc(it).trim() }
+                    trimmed.count { it.isNotEmpty() } >= 4 && looksLikeHeaderRow(trimmed)
+                }.takeIf { it >= 0 } ?: Sw00LocalPiiScrubber.findTabularHeaderRowIndex(rows, includeSmallLookup = false)
+                if (hdrIdx < 0) null else detectProfileFromHeaderTextOrNull(rows[hdrIdx].joinToString(" "))
             }
             Sw00InputFormat.XLSX -> {
-                val rows = readXlsxAllRows(bytes)
-                rows.take(15).joinToString(" ") { it.second.joinToString(" ") }
+                val rows = readXlsxAllRows(bytes, preferVendorAgnostic = false).map { it.second }
+                val hdrIdx = rows.indexOfFirst { cols ->
+                    val trimmed = cols.map { CanonicalJson.normalizeNfc(it).trim() }
+                    trimmed.count { it.isNotEmpty() } >= 4 && looksLikeHeaderRow(trimmed)
+                }.takeIf { it >= 0 } ?: Sw00LocalPiiScrubber.findTabularHeaderRowIndex(rows, includeSmallLookup = false)
+                if (hdrIdx < 0) null else detectProfileFromHeaderTextOrNull(rows[hdrIdx].joinToString(" "))
             }
             Sw00InputFormat.XML -> {
-                val (txt, _, _) = Sw00LocalPiiScrubber.decodeFlatTextStrict(bytes)
-                txt.take(4000)
+                val doc = runCatching { Sw00LocalPiiScrubber.parseXmlHardened(bytes) }.getOrNull() ?: return null
+                val root = doc.documentElement ?: return null
+                val rootTag = (root.localName ?: root.nodeName).lowercase()
+                val erpAttr = root.getAttribute("erp").ifEmpty { root.getAttribute("profile") }
+                when {
+                    erpAttr.isNotEmpty() -> detectProfileFromHeaderTextOrNull(erpAttr)
+                    rootTag == "taxinvoice" || rootTag == "taxinvoices" -> Sw00ErpProfile.HOMETAX_KEC
+                    else -> null
+                }
             }
         }
-        return detectProfileFromHeaderTextOrNull(probe)
     }
 
     fun detectProfileFromScrubbed(bytes: ByteArray, format: Sw00InputFormat): Sw00ErpProfile =
@@ -277,6 +340,9 @@ object Sw00ErpNormalizer {
 
     fun detectProfileFromHeaderTextOrNull(headerText: String): Sw00ErpProfile? {
         val lower = CanonicalJson.normalizeNfc(headerText).lowercase()
+        val hasAcctHeader = lower.contains("계정코드") || lower.contains("계정과목") || lower.contains("account")
+        val hasAmtOrDcHeader = lower.contains("차변") || lower.contains("대변") || lower.contains("차대구분") ||
+            lower.contains("세무구분") || lower.contains("debit") || lower.contains("credit")
         return when {
             lower.contains("refdate") || lower.contains("ojdt") || lower.contains("jdt1") ||
                 lower.contains("transid") || lower.contains("linememo") || lower.contains("sap_kr") ||
@@ -286,9 +352,11 @@ object Sw00ErpNormalizer {
                 lower.contains("younglimwon") -> Sw00ErpProfile.YOUNGLIMWON
             lower.contains("순번") || lower.contains("ecount") || lower.contains("부가세유형") ||
                 (lower.contains("일자") && lower.contains("프로젝트")) -> Sw00ErpProfile.ECOUNT
+            lower.contains("hometax_kec") || lower == "hometax" -> Sw00ErpProfile.HOMETAX_KEC
+            // CG4 Major #7: Do NOT match bare `전표번호` / `세무구분` / `taxinvoice` substring without ledger structure.
             lower.contains("douzone") || lower.contains("더존") || lower.contains("회계일자") ||
-                lower.contains("전표일자") || lower.contains("전표번호") || lower.contains("세무구분") ||
-                lower.contains("차대구분") || lower.contains("taxinvoice") -> Sw00ErpProfile.DOUZONE
+                (lower.contains("전표일자") && (hasAcctHeader || hasAmtOrDcHeader)) ||
+                (lower.contains("전표번호") && hasAcctHeader && hasAmtOrDcHeader) -> Sw00ErpProfile.DOUZONE
             else -> null
         }
     }
@@ -297,7 +365,7 @@ object Sw00ErpNormalizer {
         detectProfileFromHeaderTextOrNull(headerText)
             ?: throw OnboardingError(
                 "ERR_SW00_UNRECOGNIZED_SCHEMA",
-                "Unrecognized ERP header schema (no SAP_KR/YOUNGLIMWON/ECOUNT/DOUZONE signature matched); route through BT-17 discovery",
+                "Unrecognized ERP header schema (no SAP_KR/YOUNGLIMWON/ECOUNT/DOUZONE/HOMETAX_KEC signature matched); route through BT-17 discovery",
             )
 
     fun normalizeScrubbedArtifact(
@@ -312,12 +380,12 @@ object Sw00ErpNormalizer {
             return when (artifact.inputFormat) {
                 Sw00InputFormat.CSV, Sw00InputFormat.TSV -> {
                     val (text, _, _) = Sw00LocalPiiScrubber.decodeFlatTextStrict(artifact.scrubbedBytes)
-                    val delimiter = if (artifact.inputFormat == Sw00InputFormat.TSV) '\t' else ','
+                    val delimiter = if (artifact.inputFormat == Sw00InputFormat.TSV) '\t' else Sw00LocalPiiScrubber.sniffDelimiter(text)
                     val rawRows = Sw00LocalPiiScrubber.parseDelimitedRecords(text, delimiter)
                     normalizeTabularRows(rawRows, artifact.inputFormat, profileOverride)
                 }
                 Sw00InputFormat.XLSX -> {
-                    val rawRows = readXlsxAllRows(artifact.scrubbedBytes)
+                    val rawRows = readXlsxAllRows(artifact.scrubbedBytes, preferVendorAgnostic = false)
                     normalizeTabularRows(rawRows, Sw00InputFormat.XLSX, profileOverride)
                 }
                 Sw00InputFormat.XML -> normalizeXmlBytes(artifact.scrubbedBytes, profileOverride)
@@ -419,8 +487,10 @@ object Sw00ErpNormalizer {
                 get("related_party").equals("TRUE", ignoreCase = true) ||
                 memo.contains("특수관계") ||
                 memo.contains("상법398")
-            val boardApproved = !(get("board_approved").equals("N", ignoreCase = true) ||
-                get("board_approved").equals("FALSE", ignoreCase = true))
+            // CG4-OB-B02: Fail-closed Commercial Act §398 board approval — require explicit affirmative "Y"/"TRUE".
+            val boardApprovedRaw = get("board_approved").trim()
+            val boardApproved = boardApprovedRaw.equals("Y", ignoreCase = true) ||
+                boardApprovedRaw.equals("TRUE", ignoreCase = true)
 
             val isLumped = detectLumpedSummary(memo, counterpartyCode, evidenceType)
             val isJoinable = !isLumped &&
@@ -479,10 +549,11 @@ object Sw00ErpNormalizer {
         val root = doc.documentElement
         val rootTag = (root.localName ?: root.nodeName).lowercase()
         val erpAttr = root.getAttribute("erp").ifEmpty { root.getAttribute("profile") }
+        val isExactHometaxRoot = rootTag == "taxinvoice" || rootTag == "taxinvoices"
         val profile = when {
             profileOverride != null -> profileOverride
             erpAttr.isNotEmpty() -> detectProfileFromHeaderText(erpAttr)
-            rootTag.contains("taxinvoice") -> Sw00ErpProfile.DOUZONE
+            isExactHometaxRoot -> Sw00ErpProfile.HOMETAX_KEC
             else -> throw OnboardingError(
                 "ERR_SW00_UNRECOGNIZED_SCHEMA",
                 "XML root <$rootTag> missing recognized erp/profile attribute (non-TaxInvoice XML refuses silent DOUZONE fallback)",
@@ -493,7 +564,7 @@ object Sw00ErpNormalizer {
         var lineCounter = 1
 
         // Case 1: Hometax KEC e-tax XML (<TaxInvoice> or <TaxInvoices><TaxInvoice>...)
-        if (rootTag.contains("taxinvoice")) {
+        if (isExactHometaxRoot) {
             val invoices = if (rootTag == "taxinvoice") {
                 listOf(root)
             } else {
@@ -509,11 +580,19 @@ object Sw00ErpNormalizer {
                 val partyId = childText(inv, "InvoicerPartyID").ifEmpty { childText(inv, "PartyID") }
                 val supplyAmt = parseStrictIntegerKrw(childText(inv, "ChargeTotalAmount").ifEmpty { "0" }, "ChargeTotalAmount")
                 val taxAmt = parseStrictIntegerKrw(childText(inv, "TaxTotalAmount").ifEmpty { "0" }, "TaxTotalAmount")
-                val grandAmt = parseStrictIntegerKrw(childText(inv, "GrandTotalAmount").ifEmpty { (supplyAmt + taxAmt).toString() }, "GrandTotalAmount")
+                val grandRaw = childText(inv, "GrandTotalAmount")
+                val grandAmt = if (grandRaw.isEmpty()) {
+                    addExactKrw(supplyAmt, taxAmt, "Hometax GrandTotalAmount")
+                } else {
+                    parseStrictIntegerKrw(grandRaw, "GrandTotalAmount")
+                }
                 val memo = childText(inv, "DescriptionText").ifEmpty { "전자세금계산서 $issueId" }
                 val dueDate = parseFlexibleDate(childText(inv, "DueDate"))
+                // CG4 Major #7: Detect lumped monthly summaries (`월합계`/`일괄기표`) in Hometax DescriptionText.
+                val isLumped = detectLumpedSummary(memo, partyId, "TAX_INVOICE")
+                val isJoinable = !isLumped && partyId.isNotBlank()
 
-                // Emit balanced K-GAAP purchase/contra legs with non-negative DR/CR for both positive and negative amended invoices.
+                // Emit balanced K-GAAP purchase/contra legs with non-negative DR/CR and overflow-safe absExactKrw.
                 lines.add(
                     NormalizedJournalLine(
                         sourceLineNo = lineCounter++,
@@ -524,7 +603,7 @@ object Sw00ErpNormalizer {
                         accountName = "상품매입",
                         counterpartyCode = partyId,
                         debitKrw = if (supplyAmt >= 0L) supplyAmt else 0L,
-                        creditKrw = if (supplyAmt < 0L) abs(supplyAmt) else 0L,
+                        creditKrw = if (supplyAmt < 0L) absExactKrw(supplyAmt, "Hometax supplyAmt") else 0L,
                         memo = memo,
                         evidenceType = "TAX_INVOICE",
                         taxInvoiceRef = issueId,
@@ -533,7 +612,8 @@ object Sw00ErpNormalizer {
                         supplyAmountKrw = supplyAmt,
                         vatAmountKrw = taxAmt,
                         amendReasonCode = amendCode,
-                        isJoinable = partyId.isNotBlank(),
+                        isLumpedSummary = isLumped,
+                        isJoinable = isJoinable,
                     ),
                 )
                 if (taxAmt != 0L) {
@@ -547,7 +627,7 @@ object Sw00ErpNormalizer {
                             accountName = "부가세대급금",
                             counterpartyCode = partyId,
                             debitKrw = if (taxAmt >= 0L) taxAmt else 0L,
-                            creditKrw = if (taxAmt < 0L) abs(taxAmt) else 0L,
+                            creditKrw = if (taxAmt < 0L) absExactKrw(taxAmt, "Hometax taxAmt") else 0L,
                             memo = memo,
                             evidenceType = "TAX_INVOICE",
                             taxInvoiceRef = issueId,
@@ -555,7 +635,8 @@ object Sw00ErpNormalizer {
                             supplyAmountKrw = supplyAmt,
                             vatAmountKrw = taxAmt,
                             amendReasonCode = amendCode,
-                            isJoinable = partyId.isNotBlank(),
+                            isLumpedSummary = isLumped,
+                            isJoinable = isJoinable,
                         ),
                     )
                 }
@@ -568,7 +649,7 @@ object Sw00ErpNormalizer {
                         accountCode = "25100",
                         accountName = "외상매입금",
                         counterpartyCode = partyId,
-                        debitKrw = if (grandAmt < 0L) abs(grandAmt) else 0L,
+                        debitKrw = if (grandAmt < 0L) absExactKrw(grandAmt, "Hometax grandAmt") else 0L,
                         creditKrw = if (grandAmt >= 0L) grandAmt else 0L,
                         memo = memo,
                         evidenceType = "TAX_INVOICE",
@@ -578,7 +659,8 @@ object Sw00ErpNormalizer {
                         supplyAmountKrw = supplyAmt,
                         vatAmountKrw = taxAmt,
                         amendReasonCode = amendCode,
-                        isJoinable = partyId.isNotBlank(),
+                        isLumpedSummary = isLumped,
+                        isJoinable = isJoinable,
                     ),
                 )
             }
@@ -597,6 +679,17 @@ object Sw00ErpNormalizer {
                 val cr = parseStrictIntegerKrw(childText(el, "CreditKrw").ifEmpty { "0" }, "CreditKrw")
                 val memo = childText(el, "Memo")
                 val evType = childText(el, "EvidenceType")
+                val isSubcontract = childText(el, "IsSubcontract").equals("Y", ignoreCase = true) ||
+                    childText(el, "IsSubcontract").equals("TRUE", ignoreCase = true) ||
+                    memo.contains("하도급")
+                val isDeemedVat = childText(el, "IsDeemedVatEligible").equals("Y", ignoreCase = true) ||
+                    childText(el, "IsDeemedVatEligible").equals("TRUE", ignoreCase = true) ||
+                    evType.contains("의제매입") || memo.contains("의제매입")
+                val isRelatedParty = childText(el, "IsRelatedParty").equals("Y", ignoreCase = true) ||
+                    childText(el, "IsRelatedParty").equals("TRUE", ignoreCase = true) ||
+                    memo.contains("특수관계") || memo.contains("상법398")
+                val boardRaw = childText(el, "BoardApproved").ifEmpty { childText(el, "BoardApproved398") }.trim()
+                val boardApproved = boardRaw.equals("Y", ignoreCase = true) || boardRaw.equals("TRUE", ignoreCase = true)
                 val isLumped = detectLumpedSummary(memo, cp, evType)
                 lines.add(
                     NormalizedJournalLine(
@@ -625,6 +718,10 @@ object Sw00ErpNormalizer {
                             parseStrictIntegerKrw(it, "VatAmountKrw")
                         },
                         amendReasonCode = childText(el, "AmendReasonCode"),
+                        isSubcontract = isSubcontract,
+                        isDeemedVatEligible = isDeemedVat,
+                        isRelatedParty = isRelatedParty,
+                        boardApproved398 = boardApproved,
                         isLumpedSummary = isLumped,
                         isJoinable = !isLumped && acctCode.isNotBlank() && (cp.isNotBlank() || isInternalOrSystemAccount(acctCode, acctName)),
                     ),
@@ -641,7 +738,12 @@ object Sw00ErpNormalizer {
         )
     }
 
-    private fun readXlsxAllRows(xlsxBytes: ByteArray): List<Pair<Int, List<String>>> {
+    private fun readXlsxAllRows(
+        xlsxBytes: ByteArray,
+        preferVendorAgnostic: Boolean = false,
+    ): List<Pair<Int, List<String>>> {
+        // CG4 Major #7: Enforce zip-bomb, path-traversal, and uncompressed-size limits before opening any XLSX stream.
+        Sw00IntakeFirewall.validateXlsxZipContainer(xlsxBytes, "workbook.xlsx")
         val entries = linkedMapOf<String, ByteArray>()
         ZipInputStream(ByteArrayInputStream(xlsxBytes)).use { zis ->
             while (true) {
@@ -671,15 +773,45 @@ object Sw00ErpNormalizer {
             throw OnboardingError("ERR_SW00_EMPTY_INPUT", "XLSX workbook contains no worksheet XML")
         }
 
-        var firstSheetRows: List<Pair<Int, List<String>>>? = null
-        for ((_, sheetBytes) in sheetEntries) {
-            val rows = parseSingleWorksheetRows(sheetBytes, sharedStrings)
-            if (firstSheetRows == null) firstSheetRows = rows
-            if (rows.any { (_, cols) -> cols.count { it.isNotBlank() } >= 4 && looksLikeHeaderRow(cols) }) {
-                return rows
+        val parsedSheets = sheetEntries.map { (_, sheetBytes) ->
+            parseSingleWorksheetRows(sheetBytes, sharedStrings)
+        }
+
+        // Known-ERP path: prefer first worksheet whose header matches the 4-ERP registry AND has data rows.
+        if (!preferVendorAgnostic) {
+            for (rows in parsedSheets) {
+                val hdrIdx = rows.indexOfFirst { (_, cols) ->
+                    cols.count { it.isNotBlank() } >= 4 && looksLikeHeaderRow(cols)
+                }
+                if (hdrIdx >= 0 && hdrIdx + 1 < rows.size) {
+                    return rows
+                }
             }
         }
-        return firstSheetRows ?: emptyList()
+
+        // DEF-02: Vendor-agnostic multi-sheet selection — score every sheet by detected tabular header +
+        // actual following numeric/date data rows so cover sheets (`표지`) are NEVER misselected over Sheet 2 ledgers!
+        var bestSheet: List<Pair<Int, List<String>>>? = null
+        var bestScore = -1
+        for (rows in parsedSheets) {
+            val cellRows = rows.map { it.second }
+            val hdrIdx = Sw00LocalPiiScrubber.findTabularHeaderRowIndex(cellRows, includeSmallLookup = false)
+            if (hdrIdx < 0) continue
+            val headerWidth = cellRows[hdrIdx].count { it.isNotBlank() }
+            var dataRowsWithValues = 0
+            for (r in (hdrIdx + 1) until cellRows.size) {
+                val nonBlank = cellRows[r].filter { it.isNotBlank() }
+                if (nonBlank.size >= 4 && nonBlank.any { Sw00LocalPiiScrubber.looksNumericOrDateHeaderProbe(it) }) {
+                    dataRowsWithValues++
+                }
+            }
+            val score = (if (dataRowsWithValues > 0) 10_000 else 0) + dataRowsWithValues * 100 + headerWidth * 10
+            if (score > bestScore) {
+                bestScore = score
+                bestSheet = rows
+            }
+        }
+        return bestSheet ?: parsedSheets.firstOrNull() ?: emptyList()
     }
 
     private fun parseSingleWorksheetRows(
@@ -688,7 +820,11 @@ object Sw00ErpNormalizer {
     ): List<Pair<Int, List<String>>> {
         val wsDoc = Sw00LocalPiiScrubber.parseXmlHardened(sheetBytes)
         val rowNodes = wsDoc.getElementsByTagNameNS("*", "row")
+        if (rowNodes.length > MAX_XLSX_ROWS) {
+            throw OnboardingError("ERR_SW00_XLSX_BOUNDS_EXCEEDED", "XLSX row count ${rowNodes.length} exceeds safe cap $MAX_XLSX_ROWS")
+        }
         val out = ArrayList<Pair<Int, List<String>>>(rowNodes.length)
+        var totalCells = 0
         for (i in 0 until rowNodes.length) {
             val rowEl = rowNodes.item(i) as Element
             val rowNum = rowEl.getAttribute("r").toIntOrNull() ?: (i + 1)
@@ -697,9 +833,19 @@ object Sw00ErpNormalizer {
             var maxCol = 0
             var nextCol = 0
             for (cIdx in 0 until cellNodes.length) {
+                totalCells++
+                if (totalCells > MAX_XLSX_CELLS) {
+                    throw OnboardingError("ERR_SW00_XLSX_BOUNDS_EXCEEDED", "XLSX total cell count exceeds safe cap $MAX_XLSX_CELLS")
+                }
                 val c = cellNodes.item(cIdx) as Element
                 val letters = c.getAttribute("r").takeWhile { it.isLetter() }
                 val colIdx = if (letters.isNotEmpty()) columnLettersToIndex(letters) else nextCol
+                if (colIdx < 0 || colIdx >= MAX_XLSX_COLS) {
+                    throw OnboardingError(
+                        "ERR_SW00_XLSX_BOUNDS_EXCEEDED",
+                        "XLSX column index $colIdx ('${c.getAttribute("r")}') exceeds safe cap $MAX_XLSX_COLS",
+                    )
+                }
                 nextCol = colIdx + 1
                 if (colIdx > maxCol) maxCol = colIdx
                 val type = c.getAttribute("t")
@@ -790,8 +936,8 @@ object Sw00ErpNormalizer {
             "merchant_category" to listOf("가맹점업종", "업종", "MerchantCategory"),
             "card_time" to listOf("승인시각", "거래시각", "CardTime"),
             "subcontract" to listOf("하도급여부", "Subcontract"),
-            "deemed_vat" to listOf("의제매입여부", "DeemedVat"),
-            "related_party" to listOf("특수관계여부", "RelatedParty"),
+            "deemed_vat" to listOf("의제매입여부", "의제매입", "DeemedVat"),
+            "related_party" to listOf("특수관계여부", "특수관계자", "RelatedParty"),
             "board_approved" to listOf("이사회승인", "BoardApproved"),
         )
         val normHeaders = headers.map { it.lowercase().replace(" ", "").replace("_", "") }
@@ -864,8 +1010,11 @@ object Sw00ErpNormalizer {
             accountName.contains("감가상각")
     }
 
-    internal fun readXlsxAllRowsInternal(xlsxBytes: ByteArray): List<Pair<Int, List<String>>> =
-        readXlsxAllRows(xlsxBytes)
+    internal fun readXlsxAllRowsInternal(
+        xlsxBytes: ByteArray,
+        preferVendorAgnostic: Boolean = false,
+    ): List<Pair<Int, List<String>>> =
+        readXlsxAllRows(xlsxBytes, preferVendorAgnostic)
 
     internal fun isSubtotalOrPageBreakRowInternal(cols: List<String>, dateColIdx: Int?): Boolean =
         isSubtotalOrPageBreakRow(cols, dateColIdx)

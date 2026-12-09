@@ -138,8 +138,6 @@ object Bt17UnseenSchemaMapper {
         "deemed_vat", "related_party", "board_approved",
     )
 
-    private val DELIMITER_CANDIDATES = listOf(',', '\t', ';', '|')
-
     data class HygienicTabularData(
         val headerLineNo: Int,
         val headerRowIdx: Int,
@@ -150,7 +148,8 @@ object Bt17UnseenSchemaMapper {
 
     /**
      * Vendor-agnostic Korean flat-file hygiene: enforces Room-1 zero-PII air-lock, decodes UTF-8/BOM/CP949,
-     * auto-sniffs delimiter (comma/tab/semicolon/pipe), strips preamble banners, and computes canonical header fingerprint.
+     * auto-sniffs delimiter (comma/tab/semicolon/pipe), selects vendor-agnostic tabular XLSX sheets over cover
+     * sheets (`DEF-02`), strips 4-cell metadata banners (`DEF-07`), and computes canonical header fingerprint.
      */
     fun extractHygienicTabularData(artifact: Sw00ScrubbedArtifact): HygienicTabularData {
         Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact)
@@ -160,14 +159,14 @@ object Bt17UnseenSchemaMapper {
                 val delimiter = if (artifact.inputFormat == Sw00InputFormat.TSV) {
                     '\t'
                 } else {
-                    sniffDelimiter(text)
+                    Sw00LocalPiiScrubber.sniffDelimiter(text)
                 }
                 Sw00LocalPiiScrubber.parseDelimitedRecords(text, delimiter).map { (lineNo, cols) ->
                     lineNo to cols.map { Sw00LocalPiiScrubber.foldFullWidthAscii(it).trim() }
                 }
             }
             Sw00InputFormat.XLSX -> {
-                Sw00ErpNormalizer.readXlsxAllRowsInternal(artifact.scrubbedBytes).map { (lineNo, cols) ->
+                Sw00ErpNormalizer.readXlsxAllRowsInternal(artifact.scrubbedBytes, preferVendorAgnostic = true).map { (lineNo, cols) ->
                     lineNo to cols.map { Sw00LocalPiiScrubber.foldFullWidthAscii(it).trim() }
                 }
             }
@@ -177,23 +176,16 @@ object Bt17UnseenSchemaMapper {
             )
         }
 
-        // Vendor-agnostic header detection: first row with >= 4 non-empty text labels followed by tabular data rows of matching width.
-        var headerIdx = -1
-        for (i in rawRows.indices) {
-            val cols = rawRows[i].second
-            val nonEmpty = cols.count { it.isNotEmpty() }
-            if (nonEmpty < 4) continue
-            val mostlyTextLabels = cols.filter { it.isNotEmpty() }.count { !looksNumericOrDate(it) }
-            val nextRow = rawRows.drop(i + 1).firstOrNull { (_, r) -> r.any { it.isNotEmpty() } }?.second
-            if (mostlyTextLabels >= 4 && nextRow != null && nextRow.count { it.isNotEmpty() } >= 3) {
-                headerIdx = i
-                break
-            }
-        }
+        // DEF-07: Strict vendor-agnostic header detection verifying following rows match width and contain numeric/date data
+        // (rejects 4-cell metadata banners such as `회사명 | (주)한빛 | 출력일 | 관리자`).
+        val headerIdx = Sw00LocalPiiScrubber.findTabularHeaderRowIndex(
+            rows = rawRows.map { it.second },
+            includeSmallLookup = false,
+        )
         if (headerIdx < 0) {
             throw OnboardingError(
                 "ERR_BT17_HEADER_NOT_DETECTED",
-                "Vendor-agnostic file hygiene could not locate a tabular header row with >= 4 labeled columns",
+                "Vendor-agnostic file hygiene could not locate a tabular header row with >= 4 labeled columns backed by data rows",
             )
         }
 
@@ -220,6 +212,26 @@ object Bt17UnseenSchemaMapper {
             ),
         )
 
+    fun computeMapperSha256(
+        entityId: EntityId,
+        discoveredProfileId: ErpProfileId,
+        inputFormat: Sw00InputFormat,
+        headerFingerprintSha256: String,
+        discoveryProviderId: String,
+        canonicalToColumnIndex: Map<String, Int>,
+    ): String = CanonicalJson.sha256Tagged(
+        CanonicalJson.serialize(
+            linkedMapOf(
+                "entity_id" to entityId.value,
+                "erp_profile" to discoveredProfileId.value,
+                "input_format" to inputFormat.name,
+                "header_fingerprint_sha256" to headerFingerprintSha256,
+                "discovery_provider_id" to discoveryProviderId,
+                "column_map" to canonicalToColumnIndex.toSortedMap(),
+            ),
+        ),
+    )
+
     fun buildZeroPiiStructuralProbe(
         entityId: EntityId,
         inputFormat: Sw00InputFormat,
@@ -244,6 +256,35 @@ object Bt17UnseenSchemaMapper {
         )
     }
 
+    fun validateColumnMapStructure(
+        columnMap: Map<String, Int>,
+        maxColumnIndex: Int?,
+    ): List<String> {
+        val issues = mutableListOf<String>()
+        for ((field, idx) in columnMap) {
+            if (field !in ALLOWED_CANONICAL_FIELDS) {
+                issues.add("UNKNOWN_CANONICAL_FIELD:$field")
+            }
+            if (idx < 0 || (maxColumnIndex != null && idx > maxColumnIndex)) {
+                issues.add("OUT_OF_BOUNDS_COL:$field=$idx")
+            }
+        }
+        val duplicateColIndices = columnMap.values.groupingBy { it }.eachCount().filterValues { it > 1 }.keys
+        if (duplicateColIndices.isNotEmpty()) {
+            issues.add("DUPLICATE_COLUMN_INDEX:$duplicateColIndices")
+        }
+        if ("date" !in columnMap) issues.add("MISSING_REQUIRED:date")
+        // CG4 Major #5: Require voucher_no in every frozen schema so voucher-level grouping and tie-out are explicit.
+        if ("voucher_no" !in columnMap) issues.add("MISSING_REQUIRED:voucher_no")
+        if ("account_code" !in columnMap) issues.add("MISSING_REQUIRED:account_code")
+        val hasSeparateDrCr = "debit" in columnMap && "credit" in columnMap
+        val hasSingleDcAmt = "dc_flag" in columnMap && "amount" in columnMap
+        if (!hasSeparateDrCr && !hasSingleDcAmt) {
+            issues.add("MISSING_REQUIRED:debit+credit_or_dc_flag+amount")
+        }
+        return issues
+    }
+
     fun validateAndFreezeProposal(
         entityId: EntityId,
         probe: Bt17SchemaProbe,
@@ -257,41 +298,19 @@ object Bt17UnseenSchemaMapper {
         if (proposal.unmappableColumns.isNotEmpty()) {
             issues.addAll(proposal.unmappableColumns.map { "UNMAPPABLE:$it" })
         }
-        for ((field, idx) in map) {
-            if (field !in ALLOWED_CANONICAL_FIELDS) {
-                issues.add("UNKNOWN_CANONICAL_FIELD:$field")
-            }
-            if (idx !in 0..maxIdx) {
-                issues.add("OUT_OF_BOUNDS_COL:$field=$idx")
-            }
-        }
-        val duplicateColIndices = map.values.groupingBy { it }.eachCount().filterValues { it > 1 }.keys
-        if (duplicateColIndices.isNotEmpty()) {
-            issues.add("DUPLICATE_COLUMN_INDEX:$duplicateColIndices")
-        }
-        if ("date" !in map) issues.add("MISSING_REQUIRED:date")
-        if ("account_code" !in map) issues.add("MISSING_REQUIRED:account_code")
-        val hasSeparateDrCr = "debit" in map && "credit" in map
-        val hasSingleDcAmt = "dc_flag" in map && "amount" in map
-        if (!hasSeparateDrCr && !hasSingleDcAmt) {
-            issues.add("MISSING_REQUIRED:debit+credit_or_dc_flag+amount")
-        }
+        issues.addAll(validateColumnMapStructure(map, maxIdx))
         if (issues.isNotEmpty()) {
             return null to ("ERR_BT17_UNMAPPABLE_SCHEMA_QUARANTINED" to issues)
         }
 
         val sortedMap = map.toSortedMap()
-        val mapperSha = CanonicalJson.sha256Tagged(
-            CanonicalJson.serialize(
-                linkedMapOf(
-                    "entity_id" to entityId.value,
-                    "erp_profile" to proposal.discoveredProfileId.value,
-                    "input_format" to probe.inputFormat.name,
-                    "header_fingerprint_sha256" to probe.headerFingerprintSha256,
-                    "discovery_provider_id" to proposal.providerId,
-                    "column_map" to sortedMap,
-                ),
-            ),
+        val mapperSha = computeMapperSha256(
+            entityId = entityId,
+            discoveredProfileId = proposal.discoveredProfileId,
+            inputFormat = probe.inputFormat,
+            headerFingerprintSha256 = probe.headerFingerprintSha256,
+            discoveryProviderId = proposal.providerId,
+            canonicalToColumnIndex = sortedMap,
         )
         val frozen = FrozenDeterministicErpMapper(
             mapperId = UUID.randomUUID(),
@@ -309,19 +328,63 @@ object Bt17UnseenSchemaMapper {
 
     /**
      * Executes a frozen deterministic mapper in pure Kotlin (`0` AI calls) with strict integer Won math.
+     * Unconditionally enforces Room-1 zero-PII air-lock (`CG4` Major #5 — no public `hygienicOverride` bypass!).
      */
     fun applyFrozenMapper(
         artifact: Sw00ScrubbedArtifact,
         mapper: FrozenDeterministicErpMapper,
-        hygienicOverride: HygienicTabularData? = null,
     ): Sw00NormalizedLedger {
-        val hygienic = hygienicOverride ?: extractHygienicTabularData(artifact)
+        val hygienic = extractHygienicTabularData(artifact)
+        return applyFrozenMapperInternal(artifact, mapper, hygienic)
+    }
+
+    internal fun applyFrozenMapperInternal(
+        artifact: Sw00ScrubbedArtifact,
+        mapper: FrozenDeterministicErpMapper,
+        hygienic: HygienicTabularData,
+    ): Sw00NormalizedLedger {
+        // Always enforce Room-1 air-lock and tenant/format/digest bindings before applying any frozen mapper.
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact)
+        if (mapper.entityId != artifact.certificate.entityId) {
+            throw OnboardingError(
+                "ERR_TENANT_SCOPE_MISMATCH",
+                "Frozen mapper entity '${mapper.entityId.value}' does not match artifact entity '${artifact.certificate.entityId.value}'",
+            )
+        }
+        if (mapper.inputFormat != artifact.inputFormat) {
+            throw OnboardingError(
+                "ERR_BT17_FORMAT_MISMATCH",
+                "Frozen mapper format '${mapper.inputFormat}' does not match artifact format '${artifact.inputFormat}'",
+            )
+        }
         if (hygienic.headerFingerprintSha256 != mapper.headerFingerprintSha256) {
             throw OnboardingError(
                 "ERR_BT17_HEADER_FINGERPRINT_DRIFT",
                 "Frozen mapper '${mapper.discoveredProfileId.value}' header fingerprint mismatch",
             )
         }
+        val expectedMapperSha = computeMapperSha256(
+            entityId = mapper.entityId,
+            discoveredProfileId = mapper.discoveredProfileId,
+            inputFormat = mapper.inputFormat,
+            headerFingerprintSha256 = mapper.headerFingerprintSha256,
+            discoveryProviderId = mapper.discoveryProviderId,
+            canonicalToColumnIndex = mapper.canonicalToColumnIndex,
+        )
+        if (expectedMapperSha != mapper.mapperSha256) {
+            throw OnboardingError(
+                "ERR_BT17_CORRUPT_CACHED_MAPPER",
+                "Frozen mapper '${mapper.discoveredProfileId.value}' SHA-256 verification failed",
+            )
+        }
+        val mapIssues = validateColumnMapStructure(mapper.canonicalToColumnIndex, hygienic.headers.size - 1)
+        if (mapIssues.isNotEmpty()) {
+            throw OnboardingError(
+                "ERR_BT17_CORRUPT_CACHED_MAPPER",
+                "Frozen mapper '${mapper.discoveredProfileId.value}' column map failed structural validation: $mapIssues",
+            )
+        }
+
         val colMap = mapper.canonicalToColumnIndex
         val lines = mutableListOf<NormalizedJournalLine>()
         var skippedSubtotals = 0
@@ -341,8 +404,15 @@ object Bt17UnseenSchemaMapper {
 
             val postingDate = Sw00ErpNormalizer.parseFlexibleDate(get("date"))
                 ?: throw OnboardingError("ERR_SW00_INVALID_DATE", "Invalid or missing posting date at line $lineNo")
-            val voucherNo = get("voucher_no").ifEmpty { "V-$lineNo" }
+            // CG4 Major #5: Reject blank voucher_no and blank account_code explicitly instead of inventing synthetic IDs.
+            val voucherNo = get("voucher_no")
+            if (voucherNo.isEmpty()) {
+                throw OnboardingError("ERR_BT17_MISSING_VOUCHER_NO", "Missing voucher_no at line $lineNo")
+            }
             val accountCode = get("account_code")
+            if (accountCode.isEmpty()) {
+                throw OnboardingError("ERR_BT17_EMPTY_ACCOUNT_CODE", "Missing account_code at line $lineNo")
+            }
             val accountName = get("account_name").ifEmpty { accountCode }
             val counterpartyCode = get("counterparty")
             val memo = get("memo")
@@ -374,10 +444,18 @@ object Bt17UnseenSchemaMapper {
                 accountCode.isNotBlank() &&
                 (counterpartyCode.isNotBlank() || Sw00ErpNormalizer.isInternalOrSystemAccountInternal(accountCode, accountName))
 
+            val subRaw = get("subcontract").trim()
+            val deemedRaw = get("deemed_vat").trim()
+            val relRaw = get("related_party").trim()
+            // CG4-OB-B02: Fail-closed Commercial Act §398 board approval — require explicit affirmative "Y"/"TRUE".
+            val boardRaw = get("board_approved").trim()
+            val boardApproved = boardRaw.equals("Y", ignoreCase = true) || boardRaw.equals("TRUE", ignoreCase = true)
+
             lines.add(
                 NormalizedJournalLine(
                     sourceLineNo = lineNo,
-                    erpProfile = Sw00ErpProfile.DOUZONE,
+                    // DEF-08: Label unseen BT-17 ledgers as UNSEEN_DISCOVERED (NEVER mislabeled as DOUZONE).
+                    erpProfile = Sw00ErpProfile.UNSEEN_DISCOVERED,
                     voucherNo = voucherNo,
                     postingDate = postingDate,
                     accountCode = accountCode,
@@ -399,17 +477,23 @@ object Bt17UnseenSchemaMapper {
                     amendReasonCode = get("amend_reason"),
                     cardMerchantCategory = get("merchant_category"),
                     cardTxTimeHhmm = get("card_time"),
-                    isSubcontract = get("subcontract").equals("Y", ignoreCase = true) || memo.contains("하도급"),
-                    isDeemedVatEligible = get("deemed_vat").equals("Y", ignoreCase = true) || memo.contains("의제매입"),
-                    isRelatedParty = get("related_party").equals("Y", ignoreCase = true) || memo.contains("특수관계"),
-                    boardApproved398 = !get("board_approved").equals("N", ignoreCase = true),
+                    isSubcontract = subRaw.equals("Y", ignoreCase = true) || subRaw.equals("TRUE", ignoreCase = true) || memo.contains("하도급"),
+                    isDeemedVatEligible = deemedRaw.equals("Y", ignoreCase = true) || deemedRaw.equals("TRUE", ignoreCase = true) || memo.contains("의제매입"),
+                    isRelatedParty = relRaw.equals("Y", ignoreCase = true) || relRaw.equals("TRUE", ignoreCase = true) || memo.contains("특수관계") || memo.contains("상법398"),
+                    boardApproved398 = boardApproved,
                     isLumpedSummary = isLumped,
                     isJoinable = isJoinable,
                 ),
             )
         }
+        if (lines.isEmpty()) {
+            throw OnboardingError(
+                "ERR_BT17_EMPTY_LEDGER",
+                "Frozen mapper '${mapper.discoveredProfileId.value}' produced 0 journal lines after stripping subtotals",
+            )
+        }
         return Sw00NormalizedLedger(
-            erpProfile = Sw00ErpProfile.DOUZONE,
+            erpProfile = Sw00ErpProfile.UNSEEN_DISCOVERED,
             inputFormat = artifact.inputFormat,
             lines = lines,
             skippedPreambleLines = hygienic.headerRowIdx,
@@ -417,30 +501,6 @@ object Bt17UnseenSchemaMapper {
             headerLineNo = hygienic.headerLineNo,
             discoveredProfileId = mapper.discoveredProfileId.value,
         )
-    }
-
-    private fun sniffDelimiter(text: String): Char {
-        var bestDelim = ','
-        var bestScore = -1
-        for (d in DELIMITER_CANDIDATES) {
-            val records = Sw00LocalPiiScrubber.parseDelimitedRecords(text, d)
-                .filter { (_, cols) -> cols.any { it.isNotBlank() } }
-                .take(15)
-            val counts = records.map { it.second.size }.filter { it >= 4 }
-            val score = counts.size * 10 + (counts.maxOrNull() ?: 0)
-            if (score > bestScore) {
-                bestScore = score
-                bestDelim = d
-            }
-        }
-        return bestDelim
-    }
-
-    private fun looksNumericOrDate(cell: String): Boolean {
-        if (Sw00ErpNormalizer.parseFlexibleDate(cell) != null) return true
-        val stripped = cell.removePrefix("'").replace(",", "").replace("₩", "").replace("￦", "").replace("원", "")
-            .replace("△", "-").replace("▲", "-").trim()
-        return stripped.isNotEmpty() && stripped.all { it.isDigit() || it == '-' || it == '+' || it == '.' }
     }
 
     private fun inferColumnShape(values: List<String>): Bt17ColumnShape {
@@ -451,9 +511,8 @@ object Bt17UnseenSchemaMapper {
         val dcHits = values.count { it.uppercase() in dcTokens }
         if (dcHits * 2 >= values.size) return Bt17ColumnShape.DC_FLAG_TOKEN
         val intHits = values.count { v ->
-            val clean = v.removePrefix("'").replace(",", "").replace("₩", "").replace("￦", "").replace("원", "")
-                .replace("△", "-").replace("▲", "-").trim()
-            clean.matches(Regex("""^[+-]?\d+$"""))
+            runCatching { Sw00ErpNormalizer.parseStrictIntegerKrw(v) }.isSuccess &&
+                v.any { it.isDigit() }
         }
         if (intHits * 2 >= values.size) return Bt17ColumnShape.INT_AMOUNT
         val codeHits = values.count { it.matches(Regex("""^[A-Za-z0-9_.-]{2,24}$""")) }
@@ -466,16 +525,69 @@ object Bt17UnseenSchemaMapper {
  * PG18-backed `BT-17` unseen-schema discovery, freeze, quarantine, and deterministic execution service.
  */
 class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
+    /**
+     * Unconditionally enforces Room-1 zero-PII air-lock, tenant isolation, strict schema validation,
+     * and ₩0 aggregate + per-voucher tie-out (`CG4-OB-B03` — no public `requireZeroTieOut = false` override!).
+     * Any unparseable workbook, unmappable schema, parse failure, or tie-out break writes a quarantine row into
+     * `onboarding.bt17_quarantine_log` (`DEF-02`, 0 unhandled crashes).
+     */
     fun discoverFreezeAndMap(
         entityId: EntityId,
         artifact: Sw00ScrubbedArtifact,
         discoveryProvider: UnseenSchemaDiscoveryProvider,
-        requireZeroTieOut: Boolean = true,
         nowUtc: Instant = Instant.now(),
     ): Bt17MappingExecutionResult {
-        val hygienic = Bt17UnseenSchemaMapper.extractHygienicTabularData(artifact)
+        // Air-lock and tenant checks run BEFORE any DB write so forged/PII artifacts never touch PG18.
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact)
+        if (artifact.certificate.entityId != entityId) {
+            throw OnboardingError(
+                "ERR_TENANT_SCOPE_MISMATCH",
+                "Artifact entity '${artifact.certificate.entityId.value}' does not match target entity '${entityId.value}'",
+            )
+        }
+
+        val hygienic = try {
+            Bt17UnseenSchemaMapper.extractHygienicTabularData(artifact)
+        } catch (ex: OnboardingError) {
+            val receipt = persistQuarantine(
+                entityId = entityId,
+                profileId = artifact.certificate.discoveredProfileId ?: "BT17_UNPARSEABLE_WORKBOOK",
+                headerFingerprintSha256 = artifact.certificate.scrubbedOutputSha256,
+                reasonCode = ex.code,
+                unmappedColumns = emptyList(),
+                detail = mapOf(
+                    "stage" to "hygiene_extract",
+                    "input_format" to artifact.inputFormat.name,
+                    "error_message" to (ex.message ?: ex.code),
+                ),
+                nowUtc = nowUtc,
+            )
+            throw OnboardingError(
+                ex.code,
+                "BT-17 quarantined unparseable workbook during hygiene extraction (quarantineId=${receipt.quarantineId}): ${ex.message}",
+            )
+        } catch (ex: Exception) {
+            val receipt = persistQuarantine(
+                entityId = entityId,
+                profileId = artifact.certificate.discoveredProfileId ?: "BT17_UNPARSEABLE_WORKBOOK",
+                headerFingerprintSha256 = artifact.certificate.scrubbedOutputSha256,
+                reasonCode = "ERR_BT17_UNPARSEABLE_WORKBOOK_QUARANTINED",
+                unmappedColumns = emptyList(),
+                detail = mapOf(
+                    "stage" to "hygiene_extract",
+                    "input_format" to artifact.inputFormat.name,
+                    "exception_type" to ex::class.simpleName,
+                ),
+                nowUtc = nowUtc,
+            )
+            throw OnboardingError(
+                "ERR_BT17_UNPARSEABLE_WORKBOOK_QUARANTINED",
+                "BT-17 quarantined unparseable workbook (quarantineId=${receipt.quarantineId}): ${ex.message}",
+            )
+        }
+
         val cached = loadFrozenMapper(entityId, hygienic.headerFingerprintSha256)
-        val (mapper, fromCache) = if (cached != null) {
+        val (candidateMapper, fromCache) = if (cached != null) {
             cached to true
         } else {
             val probe = Bt17UnseenSchemaMapper.buildZeroPiiStructuralProbe(entityId, artifact.inputFormat, hygienic)
@@ -505,40 +617,118 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
             frozen to false
         }
 
-        val ledger = Bt17UnseenSchemaMapper.applyFrozenMapper(artifact, mapper, hygienic)
-        val totalDebit = ledger.lines.fold(0L) { acc, l -> addExactKrw(acc, l.debitKrw, "bt17.totalDebit") }
-        val totalCredit = ledger.lines.fold(0L) { acc, l -> addExactKrw(acc, l.creditKrw, "bt17.totalCredit") }
-        val drift = Math.subtractExact(totalDebit, totalCredit)
-        if (requireZeroTieOut && drift != 0L) {
-            val receipt = persistQuarantine(
-                entityId = entityId,
-                profileId = mapper.discoveredProfileId.value,
-                headerFingerprintSha256 = mapper.headerFingerprintSha256,
-                reasonCode = "ERR_BT17_TIEOUT_BREAK_QUARANTINED",
-                unmappedColumns = emptyList(),
-                detail = mapOf(
-                    "total_debit_krw" to totalDebit,
-                    "total_credit_krw" to totalCredit,
-                    "drift_krw" to drift,
-                ),
-                nowUtc = nowUtc,
-            )
-            throw OnboardingError(
-                "ERR_BT17_TIEOUT_BREAK_QUARANTINED",
-                "BT-17 unseen-schema tie-out failed (drift=$drift KRW, quarantineId=${receipt.quarantineId})",
-            )
+        fun executeAndVerifyTieOut(activeMapper: FrozenDeterministicErpMapper): Triple<Sw00NormalizedLedger, Long, Long> {
+            val ledger = try {
+                Bt17UnseenSchemaMapper.applyFrozenMapperInternal(artifact, activeMapper, hygienic)
+            } catch (ex: OnboardingError) {
+                val receipt = persistQuarantine(
+                    entityId = entityId,
+                    profileId = activeMapper.discoveredProfileId.value,
+                    headerFingerprintSha256 = activeMapper.headerFingerprintSha256,
+                    reasonCode = ex.code,
+                    unmappedColumns = emptyList(),
+                    detail = mapOf(
+                        "stage" to "apply_frozen_mapper",
+                        "error_message" to (ex.message ?: ex.code),
+                    ),
+                    nowUtc = nowUtc,
+                )
+                throw OnboardingError(
+                    ex.code,
+                    "BT-17 quarantined unseen workbook during deterministic mapping (quarantineId=${receipt.quarantineId}): ${ex.message}",
+                )
+            } catch (ex: Exception) {
+                val receipt = persistQuarantine(
+                    entityId = entityId,
+                    profileId = activeMapper.discoveredProfileId.value,
+                    headerFingerprintSha256 = activeMapper.headerFingerprintSha256,
+                    reasonCode = "ERR_BT17_UNPARSEABLE_WORKBOOK_QUARANTINED",
+                    unmappedColumns = emptyList(),
+                    detail = mapOf(
+                        "stage" to "apply_frozen_mapper",
+                        "exception_type" to ex::class.simpleName,
+                    ),
+                    nowUtc = nowUtc,
+                )
+                throw OnboardingError(
+                    "ERR_BT17_UNPARSEABLE_WORKBOOK_QUARANTINED",
+                    "BT-17 quarantined unseen workbook during mapping (quarantineId=${receipt.quarantineId}): ${ex.message}",
+                )
+            }
+            val totalDebit = ledger.lines.fold(0L) { acc, l -> addExactKrw(acc, l.debitKrw, "bt17.totalDebit") }
+            val totalCredit = ledger.lines.fold(0L) { acc, l -> addExactKrw(acc, l.creditKrw, "bt17.totalCredit") }
+            val drift = subtractExactKrw(totalDebit, totalCredit, "bt17.drift")
+
+            // CG4-OB-B03: Unconditionally enforce ₩0 aggregate AND per-voucher (postingDate, voucherNo) tie-out.
+            val brokenVouchers = ledger.lines
+                .groupBy { it.postingDate to it.voucherNo }
+                .mapNotNull { (key, vLines) ->
+                    val vDr = vLines.fold(0L) { acc, l -> addExactKrw(acc, l.debitKrw, "bt17.voucherDebit") }
+                    val vCr = vLines.fold(0L) { acc, l -> addExactKrw(acc, l.creditKrw, "bt17.voucherCredit") }
+                    val vDrift = subtractExactKrw(vDr, vCr, "bt17.voucherDrift")
+                    if (vDrift != 0L) "${key.first}:${key.second}($vDrift)" else null
+                }
+
+            if (drift != 0L || brokenVouchers.isNotEmpty()) {
+                val receipt = persistQuarantine(
+                    entityId = entityId,
+                    profileId = activeMapper.discoveredProfileId.value,
+                    headerFingerprintSha256 = activeMapper.headerFingerprintSha256,
+                    reasonCode = "ERR_BT17_TIEOUT_BREAK_QUARANTINED",
+                    unmappedColumns = emptyList(),
+                    detail = mapOf(
+                        "total_debit_krw" to totalDebit,
+                        "total_credit_krw" to totalCredit,
+                        "drift_krw" to drift,
+                        "broken_voucher_count" to brokenVouchers.size,
+                        "broken_vouchers_sample" to brokenVouchers.take(5),
+                    ),
+                    nowUtc = nowUtc,
+                )
+                throw OnboardingError(
+                    "ERR_BT17_TIEOUT_BREAK_QUARANTINED",
+                    "BT-17 unseen-schema tie-out failed (drift=$drift KRW, brokenVouchers=${brokenVouchers.size}, quarantineId=${receipt.quarantineId})",
+                )
+            }
+            return Triple(ledger, totalDebit, totalCredit)
         }
-        // MJ-02: Persist immutable frozen mapper ONLY AFTER applyFrozenMapper and ₩0 tie-out succeed.
+
+        val (initialLedger, initialDebit, _) = executeAndVerifyTieOut(candidateMapper)
+
+        // MJ-02 & CG4 Major #5: Persist immutable frozen mapper ONLY AFTER ₩0 tie-out succeeds;
+        // on concurrent freeze race (`uq_bt17_mapper_entity_header_fp`), reload and apply the winning persisted mapper.
+        val effectiveMapper: FrozenDeterministicErpMapper
+        val effectiveLedger: Sw00NormalizedLedger
+        val effectiveDebit: Long
+        val effectiveUsedCache: Boolean
         if (!fromCache) {
-            persistFrozenMapper(mapper)
+            val (winner, inserted) = persistFrozenMapperOrLoadWinner(candidateMapper)
+            if (inserted || winner.mapperSha256 == candidateMapper.mapperSha256) {
+                effectiveMapper = winner
+                effectiveLedger = initialLedger
+                effectiveDebit = initialDebit
+                effectiveUsedCache = !inserted
+            } else {
+                val (winnerLedger, winnerDebit, _) = executeAndVerifyTieOut(winner)
+                effectiveMapper = winner
+                effectiveLedger = winnerLedger
+                effectiveDebit = winnerDebit
+                effectiveUsedCache = true
+            }
+        } else {
+            effectiveMapper = candidateMapper
+            effectiveLedger = initialLedger
+            effectiveDebit = initialDebit
+            effectiveUsedCache = true
         }
+
         return Bt17MappingExecutionResult(
-            mapper = mapper,
-            ledger = ledger,
-            usedCachedFrozenMapper = fromCache,
-            totalDebitKrw = totalDebit,
-            totalCreditKrw = totalCredit,
-            trialBalanceDriftKrw = drift,
+            mapper = effectiveMapper,
+            ledger = effectiveLedger,
+            usedCachedFrozenMapper = effectiveUsedCache,
+            totalDebitKrw = effectiveDebit,
+            totalCreditKrw = effectiveDebit,
+            trialBalanceDriftKrw = 0L,
         )
     }
 
@@ -562,23 +752,66 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
                         if (!rs.next()) {
                             null
                         } else {
+                            // CG4 Major #5: Strict JSONB re-validation + SHA-256 verification on loaded cached mappers.
                             val colJson = rs.getString("column_map_json")
-                            val node = CanonicalJson.mapper.readTree(colJson)
+                            val node = try {
+                                CanonicalJson.mapper.readTree(colJson)
+                            } catch (ex: Exception) {
+                                throw OnboardingError("ERR_BT17_CORRUPT_CACHED_MAPPER", "Malformed column_map_json: ${ex.message}")
+                            }
+                            if (node == null || !node.isObject) {
+                                throw OnboardingError("ERR_BT17_CORRUPT_CACHED_MAPPER", "Cached column_map_json must be a JSON object")
+                            }
                             val colMap = linkedMapOf<String, Int>()
                             val fields = node.fields()
                             while (fields.hasNext()) {
                                 val (k, v) = fields.next()
-                                colMap[k] = v.asInt()
+                                if (!v.isIntegralNumber || !v.canConvertToInt()) {
+                                    throw OnboardingError(
+                                        "ERR_BT17_CORRUPT_CACHED_MAPPER",
+                                        "Cached column index for '$k' is not a strict integer: $v",
+                                    )
+                                }
+                                colMap[k] = v.intValue()
+                            }
+                            val issues = Bt17UnseenSchemaMapper.validateColumnMapStructure(colMap, maxColumnIndex = null)
+                            if (issues.isNotEmpty()) {
+                                throw OnboardingError(
+                                    "ERR_BT17_CORRUPT_CACHED_MAPPER",
+                                    "Cached column_map_json failed structural validation: $issues",
+                                )
+                            }
+                            val profileId = ErpProfileId(rs.getString("erp_profile"))
+                            val inputFormat = try {
+                                Sw00InputFormat.valueOf(rs.getString("input_format"))
+                            } catch (ex: Exception) {
+                                throw OnboardingError("ERR_BT17_CORRUPT_CACHED_MAPPER", "Invalid cached input_format: ${ex.message}")
+                            }
+                            val providerId = rs.getString("discovery_provider_id")
+                            val storedSha = rs.getString("mapper_sha256")
+                            val expectedSha = Bt17UnseenSchemaMapper.computeMapperSha256(
+                                entityId = entityId,
+                                discoveredProfileId = profileId,
+                                inputFormat = inputFormat,
+                                headerFingerprintSha256 = headerFingerprintSha256,
+                                discoveryProviderId = providerId,
+                                canonicalToColumnIndex = colMap,
+                            )
+                            if (storedSha != expectedSha) {
+                                throw OnboardingError(
+                                    "ERR_BT17_CORRUPT_CACHED_MAPPER",
+                                    "Cached BT-17 mapper SHA-256 mismatch (stored=$storedSha expected=$expectedSha)",
+                                )
                             }
                             FrozenDeterministicErpMapper(
                                 mapperId = rs.getObject("mapper_id") as UUID,
                                 entityId = entityId,
-                                discoveredProfileId = ErpProfileId(rs.getString("erp_profile")),
-                                inputFormat = Sw00InputFormat.valueOf(rs.getString("input_format")),
+                                discoveredProfileId = profileId,
+                                inputFormat = inputFormat,
                                 headerFingerprintSha256 = headerFingerprintSha256,
-                                discoveryProviderId = rs.getString("discovery_provider_id"),
-                                canonicalToColumnIndex = colMap,
-                                mapperSha256 = rs.getString("mapper_sha256"),
+                                discoveryProviderId = providerId,
+                                canonicalToColumnIndex = colMap.toSortedMap(),
+                                mapperSha256 = storedSha,
                                 frozenAtUtc = rs.getTimestamp("frozen_at_utc").toInstant(),
                             )
                         }
@@ -593,7 +826,10 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
         }
     }
 
-    private fun persistFrozenMapper(mapper: FrozenDeterministicErpMapper) {
+    private fun persistFrozenMapperOrLoadWinner(
+        mapper: FrozenDeterministicErpMapper,
+    ): Pair<FrozenDeterministicErpMapper, Boolean> {
+        var insertedRows = 0
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
@@ -604,7 +840,7 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
                         mapper_id, entity_id, erp_profile, input_format, header_fingerprint_sha256,
                         discovery_provider_id, column_map_json, mapper_sha256, frozen_at_utc
                     ) VALUES (?,?,?,?,?,?,?::jsonb,?,?)
-                    ON CONFLICT (entity_id, erp_profile, header_fingerprint_sha256) DO NOTHING
+                    ON CONFLICT (entity_id, header_fingerprint_sha256) DO NOTHING
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setObject(1, mapper.mapperId)
@@ -616,7 +852,7 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
                     ps.setString(7, CanonicalJson.serialize(mapper.canonicalToColumnIndex))
                     ps.setString(8, mapper.mapperSha256)
                     ps.setTimestamp(9, Timestamp.from(mapper.frozenAtUtc))
-                    ps.executeUpdate()
+                    insertedRows = ps.executeUpdate()
                 }
                 conn.commit()
             } catch (e: Throwable) {
@@ -624,6 +860,15 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
                 throw e
             }
         }
+        if (insertedRows > 0) {
+            return mapper to true
+        }
+        val winner = loadFrozenMapper(mapper.entityId, mapper.headerFingerprintSha256)
+            ?: throw OnboardingError(
+                "ERR_BT17_CONCURRENT_FREEZE_CONFLICT",
+                "BT-17 freeze conflicted on (entity_id, header_fingerprint_sha256) but winning mapper was unreadable",
+            )
+        return winner to false
     }
 
     private fun persistQuarantine(

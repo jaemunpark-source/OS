@@ -68,6 +68,61 @@ class Stage1BlockerAuditRegressionTest {
         writerPool = DatabasePool.createPool(cfg, cfg.writerRole, cfg.writerPassword, "s1-audit-writer", maxPoolSize = 6)
         writeGate = WriteGate(writerPool)
         seedTenant(entityA)
+        seedOpenPeriod(entityA, "2026-11")
+    }
+
+    private fun seedOpenPeriod(entityId: EntityId, periodYm: String) {
+        val ym = java.time.YearMonth.parse(periodYm)
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                "INSERT INTO public.period (row_id, entity_id, book_id, period_id, start_on, end_on, state, valid_from_seq) VALUES (?, ?, 'STATUTORY', ?, ?, ?, 'OPEN', 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, entityId.value)
+                ps.setString(3, periodYm)
+                ps.setDate(4, java.sql.Date.valueOf(ym.atDay(1)))
+                ps.setDate(5, java.sql.Date.valueOf(ym.atEndOfMonth()))
+                ps.executeUpdate()
+            }
+            conn.commit()
+        }
+    }
+
+    private fun seedAcctMgrSeat(entityId: EntityId): ActorRef {
+        val personTok = "pers_acct_${entityId.value.takeLast(8)}"
+        val pkey = "pkey_acct_${entityId.value.takeLast(8)}"
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                "INSERT INTO t1_org_seat (row_id, seat_id, entity_id, seat_code, seat_kind, compartment_ids, role_tags, status, valid_from_seq) VALUES (?, 'SEAT_ACCT_MGR', ?, 'ACCOUNTING_MANAGER', 'INDIVIDUAL_SEAT', ARRAY['FINANCE']::TEXT[], ARRAY['ACCOUNTING_MANAGER']::TEXT[], 'ACTIVE', 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, entityId.value)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO t1_person_credential (row_id, entity_id, person_token_id, principal_key_id, hw_key_id, status, valid_from_seq) VALUES (?, ?, ?, ?, 'hw_acct', 'ACTIVE', 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, entityId.value)
+                ps.setString(3, personTok)
+                ps.setString(4, pkey)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO t1_seat_holding (row_id, holding_id, entity_id, seat_id, person_token_id, principal_key_id, holding_type, effective_from_utc, valid_from_seq) VALUES (?, 'hold_acct_mgr', ?, 'SEAT_ACCT_MGR', ?, ?, 'PRIMARY', ?, 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, entityId.value)
+                ps.setString(3, personTok)
+                ps.setString(4, pkey)
+                ps.setTimestamp(5, Timestamp.from(Instant.parse("2026-01-01T00:00:00Z")))
+                ps.executeUpdate()
+            }
+            conn.commit()
+        }
+        return ActorRef(ActorKind.HUMAN, "human:acct_mgr", "SEAT_ACCT_MGR", personTok, pkey, hw2faVerified = true)
     }
 
     @AfterClass(alwaysRun = true)
@@ -247,14 +302,14 @@ class Stage1BlockerAuditRegressionTest {
         }
 
         // 2. Persist a real SW00 scan for Entity A, then prove unset GUC and Entity B see 0 rows and cannot insert Entity A rows.
-        val sw00Service = Sw00FreeScanService(writerPool)
+        val sw00Service = Sw00FreeScanService(writerPool, executionMode = Sw00ExecutionMode.NON_SHADOW_FREE_SCAN)
         val validCsv = """
             회계일자,전표번호,계정코드,계정과목명,거래처코드,차변금액,대변금액,적요
             2026-11-10,RLS-001,50100,상품매입,V-RLS,500000,0,RLS 테스트
             2026-11-10,RLS-001,25100,외상매입금,V-RLS,0,500000,RLS 테스트
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
         val scrubbed = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("rls.csv", validCsv), localSalt, entityA)
-        val scanA = sw00Service.executeAndPersistScan(scrubbed)
+        val scanA = sw00Service.executeAndPersistScan(scrubbed, actor = cfoActor)
 
         writerPool.connection.use { conn ->
             conn.autoCommit = false
@@ -444,8 +499,8 @@ class Stage1BlockerAuditRegressionTest {
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
 
         val scrubbed = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("red_books.csv", redCsv), localSalt, entityA)
-        val sw00Service = Sw00FreeScanService(writerPool)
-        val res = sw00Service.executeAndPersistScan(scrubbed)
+        val sw00Service = Sw00FreeScanService(writerPool, executionMode = Sw00ExecutionMode.NON_SHADOW_FREE_SCAN)
+        val res = sw00Service.executeAndPersistScan(scrubbed, actor = cfoActor)
 
         assertEquals(BouncerTier.RED, res.bouncer.tier)
         assertEquals(500_000L, res.financialBridge.trialBalanceDriftKrw)
@@ -542,6 +597,10 @@ class Stage1BlockerAuditRegressionTest {
             discoveredProfileId = "BT17_HANBIT_INHOUSE_V2",
         )
         val hyg = Bt17UnseenSchemaMapper.extractHygienicTabularData(unseenScrubbed)
+        val frozenColMap = mapOf(
+            "date" to 0, "voucher_no" to 1, "account_code" to 2, "account_name" to 3,
+            "counterparty" to 4, "debit" to 5, "credit" to 6, "memo" to 7,
+        )
         val frozen = FrozenDeterministicErpMapper(
             mapperId = UUID.randomUUID(),
             entityId = entityA,
@@ -549,11 +608,15 @@ class Stage1BlockerAuditRegressionTest {
             inputFormat = Sw00InputFormat.CSV,
             headerFingerprintSha256 = hyg.headerFingerprintSha256,
             discoveryProviderId = "TEST_PROVIDER",
-            canonicalToColumnIndex = mapOf(
-                "date" to 0, "voucher_no" to 1, "account_code" to 2, "account_name" to 3,
-                "counterparty" to 4, "debit" to 5, "credit" to 6, "memo" to 7,
+            canonicalToColumnIndex = frozenColMap,
+            mapperSha256 = Bt17UnseenSchemaMapper.computeMapperSha256(
+                entityId = entityA,
+                discoveredProfileId = ErpProfileId("BT17_HANBIT_INHOUSE_V2"),
+                inputFormat = Sw00InputFormat.CSV,
+                headerFingerprintSha256 = hyg.headerFingerprintSha256,
+                discoveryProviderId = "TEST_PROVIDER",
+                canonicalToColumnIndex = frozenColMap,
             ),
-            mapperSha256 = "sha256:test",
             frozenAtUtc = Instant.now(),
         )
         val unseenScan = Sw00FreeScanAnalyzer.analyze(unseenScrubbed, frozenMapper = frozen)
@@ -593,7 +656,22 @@ class Stage1BlockerAuditRegressionTest {
             ),
             masterSnapshot = master,
         )
-        sbsService.persistExportBundle(bundle)
+        val submitRes = writeGate.submit(
+            SubmitBundle(
+                entityId = entityA,
+                actor = cfoActor,
+                packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
+                moduleId = "SBS_TRANSFER",
+                recordType = "sbs.daily_batch_b09",
+                occurredOn = bizDate,
+                attributedPeriod = PeriodId("2026-11"),
+                compartmentId = "FINANCE",
+                payload = mapOf("batch_id" to "SBS-B09-01"),
+                queueOutboxExportKey = "SBS-B09-01-OUTBOX-KEY",
+                queueOutboxChannel = "SBS_ERP_FILE",
+            ),
+        )
+        sbsService.persistExportBundle(bundle, outboxId = submitRes.outboxId)
         val v0 = bundle.manifest.vouchers.single()
         val cleanLog = listOf(
             ErpPostingLogRow("ERP-B09-1", v0.postingDate, ErpVoucherStatus.POSTED, v0.debitKrw, v0.creditKrw, v0.lineCount, v0.taggedMemo20ByteSafe),
@@ -616,21 +694,6 @@ class Stage1BlockerAuditRegressionTest {
         assertNull(oobReport.watermarkStampedUtc)
 
         // 3. Fenced outbox finalize-before-commit: pre-commit crash rolls back watermark & recon run while keeping outbox DISPATCHING!
-        val submitRes = writeGate.submit(
-            SubmitBundle(
-                entityId = entityA,
-                actor = cfoActor,
-                packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
-                moduleId = "SBS_TRANSFER",
-                recordType = "sbs.daily_batch_b09",
-                occurredOn = bizDate,
-                attributedPeriod = PeriodId("2026-11"),
-                compartmentId = "FINANCE",
-                payload = mapOf("batch_id" to "SBS-B09-01"),
-                queueOutboxExportKey = "SBS-B09-01-OUTBOX-KEY",
-                queueOutboxChannel = "SBS_ERP_FILE",
-            ),
-        )
         val claimed = assertNotNull(writeGate.outboxClaim(entityA, "worker-b09"))
         assertEquals(submitRes.outboxId, claimed.outboxId)
 
@@ -834,7 +897,9 @@ class Stage1BlockerAuditRegressionTest {
     fun test08MajorsAndMinorsConventionClusterWiredInSw00RuleReplySplitGuardCompositeFkAndResetGuard() {
         // 1. ConventionClusterDeduplicator wired inside Sw00FreeScanService (ratified cluster suppresses recurring convention flags!).
         val dedupeEntity = EntityId("ENT_SW00_DEDUPE_WIRED")
-        val sw00Service = Sw00FreeScanService(writerPool)
+        seedTenant(dedupeEntity)
+        val dedupeAcctMgr = seedAcctMgrSeat(dedupeEntity)
+        val sw00Service = Sw00FreeScanService(writerPool, executionMode = Sw00ExecutionMode.NON_SHADOW_FREE_SCAN)
         val clusterService = ConventionClusterService(writerPool)
 
         val repeatedMissingCcCsv = buildString {
@@ -846,7 +911,7 @@ class Stage1BlockerAuditRegressionTest {
         }.toByteArray(StandardCharsets.UTF_8)
         val scrubbedCc = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("cc_conv.csv", repeatedMissingCcCsv), localSalt, dedupeEntity)
 
-        val scanBefore = sw00Service.executeAndPersistScan(scrubbedCc)
+        val scanBefore = sw00Service.executeAndPersistScan(scrubbedCc, actor = cfoActor)
         val ccClusterFinding = scanBefore.findings.firstOrNull { it.workflowCode == "WF37_ROUTINE_COST_CENTER_CONVENTION" }
         assertNotNull(ccClusterFinding, "Unresolved recurring missing-CC pattern must collapse to 1 cluster card")
         assertTrue(ccClusterFinding.collapsedByBrakeB)
@@ -854,7 +919,7 @@ class Stage1BlockerAuditRegressionTest {
 
         // Ratify the cluster rule in PG18, then re-run Sw00FreeScanService -> recurring convention flag is suppressed!
         clusterService.persistClusterResolution(
-            RatifiedClusterResolution(
+            resolution = RatifiedClusterResolution(
                 entityId = dedupeEntity,
                 clusterKey = ccClusterFinding.brakeBClusterKey!!,
                 category = ConventionCategory.CONV_MISSING_COST_CENTER,
@@ -863,9 +928,10 @@ class Stage1BlockerAuditRegressionTest {
                 collapsedRowCount = 4,
                 sampleDocIds = listOf("CC-1", "CC-2"),
             ),
+            actor = dedupeAcctMgr,
         )
         val scrubbedCcAfter = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("cc_conv_after.csv", repeatedMissingCcCsv), localSalt, dedupeEntity)
-        val scanAfter = sw00Service.executeAndPersistScan(scrubbedCcAfter)
+        val scanAfter = sw00Service.executeAndPersistScan(scrubbedCcAfter, actor = cfoActor)
         assertTrue(
             scanAfter.findings.none { it.workflowCode == "WF37_ROUTINE_COST_CENTER_CONVENTION" },
             "Ratified convention cluster persisted in PG18 must suppress recurring flags inside Sw00FreeScanService",
@@ -987,13 +1053,6 @@ class Stage1BlockerAuditRegressionTest {
             ),
             masterSnapshot = master,
         )
-        sbsService.persistExportBundle(raceBundle)
-        val rv0 = raceBundle.manifest.vouchers.single()
-        val raceLog = listOf(
-            ErpPostingLogRow("ERP-BL01-1", rv0.postingDate, ErpVoucherStatus.POSTED, rv0.debitKrw, rv0.creditKrw, rv0.lineCount, rv0.taggedMemo20ByteSafe),
-        )
-        val raceTb = raceBundle.manifest.trialBalanceVector.map { (a, n) -> ErpTrialBalanceEntry(a, n) }
-
         val raceSubmit = writeGate.submit(
             SubmitBundle(
                 entityId = raceEntity,
@@ -1009,6 +1068,13 @@ class Stage1BlockerAuditRegressionTest {
                 queueOutboxChannel = "SBS_ERP_FILE",
             ),
         )
+        sbsService.persistExportBundle(raceBundle, outboxId = raceSubmit.outboxId)
+        val rv0 = raceBundle.manifest.vouchers.single()
+        val raceLog = listOf(
+            ErpPostingLogRow("ERP-BL01-1", rv0.postingDate, ErpVoucherStatus.POSTED, rv0.debitKrw, rv0.creditKrw, rv0.lineCount, rv0.taggedMemo20ByteSafe),
+        )
+        val raceTb = raceBundle.manifest.trialBalanceVector.map { (a, n) -> ErpTrialBalanceEntry(a, n) }
+
         val raceClaim = assertNotNull(writeGate.outboxClaim(raceEntity, "worker-bl01-race"))
         assertEquals(raceSubmit.outboxId, raceClaim.outboxId)
 
@@ -1074,12 +1140,6 @@ class Stage1BlockerAuditRegressionTest {
             ),
             masterSnapshot = master,
         )
-        sbsService.persistExportBundle(retryBundle)
-        val retryV0 = retryBundle.manifest.vouchers.single()
-        val retryLog = listOf(
-            ErpPostingLogRow("ERP-BL01-R1", retryV0.postingDate, ErpVoucherStatus.POSTED, retryV0.debitKrw, retryV0.creditKrw, retryV0.lineCount, retryV0.taggedMemo20ByteSafe),
-        )
-        val retryTb = retryBundle.manifest.trialBalanceVector.map { (a, n) -> ErpTrialBalanceEntry(a, n) }
         val retrySubmit = writeGate.submit(
             SubmitBundle(
                 entityId = raceEntity,
@@ -1095,6 +1155,12 @@ class Stage1BlockerAuditRegressionTest {
                 queueOutboxChannel = "SBS_ERP_FILE",
             ),
         )
+        sbsService.persistExportBundle(retryBundle, outboxId = retrySubmit.outboxId)
+        val retryV0 = retryBundle.manifest.vouchers.single()
+        val retryLog = listOf(
+            ErpPostingLogRow("ERP-BL01-R1", retryV0.postingDate, ErpVoucherStatus.POSTED, retryV0.debitKrw, retryV0.creditKrw, retryV0.lineCount, retryV0.taggedMemo20ByteSafe),
+        )
+        val retryTb = retryBundle.manifest.trialBalanceVector.map { (a, n) -> ErpTrialBalanceEntry(a, n) }
         val retryClaim = assertNotNull(writeGate.outboxClaim(raceEntity, "worker-bl01-retry"))
         assertEquals(retrySubmit.outboxId, retryClaim.outboxId)
 
@@ -1109,11 +1175,36 @@ class Stage1BlockerAuditRegressionTest {
             )
         }
         // Forged retry with different batch_id MUST fail closed with ERR_OUTBOX_LEASE_FENCE_LOST!
+        val otherBatchBundle = SbsTransferProtocol.exportDailyBatch(
+            batchId = "SBS-BL01-OTHER",
+            entityId = raceEntity,
+            businessDate = bizDate,
+            erpProfile = SbsErpProfile.DOUZONE,
+            encoding = SbsFileEncoding.UTF8_BOM,
+            vouchers = listOf(
+                SbsVoucherInput(
+                    sourceEventId = UUID.randomUUID(),
+                    postingDate = bizDate,
+                    headerMemo = "원재료 다른배치",
+                    lines = listOf(
+                        SbsVoucherLine(1, "50100", "V-BL01", 700_000L, 0L, "상품매입"),
+                        SbsVoucherLine(2, "25100", "V-BL01", 0L, 700_000L, "외상매입금"),
+                    ),
+                ),
+            ),
+            masterSnapshot = master,
+        )
+        sbsService.persistExportBundle(otherBatchBundle)
+        val otherV0 = otherBatchBundle.manifest.vouchers.single()
+        val otherLog = listOf(
+            ErpPostingLogRow("ERP-BL01-O1", otherV0.postingDate, ErpVoucherStatus.POSTED, otherV0.debitKrw, otherV0.creditKrw, otherV0.lineCount, otherV0.taggedMemo20ByteSafe),
+        )
+        val otherTb = otherBatchBundle.manifest.trialBalanceVector.map { (a, n) -> ErpTrialBalanceEntry(a, n) }
         val mismatchErr = assertFailsWith<OnboardingError> {
             sbsService.reconcileAndStampWatermark(
-                originalManifest = raceBundle.manifest,
-                erpPostingLog = raceLog,
-                erpTrialBalance = raceTb,
+                originalManifest = otherBatchBundle.manifest,
+                erpPostingLog = otherLog,
+                erpTrialBalance = otherTb,
                 outboxClaim = retryClaim,
                 nowUtc = Instant.parse("2026-11-22T10:01:00Z"),
             )
@@ -1308,7 +1399,7 @@ class Stage1BlockerAuditRegressionTest {
         assertEquals(
             "ERR_BT17_TIEOUT_BREAK_QUARANTINED",
             assertFailsWith<OnboardingError> {
-                bt17Service.discoverFreezeAndMap(mj02Entity, driftScrubbed, driftProvider, requireZeroTieOut = true)
+                bt17Service.discoverFreezeAndMap(mj02Entity, driftScrubbed, driftProvider)
             }.code,
         )
         writerPool.connection.use { conn ->
@@ -1356,6 +1447,7 @@ class Stage1BlockerAuditRegressionTest {
         )
         assertEquals(clamped1, kept, "MN-03: Monotonic non-regression must still preserve watermark")
 
+        seedOpenPeriod(mn03Entity, "2026-11")
         val plantRes = plantService.ingestReadOnlyBatch(
             PlantIngestRequest(mn03Entity, "MN03-PLT-1", PlantInputFormat.CSV, "READ_ONLY_FILE", "plant/mn03.csv", validPlantCsv, ingestedAtUtc = farFuture),
         )
@@ -1512,13 +1604,26 @@ class Stage1BlockerAuditRegressionTest {
                 )
             }.code,
         )
+        // CG4-OB-B04: Stripping verifierAuthMacSha256 OR smuggling an exported plaintext leakFingerprintKey both fail closed!
         assertEquals(
             "ERR_SW00_CERT_TAMPER_DETECTED",
             assertFailsWith<OnboardingError> {
                 Sw00LocalPiiScrubber.assertAirLockZeroPii(
                     cleanScrubbed.copy(
                         certificate = cleanScrubbed.certificate.copy(
-                            leakFingerprintKey = null,
+                            verifierAuthMacSha256 = null,
+                        ),
+                    ),
+                )
+            }.code,
+        )
+        assertEquals(
+            "ERR_SW00_CERT_TAMPER_DETECTED",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    cleanScrubbed.copy(
+                        certificate = cleanScrubbed.certificate.copy(
+                            leakFingerprintKey = "exported-plaintext-key-forbidden",
                         ),
                     ),
                 )
@@ -1824,6 +1929,7 @@ class Stage1BlockerAuditRegressionTest {
         }
 
         // Positive control: normal bare '%' yield string ("99.5%") in read-only plant CSV MUST ingest cleanly!
+        seedOpenPeriod(r3PlantEntity, "2026-11")
         val normalPercentCsv = """
             work_order_no,plant_code,line_code,occurred_on,item_id,lot_id,movement_kind,qty_minor,material_cost_krw,memo
             WO-PCT-1,P1,L1,2026-11-15,SKU-PCT,LOT-PCT-1,MATERIAL_ISSUE,10,50000,"수율 99.5% 정상 입고"

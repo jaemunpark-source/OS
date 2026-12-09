@@ -215,7 +215,11 @@ object SbsSecurityFirewall {
     private val RPA_WORD_REGEX = Regex("""(?<![a-z0-9])rpa(?![a-z0-9])""")
     private val COMPACT_SEP_REGEX = Regex("""[_\-\s]+""")
     private val RRN_FRN_MEMO_REGEX = Regex("""(?<!\d)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[-‐‑‒–— ]?[1-8]\d{6}(?!\d)""")
-    private val PHONE_MEMO_REGEX = Regex("""(?<!\d)(?:\+?82[- ]?1[016789]|01[016789])[- ]?\d{3,4}[- ]?\d{4}(?!\d)""")
+    // CG4-OB-B05(f): Match parenthesized `(010)`, `+82 (010)`, dot, unicode-dash, and NBSP mobile phone forms.
+    private const val MEMO_PHONE_SEP = """(?:[\s\u00A0]*[-‐‑‒–—\u2212\u2015\uFE63.][\s\u00A0]*|[\s\u00A0]+)?"""
+    private val PHONE_MEMO_REGEX = Regex(
+        """(?<!\d)(?:(?:\+?82$MEMO_PHONE_SEP(?:\(0?1[016789]\)|0?1[016789])|(?:\(01[016789]\)|01[016789]))$MEMO_PHONE_SEP\d{3,4}$MEMO_PHONE_SEP\d{4})(?!\d)""",
+    )
 
     private fun compact(value: String): String =
         CanonicalJson.normalizeNfc(value).lowercase().replace(COMPACT_SEP_REGEX, "")
@@ -405,6 +409,7 @@ object SbsTransferProtocol {
                 "partner_code" to CanonicalJson.normalizeNfc(l.partnerCode),
                 "debit_krw" to l.debitKrw,
                 "credit_krw" to l.creditKrw,
+                "line_memo" to CanonicalJson.normalizeNfc(l.lineMemo),
                 "cost_center_code" to CanonicalJson.normalizeNfc(l.costCenterCode),
                 "vat_code" to CanonicalJson.normalizeNfc(l.vatCode),
             )
@@ -417,6 +422,7 @@ object SbsTransferProtocol {
                     "source_event_id" to voucher.sourceEventId.toString(),
                     "revision_no" to voucher.revisionNo,
                     "voucher_type" to voucher.voucherType,
+                    "header_memo" to CanonicalJson.normalizeNfc(voucher.headerMemo),
                     "is_reversal" to voucher.isReversal,
                     "reversal_of_key" to voucher.reversalOfKey,
                     "lines" to canonicalLines,
@@ -517,11 +523,12 @@ object SbsTransferProtocol {
                 if (strictCp949) {
                     encodeStrict(l.lineMemo, SbsFileEncoding.CP949_STRICT)
                 }
-                vDr += l.debitKrw
-                vCr += l.creditKrw
-                val delta = l.debitKrw - l.creditKrw
-                acctNet[l.accountCode] = (acctNet[l.accountCode] ?: 0L) + delta
-                batchTbVector[l.accountCode] = (batchTbVector[l.accountCode] ?: 0L) + delta
+                // DEF-03 & CG4-OB-B10: Strict overflow-safe integer KRW arithmetic.
+                vDr = addExactKrw(vDr, l.debitKrw, "sbs.export.vDr")
+                vCr = addExactKrw(vCr, l.creditKrw, "sbs.export.vCr")
+                val delta = subtractExactKrw(l.debitKrw, l.creditKrw, "sbs.export.lineDelta")
+                acctNet[l.accountCode] = addExactKrw(acctNet[l.accountCode] ?: 0L, delta, "sbs.export.acctNet")
+                batchTbVector[l.accountCode] = addExactKrw(batchTbVector[l.accountCode] ?: 0L, delta, "sbs.export.tbVector")
             }
             if (vDr <= 0L || vDr != vCr) {
                 throw OnboardingError(
@@ -546,8 +553,8 @@ object SbsTransferProtocol {
 
             vouchersByTag[tag] = v
             taggedMemosByTag[tag] = fullTaggedMemo to safe20Memo
-            totalDebit += vDr
-            totalCredit += vCr
+            totalDebit = addExactKrw(totalDebit, vDr, "sbs.export.totalDebit")
+            totalCredit = addExactKrw(totalCredit, vCr, "sbs.export.totalCredit")
             totalLines += v.lines.size
 
             entries.add(
@@ -567,7 +574,8 @@ object SbsTransferProtocol {
             )
         }
 
-        if (totalDebit != totalCredit || batchTbVector.values.sum() != 0L) {
+        val tbVectorSum = batchTbVector.values.fold(0L) { acc, v -> addExactKrw(acc, v, "sbs.export.tbVectorSum") }
+        if (totalDebit != totalCredit || tbVectorSum != 0L) {
             throw OnboardingError("ERR_VOUCHER_UNBALANCED", "Batch '$batchId' failed aggregate ₩0 conservation")
         }
 
@@ -686,6 +694,70 @@ object SbsTransferProtocol {
     }
 
     /**
+     * Cryptographically binds `bundle.vouchersByTag` to `bundle.manifest` and `bundle.files` (`CG4-OB-B01(c)`).
+     * Rejects emptied, swapped, truncated, or memo-mutated `vouchersByTag` before persistence, retry, or reversal.
+     */
+    fun verifyBundleBinding(bundle: SbsExportBundle) {
+        verifyBatchSeal(bundle.manifest, bundle.files)
+        val manifest = bundle.manifest
+        val expectedTags = manifest.vouchers.map { it.shortRefTag }.toSet()
+        if (expectedTags.size != manifest.vouchers.size || bundle.vouchersByTag.keys != expectedTags) {
+            throw OnboardingError(
+                "ERR_BATCH_TAMPER_DETECTED",
+                "Bundle vouchersByTag keys do not exactly match sealed manifest tags on batch '${manifest.batchId}'",
+            )
+        }
+        val strictCp949 = manifest.encoding == SbsFileEncoding.CP949_STRICT
+        val recomputedTb = linkedMapOf<String, Long>()
+        for (entry in manifest.vouchers) {
+            val v = bundle.vouchersByTag[entry.shortRefTag]
+                ?: throw OnboardingError("ERR_BATCH_TAMPER_DETECTED", "Missing voucher for tag '${entry.shortRefTag}'")
+            val actualIdempKey = computeVoucherIdempotencyKey(manifest.entityId, v)
+            if (actualIdempKey != entry.voucherIdempotencyKey ||
+                v.postingDate != entry.postingDate ||
+                v.lines.size != entry.lineCount ||
+                v.isReversal != entry.isReversal ||
+                v.reversalOfTag != entry.reversalOfTag ||
+                v.reversalOfKey != entry.reversalOfKey
+            ) {
+                throw OnboardingError(
+                    "ERR_BATCH_TAMPER_DETECTED",
+                    "Bundle voucher for tag '${entry.shortRefTag}' does not match sealed manifest entry",
+                )
+            }
+            var vDr = 0L
+            var vCr = 0L
+            val acctNet = linkedMapOf<String, Long>()
+            for (l in v.lines) {
+                vDr = addExactKrw(vDr, l.debitKrw, "sbs.verify.vDr")
+                vCr = addExactKrw(vCr, l.creditKrw, "sbs.verify.vCr")
+                val delta = subtractExactKrw(l.debitKrw, l.creditKrw, "sbs.verify.delta")
+                acctNet[l.accountCode] = addExactKrw(acctNet[l.accountCode] ?: 0L, delta, "sbs.verify.acctNet")
+                recomputedTb[l.accountCode] = addExactKrw(recomputedTb[l.accountCode] ?: 0L, delta, "sbs.verify.tb")
+            }
+            if (vDr != entry.debitKrw || vCr != entry.creditKrw || acctNet.toSortedMap() != entry.accountNetVector) {
+                throw OnboardingError(
+                    "ERR_BATCH_TAMPER_DETECTED",
+                    "Bundle voucher amounts/TB vector mismatch for tag '${entry.shortRefTag}'",
+                )
+            }
+            val (_, safe20) = buildTaggedMemoAnd20ByteSafe(entry.shortRefTag, v.headerMemo, strictCp949 = strictCp949)
+            if (safe20 != entry.taggedMemo20ByteSafe) {
+                throw OnboardingError(
+                    "ERR_BATCH_TAMPER_DETECTED",
+                    "Bundle voucher memo digest mismatch for tag '${entry.shortRefTag}'",
+                )
+            }
+        }
+        if (recomputedTb.toSortedMap() != manifest.trialBalanceVector) {
+            throw OnboardingError(
+                "ERR_BATCH_TAMPER_DETECTED",
+                "Bundle aggregate TB vector mismatch on batch '${manifest.batchId}'",
+            )
+        }
+    }
+
+    /**
      * Generates a filtered, sealed DELTA_RETRY batch containing strictly the missing vouchers
      * while preserving their original 15-byte `[FBYYMMDD-NNNN]` tags and idempotency keys.
      */
@@ -698,7 +770,7 @@ object SbsTransferProtocol {
         maxLinesPerChunk: Int = 300,
         nowUtc: Instant = Instant.now(),
     ): SbsExportBundle {
-        verifyBatchSeal(originalBundle.manifest, originalBundle.files)
+        verifyBundleBinding(originalBundle)
         if (missingShortRefTags.isEmpty()) {
             throw OnboardingError("ERR_SBS_NO_MISSING_VOUCHERS", "DELTA_RETRY requested with empty missingShortRefTags")
         }
@@ -738,7 +810,7 @@ object SbsTransferProtocol {
         maxLinesPerChunk: Int = 300,
         nowUtc: Instant = Instant.now(),
     ): SbsExportBundle {
-        verifyBatchSeal(originalBundle.manifest, originalBundle.files)
+        verifyBundleBinding(originalBundle)
         val priorCountByOrigTag = linkedMapOf<String, Int>()
         var existingReversalSeqMax = 0
         for (revManifest in existingReversalManifests) {
@@ -768,6 +840,16 @@ object SbsTransferProtocol {
 
         for (dup in duplicateDetails) {
             if (dup.unresolvedExcessCount <= 0) continue
+            // CG4 Major #12: Require distinct, non-blank ERP voucher numbers for every excess copy being reversed.
+            val normalizedExcessNos = dup.excessErpVoucherNos.map { it.trim() }.filter { it.isNotEmpty() }
+            if (normalizedExcessNos.size < dup.unresolvedExcessCount ||
+                normalizedExcessNos.distinct().size != dup.excessErpVoucherNos.size
+            ) {
+                throw OnboardingError(
+                    "ERR_SBS_INVALID_DUPLICATE_DETAIL",
+                    "Duplicate detail for '${dup.shortRefTag}' must provide distinct non-blank excessErpVoucherNos for ${dup.unresolvedExcessCount} excess copy(ies)",
+                )
+            }
             val origVoucher = originalBundle.vouchersByTag[dup.shortRefTag]
                 ?: throw OnboardingError("ERR_SBS_UNKNOWN_TAG", "Duplicate tag '${dup.shortRefTag}' not in original batch")
             val origEntry = originalEntryByTag.getValue(dup.shortRefTag)
@@ -878,7 +960,7 @@ object SbsTransferProtocol {
                         "Reversal '${v.shortRefTag}' date/amount/lineCount does not match original '${targetOrig.shortRefTag}'",
                     )
                 }
-                val expectedNegated = targetOrig.accountNetVector.mapValues { (_, net) -> -net }
+                val expectedNegated = targetOrig.accountNetVector.mapValues { (_, net) -> negateExactKrw(net, "sbs.reconcile.negateTb") }
                 if (v.accountNetVector != expectedNegated) {
                     throw OnboardingError(
                         "ERR_SBS_UNFLIPPED_REVERSAL_MANIFEST",
@@ -898,8 +980,38 @@ object SbsTransferProtocol {
 
         var hasAnyReversalRowsInLog = false
 
+        // CG4 Major #12: Deduplicate repeated identical export rows sharing the SAME erpVoucherNo so a single
+        // posted ERP voucher exported twice NEVER triggers a bogus contra-reversal; flag conflicting same-erpVoucherNo rows.
+        val seenByErpVoucherNo = linkedMapOf<String, Pair<String?, ErpPostingLogRow>>()
         for (row in erpPostingLog) {
             val tag = extractShortRefTag(row.externalRef) ?: extractShortRefTag(row.memo)
+            val normErpNo = CanonicalJson.normalizeNfc(row.erpVoucherNo).trim()
+            if (normErpNo.isNotEmpty()) {
+                val prev = seenByErpVoucherNo[normErpNo]
+                if (prev != null) {
+                    val (prevTag, prevRow) = prev
+                    val identical = prevTag == tag &&
+                        prevRow.postingDate == row.postingDate &&
+                        prevRow.status == row.status &&
+                        prevRow.debitKrw == row.debitKrw &&
+                        prevRow.creditKrw == row.creditKrw &&
+                        prevRow.lineCount == row.lineCount
+                    if (identical) {
+                        continue
+                    } else {
+                        mismatches.add(
+                            SbsFieldMismatch(
+                                shortRefTag = tag ?: prevTag ?: "UNKNOWN",
+                                erpVoucherNo = normErpNo,
+                                reason = "CONFLICTING_DUPLICATE_ERP_VOUCHER_NO",
+                                debitVarianceKrw = subtractExactKrw(row.debitKrw, prevRow.debitKrw, "sbs.reconcile.dupErpNoDiff"),
+                            ),
+                        )
+                        continue
+                    }
+                }
+                seenByErpVoucherNo[normErpNo] = tag to row
+            }
             if (tag == null) {
                 outOfBand.add(row.erpVoucherNo)
                 continue
@@ -999,7 +1111,7 @@ object SbsTransferProtocol {
                 val unresolved = excessCount - resolved
                 resolvedDuplicateCount += resolved
                 val excessVoucherNos = rows.drop(1).map { it.erpVoucherNo }
-                val excessOverpost = excessVoucherNos.size.toLong() * origEntry.debitKrw
+                val excessOverpost = multiplyExactKrw(excessVoucherNos.size.toLong(), origEntry.debitKrw, "sbs.reconcile.excessOverpost")
                 duplicateDetails.add(
                     SbsDuplicateDetail(
                         shortRefTag = tag,
@@ -1035,16 +1147,17 @@ object SbsTransferProtocol {
             for (acct in allAccounts) {
                 val expectedNet = originalManifest.trialBalanceVector[acct] ?: 0L
                 val actualNet = actualTbMap[acct] ?: 0L
-                val drift = actualNet - expectedNet
+                val drift = subtractExactKrw(actualNet, expectedNet, "sbs.reconcile.tbDrift@$acct")
                 if (drift != 0L) {
                     tbAccountDrifts[acct] = drift
                 }
             }
         }
 
-        val netDebitDriftKrw = Math.subtractExact(
-            Math.subtractExact(actualPostedOrigDebit, actualPostedRevDebit),
+        val netDebitDriftKrw = subtractExactKrw(
+            subtractExactKrw(actualPostedOrigDebit, actualPostedRevDebit, "sbs.reconcile.netPosted"),
             originalManifest.totalDebitKrw,
+            "sbs.reconcile.netDebitDrift",
         )
         val isClean = missingTags.isEmpty() &&
             unresolvedDuplicateTags.isEmpty() &&
@@ -1079,14 +1192,19 @@ object SbsTransferProtocol {
 
     private fun checkRowMatchesEntry(row: ErpPostingLogRow, expected: SbsManifestVoucherEntry): SbsFieldMismatch? {
         if (row.postingDate != expected.postingDate) {
-            return SbsFieldMismatch(expected.shortRefTag, row.erpVoucherNo, "DATE_MISMATCH:${row.postingDate}!=${expected.postingDate}", row.debitKrw - expected.debitKrw)
+            return SbsFieldMismatch(
+                expected.shortRefTag,
+                row.erpVoucherNo,
+                "DATE_MISMATCH:${row.postingDate}!=${expected.postingDate}",
+                subtractExactKrw(row.debitKrw, expected.debitKrw, "sbs.reconcile.dateMismatchDiff"),
+            )
         }
         if (row.debitKrw != expected.debitKrw || row.creditKrw != expected.creditKrw) {
             return SbsFieldMismatch(
                 expected.shortRefTag,
                 row.erpVoucherNo,
                 "AMOUNT_MISMATCH:dr=${row.debitKrw}/${expected.debitKrw},cr=${row.creditKrw}/${expected.creditKrw}",
-                row.debitKrw - expected.debitKrw,
+                subtractExactKrw(row.debitKrw, expected.debitKrw, "sbs.reconcile.amountMismatchDiff"),
             )
         }
         if (row.lineCount != expected.lineCount) {
@@ -1104,6 +1222,7 @@ object SbsTransferProtocol {
         taggedMemosByTag: Map<String, Pair<String, String>>,
         maxLinesPerChunk: Int,
     ): List<SbsExportedFile> {
+        val strictCp949 = encoding == SbsFileEncoding.CP949_STRICT
         if (erpProfile == SbsErpProfile.SAP_B1_DTW) {
             val ojdtLines = mutableListOf("RecordKey\tRefDate\tTaxDate\tMemo\tRef1\tRef2\tU_FableBatchKey")
             val jdt1Lines = mutableListOf("ParentKey\tLineNum\tAccountCode\tShortName\tDebit\tCredit\tLineMemo\tCostingCode\tVatGroup")
@@ -1111,13 +1230,14 @@ object SbsTransferProtocol {
             for ((idx, entry) in entries.withIndex()) {
                 val recordKey = idx + 1
                 val v = vouchersByTag.getValue(entry.shortRefTag)
-                val fullMemo = taggedMemosByTag.getValue(entry.shortRefTag).first
+                // CG4 Major #11: Write 20-byte CP949-safe truncated memos into exported ERP files.
+                val safe20HeaderMemo = taggedMemosByTag.getValue(entry.shortRefTag).second
                 ojdtLines.add(
                     listOf(
                         recordKey.toString(),
                         v.postingDate.format(DateTimeFormatter.BASIC_ISO_DATE),
                         v.postingDate.format(DateTimeFormatter.BASIC_ISO_DATE),
-                        neutralizeFormulaInjection(sanitizeControlChars(fullMemo, replaceTabs = true)),
+                        neutralizeFormulaInjection(sanitizeControlChars(safe20HeaderMemo, replaceTabs = true)),
                         neutralizeFormulaInjection(sanitizeControlChars(batchId, replaceTabs = true)),
                         entry.shortRefTag,
                         entry.voucherIdempotencyKey,
@@ -1126,7 +1246,7 @@ object SbsTransferProtocol {
                 for ((lIdx, l) in v.lines.withIndex()) {
                     totalJdtLines++
                     val cleanLineMemo = sanitizeControlChars(l.lineMemo, replaceTabs = true).trim()
-                    val lineMemo = "${entry.shortRefTag} $cleanLineMemo".trim()
+                    val safe20LineMemo = buildTaggedMemoAnd20ByteSafe(entry.shortRefTag, cleanLineMemo, strictCp949 = strictCp949).second
                     jdt1Lines.add(
                         listOf(
                             recordKey.toString(),
@@ -1135,7 +1255,7 @@ object SbsTransferProtocol {
                             neutralizeFormulaInjection(sanitizeControlChars(l.partnerCode, replaceTabs = true)),
                             l.debitKrw.toString(),
                             l.creditKrw.toString(),
-                            neutralizeFormulaInjection(lineMemo),
+                            neutralizeFormulaInjection(safe20LineMemo),
                             neutralizeFormulaInjection(sanitizeControlChars(l.costCenterCode, replaceTabs = true)),
                             neutralizeFormulaInjection(sanitizeControlChars(l.vatCode, replaceTabs = true)),
                         ).joinToString("\t"),
@@ -1182,7 +1302,12 @@ object SbsTransferProtocol {
                 for (l in v.lines) {
                     chunkLineCount++
                     val rawLineMemo = l.lineMemo.ifBlank { fullMemo.removePrefix(entry.shortRefTag).trim() }
-                    val taggedLineMemo = "${entry.shortRefTag} ${sanitizeControlChars(rawLineMemo, replaceTabs = false).trim()}".trim()
+                    // CG4 Major #11: Write 20-byte CP949-safe truncated memos into exported ERP CSV files.
+                    val safe20LineMemo = buildTaggedMemoAnd20ByteSafe(
+                        shortRefTag = entry.shortRefTag,
+                        rawMemo = sanitizeControlChars(rawLineMemo, replaceTabs = false),
+                        strictCp949 = strictCp949,
+                    ).second
                     val rowCols = if (erpProfile == SbsErpProfile.ECOUNT) {
                         listOf(
                             v.postingDate.format(DateTimeFormatter.BASIC_ISO_DATE),
@@ -1191,7 +1316,7 @@ object SbsTransferProtocol {
                             neutralizeFormulaInjection(sanitizeControlChars(l.partnerCode, replaceTabs = false)),
                             l.debitKrw.toString(),
                             l.creditKrw.toString(),
-                            neutralizeFormulaInjection(taggedLineMemo),
+                            neutralizeFormulaInjection(safe20LineMemo),
                             neutralizeFormulaInjection(sanitizeControlChars(l.costCenterCode, replaceTabs = false)),
                             neutralizeFormulaInjection(sanitizeControlChars(l.vatCode, replaceTabs = false)),
                             entry.shortRefTag,
@@ -1205,7 +1330,7 @@ object SbsTransferProtocol {
                             neutralizeFormulaInjection(sanitizeControlChars(l.partnerCode, replaceTabs = false)),
                             l.debitKrw.toString(),
                             l.creditKrw.toString(),
-                            neutralizeFormulaInjection(taggedLineMemo),
+                            neutralizeFormulaInjection(safe20LineMemo),
                             neutralizeFormulaInjection(sanitizeControlChars(l.costCenterCode, replaceTabs = false)),
                             neutralizeFormulaInjection(sanitizeControlChars(l.vatCode, replaceTabs = false)),
                             entry.shortRefTag,
@@ -1313,14 +1438,14 @@ class SbsErpTransferService(
     private val watermarkPort: MirrorWatermarkPort = WriteGateMirrorWatermarkPort,
     private val shadowScope: Firm1ShadowScopeConfig? = null,
 ) {
-    private fun enforceShadowScopeOnVouchers(
-        entityId: EntityId,
+    private fun enforceShadowScopeOnBundle(
+        bundle: SbsExportBundle,
         workflowCode: String,
-        vouchers: Collection<SbsVoucherInput>,
     ) {
         val scope = shadowScope ?: return
-        Bt05ShadowScopeGate.assertEntityAndWorkflowInScope(scope, listOf(entityId), workflowCode)
-        val pseudoLines = vouchers.flatMap { v ->
+        val m = bundle.manifest
+        Bt05ShadowScopeGate.assertEntityAndWorkflowInScope(scope, listOf(m.entityId), workflowCode)
+        val pseudoLines = bundle.vouchersByTag.values.flatMap { v ->
             v.lines.mapIndexed { idx, l ->
                 NormalizedJournalLine(
                     sourceLineNo = idx + 1,
@@ -1338,8 +1463,23 @@ class SbsErpTransferService(
                 )
             }
         }
-        if (pseudoLines.isNotEmpty()) {
-            Bt05ShadowScopeGate.assertJournalLinesWithinShadowScope(scope, pseudoLines)
+        val tbPseudoLines = m.trialBalanceVector.entries.mapIndexed { idx, (acct, net) ->
+            NormalizedJournalLine(
+                sourceLineNo = idx + 1,
+                erpProfile = Sw00ErpProfile.DOUZONE,
+                voucherNo = m.batchId,
+                postingDate = m.businessDate,
+                accountCode = acct,
+                accountName = acct,
+                counterpartyCode = "",
+                debitKrw = if (net >= 0L) net else 0L,
+                creditKrw = if (net < 0L) negateExactKrw(net, "sbs.scope.tbNet") else 0L,
+                memo = "",
+            )
+        }
+        val allLines = pseudoLines + tbPseudoLines
+        if (allLines.isNotEmpty()) {
+            Bt05ShadowScopeGate.assertJournalLinesWithinShadowScope(scope, allLines)
         }
     }
 
@@ -1404,8 +1544,9 @@ class SbsErpTransferService(
         outboxId: UUID? = null,
         workflowCode: String = Firm1ShadowScopeConfig.P2P_SHADOW_WORKFLOW_CODE,
     ): SbsExportBundle {
-        enforceShadowScopeOnVouchers(bundle.manifest.entityId, workflowCode, bundle.vouchersByTag.values)
-        SbsTransferProtocol.verifyBatchSeal(bundle.manifest, bundle.files)
+        // CG4-OB-B01(c): Cryptographically verify bundle + vouchersByTag binding BEFORE shadow scope & persistence!
+        SbsTransferProtocol.verifyBundleBinding(bundle)
+        enforceShadowScopeOnBundle(bundle, workflowCode)
         val m = bundle.manifest
 
         writerPool.connection.use { conn ->
@@ -1545,7 +1686,7 @@ class SbsErpTransferService(
                     accountName = acct,
                     counterpartyCode = "",
                     debitKrw = if (net >= 0L) net else 0L,
-                    creditKrw = if (net < 0L) -net else 0L,
+                    creditKrw = if (net < 0L) negateExactKrw(net, "sbs.reconcile.tbNet") else 0L,
                     memo = "",
                 )
             }
@@ -1573,19 +1714,76 @@ class SbsErpTransferService(
             entityId = rawReport.entityId,
             requestedNowUtc = null,
         ) { tx ->
-            var alreadyFinalizedSameBatch = false
-            if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN) {
-                // BLOCKER-5: Enforce persisted batch -> outbox_id binding so HOLD_UNWIND cannot be bypassed via
-                // outboxClaim=null or by substituting another batch's active outboxClaim.
-                val batchOutboxId: UUID? = tx.queryReadOnly(
-                    sql = "SELECT outbox_id FROM onboarding.sbs_export_batch WHERE entity_id = ? AND batch_id = ?",
+            // CG4-OB-B07: Unconditionally require persisted sbs_export_batch row for originalManifest (and all
+            // reversalManifests) inside reconcile TX, verify stored manifest_sha256 == supplied manifestSha256,
+            // distinguish absent vs unlinked batches, and require exact outbox_id binding before finalizing any lease!
+            val persistedBatch = tx.queryReadOnly(
+                sql = "SELECT outbox_id, manifest_sha256, batch_kind FROM onboarding.sbs_export_batch WHERE entity_id = ? AND batch_id = ?",
+                binder = { ps ->
+                    ps.setString(1, rawReport.entityId.value)
+                    ps.setString(2, rawReport.batchId)
+                },
+                mapper = { rs ->
+                    if (!rs.next()) null
+                    else Triple(
+                        rs.getObject("outbox_id") as UUID?,
+                        rs.getString("manifest_sha256"),
+                        rs.getString("batch_kind"),
+                    )
+                },
+            ) ?: throw OnboardingError(
+                "ERR_SBS_BATCH_NOT_PERSISTED",
+                "Export batch '${rawReport.batchId}' is not persisted in onboarding.sbs_export_batch for entity '${rawReport.entityId.value}'",
+            )
+            val (batchOutboxId, storedManifestSha, storedBatchKind) = persistedBatch
+            if (storedManifestSha != originalManifest.manifestSha256 || storedBatchKind != originalManifest.batchKind.name) {
+                throw OnboardingError(
+                    "ERR_BATCH_TAMPER_DETECTED",
+                    "Supplied manifest for batch '${rawReport.batchId}' does not match persisted manifest_sha256/batch_kind",
+                )
+            }
+            for (revManifest in reversalManifests) {
+                val persistedRev = tx.queryReadOnly(
+                    sql = "SELECT manifest_sha256, batch_kind, parent_batch_id FROM onboarding.sbs_export_batch WHERE entity_id = ? AND batch_id = ?",
                     binder = { ps ->
                         ps.setString(1, rawReport.entityId.value)
-                        ps.setString(2, rawReport.batchId)
+                        ps.setString(2, revManifest.batchId)
                     },
-                    mapper = { rs -> if (rs.next()) rs.getObject(1) as UUID? else null },
+                    mapper = { rs ->
+                        if (!rs.next()) null
+                        else Triple(
+                            rs.getString("manifest_sha256"),
+                            rs.getString("batch_kind"),
+                            rs.getString("parent_batch_id"),
+                        )
+                    },
+                ) ?: throw OnboardingError(
+                    "ERR_SBS_BATCH_NOT_PERSISTED",
+                    "Reversal batch '${revManifest.batchId}' is not persisted in onboarding.sbs_export_batch",
                 )
+                if (persistedRev.first != revManifest.manifestSha256 ||
+                    persistedRev.second != SbsBatchKind.CONTRA_REVERSAL.name ||
+                    persistedRev.third != originalManifest.batchId
+                ) {
+                    throw OnboardingError(
+                        "ERR_BATCH_TAMPER_DETECTED",
+                        "Supplied reversal manifest '${revManifest.batchId}' does not match persisted batch record",
+                    )
+                }
+            }
 
+            // CG4-OB-B07: Unconditionally reject an unbound batch receiving an outboxClaim (or mismatched outboxClaim
+            // after checking whether the batch's own bound outbox is HOLD_UNWIND-frozen).
+            if (batchOutboxId == null && outboxClaim != null) {
+                throw OnboardingError(
+                    "ERR_OUTBOX_LEASE_FENCE_LOST",
+                    "Batch '${rawReport.batchId}' was persisted without an outbox binding (outbox_id IS NULL); " +
+                        "refusing to bind or finalize unrelated outbox ${outboxClaim.outboxId}",
+                )
+            }
+
+            var alreadyFinalizedSameBatch = false
+            if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN) {
                 if (batchOutboxId != null) {
                     val boundStatus = tx.queryReadOnly(
                         sql = "SELECT status, entity_id FROM public.outbound_dispatch_outbox WHERE outbox_id = ?",
@@ -1611,21 +1809,12 @@ class SbsErpTransferService(
                         )
                     }
                 } else if (outboxClaim != null) {
-                    // Prevent cross-batch outbox hijacking: an outbox already bound to another batch cannot be reused here.
-                    val ownerBatchId: String? = tx.queryReadOnly(
-                        sql = "SELECT batch_id FROM onboarding.sbs_export_batch WHERE entity_id = ? AND outbox_id = ?",
-                        binder = { ps ->
-                            ps.setString(1, rawReport.entityId.value)
-                            ps.setObject(2, outboxClaim.outboxId)
-                        },
-                        mapper = { rs -> if (rs.next()) rs.getString(1) else null },
+                    // CG4-OB-B07: Never finalize an unrelated unbound outbox lease when the persisted batch has outbox_id = NULL!
+                    throw OnboardingError(
+                        "ERR_OUTBOX_LEASE_FENCE_LOST",
+                        "Batch '${rawReport.batchId}' was persisted without an outbox binding (outbox_id IS NULL); " +
+                            "refusing to finalize unbound outbox ${outboxClaim.outboxId}",
                     )
-                    if (ownerBatchId != null && ownerBatchId != rawReport.batchId) {
-                        throw OnboardingError(
-                            "ERR_OUTBOX_LEASE_FENCE_LOST",
-                            "Outbox ${outboxClaim.outboxId} is already bound to batch '$ownerBatchId', not '${rawReport.batchId}'",
-                        )
-                    }
                 }
 
                 if (outboxClaim != null) {

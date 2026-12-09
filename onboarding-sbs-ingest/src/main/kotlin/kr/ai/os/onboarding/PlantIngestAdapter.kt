@@ -133,7 +133,10 @@ object PlantExH04WriteControlFirewall {
     private val FORMAT_OR_COMBINING_REGEX = Regex("""[\p{Cf}\p{Mn}\u180E\u3164\uFFA0\u115F\u1160]+""")
     private val CAMEL_BOUNDARY_1 = Regex("""(?<=[a-z])(?=[A-Z])""")
     private val CAMEL_BOUNDARY_2 = Regex("""(?<=[A-Z])(?=[A-Z][a-z])""")
-    private val BARE_WRITE_VERB_WORD_REGEX = Regex("""(?<![A-Z0-9])(WRITE|COMMAND|CONTROL|EXECUTE|MUTATE)(?![A-Z0-9])""")
+    // CG4-OB-B08: Include DELETE and all FORBIDDEN_WRITE_VERBS (POST/PUT/PATCH/WRITEBACK) in bare write-verb scanner.
+    private val BARE_WRITE_VERB_WORD_REGEX = Regex(
+        """(?<![A-Z0-9])(WRITE|WRITEBACK|COMMAND|CONTROL|EXECUTE|MUTATE|DELETE|POST|PUT|PATCH)(?![A-Z0-9])""",
+    )
 
     private fun hexVal(ch: Char): Int = when (ch) {
         in '0'..'9' -> ch - '0'
@@ -172,10 +175,22 @@ object PlantExH04WriteControlFirewall {
         return cur
     }
 
+    // MN-PR27-01: Interleave percent-decoding and Unicode NFKC/invisible-char folding up to 3 rounds
+    // so mixed encodings such as `%ef%bc%852e` or `%%e3%85%a42e` decode to fixed point cleanly.
     private fun rawAndPercentDecoded(input: String): List<String> {
-        val decoded = decodePercentEscapesUpTo3Rounds(input)
-        val foldedDecoded = decodePercentEscapesUpTo3Rounds(foldAndNormalize(input))
-        return linkedSetOf(input, decoded, foldedDecoded).toList()
+        val variants = linkedSetOf(input)
+        var cur = input
+        repeat(3) {
+            val decoded = decodePercentEscapesUpTo3Rounds(cur)
+            variants.add(decoded)
+            val folded = foldAndNormalize(decoded)
+            variants.add(folded)
+            val decodedAfterFold = decodePercentEscapesUpTo3Rounds(folded)
+            variants.add(decodedAfterFold)
+            if (decodedAfterFold == cur) return variants.toList()
+            cur = decodedAfterFold
+        }
+        return variants.toList()
     }
 
     internal fun foldAndNormalize(input: String): String {
@@ -457,8 +472,10 @@ object PlantPayloadNormalizer {
         if (records.size < 2) {
             throw OnboardingError("ERR_PLANT_EMPTY_PAYLOAD", "Plant CSV requires header and >=1 data row")
         }
-        val headers = records[0].second.map { CanonicalJson.normalizeNfc(it).trim().lowercase() }
-        PlantExH04WriteControlFirewall.assertNoWriteControlCsvHeaders(headers)
+        // CG4-OB-B08: Scan original-case CSV headers BEFORE lowercasing so camelCase boundaries (`machineWrite`, `lineDelete`) are caught.
+        val rawHeaders = records[0].second.map { CanonicalJson.normalizeNfc(it).trim() }
+        PlantExH04WriteControlFirewall.assertNoWriteControlCsvHeaders(rawHeaders)
+        val headers = rawHeaders.map { it.lowercase() }
         val idxByName = headers.withIndex().associate { (i, h) -> h to i }
 
         fun cell(cols: List<String>, vararg keys: String): String {
@@ -744,42 +761,91 @@ object PlantPayloadNormalizer {
 
     private fun flattenOpcUaPayload(payload: JsonNode): Map<String, String> {
         val out = linkedMapOf<String, String>()
+        var explicitScaleRaw: String? = null
+        var qtyEmbeddedScaleRaw: String? = null
+        val qtyAliasesSeen = mutableListOf<String>()
+        val qtyAliasKeys = setOf("qty_minor", "good_qty_minor", "qty")
+
         val fields = payload.fields()
         while (fields.hasNext()) {
             val (rawKey, node) = fields.next()
             // Normalize OPC-UA NodeId keys like "ns=2;s=Line1.lot_id" -> "lot_id"
             val normKey = rawKey.substringAfterLast(';').substringAfter("s=").substringAfterLast('.').lowercase()
+            // CG4 Major #13(b): Reject duplicate OPC-UA NodeId keys colliding onto the same normalized field.
+            if (normKey in out) {
+                throw OnboardingError(
+                    "ERR_PLANT_OPCUA_NODE_COLLISION",
+                    "Duplicate OPC-UA NodeId normalized key '$normKey' (rawKey='$rawKey')",
+                )
+            }
+            if (normKey in qtyAliasKeys) {
+                qtyAliasesSeen.add(normKey)
+                if (qtyAliasesSeen.size > 1) {
+                    throw OnboardingError(
+                        "ERR_PLANT_OPCUA_NODE_COLLISION",
+                        "Conflicting OPC-UA quantity aliases in single message: $qtyAliasesSeen",
+                    )
+                }
+            }
             val unwrapped = when {
                 node.isObject && node.has("Value") -> node["Value"]
                 node.isObject && node.has("value") -> node["value"]
                 else -> node
             }
             val valueStr = if (unwrapped.isObject && unwrapped.has("v") && unwrapped.has("scale")) {
-                if (normKey == "qty_minor" || normKey == "good_qty_minor" || normKey == "qty") {
-                    out["unit_scale"] = unwrapped["scale"].asText()
+                val vNode = unwrapped["v"]
+                val sNode = unwrapped["scale"]
+                if (vNode.isContainerNode || sNode.isContainerNode) {
+                    throw OnboardingError("ERR_PLANT_SCHEMA_INVALID", "OPC-UA scaled node '$rawKey' requires scalar v/scale")
                 }
-                unwrapped["v"].asText()
+                if (normKey in qtyAliasKeys) {
+                    val scaleClean = CanonicalJson.normalizeNfc(sNode.asText()).trim()
+                    qtyEmbeddedScaleRaw = scaleClean
+                }
+                vNode.asText()
             } else {
-                unwrapped.asText()
+                if (unwrapped.isContainerNode) {
+                    throw OnboardingError("ERR_PLANT_SCHEMA_INVALID", "OPC-UA node '$rawKey' has unsupported nested container value")
+                }
+                val txt = unwrapped.asText()
+                if (normKey == "unit_scale") {
+                    explicitScaleRaw = CanonicalJson.normalizeNfc(txt).trim()
+                }
+                txt
             }
             out[normKey] = CanonicalJson.normalizeNfc(valueStr).trim()
+        }
+        // CG4 Major #13(b): Reject conflicting explicit `unit_scale` vs embedded `qty.scale`.
+        if (explicitScaleRaw != null && qtyEmbeddedScaleRaw != null && explicitScaleRaw != qtyEmbeddedScaleRaw) {
+            throw OnboardingError(
+                "ERR_PLANT_OPCUA_SCALE_CONFLICT",
+                "Conflicting OPC-UA scales: unit_scale='$explicitScaleRaw' vs qty.scale='$qtyEmbeddedScaleRaw'",
+            )
+        }
+        if (qtyEmbeddedScaleRaw != null && "unit_scale" !in out) {
+            out["unit_scale"] = qtyEmbeddedScaleRaw
         }
         return out
     }
 
     private fun extractExactQtyAndScale(rec: JsonNode, lineNo: Int): Pair<Long, Short> {
         val qtyScaled = rec["qty_scaled"]
-        if (qtyScaled != null && qtyScaled.isObject) {
+        if (qtyScaled != null && !qtyScaled.isNull && !qtyScaled.isMissingNode) {
+            if (!qtyScaled.isObject) {
+                throw OnboardingError("ERR_PLANT_SCHEMA_INVALID", "qty_scaled must be a JSON object at record #$lineNo")
+            }
             val vNode = qtyScaled["v"]
-            if (vNode == null || vNode.isNull || vNode.asText().isBlank()) {
+            if (vNode == null || vNode.isNull || vNode.isMissingNode || (vNode.isTextual && vNode.textValue().isBlank())) {
                 throw OnboardingError("ERR_PLANT_MISSING_FIELD", "Missing non-blank qty_scaled.v at record #$lineNo")
             }
-            val v = Sw00ErpNormalizer.parseStrictIntegerKrw(vNode.asText(), "qty_scaled.v#$lineNo")
-            val scaleRaw = qtyScaled.path("scale").asText("0").ifBlank { "0" }
-            val s = parseStrictUnitScale(
-                Sw00ErpNormalizer.parseStrictIntegerKrw(scaleRaw, "qty_scaled.scale#$lineNo"),
-                "REST record #$lineNo qty_scaled",
-            )
+            val v = parseStrictJsonLongNode(vNode, "qty_scaled.v#$lineNo")
+            val scaleNode = qtyScaled["scale"]
+            val rawScale = if (scaleNode == null || scaleNode.isNull || scaleNode.isMissingNode) {
+                0L
+            } else {
+                parseStrictJsonLongNode(scaleNode, "qty_scaled.scale#$lineNo")
+            }
+            val s = parseStrictUnitScale(rawScale, "REST record #$lineNo qty_scaled")
             return v to s
         }
         val qty = extractOptionalLong(rec, "qty_minor", lineNo)
@@ -794,14 +860,38 @@ object PlantPayloadNormalizer {
         return rawScale.toShort()
     }
 
+    private fun parseStrictJsonLongNode(node: JsonNode, fieldContext: String): Long {
+        if (node.isFloatingPointNumber) {
+            throw OnboardingError("ERR_FLOAT_FORBIDDEN", "Floating-point value forbidden in $fieldContext")
+        }
+        if (node.isIntegralNumber) {
+            // CG4-OB-B10: Reject oversized BigInteger JSON numbers instead of silent Jackson `.asLong()` truncation!
+            if (!node.canConvertToLong()) {
+                throw OnboardingError("ERR_AMOUNT_OVERFLOW", "Int64 overflow in $fieldContext: ${node.numberValue()}")
+            }
+            val v = node.longValue()
+            if (v == Long.MIN_VALUE) {
+                throw OnboardingError("ERR_AMOUNT_OVERFLOW", "Int64 overflow (Long.MIN_VALUE) in $fieldContext")
+            }
+            return v
+        }
+        if (node.isTextual) {
+            val txt = node.textValue()
+            if (txt.isBlank()) {
+                throw OnboardingError("ERR_INVALID_INTEGER_AMOUNT", "Blank integer string in $fieldContext")
+            }
+            return Sw00ErpNormalizer.parseStrictIntegerKrw(txt, fieldContext)
+        }
+        throw OnboardingError(
+            "ERR_INVALID_INTEGER_AMOUNT",
+            "Expected strict integer or numeric string in $fieldContext, got ${node.nodeType}",
+        )
+    }
+
     private fun extractOptionalLong(rec: JsonNode, field: String, lineNo: Int): Long {
         val node = rec[field] ?: return 0L
         if (node.isNull || node.isMissingNode) return 0L
-        if (node.isFloatingPointNumber) {
-            throw OnboardingError("ERR_FLOAT_FORBIDDEN", "Floating-point value forbidden in $field at record #$lineNo")
-        }
-        if (node.isIntegralNumber) return node.asLong()
-        return Sw00ErpNormalizer.parseStrictIntegerKrw(node.asText(), "$field#$lineNo")
+        return parseStrictJsonLongNode(node, "$field#$lineNo")
     }
 
     private fun requireText(rec: JsonNode, field: String, lineNo: Int): String {
@@ -845,7 +935,8 @@ class PlantIngestService(
     private val writerPool: HikariDataSource,
     private val watermarkPort: MirrorWatermarkPort = WriteGateMirrorWatermarkPort,
     private val shadowScope: Firm1ShadowScopeConfig? = null,
-    private val requireExplicitOpenPeriodRow: Boolean = false,
+    // CG4-OB-B09: Fail closed by default whenever no active OPEN public.period row exists for (entity_id, 'STATUTORY', period).
+    private val requireExplicitOpenPeriodRow: Boolean = true,
     private val writeGate: WriteGate = WriteGate(writerPool),
 ) {
     /**
@@ -910,7 +1001,7 @@ class PlantIngestService(
             if (insertedUuid == null) {
                 val existing = tx.queryReadOnly(
                     sql = """
-                        SELECT ingest_uuid, payload_sha256, ingested_at_utc, tx03a_staging_batch_ref
+                        SELECT ingest_uuid, payload_sha256, input_format, transport_mode, ingested_at_utc, tx03a_staging_batch_ref
                         FROM onboarding.plant_ingest_batch
                         WHERE entity_id = ? AND batch_id = ?
                     """.trimIndent(),
@@ -923,6 +1014,8 @@ class PlantIngestService(
                             arrayOf(
                                 rs.getObject("ingest_uuid") as UUID,
                                 rs.getString("payload_sha256"),
+                                rs.getString("input_format"),
+                                rs.getString("transport_mode"),
                                 rs.getTimestamp("ingested_at_utc").toInstant(),
                                 rs.getString("tx03a_staging_batch_ref"),
                             )
@@ -937,13 +1030,67 @@ class PlantIngestService(
 
                 val existingUuid = existing[0] as UUID
                 val existingSha = existing[1] as String
-                val existingTs = existing[2] as Instant
-                val existingTx03aRef = (existing[3] as? String)?.ifBlank { null } ?: tx03aBatchRefId
-                if (existingSha != payloadSha) {
+                val existingFormat = existing[2] as String
+                val existingTransport = existing[3] as String
+                val existingTs = existing[4] as Instant
+                val existingTx03aRef = (existing[5] as? String)?.ifBlank { null } ?: tx03aBatchRefId
+                // CG4 Major #13(a): Verify BOTH payload_sha256 AND input_format on idempotent replay.
+                if (existingSha != payloadSha || existingFormat != request.inputFormat.name) {
                     throw OnboardingError(
                         "ERR_PLANT_BATCH_CONFLICT",
-                        "Batch '${request.batchId}' already staged with different payload SHA-256",
+                        "Batch '${request.batchId}' already staged with different payload SHA-256 or inputFormat " +
+                            "(existing=$existingFormat, requested=${request.inputFormat.name})",
                     )
+                }
+                // CG4 Major #13(a): Reload persisted staging rows with their actual persisted staging_id UUIDs.
+                val persistedRows = tx.queryReadOnly(
+                    sql = """
+                        SELECT staging_id, batch_id, work_order_no, plant_code, line_code,
+                               occurred_on, attributed_period, item_id, lot_id, parent_lot_id,
+                               movement_kind, qty_minor, unit_code, unit_scale, scrap_qty_minor,
+                               material_cost_krw, labor_cost_krw, overhead_cost_krw, total_cogs_krw, source_line_no
+                        FROM onboarding.plant_cogs_lot_staging
+                        WHERE entity_id = ? AND ingest_uuid = ?
+                        ORDER BY source_line_no ASC
+                    """.trimIndent(),
+                    binder = { ps ->
+                        ps.setString(1, request.entityId.value)
+                        ps.setObject(2, existingUuid)
+                    },
+                    mapper = { rs ->
+                        val loaded = mutableListOf<NormalizedPlantCogsLotRow>()
+                        while (rs.next()) {
+                            loaded.add(
+                                NormalizedPlantCogsLotRow(
+                                    stagingId = rs.getObject("staging_id") as UUID,
+                                    batchId = rs.getString("batch_id"),
+                                    workOrderNo = rs.getString("work_order_no"),
+                                    plantCode = rs.getString("plant_code"),
+                                    lineCode = rs.getString("line_code"),
+                                    occurredOn = rs.getDate("occurred_on").toLocalDate(),
+                                    attributedPeriod = PeriodId(rs.getString("attributed_period")),
+                                    itemId = rs.getString("item_id"),
+                                    lotId = rs.getString("lot_id"),
+                                    parentLotId = rs.getString("parent_lot_id"),
+                                    movementKind = PlantMovementKind.valueOf(rs.getString("movement_kind")),
+                                    qtyMinor = rs.getLong("qty_minor"),
+                                    unitCode = rs.getString("unit_code"),
+                                    unitScale = rs.getShort("unit_scale"),
+                                    scrapQtyMinor = rs.getLong("scrap_qty_minor"),
+                                    materialCostKrw = rs.getLong("material_cost_krw"),
+                                    laborCostKrw = rs.getLong("labor_cost_krw"),
+                                    overheadCostKrw = rs.getLong("overhead_cost_krw"),
+                                    totalCogsKrw = rs.getLong("total_cogs_krw"),
+                                    sourceLineNo = rs.getInt("source_line_no"),
+                                ),
+                            )
+                        }
+                        loaded
+                    },
+                )
+                val persistedPeriods = persistedRows.map { it.attributedPeriod }.distinct().sortedBy { it.value }
+                val persistedTotalCogs = persistedRows.fold(0L) { acc, r ->
+                    addExactKrw(acc, r.totalCogsKrw, "plant.replay.totalCogsKrw")
                 }
                 val currentWatermark = tx.queryReadOnly(
                     sql = """
@@ -961,22 +1108,22 @@ class PlantIngestService(
                     ingestUuid = existingUuid,
                     entityId = request.entityId,
                     batchId = request.batchId,
-                    inputFormat = request.inputFormat,
-                    transportMode = transportMode,
+                    inputFormat = PlantInputFormat.valueOf(existingFormat),
+                    transportMode = existingTransport,
                     sourceChannel = sourceChannel,
                     status = PlantIngestStatus.IDEMPOTENT_REPLAY,
                     payloadSha256 = payloadSha,
-                    rows = rows,
-                    totalCogsKrw = totalCogs,
+                    rows = persistedRows,
+                    totalCogsKrw = persistedTotalCogs,
                     watermarkStampedUtc = currentWatermark,
                     tx03aStagingBatchRef = Tx03aPlantStagingBatchRef(
                         stagingBatchRef = existingTx03aRef,
                         ingestUuid = existingUuid,
                         entityId = request.entityId,
                         batchId = request.batchId,
-                        attributedPeriods = distinctPeriods,
-                        rowCount = rows.size,
-                        totalCogsKrw = totalCogs,
+                        attributedPeriods = persistedPeriods,
+                        rowCount = persistedRows.size,
+                        totalCogsKrw = persistedTotalCogs,
                         payloadSha256 = payloadSha,
                     ),
                 )

@@ -1,6 +1,8 @@
 package kr.ai.os.onboarding
 
 import com.zaxxer.hikari.HikariDataSource
+import kr.ai.os.core.ActorKind
+import kr.ai.os.core.ActorRef
 import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.PeriodId
@@ -40,6 +42,9 @@ class Phase2MigrationSeamsAndBt17Test {
     private val entitySeam1 = EntityId("ENT_SEAM1_RULE_REPLY")
     private val entitySeam2 = EntityId("ENT_SEAM2_CLUSTER_DEDUPE")
     private val entityBt17 = EntityId("ENT_BT17_UNSEEN_FIRM")
+    private val acctMgrActorSeam1 = ActorRef(ActorKind.HUMAN, "human_acct_seam1", "SEAT_ACCT_MGR", "pers_acct_seam1", "pkey_acct_seam1")
+    private val acctMgrActorSeam2 = ActorRef(ActorKind.HUMAN, "human_acct_seam2", "SEAT_ACCT_MGR", "pers_acct_seam2", "pkey_acct_seam2")
+    private val cfoActorBt17 = ActorRef(ActorKind.HUMAN, "human_cfo_bt17", "SEAT_CFO", "pers_cfo_bt17", "pkey_cfo_bt17")
     private val localSalt = "customer-local-salt-2026-bt17-seams"
 
     @BeforeClass
@@ -56,12 +61,65 @@ class Phase2MigrationSeamsAndBt17Test {
         DatabasePool.bootstrapSchemaAndRoles(cfg, resetSchemas = false)
         DatabasePool.preProvisionPeriods(cfg, listOf(PeriodId("2026-11"), PeriodId("2026-12")))
         OnboardingDatabaseBootstrap.applyForwardMigrations(cfg)
+        seedActiveFinanceSeat(entitySeam1, "SEAT_ACCT_MGR", "ACCOUNTING_MANAGER", "pers_acct_seam1", "pkey_acct_seam1")
+        seedActiveFinanceSeat(entitySeam2, "SEAT_ACCT_MGR", "ACCOUNTING_MANAGER", "pers_acct_seam2", "pkey_acct_seam2")
+        seedActiveFinanceSeat(entityBt17, "SEAT_CFO", "CFO", "pers_cfo_bt17", "pkey_cfo_bt17")
 
         writerPool = DatabasePool.createPool(cfg, cfg.writerRole, cfg.writerPassword, "seams-writer", maxPoolSize = 4)
         ruleReplyService = RuleReplyBatchService(writerPool)
         clusterService = ConventionClusterService(writerPool)
         bt17Service = Bt17UnseenSchemaService(writerPool)
-        sw00Service = Sw00FreeScanService(writerPool)
+        sw00Service = Sw00FreeScanService(writerPool, executionMode = Sw00ExecutionMode.NON_SHADOW_FREE_SCAN)
+    }
+
+    private fun seedActiveFinanceSeat(
+        entityId: EntityId,
+        seatId: String,
+        seatCode: String,
+        personTok: String,
+        principalKeyId: String,
+    ) {
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                "INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?, 'default') ON CONFLICT DO NOTHING",
+            ).use { ps -> ps.setString(1, entityId.value); ps.executeUpdate() }
+            conn.prepareStatement(
+                "INSERT INTO t1_legal_entity (row_id, entity_id, jurisdiction_code, functional_currency, required_packs, valid_from_seq) VALUES (?, ?, 'KR', 'KRW', ARRAY['vendor.onboarding.v1'], 0)",
+            ).use { ps -> ps.setObject(1, UUID.randomUUID()); ps.setString(2, entityId.value); ps.executeUpdate() }
+            conn.prepareStatement(
+                "INSERT INTO t1_org_seat (row_id, seat_id, entity_id, seat_code, seat_kind, compartment_ids, role_tags, status, valid_from_seq) VALUES (?, ?, ?, ?, 'INDIVIDUAL_SEAT', ARRAY['FINANCE']::TEXT[], ARRAY[?]::TEXT[], 'ACTIVE', 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, seatId)
+                ps.setString(3, entityId.value)
+                ps.setString(4, seatCode)
+                ps.setString(5, seatCode)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO t1_seat_holding (row_id, holding_id, entity_id, seat_id, person_token_id, principal_key_id, effective_from_utc, valid_from_seq) VALUES (?, ?, ?, ?, ?, ?, '2026-01-01T00:00:00Z'::timestamptz, 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, "hold_$personTok")
+                ps.setString(3, entityId.value)
+                ps.setString(4, seatId)
+                ps.setString(5, personTok)
+                ps.setString(6, principalKeyId)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO t1_person_credential (row_id, entity_id, person_token_id, principal_key_id, hw_key_id, status, valid_from_seq) VALUES (?, ?, ?, ?, ?, 'ACTIVE', 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, entityId.value)
+                ps.setString(3, personTok)
+                ps.setString(4, principalKeyId)
+                ps.setString(5, "hw_$personTok")
+                ps.executeUpdate()
+            }
+            conn.commit()
+        }
     }
 
     @AfterClass(alwaysRun = true)
@@ -235,6 +293,7 @@ class Phase2MigrationSeamsAndBt17Test {
                 runKey = "RUN-ROLLBACK-DRILL",
                 replies = replies,
                 inputLines = allLines,
+                actor = acctMgrActorSeam1,
                 nowUtc = now,
                 beforeCommitHook = { throw IllegalStateException("Injected pre-commit crash") },
             )
@@ -263,6 +322,7 @@ class Phase2MigrationSeamsAndBt17Test {
             runKey = "RUN-249-OF-655",
             replies = replies,
             inputLines = allLines,
+            actor = acctMgrActorSeam1,
             nowUtc = now,
         )
         assertEquals(655, res.totalVoucherCount)
@@ -397,7 +457,7 @@ class Phase2MigrationSeamsAndBt17Test {
         // Ratify all 4 clusters ONCE in PG18 under human accounting-manager seat.
         for (cluster in beforeResolve.clustersDetected) {
             clusterService.persistClusterResolution(
-                RatifiedClusterResolution(
+                resolution = RatifiedClusterResolution(
                     entityId = entitySeam2,
                     clusterKey = cluster.clusterKey,
                     category = cluster.category,
@@ -406,6 +466,7 @@ class Phase2MigrationSeamsAndBt17Test {
                     collapsedRowCount = cluster.collapsedRowCount,
                     sampleDocIds = cluster.sampleDocIds,
                 ),
+                actor = acctMgrActorSeam2,
             )
         }
 
@@ -486,6 +547,7 @@ class Phase2MigrationSeamsAndBt17Test {
         // Persist full SW00 zero-PII cert + scan run with unseen BT-17 profile ID into live PG18 (proves V002 relaxes SQLSTATE 23514).
         val scanResult = sw00Service.executeAndPersistScan(
             artifact = scrubbed,
+            actor = cfoActorBt17,
             frozenMapper = firstRun.mapper,
         )
         assertEquals(unseenProfileId, scanResult.effectiveProfileId())

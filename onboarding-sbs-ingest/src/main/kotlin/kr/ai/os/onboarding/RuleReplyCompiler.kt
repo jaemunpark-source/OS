@@ -1,8 +1,10 @@
 package kr.ai.os.onboarding
 
 import com.zaxxer.hikari.HikariDataSource
+import kr.ai.os.core.ActorRef
 import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.EntityId
+import kr.ai.os.core.WriteGate
 import java.sql.Timestamp
 import java.time.Instant
 import java.util.UUID
@@ -184,12 +186,16 @@ object RuleReplyCompiler {
                 "predicate" to r.predicate.canonicalSignature(),
                 "action_kind" to r.actionKind.name,
                 "target_account_code" to (r.targetAccountCode ?: ""),
+                // CG4 Major #9: Include target/VAT account names & manager rationale in canonical program digest.
+                "target_account_name" to (r.targetAccountName ?: ""),
                 "target_counterparty_code" to (r.targetCounterpartyCode ?: ""),
                 "target_cost_center" to (r.targetCostCenter ?: ""),
                 "target_evidence_type" to (r.targetEvidenceType ?: ""),
                 "vat_account_code" to r.vatAccountCode,
+                "vat_account_name" to r.vatAccountName,
                 "ratified_by_seat_id" to r.ratifiedBySeatId,
                 "ratified_at_utc" to r.ratifiedAtUtc.toString(),
+                "manager_reply_note_ko" to r.managerReplyNoteKo,
             )
         }
         val programSha = CanonicalJson.sha256Tagged(
@@ -223,14 +229,23 @@ object RuleReplyCompiler {
         if (runKey.isBlank()) {
             throw OnboardingError("ERR_RULE_REPLY_INVALID_RUN_KEY", "runKey must not be blank")
         }
-        val byVoucher = inputLines.groupBy { it.voucherNo }
+        // CG4 Major #8(a): Group vouchers by (postingDate, voucherNo) so daily-resetting ERP voucher numbers
+        // (e.g., `0001` on 2026-11-01 and `0001` on 2026-11-02) are never merged into one voucher.
+        val voucherDatesByNo = inputLines.groupBy { it.voucherNo }.mapValues { (_, ls) -> ls.map { it.postingDate }.toSet() }
+        val byVoucher = inputLines.groupBy { it.postingDate to it.voucherNo }
         val transformedVouchers = mutableListOf<TransformedVoucherRecord>()
         val outputLines = ArrayList<NormalizedJournalLine>(inputLines.size)
 
         var totalDebit = 0L
         var totalCredit = 0L
 
-        for ((voucherNo, vLines) in byVoucher) {
+        for ((voucherKey, vLines) in byVoucher) {
+            val (postingDate, rawVoucherNo) = voucherKey
+            val voucherNo = if ((voucherDatesByNo[rawVoucherNo]?.size ?: 0) > 1) {
+                "$postingDate:$rawVoucherNo"
+            } else {
+                rawVoucherNo
+            }
             val origDr = vLines.fold(0L) { acc, l -> addExactKrw(acc, l.debitKrw, "ruleReply.origDr@$voucherNo") }
             val origCr = vLines.fold(0L) { acc, l -> addExactKrw(acc, l.creditKrw, "ruleReply.origCr@$voucherNo") }
             if (origDr != origCr) {
@@ -281,7 +296,7 @@ object RuleReplyCompiler {
                                         "Cannot split debit line with gross=$gross KRW (<11 KRW yields 0 VAT) in voucher '$voucherNo' (rule=${rule.ruleId})",
                                     )
                                 }
-                                val supply = Math.subtractExact(gross, vat)
+                                val supply = subtractExactKrw(gross, vat, "ruleReply.splitDebit@$voucherNo")
                                 cur = cur.copy(
                                     accountCode = rule.targetAccountCode?.ifBlank { cur.accountCode } ?: cur.accountCode,
                                     accountName = rule.targetAccountName?.ifBlank { cur.accountName } ?: cur.accountName,
@@ -306,7 +321,7 @@ object RuleReplyCompiler {
                                         "Cannot split credit line with gross=$gross KRW (<11 KRW yields 0 VAT) in voucher '$voucherNo' (rule=${rule.ruleId})",
                                     )
                                 }
-                                val supply = Math.subtractExact(gross, vat)
+                                val supply = subtractExactKrw(gross, vat, "ruleReply.splitCredit@$voucherNo")
                                 cur = cur.copy(
                                     accountCode = rule.targetAccountCode?.ifBlank { cur.accountCode } ?: cur.accountCode,
                                     accountName = rule.targetAccountName?.ifBlank { cur.accountName } ?: cur.accountName,
@@ -366,7 +381,7 @@ object RuleReplyCompiler {
             }
         }
 
-        val drift = totalDebit - totalCredit
+        val drift = subtractExactKrw(totalDebit, totalCredit, "ruleReply.batchDrift")
         if (drift != 0L) {
             throw OnboardingError(
                 "ERR_RULE_REPLY_CONSERVATION_BROKEN",
@@ -394,22 +409,30 @@ object RuleReplyCompiler {
         CanonicalJson.serialize(
             lines.map { l ->
                 linkedMapOf(
+                    "posting_date" to l.postingDate.toString(),
                     "voucher_no" to l.voucherNo,
                     "account_code" to l.accountCode,
+                    "account_name" to l.accountName,
                     "counterparty_code" to l.counterpartyCode,
                     "cost_center" to l.costCenter,
                     "evidence_type" to l.evidenceType,
                     "debit_krw" to l.debitKrw,
                     "credit_krw" to l.creditKrw,
+                    "supply_amount_krw" to l.supplyAmountKrw,
+                    "vat_amount_krw" to l.vatAmountKrw,
                 )
             },
         ),
     )
 }
 
-class RuleReplyBatchService(private val writerPool: HikariDataSource) {
+class RuleReplyBatchService(
+    private val writerPool: HikariDataSource,
+    private val writeGate: WriteGate = WriteGate(writerPool),
+) {
     /**
-     * Compiles, applies across ALL matching vouchers, and persists atomically in PG18.
+     * Compiles, applies across ALL matching vouchers, verifies active tenant-bound human finance seat
+     * (`CG4-OB-B11`), and persists atomically in PG18 via `WriteGate`.
      * An optional `beforeCommitHook` enables deterministic crash/rollback fault injection in tests.
      */
     fun compileApplyAndPersistAtomically(
@@ -417,37 +440,55 @@ class RuleReplyBatchService(private val writerPool: HikariDataSource) {
         runKey: String,
         replies: List<RatifiedRuleReply>,
         inputLines: List<NormalizedJournalLine>,
+        actor: ActorRef,
         nowUtc: Instant = Instant.now(),
         beforeCommitHook: ((RuleReplyBatchTransformResult) -> Unit)? = null,
     ): RuleReplyBatchTransformResult {
         val program = RuleReplyCompiler.compile(entityId, replies)
         val result = RuleReplyCompiler.applyBatchDeterministic(program, runKey, inputLines)
+        val claimedSeats = (listOf(program.ratifiedBySeatId) + program.rules.map { it.ratifiedBySeatId }).distinct()
 
-        writerPool.connection.use { conn ->
-            conn.autoCommit = false
-            try {
-                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityId.value)
-                val rulesJson = CanonicalJson.serialize(
-                    program.rules.map { r ->
-                        linkedMapOf(
-                            "rule_id" to r.ruleId,
-                            "action_kind" to r.actionKind.name,
-                            "predicate" to r.predicate.canonicalSignature(),
-                            "ratified_by_seat_id" to r.ratifiedBySeatId,
-                            "manager_reply_note_ko" to r.managerReplyNoteKo,
-                        )
-                    },
-                )
-                conn.prepareStatement(
-                    """
+        return writeGate.withEntityChainTx(
+            entityId = entityId,
+            requestedNowUtc = null,
+        ) { tx ->
+            verifyOnboardingFinanceSeat(
+                tx = tx,
+                actor = actor,
+                claimedSeatIds = claimedSeats,
+            )
+            val exec = tx.moduleExecutor()
+            // CG4 Major #9: Persist all compiled action targets so audit rows can replay transforms deterministically.
+            val rulesJson = CanonicalJson.serialize(
+                program.rules.map { r ->
+                    linkedMapOf(
+                        "rule_id" to r.ruleId,
+                        "action_kind" to r.actionKind.name,
+                        "predicate" to r.predicate.canonicalSignature(),
+                        "target_account_code" to (r.targetAccountCode ?: ""),
+                        "target_account_name" to (r.targetAccountName ?: ""),
+                        "target_counterparty_code" to (r.targetCounterpartyCode ?: ""),
+                        "target_cost_center" to (r.targetCostCenter ?: ""),
+                        "target_evidence_type" to (r.targetEvidenceType ?: ""),
+                        "vat_account_code" to r.vatAccountCode,
+                        "vat_account_name" to r.vatAccountName,
+                        "ratified_by_seat_id" to r.ratifiedBySeatId,
+                        "ratified_at_utc" to r.ratifiedAtUtc.toString(),
+                        "manager_reply_note_ko" to r.managerReplyNoteKo,
+                    )
+                },
+            )
+            exec.executeModuleOwnedWrite(
+                allowedSchema = "onboarding",
+                sql = """
                     INSERT INTO onboarding.rule_reply_compilation (
                         compilation_id, entity_id, run_key, ratified_by_seat_id, ratified_at_utc,
                         rule_count, total_voucher_count, matched_voucher_count, transformed_voucher_count,
                         total_debit_krw, total_credit_krw, tb_drift_krw,
                         compiled_rules_json, compilation_sha256, created_at_utc
                     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?,?)
-                    """.trimIndent(),
-                ).use { ps ->
+                """.trimIndent(),
+                binder = { ps ->
                     ps.setObject(1, result.compilationId)
                     ps.setString(2, entityId.value)
                     ps.setString(3, runKey)
@@ -463,40 +504,35 @@ class RuleReplyBatchService(private val writerPool: HikariDataSource) {
                     ps.setString(13, rulesJson)
                     ps.setString(14, program.programSha256)
                     ps.setTimestamp(15, Timestamp.from(nowUtc))
-                    ps.executeUpdate()
-                }
+                },
+            )
 
-                conn.prepareStatement(
-                    """
-                    INSERT INTO onboarding.rule_reply_voucher_transform (
-                        transform_id, compilation_ref, entity_id, voucher_no, applied_rule_ids,
-                        debit_krw, credit_krw, before_sha256, after_sha256, created_at_utc
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?)
+            for (tv in result.transformedVouchers) {
+                exec.executeModuleOwnedWrite(
+                    allowedSchema = "onboarding",
+                    sql = """
+                        INSERT INTO onboarding.rule_reply_voucher_transform (
+                            transform_id, compilation_ref, entity_id, voucher_no, applied_rule_ids,
+                            debit_krw, credit_krw, before_sha256, after_sha256, created_at_utc
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?)
                     """.trimIndent(),
-                ).use { ps ->
-                    for (tv in result.transformedVouchers) {
+                    binder = { ps ->
                         ps.setObject(1, UUID.randomUUID())
                         ps.setObject(2, result.compilationId)
                         ps.setString(3, entityId.value)
                         ps.setString(4, tv.voucherNo)
-                        ps.setArray(5, conn.createArrayOf("text", tv.appliedRuleIds.toTypedArray()))
+                        ps.setArray(5, exec.createArrayOf("text", tv.appliedRuleIds.toTypedArray()))
                         ps.setLong(6, tv.debitKrw)
                         ps.setLong(7, tv.creditKrw)
                         ps.setString(8, tv.beforeSha256)
                         ps.setString(9, tv.afterSha256)
                         ps.setTimestamp(10, Timestamp.from(nowUtc))
-                        ps.addBatch()
-                    }
-                    ps.executeBatch()
-                }
-
-                beforeCommitHook?.invoke(result)
-                conn.commit()
-                return result
-            } catch (e: Throwable) {
-                runCatching { conn.rollback() }
-                throw e
+                    },
+                )
             }
+
+            beforeCommitHook?.invoke(result)
+            result
         }
     }
 }
