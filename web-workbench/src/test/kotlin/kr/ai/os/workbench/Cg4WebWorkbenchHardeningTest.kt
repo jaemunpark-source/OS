@@ -2967,6 +2967,7 @@ class Cg4WebWorkbenchHardeningTest {
             }
         }
 
+        val abortsBefore = server.observedEarlyErrorDrainAborts()
         val payloadSizes = listOf(512, 24 * 1024, 48 * 1024, 64 * 1024)
         for (iteration in 1..10) {
             for (size in payloadSizes) {
@@ -2981,5 +2982,143 @@ class Cg4WebWorkbenchHardeningTest {
                 )
             }
         }
+        assertEquals(
+            abortsBefore,
+            server.observedEarlyErrorDrainAborts(),
+            "All <=64 KiB rejected uploads must confirm EOF without triggering bounded drain aborts",
+        )
+    }
+
+    @Test
+    fun testRejectedPartialUploadAbove64KiBAbortsDrainAndClosesBounded() {
+        val port = server.boundPort()
+
+        fun readHttpResponseAndAwaitServerClose(sock: Socket): Triple<Int, String, String> {
+            val input = sock.getInputStream()
+            val headerBuf = java.io.ByteArrayOutputStream()
+            var matchState = 0
+            while (true) {
+                val b = input.read()
+                if (b < 0) break
+                headerBuf.write(b)
+                matchState = when {
+                    matchState == 0 && b == '\r'.code -> 1
+                    matchState == 1 && b == '\n'.code -> 2
+                    matchState == 2 && b == '\r'.code -> 3
+                    matchState == 3 && b == '\n'.code -> 4
+                    b == '\r'.code -> 1
+                    else -> 0
+                }
+                if (matchState == 4) break
+            }
+            assertTrue(matchState == 4, "Expected complete HTTP header terminator CRLFCRLF on >64 KiB rejected partial upload")
+            val headers = headerBuf.toString(StandardCharsets.UTF_8).removeSuffix("\r\n\r\n")
+            val status = headers.lineSequence().first().split(" ")[1].toInt()
+            val contentLen = assertNotNull(
+                headers.lineSequence()
+                    .drop(1)
+                    .firstOrNull { it.lowercase().startsWith("content-length:") }
+                    ?.substringAfter(':')
+                    ?.trim()
+                    ?.toIntOrNull(),
+                "Expected Content-Length header on HTTP response: $headers",
+            )
+            val buf = ByteArray(contentLen)
+            var off = 0
+            while (off < contentLen) {
+                val n = input.read(buf, off, contentLen - off)
+                assertTrue(n >= 0, "Premature EOF before Content-Length ($off/$contentLen)")
+                off += n
+            }
+            // Server must close the connection via bounded teardown while client holds the remaining bytes back.
+            try {
+                val trailing = input.read()
+                assertEquals(-1, trailing, "Expected server close (EOF or reset), not extra payload bytes")
+            } catch (ioe: java.io.IOException) {
+                assertTrue(
+                    ioe is java.net.SocketException || ioe.message != null,
+                    "Expected socket teardown IOException on >64 KiB rejected upload, got: $ioe",
+                )
+            }
+            return Triple(status, headers, buf.toString(StandardCharsets.UTF_8))
+        }
+
+        // Case 1: Declared Content-Length > 64 KiB (96 KiB) with 70 KiB partial body sent and held open.
+        val abortsBeforeFixed = server.observedEarlyErrorDrainAborts()
+        val fixedStartNs = System.nanoTime()
+        Socket("127.0.0.1", port).use { sock ->
+            sock.soTimeout = 3_000
+            val declaredBytes = 96 * 1024
+            val partialBytes = ByteArray(70 * 1024) { 'x'.code.toByte() }
+            val head = buildString {
+                append("POST /cases/upload HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:$port\r\n")
+                append("Accept: application/json\r\n")
+                append("Content-Type: application/x-www-form-urlencoded; charset=utf-8\r\n")
+                append("Content-Length: $declaredBytes\r\n")
+                append("Cookie: ${WebWorkbenchServer.SESSION_COOKIE_NAME}=${makerSession.sessionId}\r\n")
+                append("Origin: http://localhost:$port\r\n")
+                append("Sec-Fetch-Site: same-origin\r\n")
+                append("Connection: close\r\n")
+                append("\r\n")
+            }.toByteArray(StandardCharsets.UTF_8)
+            val out = sock.getOutputStream()
+            out.write(head)
+            out.write(partialBytes)
+            out.flush()
+
+            val (status, headers, body) = readHttpResponseAndAwaitServerClose(sock)
+            val elapsedMs = (System.nanoTime() - fixedStartNs) / 1_000_000L
+            assertEquals(403, status)
+            assertTrue(headers.lowercase().contains("connection: close"))
+            assertEquals("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", CanonicalJson.mapper.readTree(body).path("error_code").asText())
+            assertTrue(elapsedMs < 1_500L, "Expected bounded teardown <1500ms on >64 KiB Content-Length partial upload (took ${elapsedMs}ms)")
+        }
+        assertEquals(
+            abortsBeforeFixed + 1L,
+            server.observedEarlyErrorDrainAborts(),
+            "Rejected >64 KiB Content-Length upload must return drainClean=false and increment earlyErrorDrainAbortCount",
+        )
+        assertEquals(200, getPage("/", session = reviewerSession).statusCode())
+
+        // Case 2: Chunked > 64 KiB (70 KiB sent without terminating 0-chunk) held open.
+        val abortsBeforeChunked = server.observedEarlyErrorDrainAborts()
+        val chunkedStartNs = System.nanoTime()
+        Socket("127.0.0.1", port).use { sock ->
+            sock.soTimeout = 3_000
+            val chunkPayload = ByteArray(70 * 1024) { 'y'.code.toByte() }
+            val chunkHeader = "${chunkPayload.size.toString(16)}\r\n".toByteArray(StandardCharsets.US_ASCII)
+            val head = buildString {
+                append("POST /cases/upload HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:$port\r\n")
+                append("Accept: application/json\r\n")
+                append("Content-Type: application/x-www-form-urlencoded; charset=utf-8\r\n")
+                append("Transfer-Encoding: chunked\r\n")
+                append("Cookie: ${WebWorkbenchServer.SESSION_COOKIE_NAME}=${makerSession.sessionId}\r\n")
+                append("Origin: http://localhost:$port\r\n")
+                append("Sec-Fetch-Site: same-origin\r\n")
+                append("Connection: close\r\n")
+                append("\r\n")
+            }.toByteArray(StandardCharsets.UTF_8)
+            val out = sock.getOutputStream()
+            out.write(head)
+            out.write(chunkHeader)
+            out.write(chunkPayload)
+            out.write("\r\n".toByteArray(StandardCharsets.US_ASCII))
+            out.flush()
+
+            val (status, headers, body) = readHttpResponseAndAwaitServerClose(sock)
+            val elapsedMs = (System.nanoTime() - chunkedStartNs) / 1_000_000L
+            assertEquals(403, status)
+            assertTrue(headers.lowercase().contains("connection: close"))
+            assertEquals("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", CanonicalJson.mapper.readTree(body).path("error_code").asText())
+            assertTrue(elapsedMs < 1_500L, "Expected bounded teardown <1500ms on >64 KiB chunked partial upload (took ${elapsedMs}ms)")
+        }
+        assertEquals(
+            abortsBeforeChunked + 1L,
+            server.observedEarlyErrorDrainAborts(),
+            "Rejected >64 KiB chunked upload without EOF must return drainClean=false and increment earlyErrorDrainAbortCount",
+        )
+        assertEquals(200, getPage("/", session = reviewerSession).statusCode())
     }
 }

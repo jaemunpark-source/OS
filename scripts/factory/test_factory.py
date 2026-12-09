@@ -35,7 +35,9 @@ from overnight_orchestrator import (  # noqa: E402
     ensure_pushed_and_pr,
     extract_acceptance_rows,
     extract_kotlin_fqcn,
+    extract_kotlin_test_fqcns,
     has_executable_test_assertion,
+    is_assertion_failure,
     load_and_validate_queue,
     load_state,
     parse_junit_xml_counts,
@@ -58,6 +60,7 @@ from second_model_review import (  # noqa: E402
     parse_prior_review_comment,
     parse_verdict_json,
     pick_reviewer,
+    review_local_diff,
     split_diff_into_chunks,
     verify_patch_diff_stays_green,
 )
@@ -1264,10 +1267,12 @@ class Sync104ReviewerCiAndRedFirstTests(unittest.TestCase):
         self.assertIn("needs: [ build-and-test, owner-label-guard ]", ci_text)
         self.assertIn("cpa-verifier/*", ci_text)
         self.assertIn("/cpa-verifier/", co_text)
-        # Ensure cpa-verifier is not in the GREEN allowlist line
-        for line in ci_text.splitlines():
-            if "adapter-kr-docs/*|approval-desk/*" in line:
-                self.assertNotIn("cpa-verifier/*", line)
+        # Ensure the GREEN allowlist line is present and never includes cpa-verifier/*
+        green_allowlist_lines = [
+            line for line in ci_text.splitlines() if "adapter-kr-docs/*|approval-desk/*" in line
+        ]
+        self.assertEqual(len(green_allowlist_lines), 1, "Expected exactly one GREEN allowlist line in ci.yml")
+        self.assertNotIn("cpa-verifier/*", green_allowlist_lines[0])
 
     def test_prompt_scopes_red_line_2_to_src_main_includes_4_veto_and_delta_ledger(self) -> None:
         pr_stub = {
@@ -1367,7 +1372,7 @@ class Sync104ReviewerCiAndRedFirstTests(unittest.TestCase):
                 "    sys.exit(0)\n"
                 "if mode == 'partial_pass':\n"
                 "    xml.write_text('<testsuite tests=\"2\" failures=\"1\" errors=\"0\" skipped=\"0\">'\n"
-                "                   '<testcase name=\"t1\" classname=\"C\"><failure type=\"java.lang.AssertionError\" message=\"java.lang.AssertionError: expected 403\"/></testcase>'\n"
+                "                   '<testcase name=\"t1\" classname=\"C\"><failure type=\"java.lang.AssertionError\" message=\"java.lang.AssertionError: expected 403\">java.lang.AssertionError: expected 403\\n\\tat C.t1(C.kt:12)</failure></testcase>'\n"
                 "                   '<testcase name=\"t2\" classname=\"C\"/></testsuite>')\n"
                 "    sys.exit(1)\n"
                 "if mode == 'setup_error':\n"
@@ -1376,12 +1381,12 @@ class Sync104ReviewerCiAndRedFirstTests(unittest.TestCase):
                 "    sys.exit(1)\n"
                 "if mode == 'skipped_case':\n"
                 "    xml.write_text('<testsuite tests=\"2\" failures=\"1\" errors=\"0\" skipped=\"1\">'\n"
-                "                   '<testcase name=\"t1\" classname=\"C\"><failure type=\"java.lang.AssertionError\" message=\"java.lang.AssertionError: expected 403\"/></testcase>'\n"
+                "                   '<testcase name=\"t1\" classname=\"C\"><failure type=\"java.lang.AssertionError\" message=\"java.lang.AssertionError: expected 403\">java.lang.AssertionError: expected 403\\n\\tat C.t1(C.kt:12)</failure></testcase>'\n"
                 "                   '<testcase name=\"t2\" classname=\"C\"><skipped/></testcase></testsuite>')\n"
                 "    sys.exit(1)\n"
                 "xml.write_text('<testsuite tests=\"2\" failures=\"2\" errors=\"0\" skipped=\"0\">'\n"
-                "               '<testcase name=\"t1\" classname=\"C\"><failure type=\"java.lang.AssertionError\" message=\"java.lang.AssertionError: expected 403\"/></testcase>'\n"
-                "               '<testcase name=\"t2\" classname=\"C\"><failure type=\"org.opentest4j.AssertionFailedError\" message=\"expected 400\"/></testcase></testsuite>')\n"
+                "               '<testcase name=\"t1\" classname=\"C\"><failure type=\"java.lang.AssertionError\" message=\"java.lang.AssertionError: expected 403\">java.lang.AssertionError: expected 403\\n\\tat C.t1(C.kt:12)</failure></testcase>'\n"
+                "               '<testcase name=\"t2\" classname=\"C\"><failure type=\"org.opentest4j.AssertionFailedError\" message=\"expected 400\">org.opentest4j.AssertionFailedError: expected 400\\n\\tat C.t2(C.kt:20)</failure></testcase></testsuite>')\n"
                 "sys.exit(1)\n",
                 encoding="utf-8",
             )
@@ -1625,9 +1630,10 @@ class Sync104ReviewerCiAndRedFirstTests(unittest.TestCase):
                 "    'real_assertion': '<testsuite tests=\"2\" failures=\"2\" errors=\"0\" skipped=\"0\">'\n"
                 "                      '<testcase name=\"t1\" classname=\"C\">'\n"
                 "                      '<failure type=\"java.lang.AssertionError\" message=\"java.lang.AssertionError: expected [403] but found [200]\">'\n"
-                "                      'java.lang.AssertionError: expected [403] but found [200]\\n\\tat org.testng.Assert.fail(Assert.java:97)</failure></testcase>'\n"
+                "                      'java.lang.AssertionError: expected [403] but found [200]\\n\\tat org.testng.Assert.fail(Assert.java:97)\\n\\tat C.t1(C.kt:14)</failure></testcase>'\n"
                 "                      '<testcase name=\"t2\" classname=\"C\">'\n"
-                "                      '<failure type=\"org.opentest4j.AssertionFailedError\" message=\"expected true\"/></testcase></testsuite>',\n"
+                "                      '<failure type=\"org.opentest4j.AssertionFailedError\" message=\"expected true\">'\n"
+                "                      'org.opentest4j.AssertionFailedError: expected true\\n\\tat C.t2(C.kt:21)</failure></testcase></testsuite>',\n"
                 "}\n"
                 "xml.write_text(payloads[mode])\n"
                 "sys.exit(1)\n",
@@ -1686,6 +1692,357 @@ class Sync104ReviewerCiAndRedFirstTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(RuntimeError, "Could not unambiguously resolve acceptance test class"):
                 extract_kotlin_fqcn(only_fake)
+
+    def test_codex_reviewer_cli_confines_reads_to_checkout_and_disables_exfil_channels(self) -> None:
+        from unittest.mock import patch
+        import second_model_review as smr
+
+        captured_cmds: list[list[str]] = []
+        valid_json = json.dumps(
+            {
+                "verdict": "PASS",
+                "blockers": [],
+                "majors": [],
+                "minors": [],
+                "plain_english_summary": "Clean.",
+                "behavior_changes": [],
+            }
+        )
+
+        class _FakeProc:
+            returncode = 0
+            stdout = valid_json
+            stderr = ""
+
+        def _fake_run(cmd: list[str], **kwargs: object) -> _FakeProc:
+            captured_cmds.append(list(cmd))
+            if "-o" in cmd:
+                Path(cmd[cmd.index("-o") + 1]).write_text(valid_json, encoding="utf-8")
+            return _FakeProc()
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(smr, "run_cmd", side_effect=_fake_run):
+            wt = Path(tmp).resolve()
+            smr.invoke_reviewer_cli("codex", "review diff", workdir=wt)
+            smr.invoke_reviewer_cli("codex", "review diff", workdir=None)
+
+        self.assertEqual(len(captured_cmds), 2)
+        sandbox_cmd, toolless_cmd = captured_cmds
+        home_str = str(Path.home())
+        for cmd in (sandbox_cmd, toolless_cmd):
+            self.assertNotIn("--sandbox", cmd)
+            self.assertIn("--strict-config", cmd)
+            self.assertIn("--ephemeral", cmd)
+            self.assertIn("--ignore-user-config", cmd)
+            self.assertIn("--ignore-rules", cmd)
+            self.assertIn('default_permissions="cleanroom"', cmd)
+            self.assertIn("permissions.cleanroom.network={enabled=false}", cmd)
+            self.assertIn("project_doc_max_bytes=0", cmd)
+            self.assertIn('web_search="disabled"', cmd)
+            for feat in ("apps", "browser_use", "computer_use", "view_image", "skill_mcp_dependency_install"):
+                pairs = [(cmd[i], cmd[i + 1]) for i in range(len(cmd) - 1)]
+                self.assertIn(("--disable", feat), pairs)
+            fs_cfg = next(arg for arg in cmd if arg.startswith("permissions.cleanroom.filesystem="))
+            self.assertIn('":minimal"="read"', fs_cfg)
+            self.assertNotIn('":root"', fs_cfg)
+            self.assertNotIn(f'"{home_str}"="read"', fs_cfg)
+            self.assertNotIn(".ssh", fs_cfg)
+            self.assertNotIn(".config/gh", fs_cfg)
+
+        sandbox_fs = next(arg for arg in sandbox_cmd if arg.startswith("permissions.cleanroom.filesystem="))
+        self.assertIn(f'"{wt}"="read"', sandbox_fs)
+        toolless_pairs = [(toolless_cmd[i], toolless_cmd[i + 1]) for i in range(len(toolless_cmd) - 1)]
+        self.assertIn(("--disable", "shell_tool"), toolless_pairs)
+        self.assertIn(("--disable", "unified_exec"), toolless_pairs)
+        toolless_fs = next(arg for arg in toolless_cmd if arg.startswith("permissions.cleanroom.filesystem="))
+        self.assertNotIn(f'"{wt}"="read"', toolless_fs)
+
+    def test_red_before_green_rejects_junit_before_each_before_all_and_setup_only_assertions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp)
+            test_rel = "web-workbench/src/test/kotlin/kr/ai/os/workbench/JUnitSetupSpoofAcceptanceLockedTest.kt"
+            test_abs = wt / test_rel
+            test_abs.parent.mkdir(parents=True, exist_ok=True)
+            test_abs.write_text(
+                "package kr.ai.os.workbench\n"
+                "class JUnitSetupSpoofAcceptanceLockedTest { }\n",
+                encoding="utf-8",
+            )
+            xml_dir = wt / "web-workbench" / "build" / "test-results" / "test"
+            xml_dir.mkdir(parents=True, exist_ok=True)
+
+            gradlew = wt / "gradlew"
+            gradlew.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib, sys\n"
+                "mode = os.environ['JUNIT_MODE']\n"
+                "xml = pathlib.Path('web-workbench/build/test-results/test/TEST-kr.ai.os.workbench.JUnitSetupSpoofAcceptanceLockedTest.xml')\n"
+                "cls = 'kr.ai.os.workbench.JUnitSetupSpoofAcceptanceLockedTest'\n"
+                "payloads = {\n"
+                "    'before_each': f'<testsuite tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\">'\n"
+                "                   f'<testcase name=\"rejectsBadInput()\" classname=\"{cls}\">'\n"
+                "                   '<failure type=\"org.opentest4j.AssertionFailedError\" message=\"fixture failed\">'\n"
+                "                   f'org.opentest4j.AssertionFailedError: fixture failed\\n\\tat {cls}.setUp(Test.kt:12)\\n'\n"
+                "                   '\\tat org.junit.jupiter.engine.descriptor.TestMethodTestDescriptor.invokeBeforeEachMethods(TestMethodTestDescriptor.java:171)\\n'\n"
+                "                   '\\tat org.junit.jupiter.engine.execution.BeforeEachMethodAdapter.invokeBeforeEachMethod(BeforeEachMethodAdapter.java:36)'\n"
+                "                   '</failure></testcase></testsuite>',\n"
+                "    'before_all': f'<testsuite tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\">'\n"
+                "                  f'<testcase name=\"classMethod\" classname=\"{cls}\">'\n"
+                "                  '<failure type=\"org.opentest4j.AssertionFailedError\" message=\"beforeAll failed\">'\n"
+                "                  f'org.opentest4j.AssertionFailedError: beforeAll failed\\n\\tat {cls}.setUpAll(Test.kt:8)\\n'\n"
+                "                  '\\tat org.junit.jupiter.engine.descriptor.ClassBasedTestDescriptor.invokeBeforeAllMethods(ClassBasedTestDescriptor.java:411)'\n"
+                "                  '</failure></testcase></testsuite>',\n"
+                "    'after_each': f'<testsuite tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\">'\n"
+                "                  f'<testcase name=\"rejectsBadInput()\" classname=\"{cls}\">'\n"
+                "                  '<failure type=\"java.lang.AssertionError\" message=\"afterEach failed\">'\n"
+                "                  f'java.lang.AssertionError: afterEach failed\\n\\tat {cls}.tearDown(Test.kt:18)\\n'\n"
+                "                  '\\tat org.junit.jupiter.engine.descriptor.TestMethodTestDescriptor.invokeAfterEachMethods(TestMethodTestDescriptor.java:212)'\n"
+                "                  '</failure></testcase></testsuite>',\n"
+                "    'setup_only_no_test_frame': f'<testsuite tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\">'\n"
+                "                                f'<testcase name=\"rejectsBadInput()\" classname=\"{cls}\">'\n"
+                "                                '<failure type=\"java.lang.AssertionError\" message=\"ctor assert\">'\n"
+                "                                f'java.lang.AssertionError: ctor assert\\n\\tat {cls}.&lt;init&gt;(Test.kt:5)'\n"
+                "                                '</failure></testcase></testsuite>',\n"
+                "    'empty_stack': f'<testsuite tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\">'\n"
+                "                   f'<testcase name=\"rejectsBadInput()\" classname=\"{cls}\">'\n"
+                "                   '<failure type=\"java.lang.AssertionError\" message=\"no stack\"/>'\n"
+                "                   '</testcase></testsuite>',\n"
+                "    'real_junit5': f'<testsuite tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\">'\n"
+                "                   f'<testcase name=\"rejectsBadInput()\" classname=\"{cls}\">'\n"
+                "                   '<failure type=\"org.opentest4j.AssertionFailedError\" message=\"expected 403\">'\n"
+                "                   f'org.opentest4j.AssertionFailedError: expected 403\\n\\tat org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:545)\\n'\n"
+                "                   f'\\tat {cls}.rejectsBadInput(Test.kt:42)\\n'\n"
+                "                   '\\tat org.junit.jupiter.engine.descriptor.TestMethodTestDescriptor.invokeTestMethod(TestMethodTestDescriptor.java:214)\\n'\n"
+                "                   '\\tat org.junit.platform.engine.support.hierarchical.NodeTestTask.executeRecursively(NodeTestTask.java:138)'\n"
+                "                   '</failure></testcase></testsuite>',\n"
+                "}\n"
+                "xml.write_text(payloads[mode])\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            gradlew.chmod(0o755)
+
+            for bad_mode in ("before_each", "before_all", "after_each", "setup_only_no_test_frame", "empty_stack"):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "RED_BEFORE_GREEN_SETUP_OR_RUNTIME_ERROR",
+                    msg=f"Expected setup-spoof rejection for mode={bad_mode}",
+                ):
+                    verify_acceptance_test_fails_red_before_green(
+                        wt, [test_rel], worker_env={**dict(os.environ), "JUNIT_MODE": bad_mode}
+                    )
+
+            res = verify_acceptance_test_fails_red_before_green(
+                wt, [test_rel], worker_env={**dict(os.environ), "JUNIT_MODE": "real_junit5"}
+            )
+            self.assertEqual(res[test_rel]["failures"], 1)
+
+    def test_red_before_green_verifies_all_top_level_classes_and_rejects_nested_test_classes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp)
+            test_rel = "web-workbench/src/test/kotlin/kr/ai/os/workbench/MultiClassAcceptanceLockedTest.kt"
+            test_abs = wt / test_rel
+            test_abs.parent.mkdir(parents=True, exist_ok=True)
+            test_abs.write_text(
+                "package kr.ai.os.workbench\n"
+                "private data class HelperRow(val id: Int)\n"
+                "private fun helperUtil(): Int { return 1 }\n"
+                "class MultiClassAcceptanceLockedTest {\n"
+                "    @Test fun firstRed() { assertEquals(403, 200) }\n"
+                "    private data class LocalFixture(val label: String)\n"
+                "}\n"
+                "class SecondBypassTest {\n"
+                "    @Test fun secondCase() { assertTrue(true) }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                extract_kotlin_test_fqcns(test_abs),
+                [
+                    "kr.ai.os.workbench.MultiClassAcceptanceLockedTest",
+                    "kr.ai.os.workbench.SecondBypassTest",
+                ],
+            )
+            xml_dir = wt / "web-workbench" / "build" / "test-results" / "test"
+            xml_dir.mkdir(parents=True, exist_ok=True)
+            gradlew = wt / "gradlew"
+            gradlew.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib, sys\n"
+                "mode = os.environ['MULTI_MODE']\n"
+                "requested = [sys.argv[i + 1] for i in range(len(sys.argv) - 1) if sys.argv[i] == '--tests']\n"
+                "xml_dir = pathlib.Path('web-workbench/build/test-results/test')\n"
+                "c1 = 'kr.ai.os.workbench.MultiClassAcceptanceLockedTest'\n"
+                "c2 = 'kr.ai.os.workbench.SecondBypassTest'\n"
+                "if c1 in requested:\n"
+                "    (xml_dir / f'TEST-{c1}.xml').write_text(\n"
+                "        f'<testsuite tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\">'\n"
+                "        f'<testcase name=\"firstRed\" classname=\"{c1}\">'\n"
+                "        f'<failure type=\"java.lang.AssertionError\" message=\"expected 403\">java.lang.AssertionError\\n\\tat {c1}.firstRed(M.kt:4)</failure>'\n"
+                "        f'</testcase></testsuite>'\n"
+                "    )\n"
+                "if c2 in requested and mode != 'missing_second_xml':\n"
+                "    if mode == 'second_vacuous_pass':\n"
+                "        (xml_dir / f'TEST-{c2}.xml').write_text(\n"
+                "            f'<testsuite tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"0\">'\n"
+                "            f'<testcase name=\"secondCase\" classname=\"{c2}\"/></testsuite>'\n"
+                "        )\n"
+                "    else:\n"
+                "        (xml_dir / f'TEST-{c2}.xml').write_text(\n"
+                "            f'<testsuite tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\">'\n"
+                "            f'<testcase name=\"secondCase\" classname=\"{c2}\">'\n"
+                "            f'<failure type=\"java.lang.AssertionError\" message=\"expected 400\">java.lang.AssertionError\\n\\tat {c2}.secondCase(M.kt:7)</failure>'\n"
+                "            f'</testcase></testsuite>'\n"
+                "        )\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            gradlew.chmod(0o755)
+
+            with self.assertRaisesRegex(RuntimeError, "RED_BEFORE_GREEN_VACUOUS_PASS"):
+                verify_acceptance_test_fails_red_before_green(
+                    wt, [test_rel], worker_env={**dict(os.environ), "MULTI_MODE": "second_vacuous_pass"}
+                )
+            with self.assertRaisesRegex(RuntimeError, "RED_BEFORE_GREEN_COMPILE_OR_MISSING_XML"):
+                verify_acceptance_test_fails_red_before_green(
+                    wt, [test_rel], worker_env={**dict(os.environ), "MULTI_MODE": "missing_second_xml"}
+                )
+            res = verify_acceptance_test_fails_red_before_green(
+                wt, [test_rel], worker_env={**dict(os.environ), "MULTI_MODE": "both_red"}
+            )
+            self.assertEqual(res[test_rel]["tests"], 2)
+            self.assertEqual(res[test_rel]["failures"], 2)
+
+            # Nested @Nested or inner @Test classes fail closed before Gradle executes
+            nested_path = wt / "web-workbench/src/test/kotlin/kr/ai/os/workbench/NestedAcceptanceLockedTest.kt"
+            nested_path.write_text(
+                "package kr.ai.os.workbench\n"
+                "class NestedAcceptanceLockedTest {\n"
+                "    @Nested inner class SneakyNested {\n"
+                "        @Test fun passVacuously() { assertTrue(true) }\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "RED_BEFORE_GREEN_NESTED_TEST_CLASS"):
+                extract_kotlin_test_fqcns(nested_path)
+
+            inner_test_path = wt / "web-workbench/src/test/kotlin/kr/ai/os/workbench/InnerTestAcceptanceLockedTest.kt"
+            inner_test_path.write_text(
+                "package kr.ai.os.workbench\n"
+                "class InnerTestAcceptanceLockedTest {\n"
+                "    class HiddenInnerTest {\n"
+                "        @Test fun passVacuously() { assertTrue(true) }\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "RED_BEFORE_GREEN_NESTED_TEST_CLASS"):
+                extract_kotlin_test_fqcns(inner_test_path)
+
+    def test_parse_prior_review_comment_preserves_multiline_findings(self) -> None:
+        pr_stub = {
+            "number": 37,
+            "base_sha": "1111111111111111111111111111111111111111",
+            "head_sha": "2222222222222222222222222222222222222222",
+        }
+        zone = classify_changes([FileChange("web-workbench/src/main/kotlin/WebWorkbenchServer.kt", "M")])
+        blocker_1 = (
+            "WebWorkbenchServer.kt:1496 — Drain cap returns true without EOF.\n"
+            "When Content-Length > 64 KiB, remaining reaches 0 and skips the guard.\n"
+            "  - Fix: return false unless stream.read(...) < 0."
+        )
+        blocker_2 = (
+            "second_model_review.py:760 — Sandbox read scope too broad.\n"
+            "```sh\n"
+            "# comment inside fence must stay attached\n"
+            "- bullet inside fence must stay attached\n"
+            "```"
+        )
+        major_1 = "second_model_review.py:1707 — Replay delta mode must check prior_sha != head_sha.\nOtherwise git diff is empty."
+        verdict = ReviewVerdict(
+            verdict="FAIL",
+            blockers=(blocker_1, blocker_2),
+            majors=(major_1,),
+            minors=("Minor polish line",),
+            plain_english_summary="Found multiline defects.",
+            behavior_changes=("Updated drain guard.",),
+            reviewer_engine="codex",
+            chunks_reviewed=1,
+            review_mode="full",
+            review_round=1,
+        )
+        body = format_pr_comment(pr_stub, zone, verdict)
+        parsed = parse_prior_review_comment(body)
+        assert parsed is not None
+        self.assertEqual(parsed.prior_blockers, (blocker_1, blocker_2))
+        self.assertEqual(parsed.prior_majors, (major_1,))
+
+    def test_review_local_diff_requires_strictly_earlier_prior_head_for_delta_mode(self) -> None:
+        from unittest.mock import patch
+        import second_model_review as smr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "ci-test-local"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True)
+
+            mod_dir = repo / "adapter-kr-docs" / "src" / "main" / "kotlin"
+            mod_dir.mkdir(parents=True)
+            f = mod_dir / "Sample.kt"
+            f.write_text("val v = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "c1"], cwd=repo, check=True)
+            c1 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+            f.write_text("val v = 2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "c2"], cwd=repo, check=True)
+            c2 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+            f.write_text("val v = 3\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "c3"], cwd=repo, check=True)
+            c3 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+            captured_prompts: list[str] = []
+
+            def _fake_cli(reviewer: str, prompt: str, timeout: int = 300, *, workdir: Path | None = None) -> tuple[ReviewVerdict, str]:
+                captured_prompts.append(prompt)
+                return ReviewVerdict("PASS", (), (), (), "Clean.", (), reviewer), ""
+
+            with patch.object(smr, "invoke_reviewer_cli", side_effect=_fake_cli):
+                # Same commit (prior_head == head) MUST fall back to full review (never empty delta diff)
+                v_same, _ = review_local_diff(
+                    repo_root=repo,
+                    base_ref=c1,
+                    head_ref=c3,
+                    prior_head_ref=c3,
+                    reviewer="codex",
+                    builder_family="google",
+                    use_sandbox=False,
+                )
+                self.assertEqual(v_same.review_mode, "full")
+                self.assertEqual(v_same.review_round, 1)
+                self.assertIn("-val v = 1", captured_prompts[-1])
+                self.assertIn("+val v = 3", captured_prompts[-1])
+
+                # Strictly earlier ancestor (prior_head == c2 < c3) selects delta mode with c2..c3 diff
+                v_earlier, _ = review_local_diff(
+                    repo_root=repo,
+                    base_ref=c1,
+                    head_ref=c3,
+                    prior_head_ref=c2,
+                    reviewer="codex",
+                    builder_family="google",
+                    use_sandbox=False,
+                )
+                self.assertEqual(v_earlier.review_mode, "delta")
+                self.assertEqual(v_earlier.review_round, 2)
+                self.assertIn("-val v = 2", captured_prompts[-1])
+                self.assertIn("+val v = 3", captured_prompts[-1])
+                self.assertNotIn("-val v = 1", captured_prompts[-1])
 
 
 if __name__ == "__main__":

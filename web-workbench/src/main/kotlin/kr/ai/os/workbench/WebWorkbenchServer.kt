@@ -1458,10 +1458,14 @@ class WebWorkbenchServer(
         if ((declaredLen == null || declaredLen <= 0L) && !isChunked) {
             return true
         }
+        if (declaredLen != null && declaredLen > EARLY_ERROR_DRAIN_MAX_BYTES.toLong()) {
+            earlyErrorDrainAbortCount.incrementAndGet()
+            return false
+        }
         // OpenJDK sun.net.httpserver buffers only 8 KiB in user space, so available() stops early while
         // 16-64 KiB rejected uploads remain in the kernel receive queue and trigger TCP RST on close.
-        // Drain up to 64 KiB within a 50 ms watchdog AFTER flushing the 4xx response so rejected uploads
-        // close cleanly with TCP FIN while slowloris floods still receive immediate 4xx and disconnect fast.
+        // Drain up to 64 KiB within a 50 ms watchdog AFTER flushing the error response, returning true
+        // ONLY when EOF (`read() < 0`) is confirmed within both the byte cap and deadline.
         val timeoutMs = minOf(bodyReadTimeoutMs, EARLY_ERROR_DRAIN_TIMEOUT_MS)
         val workerThread = Thread.currentThread()
         val drainLock = Any()
@@ -1483,21 +1487,27 @@ class WebWorkbenchServer(
             val stream = ex.requestBody
             var remaining = EARLY_ERROR_DRAIN_MAX_BYTES
             val scratch = ByteArray(8192)
+            var eofConfirmed = false
             while (remaining > 0 && !drainTimedOut.get() && System.nanoTime() < deadlineNanos) {
                 val toRead = minOf(remaining, scratch.size)
                 val n = stream.read(scratch, 0, toRead)
-                if (n < 0) return true
+                if (n < 0) {
+                    eofConfirmed = true
+                    break
+                }
                 if (n == 0) break
                 remaining -= n
             }
-            if (remaining == 0 && declaredLen != null && declaredLen <= EARLY_ERROR_DRAIN_MAX_BYTES.toLong() && !drainTimedOut.get()) {
-                stream.read(scratch, 0, 1)
+            if (!eofConfirmed && remaining == 0 && !drainTimedOut.get() && System.nanoTime() < deadlineNanos) {
+                if (stream.read(scratch, 0, 1) < 0) {
+                    eofConfirmed = true
+                }
             }
-            if (drainTimedOut.get() || (remaining > 0 && System.nanoTime() >= deadlineNanos)) {
+            if (eofConfirmed) {
+                true
+            } else {
                 earlyErrorDrainAbortCount.incrementAndGet()
                 false
-            } else {
-                true
             }
         } catch (_: IOException) {
             earlyErrorDrainAbortCount.incrementAndGet()
@@ -1667,7 +1677,7 @@ class WebWorkbenchServer(
         val respOut = ex.responseBody
         respOut.write(bytes)
         respOut.flush()
-        val drainClean = if (status in 400..499) {
+        val drainClean = if (status >= 400) {
             drainRequestBodyBounded(ex)
         } else {
             true

@@ -383,12 +383,46 @@ def parse_prior_review_comment(comment_body: str) -> PriorReviewContext | None:
     review_round = int(round_m.group(1)) if round_m else 1
     blockers: list[str] = []
     majors: list[str] = []
-    for line in comment_body.splitlines():
-        s = line.strip()
-        if s.startswith("- **BLOCKER:**"):
-            blockers.append(s.removeprefix("- **BLOCKER:**").strip())
-        elif s.startswith("- **MAJOR:**"):
-            majors.append(s.removeprefix("- **MAJOR:**").strip())
+    current_bucket: list[str] | None = None
+    current_lines: list[str] = []
+    in_fence = False
+
+    def _flush() -> None:
+        nonlocal current_bucket, current_lines, in_fence
+        if current_bucket is None:
+            return
+        while current_lines and not current_lines[-1].strip():
+            current_lines.pop()
+        joined = "\n".join(current_lines).strip()
+        if joined:
+            current_bucket.append(joined)
+        current_bucket = None
+        current_lines = []
+        in_fence = False
+
+    for raw_line in comment_body.splitlines():
+        s = raw_line.strip()
+        if not in_fence and s.startswith("- **BLOCKER:**"):
+            _flush()
+            current_bucket = blockers
+            current_lines = [s.removeprefix("- **BLOCKER:**").strip()]
+        elif not in_fence and s.startswith("- **MAJOR:**"):
+            _flush()
+            current_bucket = majors
+            current_lines = [s.removeprefix("- **MAJOR:**").strip()]
+        elif current_bucket is not None:
+            if s.startswith("```"):
+                in_fence = not in_fence
+                current_lines.append(raw_line.rstrip())
+                continue
+            is_top_level_bullet = not raw_line.startswith((" ", "\t")) and (
+                s.startswith("- ") or s.startswith("* ")
+            )
+            if not in_fence and (s.startswith("#") or s.startswith("<!--") or is_top_level_bullet):
+                _flush()
+            else:
+                current_lines.append(raw_line.rstrip())
+    _flush()
     return PriorReviewContext(
         reviewed_base=base_m.group(1).lower(),
         reviewed_head=head_m.group(1).lower(),
@@ -748,24 +782,56 @@ def invoke_reviewer_cli(
     clean_env = strip_controller_secrets(os.environ.copy())
     with tempfile.TemporaryDirectory(prefix="os_cleanroom_review_") as tmpdir:
         tmp_path = Path(tmpdir)
-        run_cwd = workdir if (workdir is not None and workdir.is_dir()) else tmp_path
         sandbox_enabled = workdir is not None and workdir.is_dir()
+        run_cwd = (workdir if sandbox_enabled else tmp_path).resolve()
         if reviewer == "codex":
             out_file = tmp_path / "review_out.json"
             schema_file = tmp_path / "verdict_schema.json"
             schema_file.write_text(json.dumps(VERDICT_JSON_SCHEMA), encoding="utf-8")
+            codex_which = shutil.which("codex")
+            codex_real = Path(codex_which).resolve() if codex_which else None
+            codex_bin = str(codex_real) if codex_real is not None else "codex"
+            # Codex `--sandbox read-only` allows host-wide reads (`$HOME`, `~/.config/gh`, etc.),
+            # so confine shell reads via Codex's native OS sandbox permission profile (`:minimal` + exact checkout).
+            fs_entries: dict[str, str] = {":minimal": "read"}
+            if sandbox_enabled:
+                fs_entries[str(run_cwd)] = "read"
+            if codex_real is not None:
+                fs_entries[str(codex_real)] = "read"
+            fs_toml = "{" + ", ".join(f"{json.dumps(k)}={json.dumps(v)}" for k, v in fs_entries.items()) + "}"
             cmd = [
-                "codex",
+                codex_bin,
                 "exec",
-                "--sandbox",
-                "read-only",
+                "--strict-config",
                 "--ephemeral",
                 "--ignore-user-config",
                 "--ignore-rules",
                 "--skip-git-repo-check",
+                "-C",
+                str(run_cwd),
+                "-c",
+                'default_permissions="cleanroom"',
+                "-c",
+                f"permissions.cleanroom.filesystem={fs_toml}",
+                "-c",
+                "permissions.cleanroom.network={enabled=false}",
+                "-c",
+                "project_doc_max_bytes=0",
+                "-c",
+                'web_search="disabled"',
+                "--disable",
+                "apps",
+                "--disable",
+                "browser_use",
+                "--disable",
+                "computer_use",
+                "--disable",
+                "view_image",
+                "--disable",
+                "skill_mcp_dependency_install",
             ]
             if not sandbox_enabled:
-                cmd.extend(["--disable", "shell_tool"])
+                cmd.extend(["--disable", "shell_tool", "--disable", "unified_exec"])
             cmd.extend(
                 [
                     "-c",
@@ -1702,12 +1768,14 @@ def review_local_diff(
     review_round = 1
     diff_range = f"{base_sha}...{head_sha}"
     if prior_head_ref:
-        prior_sha = run_cmd(["git", "rev-parse", prior_head_ref], cwd=repo_root, timeout=15).stdout.strip()
-        anc = run_cmd(["git", "merge-base", "--is-ancestor", prior_sha, head_sha], cwd=repo_root, timeout=15)
-        if prior_sha and anc.returncode == 0:
-            review_mode = "delta"
-            review_round = 2
-            diff_range = f"{prior_sha}..{head_sha}"
+        prior_proc = run_cmd(["git", "rev-parse", "--verify", f"{prior_head_ref}^{{commit}}"], cwd=repo_root, timeout=15)
+        prior_sha = prior_proc.stdout.strip() if prior_proc.returncode == 0 else ""
+        if prior_sha and prior_sha != head_sha:
+            anc = run_cmd(["git", "merge-base", "--is-ancestor", prior_sha, head_sha], cwd=repo_root, timeout=15)
+            if anc.returncode == 0:
+                review_mode = "delta"
+                review_round = 2
+                diff_range = f"{prior_sha}..{head_sha}"
 
     diff_proc = run_cmd(
         ["git", "-c", "core.quotepath=false", "diff", "--no-renames", diff_range],
