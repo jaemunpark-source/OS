@@ -6434,6 +6434,676 @@ class Cg4ApprovalDeskHardeningTest {
         )
     }
 
+    @Test
+    fun testR5M01RaceAPrematureSignOffBlockedAndTerminalCompensationPreserved() {
+        val ent = EntityId("ENT_CG4_R5_M01_A")
+        val actors = seedTenant(ent, "r5m01a")
+        val nowWall = Instant.now().truncatedTo(ChronoUnit.SECONDS)
+        val kpCfo = genP256()
+        var cfoCnt = 0L
+        enrollSelf(ent, "cred_r5m01a_cfo", actors.cfo, kpCfo, nowWall.minusSeconds(120))
+        deskEngine.configureEntityShadowPolicy(ent, shadowYear5aSimulate = false, caller = actors.cfo, nowUtc = nowWall.plusSeconds(1))
+        deskEngine.configureEntitySplittingCapPolicy(
+            entityId = ent,
+            rolling24hCapMinor = 1_000_000L,
+            rolling30dCapMinor = 5_000_000L,
+            caller = actors.cfo,
+            counterpartyId = "CP_R5M01A",
+            contractId = "__ANY__",
+            nowUtc = nowWall.plusSeconds(2),
+        )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                """
+                INSERT INTO public.b3a_blanket_mandate
+                    (row_id, mandate_id, entity_id, pack_id, module_id, record_type, cash_direction,
+                     approved_party_ids, approved_item_ids, per_tx_cap_minor, rolling_cap_minor,
+                     currency_code, minor_unit_scale, valid_to_utc, valid_from_seq)
+                VALUES (?,'MND_R5M01A',?,'commercial.v1','OPS-01','mro_contract_calloff','OUTFLOW',
+                        ARRAY['CP_R5M01A'],NULL,2000000,10000000,'KRW',0,?,0)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID()); ps.setString(2, ent.value)
+                ps.setTimestamp(3, Timestamp.from(nowWall.plusSeconds(86400L * 30)))
+                ps.executeUpdate()
+            }
+            conn.commit()
+        }
+
+        val (planId, _) = deskEngine.stagePlanFirstCard(
+            PlanFirstRequest(
+                entityId = ent, proposer = actors.opsLead, moduleId = "OPS-01",
+                planTier = PlanTier.TIER_A_MANDATE_CHILD, planTitleKo = "R5-M01 Race A 검증 계획",
+                aggregateCap = MinorAmount(5_000_000L), parentMandateId = "MND_R5M01A",
+                validFromUtc = nowWall, validToUtc = nowWall.plusSeconds(86400L * 10),
+                allowedSteps = listOf(PlanAllowedStep("commercial.v1", "mro_contract_calloff", null, listOf("CP_R5M01A"), 2_000_000L, 100)),
+                interruptTriggers = listOf("DRIFT"), attributedPeriod = periodNov, nowUtc = nowWall.plusSeconds(3),
+            ),
+        )
+        deskEngine.approvePlanFirstCard(
+            ent, planId, actors.cfo, periodNov,
+            passkeyAssertion = buildPlanAssertion(ent, planId, PlanTier.TIER_A_MANDATE_CHILD, 5_000_000L, "cred_r5m01a_cfo", kpCfo, ++cfoCnt, actors.cfo),
+            nowUtc = nowWall.plusSeconds(4),
+        )
+
+        val stepLegs = listOf(
+            LedgerLegInput(compartmentId = "OPS", accountOrBinId = "5100_MRO", amount = MinorAmount(600_000L), functionalAmount = 600_000L, partyId = "CP_R5M01A"),
+            LedgerLegInput(compartmentId = "OPS", accountOrBinId = "2100_AP", amount = MinorAmount(-600_000L), functionalAmount = -600_000L, partyId = "CP_R5M01A"),
+        )
+
+        // (i) Pre-staged plan_child_stage_5c proposal BEFORE STAGE:PLAN_CHILD_5C commits must be blocked on Card 1 AND Card 2 (APPROVE & REJECT).
+        val prematureBundle = writeGate.submit(
+            SubmitBundle(
+                entityId = ent, actor = actors.agent, packId = "commercial.v1", moduleId = "OPS-01",
+                recordType = "mro_contract_calloff", recordId = UUID.randomUUID(),
+                occurredOn = LocalDate.of(2026, 11, 20), attributedPeriod = periodNov,
+                bookId = "STATUTORY", compartmentId = "OPS", stageAsProposal = true, uiLaneLabel = "5C",
+                batchGroupKey = "GRP_R5_M01A", exposureMinor = 600_000L, currencyCode = "KRW",
+                payload = mapOf(
+                    "plan_child_stage_5c" to true,
+                    "plan_id" to planId.toString(),
+                    "party_id" to "CP_R5M01A",
+                    "amount_minor" to 600_000L,
+                    "unit_price_drift_bps" to 0,
+                ),
+                legs = stepLegs, nowUtc = nowWall.plusSeconds(5),
+            ),
+        )
+        val prematurePropId = assertNotNull(prematureBundle.stagedProposalId)
+        val prematureSha = assertNotNull(prematureBundle.contentSha256)
+        val (eventsBeforePremature, legsBeforePremature) = writerPool.connection.use { conn ->
+            val ev = conn.prepareStatement("SELECT COUNT(*) FROM public.event WHERE entity_id = ?").use { ps ->
+                ps.setString(1, ent.value); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getInt(1) }
+            }
+            val lg = conn.prepareStatement("SELECT COUNT(*) FROM public.ledger_leg WHERE entity_id = ?").use { ps ->
+                ps.setString(1, ent.value); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getInt(1) }
+            }
+            ev to lg
+        }
+        assertEquals(
+            "ERR_PLAN_CHILD_STAGE_NOT_COMMITTED",
+            assertFailsWith<Layer0Error> {
+                deskEngine.signSingleItemCard(
+                    SingleItemSignRequest(
+                        entityId = ent, proposalId = prematurePropId, actor = actors.opsLead,
+                        expectedContentSha256 = prematureSha, attributedPeriod = periodNov,
+                        workflowCategory = WorkflowCategory.NON_STATUTORY_TEAM_OPS,
+                        nowUtc = nowWall.plusSeconds(6),
+                    ),
+                )
+            }.code,
+            "R5-M01 Race A(i): Card 1 sign-off before STAGE:PLAN_CHILD_5C commits must fail closed",
+        )
+        assertEquals(
+            "ERR_PLAN_CHILD_STAGE_NOT_COMMITTED",
+            assertFailsWith<Layer0Error> {
+                deskEngine.signBatchCard(
+                    entityId = ent,
+                    itemDecisions = listOf(BatchItemDecision(prematurePropId, "APPROVE", prematureSha)),
+                    actor = actors.opsLead,
+                    nowUtc = nowWall.plusSeconds(7),
+                )
+            }.code,
+            "R5-M01 Race A(i): Card 2 batch APPROVE before STAGE:PLAN_CHILD_5C commits must fail closed",
+        )
+        assertEquals(
+            "ERR_PLAN_CHILD_STAGE_NOT_COMMITTED",
+            assertFailsWith<Layer0Error> {
+                deskEngine.signBatchCard(
+                    entityId = ent,
+                    itemDecisions = listOf(BatchItemDecision(prematurePropId, "REJECT", prematureSha)),
+                    actor = actors.opsLead,
+                    nowUtc = nowWall.plusSeconds(8),
+                )
+            }.code,
+            "R5-M01 Race A(i): Card 2 batch REJECT before STAGE:PLAN_CHILD_5C commits must fail closed",
+        )
+        val (eventsAfterPremature, legsAfterPremature, prematureStatus) = writerPool.connection.use { conn ->
+            val ev = conn.prepareStatement("SELECT COUNT(*) FROM public.event WHERE entity_id = ?").use { ps ->
+                ps.setString(1, ent.value); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getInt(1) }
+            }
+            val lg = conn.prepareStatement("SELECT COUNT(*) FROM public.ledger_leg WHERE entity_id = ?").use { ps ->
+                ps.setString(1, ent.value); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getInt(1) }
+            }
+            val st = conn.prepareStatement("SELECT status FROM public.staged_proposal WHERE entity_id = ? AND proposal_id = ?").use { ps ->
+                ps.setString(1, ent.value); ps.setObject(2, prematurePropId); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getString(1) }
+            }
+            Triple(ev, lg, st)
+        }
+        assertEquals(eventsBeforePremature, eventsAfterPremature, "R5-M01 Race A(i): Blocked premature sign-off must commit 0 events")
+        assertEquals(legsBeforePremature, legsAfterPremature, "R5-M01 Race A(i): Blocked premature sign-off must commit 0 ledger legs")
+        assertEquals("PENDING_APPROVAL", prematureStatus, "R5-M01 Race A(i): Blocked premature proposal must remain PENDING_APPROVAL")
+
+        // (ii) If staged_proposal is already APPROVED_COMMITTED when compensation runs, sealPlanChildCompensationInTx preserves APPROVED_COMMITTED and seals 0 compensation acts.
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        var racedPropId: UUID? = null
+        try {
+            DriverManager.getConnection(cfg.jdbcUrl(), cfg.writerRole, cfg.writerPassword).use { blockerConn ->
+                blockerConn.autoCommit = false
+                ApprovalDeskRls.setEntityContextInTx(blockerConn, ent)
+                blockerConn.prepareStatement(
+                    "SELECT 1 FROM approval_desk.execution_plan WHERE entity_id = ? AND plan_id = ? FOR UPDATE",
+                ).use { ps ->
+                    ps.setString(1, ent.value); ps.setObject(2, planId)
+                    ps.executeQuery().use { rs -> assertTrue(rs.next()) }
+                }
+                val fut = executor.submit<Throwable?> {
+                    try {
+                        deskEngine.executePlanChildStep(
+                            entityId = ent, planId = planId, actor = actors.agent,
+                            requestedLane = ApprovalLane.STAGE_5C_DEPT, partyId = "CP_R5M01A",
+                            amountMinor = 600_000L, unitPriceDriftBps = 0, attributedPeriod = periodNov,
+                            compartmentId = "OPS", legs = stepLegs, nowUtc = nowWall.plusSeconds(9),
+                        )
+                        null
+                    } catch (t: Throwable) {
+                        t
+                    }
+                }
+                try {
+                    val deadline = System.currentTimeMillis() + 3_000L
+                    while (System.currentTimeMillis() < deadline && racedPropId == null) {
+                        writerPool.connection.use { probeConn ->
+                            probeConn.prepareStatement(
+                                """
+                                SELECT proposal_id FROM public.staged_proposal
+                                WHERE entity_id = ? AND proposal_id <> ?
+                                  AND record_type = 'mro_contract_calloff'
+                                  AND bundle_payload_json->'payload'->>'plan_id' = ?
+                                  AND status = 'PENDING_APPROVAL'
+                                ORDER BY created_at_utc DESC LIMIT 1
+                                """.trimIndent(),
+                            ).use { ps ->
+                                ps.setString(1, ent.value); ps.setObject(2, prematurePropId); ps.setString(3, planId.toString())
+                                ps.executeQuery().use { rs -> if (rs.next()) racedPropId = rs.getObject(1) as UUID }
+                            }
+                        }
+                        if (racedPropId == null) Thread.sleep(25)
+                    }
+                    assertNotNull(racedPropId, "R5-M01 Race A(ii): Tx #1 must stage proposal while Tx #2 waits on execution_plan lock")
+                    blockerConn.prepareStatement(
+                        "UPDATE public.staged_proposal SET status = 'APPROVED_COMMITTED', updated_at_utc = ? WHERE entity_id = ? AND proposal_id = ?",
+                    ).use { ps ->
+                        ps.setTimestamp(1, Timestamp.from(nowWall.plusSeconds(10)))
+                        ps.setString(2, ent.value)
+                        ps.setObject(3, racedPropId!!)
+                        assertEquals(1, ps.executeUpdate())
+                    }
+                } finally {
+                    blockerConn.commit()
+                }
+                val thrown = fut.get(15, java.util.concurrent.TimeUnit.SECONDS)
+                assertTrue(
+                    thrown is Layer0Error && thrown.code == "ERR_PLAN_CONCURRENT_STATE_CHANGE",
+                    "R5-M01 Race A(ii): Tx #2 must fail ERR_PLAN_CONCURRENT_STATE_CHANGE when proposal is already APPROVED_COMMITTED (got $thrown)",
+                )
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+        val (racedStatus, racedMarker, racedCompActs, racedPlanConsumed) = writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            ApprovalDeskRls.setEntityContextInTx(conn, ent)
+            val (st, mk) = conn.prepareStatement(
+                "SELECT status, bundle_payload_json->'payload'->>'plan_child_stage_5c' FROM public.staged_proposal WHERE entity_id = ? AND proposal_id = ?",
+            ).use { ps ->
+                ps.setString(1, ent.value); ps.setObject(2, racedPropId!!)
+                ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getString(1) to rs.getString(2) }
+            }
+            val compActs = conn.prepareStatement(
+                "SELECT COUNT(*) FROM t3.sealed_act WHERE entity_id = ? AND staged_proposal_id = ? AND act_kind = 'SYS:PLAN_CHILD_5C_STAGE_COMPENSATED'",
+            ).use { ps ->
+                ps.setString(1, ent.value); ps.setObject(2, racedPropId!!)
+                ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getInt(1) }
+            }
+            val cons = conn.prepareStatement("SELECT consumed_minor FROM approval_desk.execution_plan WHERE entity_id = ? AND plan_id = ?").use { ps ->
+                ps.setString(1, ent.value); ps.setObject(2, planId)
+                ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getLong(1) }
+            }
+            conn.rollback(); listOf(st, mk, compActs, cons)
+        }
+        assertEquals("true", racedMarker, "R5-M01 Race A(ii): Pre-staged Tier-A 5C proposal must carry structured marker plan_child_stage_5c=true")
+        assertEquals("APPROVED_COMMITTED", racedStatus, "R5-M01 Race A(ii): Compensation must NOT overwrite APPROVED_COMMITTED to SUPERSEDED_INVALIDATED")
+        assertEquals(0, racedCompActs, "R5-M01 Race A(ii): Compensation must seal 0 SYS:PLAN_CHILD_5C_STAGE_COMPENSATED acts on APPROVED_COMMITTED row")
+        assertEquals(0L, racedPlanConsumed, "R5-M01 Race A(ii): Aborted Tx #2 must leave execution_plan.consumed_minor = 0")
+
+        // (iii) After Tx #2 legitimately commits STAGE:PLAN_CHILD_5C, 60%-of-cap Card 1 sign-off succeeds with exact 1x spend and quota.
+        val staged5c = deskEngine.executePlanChildStep(
+            entityId = ent, planId = planId, actor = actors.agent,
+            requestedLane = ApprovalLane.STAGE_5C_DEPT, partyId = "CP_R5M01A",
+            amountMinor = 600_000L, unitPriceDriftBps = 0, attributedPeriod = periodNov,
+            compartmentId = "OPS", legs = stepLegs, nowUtc = nowWall.plusSeconds(11),
+        )
+        assertEquals(ApprovalLane.STAGE_5C_DEPT, staged5c.lane)
+        val legitPropId = assertNotNull(staged5c.stagedProposalId)
+        val (legitSha, legitMarker, stageActCount) = writerPool.connection.use { conn ->
+            val (sha, mk) = conn.prepareStatement(
+                "SELECT proposal_content_sha256, bundle_payload_json->'payload'->>'plan_child_stage_5c' FROM public.staged_proposal WHERE entity_id = ? AND proposal_id = ?",
+            ).use { ps ->
+                ps.setString(1, ent.value); ps.setObject(2, legitPropId)
+                ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getString(1) to rs.getString(2) }
+            }
+            val stageCnt = conn.prepareStatement(
+                "SELECT COUNT(*) FROM t3.sealed_act WHERE entity_id = ? AND act_kind = 'STAGE:PLAN_CHILD_5C' AND outcome = 'COMMITTED' AND staged_proposal_id = ?",
+            ).use { ps ->
+                ps.setString(1, ent.value); ps.setObject(2, legitPropId)
+                ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getInt(1) }
+            }
+            Triple(sha, mk, stageCnt)
+        }
+        assertEquals("true", legitMarker, "R5-M01 Race A(iii): Committed Tier-A 5C proposal must carry plan_child_stage_5c=true")
+        assertEquals(1, stageActCount, "R5-M01 Race A(iii): Tx #2 must seal STAGE:PLAN_CHILD_5C linked to staged_proposal_id")
+
+        val signedCard1 = deskEngine.signSingleItemCard(
+            SingleItemSignRequest(
+                entityId = ent, proposalId = legitPropId, actor = actors.opsLead,
+                expectedContentSha256 = legitSha, attributedPeriod = periodNov,
+                workflowCategory = WorkflowCategory.NON_STATUTORY_TEAM_OPS,
+                nowUtc = nowWall.plusSeconds(12),
+            ),
+        )
+        assertNotNull(signedCard1.eventId, "R5-M01 Race A(iii): Legitimate 60%-of-cap Card 1 sign-off must succeed after STAGE:PLAN_CHILD_5C commits")
+        val (spendRows, spendTotal, planConsumed, planQuota, mandateQuota) = writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            ApprovalDeskRls.setEntityContextInTx(conn, ent)
+            val (spRows, spSum) = conn.prepareStatement(
+                "SELECT COUNT(*), COALESCE(SUM(functional_krw_minor), 0) FROM approval_desk.splitting_spend_ledger WHERE entity_id = ? AND counterparty_id = 'CP_R5M01A'",
+            ).use { ps ->
+                ps.setString(1, ent.value); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getLong(1) to rs.getLong(2) }
+            }
+            val cons = conn.prepareStatement("SELECT consumed_minor FROM approval_desk.execution_plan WHERE entity_id = ? AND plan_id = ?").use { ps ->
+                ps.setString(1, ent.value); ps.setObject(2, planId); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getLong(1) }
+            }
+            val pQ = conn.prepareStatement("SELECT COALESCE(SUM(delta_minor), 0) FROM public.quota_ledger_entry WHERE entity_id = ? AND counter_namespace = 'EXECUTION_PLAN' AND scope_key = ?").use { ps ->
+                ps.setString(1, ent.value); ps.setString(2, planId.toString()); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getLong(1) }
+            }
+            val mQ = conn.prepareStatement("SELECT COALESCE(SUM(delta_minor), 0) FROM public.quota_ledger_entry WHERE entity_id = ? AND counter_namespace = 'BLANKET_MANDATE' AND scope_key = 'MND_R5M01A'").use { ps ->
+                ps.setString(1, ent.value); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getLong(1) }
+            }
+            conn.rollback(); listOf(spRows, spSum, cons, pQ, mQ)
+        }
+        assertEquals(1L, spendRows, "R5-M01 Race A(iii): Exactly 1 spend row after legitimate Card 1 sign-off")
+        assertEquals(600_000L, spendTotal, "R5-M01 Race A(iii): Spend total must be exact 1x (600,000 KRW)")
+        assertEquals(600_000L, planConsumed, "R5-M01 Race A(iii): execution_plan.consumed_minor must be exact 1x (600,000 KRW)")
+        assertEquals(600_000L, planQuota, "R5-M01 Race A(iii): EXECUTION_PLAN quota must be exact 1x (600,000 KRW)")
+        assertEquals(600_000L, mandateQuota, "R5-M01 Race A(iii): BLANKET_MANDATE quota must be exact 1x (600,000 KRW)")
+    }
+
+    @Test
+    fun testR5M01RaceBConcurrentRejectAndTightPreflightZeroThrowaway() {
+        val ent = EntityId("ENT_CG4_R5_M01_B")
+        val actors = seedTenant(ent, "r5m01b")
+        val nowWall = Instant.now().truncatedTo(ChronoUnit.SECONDS)
+        val kpCfo = genP256()
+        val kpOps = genP256()
+        var cfoCnt = 0L
+        var opsCnt = 0L
+        enrollSelf(ent, "cred_r5m01b_cfo", actors.cfo, kpCfo, nowWall.minusSeconds(120))
+        enrollSelf(ent, "cred_r5m01b_ops", actors.opsLead, kpOps, nowWall.minusSeconds(110))
+        deskEngine.configureEntityShadowPolicy(ent, shadowYear5aSimulate = false, caller = actors.cfo, nowUtc = nowWall.plusSeconds(1))
+        deskEngine.configureEntitySplittingCapPolicy(
+            entityId = ent,
+            rolling24hCapMinor = 1_000_000L,
+            rolling30dCapMinor = 5_000_000L,
+            caller = actors.cfo,
+            counterpartyId = "CP_R5M01B",
+            contractId = "__ANY__",
+            nowUtc = nowWall.plusSeconds(2),
+        )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                """
+                INSERT INTO public.b3a_blanket_mandate
+                    (row_id, mandate_id, entity_id, pack_id, module_id, record_type, cash_direction,
+                     approved_party_ids, approved_item_ids, per_tx_cap_minor, rolling_cap_minor,
+                     currency_code, minor_unit_scale, valid_to_utc, valid_from_seq)
+                VALUES (?,'MND_R5M01B_KRW',?,'commercial.v1','OPS-01','mro_contract_calloff','OUTFLOW',
+                        ARRAY['CP_R5M01B'],NULL,2000000,1500000,'KRW',0,?,0)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID()); ps.setString(2, ent.value)
+                ps.setTimestamp(3, Timestamp.from(nowWall.plusSeconds(86400L * 30)))
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                """
+                INSERT INTO public.b3a_blanket_mandate
+                    (row_id, mandate_id, entity_id, pack_id, module_id, record_type, cash_direction,
+                     approved_party_ids, approved_item_ids, per_tx_cap_minor, rolling_cap_minor,
+                     currency_code, minor_unit_scale, valid_to_utc, valid_from_seq)
+                VALUES (?,'MND_R5M01B_THB',?,'commercial.v1','OPS-01','mro_contract_calloff','OUTFLOW',
+                        ARRAY['CP_R5M01B'],NULL,200000,500000,'THB',2,?,0)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID()); ps.setString(2, ent.value)
+                ps.setTimestamp(3, Timestamp.from(nowWall.plusSeconds(86400L * 30)))
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO public.b3a_authority_matrix (row_id, entity_id, seat_id, pack_id, record_type, max_amount_minor, max_24h_amount_minor, currency_code, minor_unit_scale, valid_from_seq) VALUES (?,'${ent.value}','SEAT_CFO','commercial.v1','mro_contract_calloff',50000000,150000000,'THB',2,0)",
+            ).use { ps -> ps.setObject(1, UUID.randomUUID()); ps.executeUpdate() }
+            conn.commit()
+        }
+
+        val (krwPlanId, _) = deskEngine.stagePlanFirstCard(
+            PlanFirstRequest(
+                entityId = ent, proposer = actors.opsLead, moduleId = "OPS-01",
+                planTier = PlanTier.TIER_A_MANDATE_CHILD, planTitleKo = "R5-M01 Race B KRW 계획",
+                aggregateCap = MinorAmount(1_500_000L), parentMandateId = "MND_R5M01B_KRW",
+                validFromUtc = nowWall, validToUtc = nowWall.plusSeconds(86400L * 10),
+                allowedSteps = listOf(PlanAllowedStep("commercial.v1", "mro_contract_calloff", null, listOf("CP_R5M01B"), 1_500_000L, 100)),
+                interruptTriggers = listOf("DRIFT"), attributedPeriod = periodNov, nowUtc = nowWall.plusSeconds(3),
+            ),
+        )
+        deskEngine.approvePlanFirstCard(
+            ent, krwPlanId, actors.cfo, periodNov,
+            passkeyAssertion = buildPlanAssertion(ent, krwPlanId, PlanTier.TIER_A_MANDATE_CHILD, 1_500_000L, "cred_r5m01b_cfo", kpCfo, ++cfoCnt, actors.cfo),
+            nowUtc = nowWall.plusSeconds(4),
+        )
+
+        // (i) Concurrent flip to REJECTED between Tx #1 and Tx #2 must throw ERR_PLAN_CONCURRENT_STATE_CHANGE with 0 quota debited and preserve REJECTED status.
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        var rejectedPropId: UUID? = null
+        try {
+            DriverManager.getConnection(cfg.jdbcUrl(), cfg.writerRole, cfg.writerPassword).use { blockerConn ->
+                blockerConn.autoCommit = false
+                ApprovalDeskRls.setEntityContextInTx(blockerConn, ent)
+                blockerConn.prepareStatement(
+                    "SELECT 1 FROM approval_desk.execution_plan WHERE entity_id = ? AND plan_id = ? FOR UPDATE",
+                ).use { ps ->
+                    ps.setString(1, ent.value); ps.setObject(2, krwPlanId)
+                    ps.executeQuery().use { rs -> assertTrue(rs.next()) }
+                }
+                val fut = executor.submit<Throwable?> {
+                    try {
+                        deskEngine.executePlanChildStep(
+                            entityId = ent, planId = krwPlanId, actor = actors.agent,
+                            requestedLane = ApprovalLane.STAGE_5C_DEPT, partyId = "CP_R5M01B",
+                            amountMinor = 500_000L, unitPriceDriftBps = 0, attributedPeriod = periodNov,
+                            compartmentId = "OPS", nowUtc = nowWall.plusSeconds(5),
+                        )
+                        null
+                    } catch (t: Throwable) {
+                        t
+                    }
+                }
+                try {
+                    val deadline = System.currentTimeMillis() + 3_000L
+                    while (System.currentTimeMillis() < deadline && rejectedPropId == null) {
+                        writerPool.connection.use { probeConn ->
+                            probeConn.prepareStatement(
+                                """
+                                SELECT proposal_id FROM public.staged_proposal
+                                WHERE entity_id = ?
+                                  AND record_type = 'mro_contract_calloff'
+                                  AND bundle_payload_json->'payload'->>'plan_id' = ?
+                                  AND status = 'PENDING_APPROVAL'
+                                ORDER BY created_at_utc DESC LIMIT 1
+                                """.trimIndent(),
+                            ).use { ps ->
+                                ps.setString(1, ent.value); ps.setString(2, krwPlanId.toString())
+                                ps.executeQuery().use { rs -> if (rs.next()) rejectedPropId = rs.getObject(1) as UUID }
+                            }
+                        }
+                        if (rejectedPropId == null) Thread.sleep(25)
+                    }
+                    assertNotNull(rejectedPropId, "R5-M01 Race B(i): Tx #1 must stage proposal while Tx #2 waits on execution_plan lock")
+                    blockerConn.prepareStatement(
+                        "UPDATE public.staged_proposal SET status = 'REJECTED', updated_at_utc = ? WHERE entity_id = ? AND proposal_id = ?",
+                    ).use { ps ->
+                        ps.setTimestamp(1, Timestamp.from(nowWall.plusSeconds(6)))
+                        ps.setString(2, ent.value)
+                        ps.setObject(3, rejectedPropId!!)
+                        assertEquals(1, ps.executeUpdate())
+                    }
+                } finally {
+                    blockerConn.commit()
+                }
+                val thrown = fut.get(15, java.util.concurrent.TimeUnit.SECONDS)
+                assertTrue(
+                    thrown is Layer0Error && thrown.code == "ERR_PLAN_CONCURRENT_STATE_CHANGE",
+                    "R5-M01 Race B(i): Tx #2 must fail ERR_PLAN_CONCURRENT_STATE_CHANGE on REJECTED proposal (got $thrown)",
+                )
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+        data class RaceBState(
+            val status: String,
+            val planConsumed: Long,
+            val planQuota: Long,
+            val mandateQuota: Long,
+            val compActs: Long,
+            val stageActs: Long,
+        )
+        val raceBState = writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            ApprovalDeskRls.setEntityContextInTx(conn, ent)
+            val st = conn.prepareStatement("SELECT status FROM public.staged_proposal WHERE entity_id = ? AND proposal_id = ?").use { ps ->
+                ps.setString(1, ent.value); ps.setObject(2, rejectedPropId!!); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getString(1) }
+            }
+            val cons = conn.prepareStatement("SELECT consumed_minor FROM approval_desk.execution_plan WHERE entity_id = ? AND plan_id = ?").use { ps ->
+                ps.setString(1, ent.value); ps.setObject(2, krwPlanId); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getLong(1) }
+            }
+            val pQ = conn.prepareStatement("SELECT COALESCE(SUM(delta_minor), 0) FROM public.quota_ledger_entry WHERE entity_id = ? AND counter_namespace = 'EXECUTION_PLAN' AND scope_key = ?").use { ps ->
+                ps.setString(1, ent.value); ps.setString(2, krwPlanId.toString()); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getLong(1) }
+            }
+            val mQ = conn.prepareStatement("SELECT COALESCE(SUM(delta_minor), 0) FROM public.quota_ledger_entry WHERE entity_id = ? AND counter_namespace = 'BLANKET_MANDATE' AND scope_key = 'MND_R5M01B_KRW'").use { ps ->
+                ps.setString(1, ent.value); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getLong(1) }
+            }
+            val cActs = conn.prepareStatement("SELECT COUNT(*) FROM t3.sealed_act WHERE entity_id = ? AND staged_proposal_id = ? AND act_kind = 'SYS:PLAN_CHILD_5C_STAGE_COMPENSATED'").use { ps ->
+                ps.setString(1, ent.value); ps.setObject(2, rejectedPropId!!); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getLong(1) }
+            }
+            val sActs = conn.prepareStatement("SELECT COUNT(*) FROM t3.sealed_act WHERE entity_id = ? AND staged_proposal_id = ? AND act_kind = 'STAGE:PLAN_CHILD_5C'").use { ps ->
+                ps.setString(1, ent.value); ps.setObject(2, rejectedPropId!!); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getLong(1) }
+            }
+            conn.rollback(); RaceBState(st, cons, pQ, mQ, cActs, sActs)
+        }
+        assertEquals("REJECTED", raceBState.status, "R5-M01 Race B(i): REJECTED proposal must remain REJECTED (never overwritten to SUPERSEDED_INVALIDATED)")
+        assertEquals(0L, raceBState.planConsumed, "R5-M01 Race B(i): execution_plan.consumed_minor must remain 0")
+        assertEquals(0L, raceBState.planQuota, "R5-M01 Race B(i): EXECUTION_PLAN quota must remain 0")
+        assertEquals(0L, raceBState.mandateQuota, "R5-M01 Race B(i): BLANKET_MANDATE quota must remain 0")
+        assertEquals(0L, raceBState.compActs, "R5-M01 Race B(i): 0 contradictory SYS:PLAN_CHILD_5C_STAGE_COMPENSATED acts allowed on REJECTED proposal")
+        assertEquals(0L, raceBState.stageActs, "R5-M01 Race B(i): 0 STAGE:PLAN_CHILD_5C acts allowed on REJECTED proposal")
+
+        // (ii) Deterministic failures (unlisted FX currency, over 24h splitting cap, ungraduated crutch mandate, over parent mandate cap, unprovisioned period) fail BEFORE Tx #1 with 0 new staged_proposal rows!
+        fun countStagedProposals(): Int = writerPool.connection.use { conn ->
+            conn.prepareStatement("SELECT COUNT(*) FROM public.staged_proposal WHERE entity_id = ?").use { ps ->
+                ps.setString(1, ent.value); ps.executeQuery().use { rs -> assertTrue(rs.next()); rs.getInt(1) }
+            }
+        }
+
+        // (ii-a) Unlisted FX currency (THB)
+        val (thbPlanId, _) = deskEngine.stagePlanFirstCard(
+            PlanFirstRequest(
+                entityId = ent, proposer = actors.opsLead, moduleId = "OPS-01",
+                planTier = PlanTier.TIER_A_MANDATE_CHILD, planTitleKo = "R5-M01 THB 계획",
+                aggregateCap = MinorAmount(500_000L, "THB", 2), parentMandateId = "MND_R5M01B_THB",
+                validFromUtc = nowWall, validToUtc = nowWall.plusSeconds(86400L * 10),
+                allowedSteps = listOf(PlanAllowedStep("commercial.v1", "mro_contract_calloff", null, listOf("CP_R5M01B"), 200_000L, 100)),
+                interruptTriggers = listOf("DRIFT"), attributedPeriod = periodNov, nowUtc = nowWall.plusSeconds(7),
+            ),
+        )
+        deskEngine.approvePlanFirstCard(
+            ent, thbPlanId, actors.cfo, periodNov,
+            passkeyAssertion = buildPlanAssertion(ent, thbPlanId, PlanTier.TIER_A_MANDATE_CHILD, 500_000L, "cred_r5m01b_cfo", kpCfo, ++cfoCnt, actors.cfo),
+            nowUtc = nowWall.plusSeconds(8),
+        )
+        val propsBeforeThb = countStagedProposals()
+        assertEquals(
+            "ERR_INVALID_FX_CONVERSION",
+            assertFailsWith<Layer0Error> {
+                deskEngine.executePlanChildStep(
+                    entityId = ent, planId = thbPlanId, actor = actors.agent,
+                    requestedLane = ApprovalLane.STAGE_5C_DEPT, partyId = "CP_R5M01B",
+                    amountMinor = 10_000L, unitPriceDriftBps = 0, attributedPeriod = periodNov,
+                    compartmentId = "OPS",
+                    legs = listOf(
+                        LedgerLegInput(compartmentId = "OPS", accountOrBinId = "5100_MRO", amount = MinorAmount(10_000L, "THB", 2), functionalAmount = 4_000L, partyId = "CP_R5M01B"),
+                        LedgerLegInput(compartmentId = "OPS", accountOrBinId = "2100_AP", amount = MinorAmount(-10_000L, "THB", 2), functionalAmount = -4_000L, partyId = "CP_R5M01B"),
+                    ),
+                    nowUtc = nowWall.plusSeconds(9),
+                )
+            }.code,
+            "R5-M01 Race B(ii-a): Unlisted FX currency THB must fail ERR_INVALID_FX_CONVERSION",
+        )
+        assertEquals(propsBeforeThb, countStagedProposals(), "R5-M01 Race B(ii-a): Unlisted FX rejection must create 0 throwaway staged_proposal rows")
+
+        // (ii-b) Over 24h splitting cap (1,200,000 > 1,000,000 cap, within plan per-step cap 1,500,000)
+        val propsBeforeSplit = countStagedProposals()
+        assertEquals(
+            "ERR_TRANSACTION_SPLITTING_BLOCKED",
+            assertFailsWith<Layer0Error> {
+                deskEngine.executePlanChildStep(
+                    entityId = ent, planId = krwPlanId, actor = actors.agent,
+                    requestedLane = ApprovalLane.STAGE_5C_DEPT, partyId = "CP_R5M01B",
+                    amountMinor = 1_200_000L, unitPriceDriftBps = 0, attributedPeriod = periodNov,
+                    compartmentId = "OPS", nowUtc = nowWall.plusSeconds(10),
+                )
+            }.code,
+            "R5-M01 Race B(ii-b): Over 24h splitting cap must fail ERR_TRANSACTION_SPLITTING_BLOCKED",
+        )
+        assertEquals(propsBeforeSplit, countStagedProposals(), "R5-M01 Race B(ii-b): Over 24h splitting cap rejection must create 0 throwaway staged_proposal rows")
+
+        // (ii-c) Ungraduated crutch mandate (MF-01 graduated on MND_CG4_MF01@0, then mandate rotated to valid_from_seq=50)
+        val baseDate = LocalDate.of(2026, 11, 15)
+        for (i in 0 until 200) {
+            a04Engine.recordSettledOutcome(
+                ent, "MF-01", "mf01.internal_wo_resequence", "div_r5m01b_${(i % 20) + 1}",
+                exposureMinor = if (i < 12) 1_500_000L else 400_000L,
+                settledOn = baseDate.minusDays(65L - (i.toLong() * 65L) / 200L),
+                currencyCode = "KRW",
+            )
+        }
+        for (kind in listOf("R2D_UNDO_REPLAY", "TWELVE_MONTH_REPLAY")) {
+            a04Engine.recordReplayCertificate(
+                ent, "MF-01", "mf01.internal_wo_resequence", kind,
+                CanonicalJson.sha256Tagged("r5m01b_$kind"), "MND_CG4_MF01", actors.cfo, nowUtc = nowWall.plusSeconds(11),
+            )
+        }
+        a04Engine.recordBlindCheck(
+            ent, "MF-01", "mf01.internal_wo_resequence", "QUARTERLY_N15_EXPERT_DRIFT",
+            sampleSize = 15, defectCount = 0, trapSuiteSize = 50, trapSuitePassed = true, passed = true,
+            checkedAtUtc = nowWall.minusSeconds(3600L), reviewerSeatId = "SEAT_CFO",
+        )
+        val gradReq = A04GraduationRequest(
+            ent, "MF-01", "mf01.internal_wo_resequence", "MND_CG4_MF01", actors.opsLead, actors.cfo, periodNov,
+            r2dUndoReplayPassed = true, twelveMonthReplayPassed = true, nowUtc = nowWall.plusSeconds(12),
+        )
+        val (_, gradSha) = a04Engine.previewGraduationWysiwysDoc(gradReq)
+        a04Engine.graduateActionSpec(
+            gradReq.copy(
+                ownerPasskeyAssertion = buildAssertion("cred_r5m01b_ops", kpOps, gradSha, ++opsCnt),
+                cfoPasskeyAssertion = buildAssertion("cred_r5m01b_cfo", kpCfo, gradSha, ++cfoCnt),
+            ),
+        )
+        val (crutchPlanId, _) = deskEngine.stagePlanFirstCard(
+            PlanFirstRequest(
+                entityId = ent, proposer = actors.opsLead, moduleId = "MF-01",
+                planTier = PlanTier.TIER_A_MANDATE_CHILD, planTitleKo = "R5-M01 Crutch 5C 계획",
+                aggregateCap = MinorAmount(3_000_000L), parentMandateId = "MND_CG4_MF01",
+                validFromUtc = nowWall, validToUtc = Instant.parse("2026-12-30T00:00:00Z"),
+                allowedSteps = listOf(PlanAllowedStep("manufacturing.v1", "mf01.internal_wo_resequence", null, listOf("CP_MRO"), 1_000_000L, 100)),
+                interruptTriggers = listOf("DRIFT"), attributedPeriod = periodNov, nowUtc = nowWall.plusSeconds(13),
+            ),
+        )
+        deskEngine.approvePlanFirstCard(
+            ent, crutchPlanId, actors.cfo, periodNov,
+            passkeyAssertion = buildPlanAssertion(ent, crutchPlanId, PlanTier.TIER_A_MANDATE_CHILD, 3_000_000L, "cred_r5m01b_cfo", kpCfo, ++cfoCnt, actors.cfo),
+            nowUtc = nowWall.plusSeconds(14),
+        )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                "UPDATE public.b3a_blanket_mandate SET valid_to_seq = 50 WHERE entity_id = ? AND mandate_id = 'MND_CG4_MF01' AND valid_to_seq IS NULL",
+            ).use { ps -> ps.setString(1, ent.value); assertEquals(1, ps.executeUpdate()) }
+            conn.prepareStatement(
+                """
+                INSERT INTO public.b3a_blanket_mandate
+                    (row_id, mandate_id, entity_id, pack_id, module_id, record_type, cash_direction,
+                     approved_party_ids, approved_item_ids, per_tx_cap_minor, rolling_cap_minor,
+                     currency_code, minor_unit_scale, valid_to_utc, valid_from_seq)
+                VALUES (?,'MND_CG4_MF01',?,'manufacturing.v1','MF-01','mf01.internal_wo_resequence','OUTFLOW',
+                        ARRAY['CP_MRO'],NULL,2000000,30000000,'KRW',0,?,50)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID()); ps.setString(2, ent.value)
+                ps.setTimestamp(3, Timestamp.from(Instant.parse("2027-01-01T00:00:00Z"))); ps.executeUpdate()
+            }
+            conn.commit()
+        }
+        val propsBeforeCrutch = countStagedProposals()
+        assertEquals(
+            "ERR_A04_GRADUATION_BAR_UNMET",
+            assertFailsWith<Layer0Error> {
+                deskEngine.executePlanChildStep(
+                    entityId = ent, planId = crutchPlanId, actor = actors.agent,
+                    requestedLane = ApprovalLane.STAGE_5C_DEPT, partyId = "CP_MRO",
+                    amountMinor = 500_000L, unitPriceDriftBps = 0, attributedPeriod = periodNov,
+                    compartmentId = "OPS", nowUtc = nowWall.plusSeconds(15),
+                )
+            }.code,
+            "R5-M01 Race B(ii-c): Ungraduated rotated crutch mandate must fail ERR_A04_GRADUATION_BAR_UNMET",
+        )
+        assertEquals(propsBeforeCrutch, countStagedProposals(), "R5-M01 Race B(ii-c): Ungraduated crutch mandate rejection must create 0 throwaway staged_proposal rows")
+
+        // (ii-d) Over parent mandate rolling cap (MND_R5M01B_KRW cap = 1,500,000; pre-consume 900,000 via BLANKET_MANDATE quota, then request 700,000 within krwPlanId cap 1,500,000)
+        writeGate.withEntityChainTx(ent, requestedNowUtc = nowWall.plusSeconds(16)) { tx ->
+            val act = tx.sealAct(
+                bundleSha256 = CanonicalJson.sha256Tagged("r5m01b_prior_parent_consume"),
+                actKind = "COMMIT:PLAN_CHILD_5A",
+                outcome = "COMMITTED",
+                uiLaneLabel = "5A",
+                authorityBasis = "BLANKET_MANDATE",
+                actor = actors.agent,
+                actPayloadSha256 = CanonicalJson.sha256Tagged("r5m01b_prior_parent_consume"),
+                bumpRecordedSeq = true,
+            )
+            tx.consumeLifetimeQuotaTranche(
+                counterNamespace = "BLANKET_MANDATE",
+                scopeKey = "MND_R5M01B_KRW",
+                windowBucket = "SLIDING_30D",
+                unitCode = "KRW",
+                unitScale = 0,
+                deltaMinor = 900_000L,
+                recordedSeq = act.recordedSeq!!,
+                authorityActId = act.actId,
+            )
+        }
+        val propsBeforeParentCap = countStagedProposals()
+        assertEquals(
+            "ERR_CHILD_TRANCHE_EXCEEDS_PARENT",
+            assertFailsWith<Layer0Error> {
+                deskEngine.executePlanChildStep(
+                    entityId = ent, planId = krwPlanId, actor = actors.agent,
+                    requestedLane = ApprovalLane.STAGE_5C_DEPT, partyId = "CP_R5M01B",
+                    amountMinor = 700_000L, unitPriceDriftBps = 0, attributedPeriod = periodNov,
+                    compartmentId = "OPS", nowUtc = nowWall.plusSeconds(17),
+                )
+            }.code,
+            "R5-M01 Race B(ii-d): Over parent mandate rolling cap must fail ERR_CHILD_TRANCHE_EXCEEDS_PARENT",
+        )
+        assertEquals(propsBeforeParentCap, countStagedProposals(), "R5-M01 Race B(ii-d): Over parent mandate cap rejection must create 0 throwaway staged_proposal rows")
+
+        // (ii-e) Unprovisioned period (2099-12) must fail ERR_PERIOD_PARTITION_NOT_PROVISIONED with 0 throwaway staged_proposal rows.
+        val propsBeforeUnprov = countStagedProposals()
+        assertEquals(
+            "ERR_PERIOD_PARTITION_NOT_PROVISIONED",
+            assertFailsWith<Layer0Error> {
+                deskEngine.executePlanChildStep(
+                    entityId = ent, planId = krwPlanId, actor = actors.agent,
+                    requestedLane = ApprovalLane.STAGE_5C_DEPT, partyId = "CP_R5M01B",
+                    amountMinor = 200_000L, unitPriceDriftBps = 0, attributedPeriod = PeriodId("2099-12"),
+                    compartmentId = "OPS", nowUtc = nowWall.plusSeconds(18),
+                )
+            }.code,
+            "R5-M01 Race B(ii-e): Unprovisioned period must fail ERR_PERIOD_PARTITION_NOT_PROVISIONED",
+        )
+        assertEquals(propsBeforeUnprov, countStagedProposals(), "R5-M01 Race B(ii-e): Unprovisioned period rejection must create 0 throwaway staged_proposal rows")
+    }
+
     // =========================================================================
     // Helpers
     // =========================================================================
