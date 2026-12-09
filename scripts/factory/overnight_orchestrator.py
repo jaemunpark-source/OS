@@ -551,6 +551,585 @@ def has_executable_test_assertion(kotlin_source: str) -> bool:
     return False
 
 
+ASSERTION_FAILURE_TYPES = frozenset(
+    {
+        "java.lang.AssertionError",
+        "org.opentest4j.AssertionFailedError",
+        "org.opentest4j.MultipleFailuresError",
+        "junit.framework.AssertionFailedError",
+        "junit.framework.ComparisonFailure",
+        "org.junit.ComparisonFailure",
+    }
+)
+ASSERTION_FAILURE_SIMPLE_NAMES = frozenset(
+    {
+        "AssertionError",
+        "AssertionFailedError",
+        "MultipleFailuresError",
+        "ComparisonFailure",
+    }
+)
+TOP_LEVEL_CLASS_RX = re.compile(
+    r"(?:^|[\n;])[ \t]*"
+    r"(?:(?:public|private|internal|protected|open|final|abstract|sealed|data|value|expect|actual)[ \t\n]+)*"
+    r"class[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+TOP_LEVEL_TYPE_DECL_RX = re.compile(
+    r"(?:^|[\n;])[ \t]*"
+    r"((?:(?:public|private|internal|protected|open|final|abstract|sealed|data|value|enum|annotation|fun|expect|actual)[ \t\n]+)*)"
+    r"(class|object|interface)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+NESTED_TYPE_DECL_RX = re.compile(
+    r"\b(?:(?:public|private|internal|protected|open|final|abstract|sealed|data|value|enum|annotation|fun|inner)[ \t\n]+)*"
+    r"(class|object|interface)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+TEST_ANNOTATION_RX = re.compile(
+    r"@(?:[A-Za-z0-9_.]+\.)?(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b"
+)
+NESTED_ANNOTATION_RX = re.compile(r"@(?:[A-Za-z0-9_.]+\.)?Nested\b")
+LIFECYCLE_TESTCASE_NAMES = frozenset({"classMethod", "initializationError", "executionError"})
+SETUP_STACK_MARKERS = (
+    # TestNG configuration lifecycle (@Before*/@After*)
+    "ConfigInvoker.invokeConfigurationMethod",
+    "Invoker.invokeConfigurationMethod",
+    "org.testng.internal.ConfigurationMethod",
+    # JUnit 5 Jupiter lifecycle (@BeforeEach/@BeforeAll/@AfterEach/@AfterAll + extensions)
+    "BeforeEachMethodAdapter",
+    "AfterEachMethodAdapter",
+    "BeforeEachCallback",
+    "AfterEachCallback",
+    "BeforeAllCallback",
+    "AfterAllCallback",
+    "invokeBeforeEachMethods",
+    "invokeBeforeEachCallbacks",
+    "invokeBeforeMethodsOrCallbacksUntilExceptionOccurs",
+    "invokeBeforeAllMethods",
+    "invokeBeforeAllCallbacks",
+    "invokeAfterEachMethods",
+    "invokeAfterEachCallbacks",
+    "invokeAfterAllMethods",
+    "invokeAfterAllCallbacks",
+    "ClassBasedTestDescriptor.before",
+    "ClassBasedTestDescriptor.after",
+    "ClassBasedTestDescriptor.instantiateTestClass",
+    "TestMethodTestDescriptor.prepare",
+    "NodeTestTask.prepare",
+)
+
+
+def mask_kotlin_comments_and_strings(src: str) -> str:
+    """Replace Kotlin comments, strings (incl. raw strings), and char literals with spaces while preserving newlines."""
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    template_stack: list[tuple[str, int]] = []
+    mode = "CODE"
+    block_depth = 0
+
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+
+        if mode == "CODE":
+            if ch == "/" and nxt == "/":
+                mode = "LINE_COMMENT"
+                out.append("  ")
+                i += 2
+                continue
+            if ch == "/" and nxt == "*":
+                mode = "BLOCK_COMMENT"
+                block_depth = 1
+                out.append("  ")
+                i += 2
+                continue
+            if src.startswith('"""', i):
+                mode = "RAW_STRING"
+                out.append("   ")
+                i += 3
+                continue
+            if ch == '"':
+                mode = "STRING"
+                out.append(" ")
+                i += 1
+                continue
+            if ch == "'":
+                mode = "CHAR"
+                out.append(" ")
+                i += 1
+                continue
+            if template_stack:
+                if ch == "{":
+                    parent_mode, depth = template_stack[-1]
+                    template_stack[-1] = (parent_mode, depth + 1)
+                    out.append(" ")
+                    i += 1
+                    continue
+                if ch == "}":
+                    parent_mode, depth = template_stack[-1]
+                    if depth == 0:
+                        template_stack.pop()
+                        mode = parent_mode
+                    else:
+                        template_stack[-1] = (parent_mode, depth - 1)
+                    out.append(" ")
+                    i += 1
+                    continue
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+        elif mode == "LINE_COMMENT":
+            if ch == "\n":
+                out.append("\n")
+                mode = "CODE"
+            else:
+                out.append(" ")
+            i += 1
+        elif mode == "BLOCK_COMMENT":
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+                if block_depth == 0:
+                    mode = "CODE"
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+        elif mode == "STRING":
+            if ch == "\\" and i + 1 < n:
+                out.append(" ")
+                out.append("\n" if nxt == "\n" else " ")
+                i += 2
+            elif ch == "$" and nxt == "{":
+                template_stack.append(("STRING", 0))
+                mode = "CODE"
+                out.append("  ")
+                i += 2
+            elif ch == '"':
+                out.append(" ")
+                mode = "CODE"
+                i += 1
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+        elif mode == "RAW_STRING":
+            if ch == "$" and nxt == "{":
+                template_stack.append(("RAW_STRING", 0))
+                mode = "CODE"
+                out.append("  ")
+                i += 2
+            elif src.startswith('"""', i):
+                j = i
+                while j < n and src[j] == '"':
+                    j += 1
+                out.append(" " * (j - i))
+                i = j
+                mode = "CODE"
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+        elif mode == "CHAR":
+            if ch == "\\" and i + 1 < n:
+                out.append(" ")
+                out.append("\n" if nxt == "\n" else " ")
+                i += 2
+            elif ch == "'" or ch == "\n":
+                out.append("\n" if ch == "\n" else " ")
+                mode = "CODE"
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+
+    return "".join(out)
+
+
+def mask_kotlin_brace_bodies(masked: str) -> str:
+    """Replace `{ ... }` blocks with spaces (preserving newlines) so only top-level declarations remain."""
+    out: list[str] = []
+    depth = 0
+    for ch in masked:
+        if ch == "{":
+            depth += 1
+            out.append(" ")
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+            out.append(" ")
+        elif depth > 0:
+            out.append("\n" if ch == "\n" else " ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _strip_top_level_annotations(top_level: str) -> str:
+    """Mask top-level `@Annotation(...)` tokens with spaces (preserving newlines) for anchored class matching."""
+    out: list[str] = []
+    n = len(top_level)
+    i = 0
+    while i < n:
+        if top_level[i] == "@" and i + 1 < n and (top_level[i + 1].isalpha() or top_level[i + 1] == "_"):
+            j = i + 1
+            while j < n and (top_level[j].isalnum() or top_level[j] in "_.:"):
+                j += 1
+            if j < n and top_level[j] == "(":
+                pdepth = 1
+                j += 1
+                while j < n and pdepth > 0:
+                    if top_level[j] == "(":
+                        pdepth += 1
+                    elif top_level[j] == ")":
+                        pdepth -= 1
+                    j += 1
+            for k in range(i, j):
+                out.append("\n" if top_level[k] == "\n" else " ")
+            i = j
+            continue
+        out.append(top_level[i])
+        i += 1
+    return "".join(out)
+
+
+def extract_top_level_kotlin_classes(top_level: str) -> list[str]:
+    """Return top-level Kotlin class declaration names in declaration order."""
+    cleaned = _strip_top_level_annotations(top_level)
+    return TOP_LEVEL_CLASS_RX.findall(cleaned)
+
+
+def _extract_brace_body_after(masked: str, start_idx: int, limit_idx: int) -> tuple[str, int]:
+    """Return `(body_text, end_idx)` for the `{ ... }` body of a declaration starting before `limit_idx`, if any."""
+    pdepth = 0
+    adepth = 0
+    i = start_idx
+    while i < limit_idx:
+        ch = masked[i]
+        if ch == "(":
+            pdepth += 1
+        elif ch == ")" and pdepth > 0:
+            pdepth -= 1
+        elif ch == "<":
+            adepth += 1
+        elif ch == ">" and adepth > 0:
+            adepth -= 1
+        elif ch == "{" and pdepth == 0 and adepth == 0:
+            bdepth = 1
+            j = i + 1
+            n = len(masked)
+            while j < n and bdepth > 0:
+                if masked[j] == "{":
+                    bdepth += 1
+                elif masked[j] == "}":
+                    bdepth -= 1
+                j += 1
+            return masked[i + 1 : j - 1], j
+        elif pdepth == 0 and adepth == 0 and ch == ";":
+            return "", start_idx
+        elif pdepth == 0 and adepth == 0 and (i == start_idx or not (masked[i - 1].isalnum() or masked[i - 1] == "_")):
+            kw = re.match(r"(?:fun|val|var|interface|typealias|class|object|package|import)\b", masked[i:limit_idx])
+            if kw:
+                return "", start_idx
+        i += 1
+    return "", start_idx
+
+
+def _assert_no_nested_test_classes(kotlin_name: str, body: str) -> None:
+    """Fail closed if a test class body declares `@Nested` or nested/inner classes/objects with test annotations."""
+    if NESTED_ANNOTATION_RX.search(body):
+        raise RuntimeError(
+            f"RED_BEFORE_GREEN_NESTED_TEST_CLASS:{kotlin_name} uses @Nested; "
+            "flatten all acceptance tests into top-level classes."
+        )
+    nested_matches = list(NESTED_TYPE_DECL_RX.finditer(body))
+    for idx, m in enumerate(nested_matches):
+        nested_name = m.group(2)
+        next_limit = nested_matches[idx + 1].start() if idx + 1 < len(nested_matches) else len(body)
+        nested_body, _ = _extract_brace_body_after(body, m.end(), next_limit)
+        last_delim = max(body.rfind("}", 0, m.start()), body.rfind(";", 0, m.start()))
+        raw_prefix = body[last_delim + 1 : m.start()]
+        decl_header = re.split(r"\b(?:fun|val|var)\b", raw_prefix)[-1]
+        if TEST_ANNOTATION_RX.search(nested_body) or TEST_ANNOTATION_RX.search(decl_header):
+            raise RuntimeError(
+                f"RED_BEFORE_GREEN_NESTED_TEST_CLASS:{kotlin_name} defines nested/inner test class '{nested_name}'; "
+                "flatten all acceptance tests into top-level classes."
+            )
+
+
+def extract_kotlin_test_fqcns(kotlin_path: Path) -> list[str]:
+    """Resolve all top-level Kotlin test class FQCNs in `kotlin_path`, failing closed on nested/top-level test bypasses."""
+    src = kotlin_path.read_text(encoding="utf-8")
+    masked = mask_kotlin_comments_and_strings(src)
+    top_level = mask_kotlin_brace_bodies(masked)
+    pkg_m = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)", top_level, re.MULTILINE)
+    pkg = pkg_m.group(1) if pkg_m else ""
+
+    if re.search(
+        r"@(?:[A-Za-z0-9_.]+\.)?(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b"
+        r"(?:(?!\b(?:class|object|interface)\b|;)[\s\S]){0,200}?"
+        r"\bfun\b(?!\s+interface\b)",
+        top_level,
+    ):
+        raise RuntimeError(
+            f"RED_BEFORE_GREEN_UNSUPPORTED_TOP_LEVEL_TEST:{kotlin_path.name} defines a top-level @Test function outside a class."
+        )
+
+    cleaned = _strip_top_level_annotations(top_level)
+    known_top_classes = set(extract_top_level_kotlin_classes(top_level))
+    decl_matches = list(TOP_LEVEL_TYPE_DECL_RX.finditer(cleaned))
+    test_classes: list[str] = []
+    prev_end = 0
+    for idx, m in enumerate(decl_matches):
+        modifiers = set(m.group(1).split())
+        kind = m.group(2)
+        cls_name = m.group(3)
+        next_limit = decl_matches[idx + 1].start() if idx + 1 < len(decl_matches) else len(masked)
+        body, body_end = _extract_brace_body_after(masked, m.end(), next_limit)
+        header_region = top_level[prev_end : m.start()]
+        prev_end = max(m.end(), body_end)
+
+        _assert_no_nested_test_classes(kotlin_path.name, body)
+        has_test_ann = bool(TEST_ANNOTATION_RX.search(header_region) or TEST_ANNOTATION_RX.search(body))
+
+        if kind == "interface":
+            continue
+        if kind == "object":
+            if has_test_ann:
+                test_classes.append(cls_name)
+            continue
+
+        # Skip pure non-test helper fixtures (`private data class`, `enum class`, `abstract`/`sealed`/`annotation`)
+        # unless they explicitly carry test annotations.
+        if modifiers & {"enum", "annotation", "abstract", "sealed"} and not has_test_ann:
+            continue
+        if modifiers & {"data", "value"} and not has_test_ann:
+            continue
+        if cls_name in known_top_classes or has_test_ann:
+            test_classes.append(cls_name)
+
+    if not test_classes:
+        raise RuntimeError(
+            f"Could not unambiguously resolve acceptance test class for {kotlin_path.name} "
+            f"(expected class '{kotlin_path.stem}')"
+        )
+    return [f"{pkg}.{cls}" if pkg else cls for cls in dict.fromkeys(test_classes)]
+
+
+def extract_kotlin_fqcn(kotlin_path: Path) -> str:
+    """Resolve package + top-level test class matching `kotlin_path.stem`, preserving single-class fallback."""
+    src = kotlin_path.read_text(encoding="utf-8")
+    top_level = mask_kotlin_brace_bodies(mask_kotlin_comments_and_strings(src))
+    pkg_m = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)", top_level, re.MULTILINE)
+    top_classes = extract_top_level_kotlin_classes(top_level)
+    stem = kotlin_path.stem
+    if stem in top_classes:
+        cls_name = stem
+    else:
+        acc_matches = [c for c in top_classes if c.endswith("AcceptanceLockedTest")]
+        if len(acc_matches) == 1:
+            cls_name = acc_matches[0]
+        else:
+            raise RuntimeError(
+                f"Could not unambiguously resolve acceptance test class for {kotlin_path.name} "
+                f"(expected class '{stem}')"
+            )
+    return f"{pkg_m.group(1)}.{cls_name}" if pkg_m else cls_name
+
+
+def _extract_testcase_method_base(testcase_name: str) -> str:
+    """Strip JUnit/TestNG parameter and invocation suffixes (`()`, `[0]`) to recover the JVM test method name."""
+    name = testcase_name.strip()
+    while True:
+        updated = re.sub(r"\([^()]*\)$", "", name).strip()
+        updated = re.sub(r"\[[^\[\]]*\]$", "", updated).strip()
+        if updated == name:
+            break
+        name = updated
+    return name
+
+
+def is_assertion_failure(
+    failure_type: str,
+    failure_message: str = "",
+    failure_body: str = "",
+    *,
+    testcase_name: str = "",
+    testcase_classname: str = "",
+) -> bool:
+    """Return True only when Gradle JUnit/TestNG XML `<failure>` records a behavioral assertion inside the test method."""
+    tc_name = testcase_name.strip()
+    if tc_name in LIFECYCLE_TESTCASE_NAMES:
+        return False
+    if any(marker in failure_body for marker in SETUP_STACK_MARKERS):
+        return False
+
+    ftype = failure_type.strip()
+    type_is_assertion = False
+    if ftype:
+        simple = ftype.rsplit(".", 1)[-1]
+        type_is_assertion = ftype in ASSERTION_FAILURE_TYPES or simple in ASSERTION_FAILURE_SIMPLE_NAMES
+    else:
+        for text in (failure_message.strip(), failure_body.strip()):
+            if any(text == t or text.startswith(f"{t}:") for t in ASSERTION_FAILURE_TYPES):
+                type_is_assertion = True
+                break
+    if not type_is_assertion:
+        return False
+
+    if tc_name:
+        method_base = _extract_testcase_method_base(tc_name)
+        if not method_base or method_base in ("<init>", "<clinit>") or not failure_body.strip():
+            return False
+        escaped_method = re.escape(method_base)
+        tc_cls = testcase_classname.strip()
+        if tc_cls:
+            escaped_cls = re.escape(tc_cls)
+            method_frame_rx = re.compile(
+                rf"\bat\s+{escaped_cls}(?:\$[^.(\s]+)*\.{escaped_method}(?:\$[A-Za-z0-9_$]+)?\s*\("
+            )
+            lambda_frame_rx = re.compile(
+                rf"\bat\s+{escaped_cls}\${escaped_method}\$[A-Za-z0-9_$.]+\s*\("
+            )
+            matched_method = bool(method_frame_rx.search(failure_body) or lambda_frame_rx.search(failure_body))
+        else:
+            method_frame_rx = re.compile(
+                rf"\bat\s+[A-Za-z0-9_$.]+\.{escaped_method}(?:\$[A-Za-z0-9_$]+)?\s*\("
+            )
+            matched_method = bool(method_frame_rx.search(failure_body))
+        if not matched_method:
+            return False
+    return True
+
+
+def parse_junit_xml_cases(xml_path: Path) -> tuple[tuple[int, int, int, int], list[dict[str, Any]]]:
+    """Return `((tests, failures, errors, skipped), per_testcase_outcomes)` from a Gradle JUnit XML file."""
+    import xml.etree.ElementTree as ET
+
+    root = ET.parse(xml_path).getroot()
+    counts = (
+        int(root.attrib.get("tests", "0")),
+        int(root.attrib.get("failures", "0")),
+        int(root.attrib.get("errors", "0")),
+        int(root.attrib.get("skipped", "0")),
+    )
+    cases: list[dict[str, Any]] = []
+    for tc in root.findall("testcase"):
+        failure_el = tc.find("failure")
+        cases.append(
+            {
+                "name": str(tc.attrib.get("name") or ""),
+                "classname": str(tc.attrib.get("classname") or ""),
+                "failed": failure_el is not None,
+                "failure_type": str(failure_el.attrib.get("type") or "") if failure_el is not None else "",
+                "failure_message": str(failure_el.attrib.get("message") or "") if failure_el is not None else "",
+                "failure_body": str(failure_el.text or "") if failure_el is not None else "",
+                "errored": tc.find("error") is not None,
+                "skipped": tc.find("skipped") is not None,
+            }
+        )
+    return counts, cases
+
+
+def parse_junit_xml_counts(xml_path: Path) -> tuple[int, int, int, int]:
+    """Return `(tests, failures, errors, skipped)` from a Gradle JUnit XML file."""
+    counts, _ = parse_junit_xml_cases(xml_path)
+    return counts
+
+
+def verify_acceptance_test_fails_red_before_green(
+    worktree_dir: Path,
+    new_test_paths: Iterable[str],
+    *,
+    worker_env: dict[str, str],
+    timeout: int = 300,
+) -> dict[str, dict[str, int]]:
+    """Fail-closed Red-Before-Green mutant check: every new acceptance test case MUST compile, execute, and FAIL on baseline."""
+    results: dict[str, dict[str, int]] = {}
+    for rel in sorted(new_test_paths):
+        module_name = rel.split("/", 1)[0]
+        abs_path = worktree_dir / rel
+        fqcns = extract_kotlin_test_fqcns(abs_path)
+        xml_dir = worktree_dir / module_name / "build" / "test-results" / "test"
+        xml_paths = [xml_dir / f"TEST-{fqcn}.xml" for fqcn in fqcns]
+        for xml_path in xml_paths:
+            if xml_path.exists():
+                xml_path.unlink()
+        gradle_cmd = ["./gradlew", f":{module_name}:test"]
+        for fqcn in fqcns:
+            gradle_cmd.extend(["--tests", fqcn])
+        gradle_cmd.extend(["--rerun-tasks", "--no-daemon", "--console=plain"])
+        proc = run_cmd(
+            gradle_cmd,
+            cwd=worktree_dir,
+            timeout=timeout,
+            env=worker_env,
+        )
+        total_tests = 0
+        total_failures = 0
+        total_errors = 0
+        total_skipped = 0
+        for fqcn, xml_path in zip(fqcns, xml_paths):
+            if not xml_path.is_file():
+                raise RuntimeError(
+                    f"RED_BEFORE_GREEN_COMPILE_OR_MISSING_XML:{rel} ({fqcn}; exit={proc.returncode}; "
+                    f"expected JUnit XML at {xml_path.relative_to(worktree_dir)})"
+                )
+            (tests, failures, errors, skipped), cases = parse_junit_xml_cases(xml_path)
+            total_tests += tests
+            total_failures += failures
+            total_errors += errors
+            total_skipped += skipped
+            if tests <= 0 or not cases:
+                raise RuntimeError(
+                    f"RED_BEFORE_GREEN_NO_CASES_EXECUTED:{rel} ({fqcn}; tests={tests}, cases={len(cases)})"
+                )
+            if errors > 0 or any(c["errored"] for c in cases):
+                raise RuntimeError(
+                    f"RED_BEFORE_GREEN_SETUP_OR_RUNTIME_ERROR:{rel} ({fqcn}; errors={errors}); "
+                    "setup/runtime errors cannot prove behavioral failure."
+                )
+            non_assertion = [
+                f"{c['name']}({c['failure_type'] or 'missing-type'})"
+                for c in cases
+                if c["failed"]
+                and not is_assertion_failure(
+                    c["failure_type"],
+                    c["failure_message"],
+                    c["failure_body"],
+                    testcase_name=c["name"],
+                    testcase_classname=c["classname"],
+                )
+            ]
+            if non_assertion:
+                raise RuntimeError(
+                    f"RED_BEFORE_GREEN_SETUP_OR_RUNTIME_ERROR:{rel} ({fqcn}) had non-assertion or setup <failure> case(s): "
+                    f"{', '.join(non_assertion)}; setup/runtime exceptions cannot prove behavioral failure."
+                )
+            if skipped > 0 or any(c["skipped"] for c in cases):
+                raise RuntimeError(
+                    f"RED_BEFORE_GREEN_SKIPPED_CASES:{rel} ({fqcn}; skipped={skipped}); "
+                    "skipped tests cannot prove red-before-green."
+                )
+            non_failing = [c["name"] for c in cases if not c["failed"]]
+            if non_failing or failures != len(cases):
+                raise RuntimeError(
+                    f"RED_BEFORE_GREEN_VACUOUS_PASS:{rel} ({fqcn}) had non-failing test case(s) on unpatched baseline: "
+                    f"{', '.join(non_failing) or f'failures={failures}!=tests={len(cases)}'}; "
+                    "every acceptance test case must fail red before locking."
+                )
+        results[rel] = {
+            "tests": total_tests,
+            "failures": total_failures,
+            "errors": total_errors,
+            "skipped": total_skipped,
+        }
+    return results
+
+
 def validate_test_writer_outputs(
     worktree_dir: Path,
     pre_hashes: dict[str, str],
@@ -1034,6 +1613,26 @@ def execute_task(
                 pre_hashes,
                 allowed_paths=task.allowed_paths,
             )
+            new_locked_paths = [p for p in locked_test_hashes if p not in pre_hashes]
+            if new_locked_paths:
+                update_task_state(summary="Verifying new acceptance exams fail red before green")
+                start_pg = run_cmd(
+                    ["bash", "scripts/pg18_local.sh", "start"],
+                    cwd=worktree_dir,
+                    timeout=90,
+                    env=worker_env,
+                )
+                if start_pg.returncode != 0:
+                    raise RuntimeError(f"PG18 start failed before red-before-green check: {start_pg.stderr.strip()}")
+                try:
+                    verify_acceptance_test_fails_red_before_green(
+                        worktree_dir,
+                        new_locked_paths,
+                        worker_env=worker_env,
+                        timeout=min(timeout_sec, 300),
+                    )
+                finally:
+                    stop_worktree_pg18(worktree_dir, pg_port)
             tw_status = run_cmd(["git", "status", "--porcelain"], cwd=worktree_dir, timeout=20)
             if tw_status.returncode != 0:
                 raise RuntimeError(f"git status failed before committing locked tests: {tw_status.stderr.strip()}")
