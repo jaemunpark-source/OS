@@ -41,6 +41,34 @@ class A04AutonomyEngine(
         const val TRAP_SUITE_MIN_SIZE = 50
         private val SHA256_TAGGED_REGEX = Regex("^sha256:[0-9a-f]{64}$")
         private val KST = ZoneId.of("Asia/Seoul")
+
+        data class GraduatedMandateBinding(
+            val mandateId: String,
+            val mandateValidFromSeq: Long,
+            val packId: String,
+        )
+
+        /**
+         * Parses the graduated `(mandate_id, mandate_valid_from_seq, pack_id)` binding for [actionSpec]
+         * from `public.entitlement_module.graduation_evidence_json` (G3-B09).
+         */
+        fun parseGraduatedMandateBinding(graduationEvidenceJson: String?, actionSpec: String): GraduatedMandateBinding? {
+            if (graduationEvidenceJson.isNullOrBlank()) return null
+            val root = runCatching { CanonicalJson.mapper.readTree(graduationEvidenceJson) }.getOrNull() ?: return null
+            val bindingsNode = root.get("graduated_mandate_bindings")
+            val entry = if (bindingsNode != null && bindingsNode.isObject) {
+                bindingsNode.get(actionSpec)
+            } else if (root.get("action_spec")?.asText() == actionSpec) {
+                root
+            } else {
+                null
+            } ?: return null
+            val mId = entry.get("mandate_id")?.takeIf { it.isTextual }?.asText()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val seqNode = entry.get("mandate_valid_from_seq") ?: return null
+            if (!seqNode.isIntegralNumber || !seqNode.canConvertToLong()) return null
+            val pId = entry.get("mandate_pack_id")?.takeIf { it.isTextual }?.asText()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return GraduatedMandateBinding(mId, seqNode.longValue(), pId)
+        }
     }
 
     fun listCatalog(): List<A04ModuleSpec> {
@@ -140,11 +168,12 @@ class A04AutonomyEngine(
                 }
                 val resolvedId = insertedId ?: conn.prepareStatement(
                     """
-                    SELECT c.outcome_id, c.exposure_minor, c.currency_code, c.settled_on, c.had_reversal,
-                           c.reversal_won_minor, c.is_statutory_or_safety_breach,
-                           (o.obs_id IS NOT NULL) AS has_obs,
-                           COALESCE(o.reversal_won_minor, 0) AS obs_rev_won,
-                           COALESCE(o.is_statutory_or_safety_breach, FALSE) AS obs_breach
+                    SELECT c.outcome_id, c.diversity_key, c.exposure_minor, c.currency_code, c.settled_on,
+                           c.had_reversal, c.reversal_won_minor, c.is_statutory_or_safety_breach, c.is_material_reversal,
+                           (COUNT(o.obs_id) > 0) AS has_obs,
+                           COALESCE(MAX(o.reversal_won_minor), 0) AS obs_rev_won,
+                           COALESCE(BOOL_OR(o.is_statutory_or_safety_breach), FALSE) AS obs_breach,
+                           COALESCE(BOOL_OR(o.is_material_reversal), FALSE) AS obs_material
                     FROM approval_desk.crutch_settled_outcome c
                     LEFT JOIN approval_desk.crutch_outcome_reversal_obs o
                       ON o.entity_id = c.entity_id
@@ -152,6 +181,8 @@ class A04AutonomyEngine(
                      AND o.action_spec = c.action_spec
                      AND o.settled_event_ref = c.event_id
                     WHERE c.entity_id = ? AND c.module_id = ? AND c.action_spec = ? AND c.event_id = ?
+                    GROUP BY c.outcome_id, c.diversity_key, c.exposure_minor, c.currency_code, c.settled_on,
+                             c.had_reversal, c.reversal_won_minor, c.is_statutory_or_safety_breach, c.is_material_reversal
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setString(1, entityId.value)
@@ -163,36 +194,49 @@ class A04AutonomyEngine(
                             throw Layer0Error("ERR_A04_OUTCOME_CONFLICT", "Conflicting settled outcome state for event '$eventId'")
                         }
                         val existingId = rs.getObject("outcome_id") as UUID
+                        val exDiversityKey = rs.getString("diversity_key")
                         val exExposure = rs.getLong("exposure_minor")
                         val exCcy = rs.getString("currency_code")
                         val exSettledOn = rs.getObject("settled_on", LocalDate::class.java)
                         val exHadRev = rs.getBoolean("had_reversal")
                         val exRevWon = rs.getLong("reversal_won_minor")
                         val exBreach = rs.getBoolean("is_statutory_or_safety_breach")
+                        val exMaterial = rs.getBoolean("is_material_reversal")
                         val hasObs = rs.getBoolean("has_obs")
                         val obsRevWon = rs.getLong("obs_rev_won")
                         val obsBreach = rs.getBoolean("obs_breach")
+                        val obsMaterial = rs.getBoolean("obs_material")
                         val effHadRev = exHadRev || hasObs
-                        val effRevWon = if (hasObs) maxOf(exRevWon, obsRevWon) else exRevWon
+                        val effRevWon = maxOf(exRevWon, obsRevWon)
                         val effBreach = exBreach || obsBreach
-                        if (exExposure != exposureMinor || exCcy != normCcy || exSettledOn != settledOn) {
+                        val effMaterial = exMaterial || obsMaterial
+                        // G3-m03: Include diversity_key in immutable base-attribute conflict check!
+                        if (exDiversityKey != normDiversityKey || exExposure != exposureMinor || exCcy != normCcy || exSettledOn != settledOn) {
                             throw Layer0Error(
                                 "ERR_A04_OUTCOME_CONFLICT",
-                                "Settled outcome for event '$eventId' already recorded with conflicting exposure/currency/date",
+                                "Settled outcome for event '$eventId' already recorded with conflicting diversity_key/exposure/currency/date",
                             )
                         }
-                        if (effHadRev == hadReversal && effRevWon == reversalWonMinor && effBreach == isStatutoryOrSafetyBreach) {
+                        val exactReplay = effHadRev == hadReversal &&
+                            effRevWon == reversalWonMinor &&
+                            effBreach == isStatutoryOrSafetyBreach &&
+                            effMaterial == isMaterial
+                        val isMonotonicEscalation = hadReversal &&
+                            reversalWonMinor >= effRevWon &&
+                            (!effBreach || isStatutoryOrSafetyBreach) &&
+                            (!effMaterial || isMaterial) &&
+                            (!effHadRev || reversalWonMinor > effRevWon || (isStatutoryOrSafetyBreach && !effBreach) || (isMaterial && !effMaterial))
+                        if (exactReplay) {
                             existingId
-                        } else if (!effHadRev && hadReversal) {
-                            // G2-M10: Append-only post-settlement reversal observation on a previously settled clean outcome.
-                            val obsInserted = conn.prepareStatement(
+                        } else if (isMonotonicEscalation) {
+                            // G2-M10 + G3-B03: Append-only post-settlement reversal & monotonic severity escalation!
+                            // Allows clean -> minor -> material/breach without ever mutating prior rows or allowing downgrades.
+                            conn.prepareStatement(
                                 """
                                 INSERT INTO approval_desk.crutch_outcome_reversal_obs
                                     (obs_id, entity_id, module_id, action_spec, settled_event_ref,
                                      reversal_won_minor, is_statutory_or_safety_breach, is_material_reversal)
                                 VALUES (?,?,?,?,?,?,?,?)
-                                ON CONFLICT (entity_id, module_id, action_spec, settled_event_ref) DO NOTHING
-                                RETURNING obs_id
                                 """.trimIndent(),
                             ).use { ins ->
                                 ins.setObject(1, UUID.randomUUID())
@@ -203,39 +247,14 @@ class A04AutonomyEngine(
                                 ins.setLong(6, reversalWonMinor)
                                 ins.setBoolean(7, isStatutoryOrSafetyBreach)
                                 ins.setBoolean(8, isMaterial)
-                                ins.executeQuery().use { irs -> irs.next() }
-                            }
-                            if (!obsInserted) {
-                                conn.prepareStatement(
-                                    """
-                                    SELECT reversal_won_minor, is_statutory_or_safety_breach
-                                    FROM approval_desk.crutch_outcome_reversal_obs
-                                    WHERE entity_id = ? AND module_id = ? AND action_spec = ? AND settled_event_ref = ?
-                                    """.trimIndent(),
-                                ).use { q ->
-                                    q.setString(1, entityId.value)
-                                    q.setString(2, moduleId)
-                                    q.setString(3, actionSpec)
-                                    q.setObject(4, eventId)
-                                    q.executeQuery().use { qrs ->
-                                        if (!qrs.next() ||
-                                            qrs.getLong("reversal_won_minor") != reversalWonMinor ||
-                                            qrs.getBoolean("is_statutory_or_safety_breach") != isStatutoryOrSafetyBreach
-                                        ) {
-                                            throw Layer0Error(
-                                                "ERR_A04_OUTCOME_CONFLICT",
-                                                "Conflicting post-settlement reversal observation already recorded for event '$eventId'",
-                                            )
-                                        }
-                                    }
-                                }
+                                ins.executeUpdate()
                             }
                             existingId
                         } else {
-                            // Reject reversal-to-clean erasure or conflicting same-state reversal amount mutation!
+                            // Reject reversal-to-clean erasure or any reversal/breach downgrade!
                             throw Layer0Error(
                                 "ERR_A04_OUTCOME_CONFLICT",
-                                "Settled outcome for event '$eventId' already recorded with conflicting reversal attributes (existing hadReversal=$exHadRev/revWon=$exRevWon vs incoming hadReversal=$hadReversal/revWon=$reversalWonMinor)",
+                                "Settled outcome for event '$eventId' already recorded with conflicting/higher reversal severity (existing hadReversal=$effHadRev/revWon=$effRevWon/breach=$effBreach vs incoming hadReversal=$hadReversal/revWon=$reversalWonMinor/breach=$isStatutoryOrSafetyBreach)",
                             )
                         }
                     }
@@ -357,8 +376,8 @@ class A04AutonomyEngine(
             if (catalogSpec?.first == "OUTCOME_GATED_CRUTCH" && actionSpec !in catalogSpec.second) {
                 throw Layer0Error("ERR_A04_LAW_PHYSICS_PERMANENT_LOCK", "ActionSpec '$actionSpec' in '$moduleId' is not eligible for C3 replay certification")
             }
-            if (ent.autonomyPolicyClass != "OUTCOME_GATED_CRUTCH" && certKind != "TWELVE_MONTH_REPLAY") {
-                throw Layer0Error("ERR_A04_LAW_PHYSICS_PERMANENT_LOCK", "Only TWELVE_MONTH_REPLAY certificates apply to non-crutch module '$moduleId'")
+            if (ent.autonomyPolicyClass != "OUTCOME_GATED_CRUTCH" && certKind !in setOf("TWELVE_MONTH_REPLAY", "R2D_UNDO_REPLAY")) {
+                throw Layer0Error("ERR_A04_LAW_PHYSICS_PERMANENT_LOCK", "Only TWELVE_MONTH_REPLAY or R2D_UNDO_REPLAY certificates apply to non-crutch module '$moduleId'")
             }
             // G2-M10: OUTCOME_GATED_CRUTCH certificates MUST bind an active mandate_id + mandate_valid_from_seq + pack_id (no NULL wildcard).
             if (ent.autonomyPolicyClass == "OUTCOME_GATED_CRUTCH" && normMandateId == null) {
@@ -370,7 +389,7 @@ class A04AutonomyEngine(
             val (mandateValidFromSeq: Long?, certPackId: String) = if (normMandateId != null) {
                 exec.queryReadOnly(
                     sql = """
-                        SELECT valid_from_seq, pack_id
+                        SELECT valid_from_seq, pack_id, valid_to_utc
                         FROM public.b3a_blanket_mandate
                         WHERE entity_id = ? AND module_id = ? AND mandate_id = ? AND valid_to_seq IS NULL
                         ORDER BY valid_from_seq DESC LIMIT 1
@@ -385,6 +404,14 @@ class A04AutonomyEngine(
                             throw Layer0Error(
                                 "ERR_A04_GRADUATION_BAR_UNMET",
                                 "Active b3a_blanket_mandate '$normMandateId' not found for module '$moduleId'",
+                            )
+                        }
+                        // G3-M11(b): Reject time-expired mandates on replay certification!
+                        val validTo = rs.getTimestamp("valid_to_utc")?.toInstant()
+                        if (validTo != null && tx.effNow.isAfter(validTo)) {
+                            throw Layer0Error(
+                                "ERR_A04_GRADUATION_BAR_UNMET",
+                                "Mandate '$normMandateId' expired at $validTo; cannot record replay certificate against expired mandate",
                             )
                         }
                         rs.getLong("valid_from_seq") to rs.getString("pack_id")
@@ -571,7 +598,7 @@ class A04AutonomyEngine(
         "max_exposure_minor" to stats.maxExposureMinor,
         "upper_band_count" to stats.upperBandCount,
         "minor_reversals" to stats.minorReversals,
-        "material_reversals" to 0,
+        "material_reversals" to stats.materialReversals,
         "pre_dispatch_cutoff" to req.preDispatchCutoffConfigured,
         "twelve_month_replay_cert_sha256" to certs["TWELVE_MONTH_REPLAY"],
         "r2d_undo_replay_cert_sha256" to certs["R2D_UNDO_REPLAY"],
@@ -856,6 +883,28 @@ class A04AutonomyEngine(
             val seq = receipt.recordedSeq
 
             val updatedSpecs = (ent.graduatedActionSpecs + req.actionSpec).distinct().sorted()
+            // G3-B09: Persist per-action graduated (mandate_id, mandate_valid_from_seq, mandate_pack_id) bindings
+            // inside graduation_evidence_json so routeAction ONLY routes COMMIT_5A under the exact graduated mandate!
+            val mergedBindings = linkedMapOf<String, Map<String, Any?>>()
+            for (prevSpec in ent.graduatedActionSpecs) {
+                if (prevSpec != req.actionSpec) {
+                    parseGraduatedMandateBinding(ent.graduationEvidenceJson, prevSpec)?.let { prev ->
+                        mergedBindings[prevSpec] = linkedMapOf(
+                            "mandate_id" to prev.mandateId,
+                            "mandate_valid_from_seq" to prev.mandateValidFromSeq,
+                            "mandate_pack_id" to prev.packId,
+                        )
+                    }
+                }
+            }
+            mergedBindings[req.actionSpec] = linkedMapOf(
+                "mandate_id" to mandate.mandateId,
+                "mandate_valid_from_seq" to mandate.validFromSeq,
+                "mandate_pack_id" to mandate.packId,
+                "mandate_currency_code" to mandate.currencyCode,
+                "mandate_minor_unit_scale" to mandate.minorUnitScale,
+                "graduation_act_id" to actId.toString(),
+            )
             tx.appendEntitlementModuleVersion(
                 previousRowId = ent.rowId,
                 moduleId = req.moduleId,
@@ -867,7 +916,12 @@ class A04AutonomyEngine(
                 evalRung = "RUNG_2_DRAFT",
                 autonomyPolicyClass = "OUTCOME_GATED_CRUTCH",
                 graduatedActionSpecs = updatedSpecs,
-                graduationEvidenceJson = CanonicalJson.serialize(evidenceMap + ("graduation_act_id" to actId.toString())),
+                graduationEvidenceJson = CanonicalJson.serialize(
+                    evidenceMap + mapOf(
+                        "graduation_act_id" to actId.toString(),
+                        "graduated_mandate_bindings" to mergedBindings,
+                    ),
+                ),
                 evalPassed = true,
                 ledgerModeCompatibility = ent.ledgerModeCompatibility,
                 effectiveSeq = seq,
@@ -899,36 +953,56 @@ class A04AutonomyEngine(
 
         val asOfDate = effNow.atZone(KST).toLocalDate()
         val windowStart = asOfDate.minusDays(29)
+        // G3-B03: Decouple the rolling 30d settlement denominator (o.settled_on) from the rolling 30d
+        // reversal observation window ((r.observed_at_utc AT TIME ZONE 'Asia/Seoul')::date), aggregating
+        // append-only escalation rows per settled event via MAX/BOOL_OR so reversals observed today on >30d
+        // settlements ALWAYS trigger auto-fallback without double-counting escalated observations!
         val rolling = exec.queryReadOnly(
             sql = """
-                SELECT COUNT(DISTINCT o.event_id)::INTEGER AS total_n,
-                       COUNT(DISTINCT o.event_id) FILTER (
-                           WHERE o.had_reversal = TRUE OR r.obs_id IS NOT NULL
-                       )::INTEGER AS rev_n,
-                       COUNT(DISTINCT o.event_id) FILTER (
-                           WHERE o.is_material_reversal = TRUE
-                              OR COALESCE(r.is_material_reversal, FALSE) = TRUE
-                              OR GREATEST(o.reversal_won_minor, COALESCE(r.reversal_won_minor, 0)) >= ?
-                              OR o.is_statutory_or_safety_breach = TRUE
-                              OR COALESCE(r.is_statutory_or_safety_breach, FALSE) = TRUE
-                       )::INTEGER AS mat_n,
-                       COALESCE(SUM(GREATEST(o.reversal_won_minor, COALESCE(r.reversal_won_minor, 0))::NUMERIC), 0)::TEXT AS rev_won_text
-                FROM approval_desk.crutch_settled_outcome o
-                LEFT JOIN approval_desk.crutch_outcome_reversal_obs r
-                  ON r.entity_id = o.entity_id
-                 AND r.module_id = o.module_id
-                 AND r.action_spec = o.action_spec
-                 AND r.settled_event_ref = o.event_id
-                WHERE o.entity_id = ? AND o.module_id = ? AND o.action_spec = ?
-                  AND o.settled_on BETWEEN ? AND ?
+                WITH settled_window AS (
+                    SELECT o.event_id, o.had_reversal, o.reversal_won_minor,
+                           o.is_material_reversal, o.is_statutory_or_safety_breach
+                    FROM approval_desk.crutch_settled_outcome o
+                    WHERE o.entity_id = ? AND o.module_id = ? AND o.action_spec = ?
+                      AND o.settled_on BETWEEN ? AND ?
+                ),
+                obs_window AS (
+                    SELECT r.settled_event_ref AS event_id,
+                           MAX(r.reversal_won_minor) AS obs_rev_won,
+                           BOOL_OR(r.is_material_reversal) AS obs_mat,
+                           BOOL_OR(r.is_statutory_or_safety_breach) AS obs_breach
+                    FROM approval_desk.crutch_outcome_reversal_obs r
+                    WHERE r.entity_id = ? AND r.module_id = ? AND r.action_spec = ?
+                      AND (r.observed_at_utc AT TIME ZONE 'Asia/Seoul')::date BETWEEN ? AND ?
+                    GROUP BY r.settled_event_ref
+                ),
+                combined_rev AS (
+                    SELECT COALESCE(s.event_id, ow.event_id) AS event_id,
+                           GREATEST(COALESCE(s.reversal_won_minor, 0), COALESCE(ow.obs_rev_won, 0)) AS eff_rev_won,
+                           (COALESCE(s.is_material_reversal, FALSE) OR COALESCE(ow.obs_mat, FALSE)) AS eff_mat,
+                           (COALESCE(s.is_statutory_or_safety_breach, FALSE) OR COALESCE(ow.obs_breach, FALSE)) AS eff_breach
+                    FROM settled_window s
+                    FULL OUTER JOIN obs_window ow ON ow.event_id = s.event_id
+                    WHERE COALESCE(s.had_reversal, FALSE) = TRUE OR ow.event_id IS NOT NULL
+                )
+                SELECT (SELECT COUNT(DISTINCT event_id)::INTEGER FROM settled_window) AS total_n,
+                       (SELECT COUNT(DISTINCT event_id)::INTEGER FROM combined_rev) AS rev_n,
+                       (SELECT COUNT(DISTINCT event_id)::INTEGER FROM combined_rev
+                        WHERE eff_mat = TRUE OR eff_rev_won >= ? OR eff_breach = TRUE) AS mat_n,
+                       (SELECT COALESCE(SUM(eff_rev_won::NUMERIC), 0)::TEXT FROM combined_rev) AS rev_won_text
             """.trimIndent(),
             binder = { ps ->
-                ps.setLong(1, MATERIAL_REVERSAL_FLOOR_KRW)
-                ps.setString(2, entityId.value)
-                ps.setString(3, moduleId)
-                ps.setString(4, actionSpec)
-                ps.setObject(5, windowStart)
-                ps.setObject(6, asOfDate)
+                ps.setString(1, entityId.value)
+                ps.setString(2, moduleId)
+                ps.setString(3, actionSpec)
+                ps.setObject(4, windowStart)
+                ps.setObject(5, asOfDate)
+                ps.setString(6, entityId.value)
+                ps.setString(7, moduleId)
+                ps.setString(8, actionSpec)
+                ps.setObject(9, windowStart)
+                ps.setObject(10, asOfDate)
+                ps.setLong(11, MATERIAL_REVERSAL_FLOOR_KRW)
             },
             mapper = { rs ->
                 rs.next()
@@ -1065,6 +1139,8 @@ class A04AutonomyEngine(
             sealed.actId to (sealed.recordedSeq ?: tx.currentRecordedSeq())
         }
 
+        // G3-M11(a): Never promote RUNG_1_READ up to RUNG_2_DRAFT during safety auto-fallback!
+        val demotedRung = if (ent.evalRung == "RUNG_1_READ") "RUNG_1_READ" else "RUNG_2_DRAFT"
         tx.appendEntitlementModuleVersion(
             previousRowId = ent.rowId,
             moduleId = moduleId,
@@ -1073,7 +1149,7 @@ class A04AutonomyEngine(
             ownerSeatId = ent.ownerSeatId,
             activationState = ent.activationState,
             oracleClass = ent.oracleClass,
-            evalRung = "RUNG_2_DRAFT",
+            evalRung = demotedRung,
             autonomyPolicyClass = "OUTCOME_GATED_CRUTCH",
             graduatedActionSpecs = emptyList(),
             graduationEvidenceJson = null,
@@ -1210,7 +1286,7 @@ class A04AutonomyEngine(
                 SELECT max_amount_minor, max_24h_amount_minor
                 FROM public.b3a_authority_matrix
                 WHERE entity_id = ? AND seat_id = ? AND pack_id = ? AND record_type = ?
-                  AND currency_code = ? AND valid_to_seq IS NULL
+                  AND currency_code = ? AND minor_unit_scale = ? AND valid_to_seq IS NULL
                 ORDER BY valid_from_seq DESC LIMIT 1
             """.trimIndent(),
             binder = { ps ->
@@ -1219,12 +1295,13 @@ class A04AutonomyEngine(
                 ps.setString(3, m.packId)
                 ps.setString(4, m.recordType)
                 ps.setString(5, m.currencyCode)
+                ps.setInt(6, m.minorUnitScale)
             },
             mapper = { rs ->
                 if (!rs.next()) {
                     throw Layer0Error(
                         "ERR_A04_GRADUATION_BAR_UNMET",
-                        "Gate 1 unmet: sponsor seat '$sponsorSeatId' lacks b3a_authority_matrix entry for (${m.packId}, ${m.recordType}, ${m.currencyCode})",
+                        "Gate 1 unmet: sponsor seat '$sponsorSeatId' lacks b3a_authority_matrix entry for (${m.packId}, ${m.recordType}, ${m.currencyCode}, scale=${m.minorUnitScale})",
                     )
                 }
                 val maxPerTx = rs.getLong("max_amount_minor")
@@ -1282,59 +1359,63 @@ class A04AutonomyEngine(
         afterFallbackDateKst: LocalDate?,
         asOfDateKst: LocalDate,
     ): OutcomeStats = exec.queryReadOnly(
+        // G3-M11(c) + G3-B03: Match mandateCurrencyCode on BOTH settlements (denominator) and reversals (numerator),
+        // and collapse multiple append-only reversal escalation rows per event via MAX/BOOL_OR before classifying minor vs material!
         sql = """
-            SELECT COUNT(DISTINCT o.event_id) FILTER (WHERE o.currency_code = ?)::INTEGER AS total_n,
-                   MIN(o.settled_on) FILTER (WHERE o.currency_code = ?) AS min_date,
-                   MAX(o.settled_on) FILTER (WHERE o.currency_code = ?) AS max_date,
-                   COUNT(DISTINCT o.diversity_key) FILTER (WHERE o.currency_code = ?)::INTEGER AS div_n,
-                   COALESCE(MAX(o.exposure_minor) FILTER (WHERE o.currency_code = ?), 0)::BIGINT AS max_exp,
-                   COUNT(DISTINCT o.event_id) FILTER (WHERE o.currency_code = ? AND o.exposure_minor >= ?)::INTEGER AS upper_n,
-                   COUNT(DISTINCT o.event_id) FILTER (
-                       WHERE o.is_material_reversal = TRUE
-                          OR COALESCE(r.is_material_reversal, FALSE) = TRUE
-                          OR GREATEST(o.reversal_won_minor, COALESCE(r.reversal_won_minor, 0)) >= ?
-                          OR o.is_statutory_or_safety_breach = TRUE
-                          OR COALESCE(r.is_statutory_or_safety_breach, FALSE) = TRUE
-                   )::INTEGER AS mat_n,
-                   COUNT(DISTINCT o.event_id) FILTER (
-                       WHERE (o.had_reversal = TRUE OR r.obs_id IS NOT NULL)
-                         AND o.is_material_reversal = FALSE
-                         AND COALESCE(r.is_material_reversal, FALSE) = FALSE
-                         AND GREATEST(o.reversal_won_minor, COALESCE(r.reversal_won_minor, 0)) < ?
-                         AND o.is_statutory_or_safety_breach = FALSE
-                         AND COALESCE(r.is_statutory_or_safety_breach, FALSE) = FALSE
-                   )::INTEGER AS min_n
-            FROM approval_desk.crutch_settled_outcome o
-            LEFT JOIN approval_desk.crutch_outcome_reversal_obs r
-              ON r.entity_id = o.entity_id
-             AND r.module_id = o.module_id
-             AND r.action_spec = o.action_spec
-             AND r.settled_event_ref = o.event_id
-            WHERE o.entity_id = ? AND o.module_id = ? AND o.action_spec = ?
-              AND o.settled_on <= ?
-              AND (?::DATE IS NULL OR o.settled_on > ?::DATE)
+            WITH obs_agg AS (
+                SELECT settled_event_ref,
+                       MAX(reversal_won_minor) AS obs_rev_won,
+                       BOOL_OR(is_material_reversal) AS obs_mat,
+                       BOOL_OR(is_statutory_or_safety_breach) AS obs_breach
+                FROM approval_desk.crutch_outcome_reversal_obs
+                WHERE entity_id = ? AND module_id = ? AND action_spec = ?
+                GROUP BY settled_event_ref
+            ),
+            per_event AS (
+                SELECT o.event_id,
+                       o.settled_on,
+                       o.diversity_key,
+                       o.exposure_minor,
+                       (o.had_reversal OR r.settled_event_ref IS NOT NULL) AS eff_had_rev,
+                       GREATEST(o.reversal_won_minor, COALESCE(r.obs_rev_won, 0)) AS eff_rev_won,
+                       (o.is_material_reversal OR COALESCE(r.obs_mat, FALSE)
+                        OR GREATEST(o.reversal_won_minor, COALESCE(r.obs_rev_won, 0)) >= ?
+                        OR o.is_statutory_or_safety_breach OR COALESCE(r.obs_breach, FALSE)) AS eff_is_mat
+                FROM approval_desk.crutch_settled_outcome o
+                LEFT JOIN obs_agg r ON r.settled_event_ref = o.event_id
+                WHERE o.entity_id = ? AND o.module_id = ? AND o.action_spec = ?
+                  AND o.currency_code = ?
+                  AND o.settled_on <= ?
+                  AND (?::DATE IS NULL OR o.settled_on > ?::DATE)
+            )
+            SELECT COUNT(DISTINCT event_id)::INTEGER AS total_n,
+                   MIN(settled_on) AS min_date,
+                   MAX(settled_on) AS max_date,
+                   COUNT(DISTINCT diversity_key)::INTEGER AS div_n,
+                   COALESCE(MAX(exposure_minor), 0)::BIGINT AS max_exp,
+                   COUNT(DISTINCT event_id) FILTER (WHERE exposure_minor >= ?)::INTEGER AS upper_n,
+                   COUNT(DISTINCT event_id) FILTER (WHERE eff_is_mat = TRUE)::INTEGER AS mat_n,
+                   COUNT(DISTINCT event_id) FILTER (WHERE eff_had_rev = TRUE AND eff_is_mat = FALSE)::INTEGER AS min_n
+            FROM per_event
         """.trimIndent(),
         binder = { ps ->
-            ps.setString(1, mandateCurrencyCode)
-            ps.setString(2, mandateCurrencyCode)
-            ps.setString(3, mandateCurrencyCode)
-            ps.setString(4, mandateCurrencyCode)
-            ps.setString(5, mandateCurrencyCode)
-            ps.setString(6, mandateCurrencyCode)
-            ps.setLong(7, upperBandFloorMinor)
-            ps.setLong(8, MATERIAL_REVERSAL_FLOOR_KRW)
-            ps.setLong(9, MATERIAL_REVERSAL_FLOOR_KRW)
-            ps.setString(10, entityId.value)
-            ps.setString(11, moduleId)
-            ps.setString(12, actionSpec)
-            ps.setObject(13, asOfDateKst)
+            ps.setString(1, entityId.value)
+            ps.setString(2, moduleId)
+            ps.setString(3, actionSpec)
+            ps.setLong(4, MATERIAL_REVERSAL_FLOOR_KRW)
+            ps.setString(5, entityId.value)
+            ps.setString(6, moduleId)
+            ps.setString(7, actionSpec)
+            ps.setString(8, mandateCurrencyCode)
+            ps.setObject(9, asOfDateKst)
             if (afterFallbackDateKst != null) {
-                ps.setObject(14, afterFallbackDateKst)
-                ps.setObject(15, afterFallbackDateKst)
+                ps.setObject(10, afterFallbackDateKst)
+                ps.setObject(11, afterFallbackDateKst)
             } else {
-                ps.setNull(14, java.sql.Types.DATE)
-                ps.setNull(15, java.sql.Types.DATE)
+                ps.setNull(10, java.sql.Types.DATE)
+                ps.setNull(11, java.sql.Types.DATE)
             }
+            ps.setLong(12, upperBandFloorMinor)
         },
         mapper = { rs ->
             rs.next()
@@ -1398,17 +1479,18 @@ class A04AutonomyEngine(
             },
         )
 
+        // G3-M11(d): Evaluate MONTHLY_C08_VETERAN_SPOT at module level (accepting module-wide '*' or action-specific checks,
+        // and failing closed if the latest monthly check on the module failed or >31d elapsed since graduation without a fresh pass!).
         exec.queryReadOnly(
             sql = """
                 SELECT defect_count, passed, checked_at_utc
                 FROM approval_desk.crutch_blind_check
-                WHERE entity_id = ? AND module_id = ? AND action_spec = ? AND check_kind = 'MONTHLY_C08_VETERAN_SPOT'
+                WHERE entity_id = ? AND module_id = ? AND check_kind = 'MONTHLY_C08_VETERAN_SPOT'
                 ORDER BY checked_at_utc DESC LIMIT 1
             """.trimIndent(),
             binder = { ps ->
                 ps.setString(1, entityId.value)
                 ps.setString(2, moduleId)
-                ps.setString(3, actionSpec)
             },
             mapper = { rs ->
                 val overdueSinceGrad = graduatedAtUtc != null && ChronoUnit.DAYS.between(graduatedAtUtc, nowUtc) > MONTHLY_C08_MAX_AGE_DAYS
@@ -1417,11 +1499,13 @@ class A04AutonomyEngine(
                     val passed = rs.getBoolean("passed")
                     val checkedAt = rs.getTimestamp("checked_at_utc").toInstant()
                     val ageDays = ChronoUnit.DAYS.between(checkedAt, nowUtc)
+                    val checkedDateKst = checkedAt.atZone(KST).toLocalDate()
+                    val preFallback = latestFallbackDateKst != null && !checkedDateKst.isAfter(latestFallbackDateKst)
                     val preGrad = overdueSinceGrad && checkedAt.isBefore(graduatedAtUtc)
-                    if (!passed || defectCount != 0 || checkedAt.isAfter(nowUtc) || ageDays !in 0L..MONTHLY_C08_MAX_AGE_DAYS || preGrad) {
+                    if (!passed || defectCount != 0 || checkedAt.isAfter(nowUtc) || ageDays !in 0L..MONTHLY_C08_MAX_AGE_DAYS || preGrad || preFallback) {
                         throw Layer0Error(
                             "ERR_A04_GRADUATION_BAR_UNMET",
-                            "Monthly C-08 veteran spot check failed or lapsed (passed=$passed, defects=$defectCount, ageDays=$ageDays, preGrad=$preGrad)",
+                            "Monthly C-08 veteran spot check failed or lapsed for module '$moduleId' (passed=$passed, defects=$defectCount, ageDays=$ageDays, preGrad=$preGrad, preFallback=$preFallback)",
                         )
                     }
                 } else if (overdueSinceGrad) {
@@ -1444,6 +1528,7 @@ class A04AutonomyEngine(
         val evalRung: String,
         val autonomyPolicyClass: String,
         val graduatedActionSpecs: List<String>,
+        val graduationEvidenceJson: String?,
         val evalPassed: Boolean,
         val ledgerModeCompatibility: String,
         val validFromSeq: Long,
@@ -1453,8 +1538,8 @@ class A04AutonomyEngine(
         exec.queryReadOnly(
             sql = """
                 SELECT row_id, pack_id, subledger_domain, owner_seat_id, activation_state, oracle_class,
-                       eval_rung, autonomy_policy_class, graduated_action_specs, eval_passed,
-                       ledger_mode_compatibility, valid_from_seq
+                       eval_rung, autonomy_policy_class, graduated_action_specs, graduation_evidence_json,
+                       eval_passed, ledger_mode_compatibility, valid_from_seq
                 FROM public.entitlement_module
                 WHERE entity_id = ? AND module_id = ? AND valid_to_seq IS NULL
                 ORDER BY valid_from_seq DESC LIMIT 1
@@ -1477,6 +1562,7 @@ class A04AutonomyEngine(
                     evalRung = rs.getString("eval_rung"),
                     autonomyPolicyClass = rs.getString("autonomy_policy_class"),
                     graduatedActionSpecs = grads,
+                    graduationEvidenceJson = rs.getString("graduation_evidence_json"),
                     evalPassed = rs.getBoolean("eval_passed"),
                     ledgerModeCompatibility = rs.getString("ledger_mode_compatibility"),
                     validFromSeq = rs.getLong("valid_from_seq"),

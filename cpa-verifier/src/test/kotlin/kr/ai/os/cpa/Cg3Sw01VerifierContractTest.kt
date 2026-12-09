@@ -398,6 +398,73 @@ class Cg3Sw01VerifierContractTest {
         )
     }
 
+    @Test
+    fun test06_g3M01_g3m01_mixedEpochEvidenceMultiEventBannedCompactAndChainIdTextual() {
+        // G3-M01(a): Compact banned-lineage tokens (separator obfuscation) & non-Seoul cross-region snapshots MUST be rejected!
+        assertTrue(Sw01CanonicalHash.isBannedModel("US_ANTHROPIC_BEDROCK_SEOUL", "deep_seek-r1-seoul"))
+        assertTrue(Sw01CanonicalHash.isBannedModel("US_ANTHROPIC_BEDROCK_SEOUL", "moon-shot-v2"))
+        assertTrue(Sw01CanonicalHash.isBannedModel("US_ANTHROPIC_BEDROCK_SEOUL", "up.stage-solar-pro"))
+        assertTrue(Sw01CanonicalHash.isBannedModel("US_ANTHROPIC_BEDROCK_SEOUL", "us.anthropic.claude-sonnet-4-20250514-v1:0"))
+        assertTrue(Sw01CanonicalHash.isBannedModel("US_ANTHROPIC_BEDROCK_SEOUL", "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude"))
+        assertTrue(Sw01CanonicalHash.isBannedModel("US_GOOGLE_VERTEX_SEOUL", "projects/p/locations/asia-northeast1/publishers/google/models/gemini"))
+        assertFalse(Sw01CanonicalHash.isBannedModel("US_ANTHROPIC_BEDROCK_SEOUL", "anthropic.claude-sonnet-4-20250514-v1:0"))
+        assertFalse(Sw01CanonicalHash.isBannedModel("AWS_BEDROCK_SEOUL", "arn:aws:bedrock:ap-northeast-2::foundation-model/anthropic.claude-sonnet-4"))
+        assertFalse(Sw01CanonicalHash.isBannedModel("US_GOOGLE_VERTEX_SEOUL", "projects/p/locations/asia-northeast3/publishers/google/models/gemini-2.5-pro"))
+
+        // G3-M01(b): Mandatory policy-epoch pair missing policy_epoch metadata MUST fail ERR_POLICY_EPOCH_METADATA_MISSING!
+        val missingMetaDir = copyCleanBundle("g3_m01_missing_meta")
+        appendSealedActToHead(
+            missingMetaDir,
+            actKind = "SYS:SHADOW_POLICY_UPDATE",
+            authorityBasis = "BT03_BT05_SHADOW_POLICY",
+            modelOrigin = "NONE",
+            modelSnapshotId = "NONE",
+            bumpPolicyEpoch = false,
+        )
+        val missingMetaReport = Sw01OfflineVerifier.verifyBundle(missingMetaDir)
+        assertEquals("FAIL", missingMetaReport.verdict)
+        assertTrue(
+            missingMetaReport.defects.any { it.errorCode == "ERR_POLICY_EPOCH_METADATA_MISSING" },
+            "G3-M01: Mandatory policy-epoch pair missing metadata must fail ERR_POLICY_EPOCH_METADATA_MISSING, got: ${missingMetaReport.defects}",
+        )
+
+        // G3-M01(c): Mixed core-seat + metadata policy_epoch evidence on a single act MUST fail ERR_POLICY_EPOCH_MIXED_EVIDENCE!
+        val mixedDir = copyCleanBundle("g3_m01_mixed_evidence")
+        appendSealedActToHead(
+            mixedDir,
+            actKind = "SYS:ORG_SEAT_HANDOVER",
+            authorityBasis = "SYS_HANDOVER",
+            modelOrigin = "NONE",
+            modelSnapshotId = "NONE",
+            bumpPolicyEpoch = true,
+        )
+        val mixedReport = Sw01OfflineVerifier.verifyBundle(mixedDir)
+        assertEquals("FAIL", mixedReport.verdict)
+        assertTrue(
+            mixedReport.defects.any { it.errorCode == "ERR_POLICY_EPOCH_MIXED_EVIDENCE" },
+            "G3-M01: Mixing SYS_HANDOVER with metadata policy_epoch bump must fail ERR_POLICY_EPOCH_MIXED_EVIDENCE, got: ${mixedReport.defects}",
+        )
+
+        // G3-m01: Non-textual / null chain_id on event MUST fail ERR_INVALID_CHAIN_ID (never stringify to "null")!
+        val nullChainDir = copyCleanBundle("g3_m01_null_chain")
+        val evFile = nullChainDir.resolve("b1_events.jsonl")
+        val evLines = Files.readAllLines(evFile, StandardCharsets.UTF_8).filter { it.isNotBlank() }.toMutableList()
+        @Suppress("UNCHECKED_CAST")
+        val ev0 = (Sw01CanonicalHash.jsonNodeToPlainValue(
+            Sw01CanonicalHash.parseJsonStrictNoFloats(evLines[0], "b1_events.jsonl"),
+        ) as Map<String, Any?>).toMutableMap()
+        ev0["chain_id"] = null
+        evLines[0] = CanonicalJson.serialize(ev0)
+        Files.writeString(evFile, evLines.joinToString("\n") + "\n", StandardCharsets.UTF_8)
+        rehashExitManifest(nullChainDir)
+        val nullChainReport = Sw01OfflineVerifier.verifyBundle(nullChainDir)
+        assertEquals("FAIL", nullChainReport.verdict)
+        assertTrue(
+            nullChainReport.defects.any { it.errorCode == "ERR_INVALID_CHAIN_ID" },
+            "G3-m01: Null chain_id on event must fail ERR_INVALID_CHAIN_ID, got: ${nullChainReport.defects}",
+        )
+    }
+
     private fun appendPolicyEpochEventAndAct(
         dir: Path,
         authorityBasis: String,

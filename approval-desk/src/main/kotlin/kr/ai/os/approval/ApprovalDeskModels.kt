@@ -144,6 +144,7 @@ data class LaneRouteDecision(
     val simulationLogId: UUID? = null,
     val committedEventId: UUID? = null,
     val committedActId: UUID? = null,
+    val stagedProposalId: UUID? = null,
 )
 
 enum class PlanTier {
@@ -489,6 +490,7 @@ data class M4MarginCashRow(
     val realizedMarginBps: Long,
     val netCashDeltaMinor: Long,
     val cumulativeCashMinor: Long,
+    val realizedMarginBpsExact: BigInteger = BigInteger.valueOf(realizedMarginBps),
 )
 
 data class M4PendingPumeuiRow(

@@ -70,7 +70,9 @@ object ApprovalDeskSchemaBootstrap {
     /**
      * Applies additive `:approval-desk` DDL (`approval_desk` schema) idempotently without mutating `:core-layer0`.
      * Enforces least-privilege role separation:
-     * - Shared `l0_pack_reader` gets ZERO access to `approval_desk` tables or M4 views (CG4-AD-B09).
+     * - Shared `l0_pack_reader` gets ZERO access to `approval_desk` base tables; read-only `SELECT` on the 5 M4 views is
+     *   gated server-side by `approval_desk.fn_m4_verified_cfo_entity()`, which requires a live verified CFO read grant and
+     *   active CFO seat holding (returning strictly 0 rows when unverified; CG4-AD-B09, G3-m05).
      * - Writer roles get `SELECT, INSERT` ONLY on append-only tables and narrow trigger-guarded `UPDATE` on mutable tables (CG4-AD-B10).
      */
     fun bootstrap(cfg: PgConfig, resetApprovalSchema: Boolean = false) {
@@ -107,11 +109,24 @@ object ApprovalDeskSchemaBootstrap {
 
     /**
      * Convenience helper that pre-provisions core periods and immediately restores narrow `approval_desk` grants
-     * so `DatabasePool.preProvisionPeriods` lockdown can never widen append-only table privileges (G2-m04).
+     * under a serialized PostgreSQL session advisory lock window so concurrent DDL callers cannot observe widened
+     * privileges during `DatabasePool.preProvisionPeriods` lockdown (G2-m04, G3-M11(g)).
      */
     fun preProvisionPeriodsAndReapplyGrants(cfg: PgConfig, periods: List<kr.ai.os.core.PeriodId>) {
-        DatabasePool.preProvisionPeriods(cfg, periods)
-        reapplyLeastPrivilegeGrants(cfg)
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { lockConn ->
+            lockConn.autoCommit = true
+            lockConn.prepareStatement("SELECT pg_advisory_lock(hashtext('approval_desk_grant_lockdown'))").use { ps ->
+                ps.executeQuery().close()
+            }
+            try {
+                DatabasePool.preProvisionPeriods(cfg, periods)
+                reapplyLeastPrivilegeGrants(cfg)
+            } finally {
+                lockConn.prepareStatement("SELECT pg_advisory_unlock(hashtext('approval_desk_grant_lockdown'))").use { ps ->
+                    ps.executeQuery().close()
+                }
+            }
+        }
     }
 
     private fun roleExists(st: java.sql.Statement, roleName: String): Boolean {

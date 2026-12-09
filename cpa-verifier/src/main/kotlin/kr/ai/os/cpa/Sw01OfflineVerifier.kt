@@ -955,9 +955,25 @@ object Sw01OfflineVerifier {
 
         // CHK-03: T3 Hash Chain (all 36 fields bound), Bidirectional Full-Field Head Parity, ISO<->Micros Parity & Residency
         recordCheck("CHK-03", "T3 Hash Chain, Heads & Residency") { errs ->
+            // G3-m01: Require nonblank JSON textual string for chain_id everywhere (never coerce null/int via .toString()).
+            fun strictChainId(value: Any?, context: String): String {
+                val s = value as? String
+                if (s == null || s.isBlank()) {
+                    errs.add(VerificationDefect("CHK-03", "ERR_INVALID_CHAIN_ID", "Missing or non-textual/blank chain_id on $context", context))
+                    return "__INVALID_CHAIN_ID__:$context"
+                }
+                return s
+            }
+
             val heads = requireMapList(t1Masters["t3_entity_chain_head"], "t1_masters.t3_entity_chain_head")
-            val headsByChain = heads.associateBy { it["chain_id"].toString() }
-            val actsByChain = acts.groupBy { it["chain_id"].toString() }
+            val headsByChain = linkedMapOf<String, Map<String, Any?>>()
+            for ((idx, h) in heads.withIndex()) {
+                val cid = strictChainId(h["chain_id"], "t3_entity_chain_head[$idx]")
+                if (headsByChain.put(cid, h) != null) {
+                    errs.add(VerificationDefect("CHK-03", "ERR_DUPLICATE_CHAIN_HEAD", "Duplicate t3_entity_chain_head for chain_id '$cid'", cid))
+                }
+            }
+            val actsByChain = acts.groupBy { a -> strictChainId(a["chain_id"], "t3_act(${a["act_id"]})") }
 
             if (actsByChain.isEmpty() || headsByChain.isEmpty()) {
                 errs.add(VerificationDefect("CHK-03", "ERR_EMPTY_T3_CHAIN", "No T3 acts or chain heads present"))
@@ -977,13 +993,19 @@ object Sw01OfflineVerifier {
                 }
             }
 
-            // G2-M01: Partition policy_epoch and core seat events by (chain_id, authority_act_id) so cross-chain events can NEVER influence another chain's policy_epoch!
+            // G2-M01 + G3-m01: Partition policy_epoch and core seat events by textual (chain_id, authority_act_id).
             val policyEpochEventsByChainAndActId = events
                 .filter { it["record_type"] == "sys.policy_epoch" }
-                .groupBy { it["chain_id"].toString() to it["authority_act_id"].toString() }
+                .groupBy { ev ->
+                    val evCid = (ev["chain_id"] as? String)?.takeIf { it.isNotBlank() } ?: "__INVALID_EV_CHAIN__:${ev["event_id"]}"
+                    evCid to (ev["authority_act_id"] as? String).orEmpty()
+                }
             val coreSeatEpochEventsByChainAndActId = events
                 .filter { it["record_type"] in setOf("sys.org_seat_handover", "sys.org_seat_abolish") }
-                .groupBy { it["chain_id"].toString() to it["authority_act_id"].toString() }
+                .groupBy { ev ->
+                    val evCid = (ev["chain_id"] as? String)?.takeIf { it.isNotBlank() } ?: "__INVALID_EV_CHAIN__:${ev["event_id"]}"
+                    evCid to (ev["authority_act_id"] as? String).orEmpty()
+                }
 
             for ((cid, chainActsRaw) in actsByChain) {
                 val head = headsByChain[cid] ?: continue
@@ -1060,14 +1082,27 @@ object Sw01OfflineVerifier {
                     }
 
                     val actKind = a["act_kind"]?.toString().orEmpty()
+                    val actOutcome = a["outcome"]?.toString().orEmpty()
                     val actPolicyEvs = policyEpochEventsByChainAndActId[cid to aid].orEmpty().sortedBy { toLong(it["recorded_seq"]) }
                     val actCoreSeatEvs = coreSeatEpochEventsByChainAndActId[cid to aid].orEmpty()
                     val hasMetaEpochBump = actMeta.containsKey("policy_epoch_bumped") ||
                         actMeta.containsKey("policy_epoch") ||
                         actMeta.containsKey("policy_epoch_before")
-                    if (actPolicyEvs.isNotEmpty()) {
-                        // PR30-B01 + G2-M01: Enforce strict (act_kind, authority_basis) pairing, single genesis=1 per chain,
-                        // strict +1 transition without overflow, and non-contradictory act_metadata_json when present.
+                    val hasCoreSeatEpochEvidence = actCoreSeatEvs.isNotEmpty() || authBasis in setOf("SYS_HANDOVER", "SYS_ABOLISH")
+
+                    // G3-M01: Validate core-seat evidence independently — NEVER allow mixed policy_epoch + core-seat evidence on one act!
+                    if (hasCoreSeatEpochEvidence && (actPolicyEvs.isNotEmpty() || hasMetaEpochBump)) {
+                        errs.add(
+                            VerificationDefect(
+                                "CHK-03",
+                                "ERR_POLICY_EPOCH_MIXED_EVIDENCE",
+                                "Act $aid mixes core seat epoch evidence (seatEvents=${actCoreSeatEvs.size}, authBasis=$authBasis) with policy_epoch event/metadata evidence",
+                                aid,
+                            ),
+                        )
+                    } else if (actPolicyEvs.isNotEmpty()) {
+                        // PR30-B01 + G2-M01 + G3-M01: Enforce exact 1:1 sys.policy_epoch event per act, COMMITTED outcome,
+                        // exact recorded_seq parity, strict (act_kind, authority_basis) pairing, single genesis=1, strict +1, non-contradictory metadata.
                         if (authBasis !in Sw01CanonicalHash.POLICY_EPOCH_AUTHORITY_BASES ||
                             (actKind to authBasis) !in Sw01CanonicalHash.ALLOWED_EVENT_POLICY_EPOCH_ACT_PAIRS
                         ) {
@@ -1080,8 +1115,29 @@ object Sw01OfflineVerifier {
                                 ),
                             )
                         }
+                        if (actPolicyEvs.size != 1 || actOutcome != "COMMITTED") {
+                            errs.add(
+                                VerificationDefect(
+                                    "CHK-03",
+                                    "ERR_POLICY_EPOCH_TRANSITION_INVALID",
+                                    "Act $aid sys.policy_epoch requires exactly 1 event with outcome='COMMITTED' (got count=${actPolicyEvs.size}, outcome='$actOutcome')",
+                                    aid,
+                                ),
+                            )
+                        }
                         val epochBeforeAct = expectedPolicyEpoch
                         for (pev in actPolicyEvs) {
+                            val pevSeq = optLong(pev["recorded_seq"])
+                            if (recSeq == null || pevSeq != recSeq) {
+                                errs.add(
+                                    VerificationDefect(
+                                        "CHK-03",
+                                        "ERR_POLICY_EPOCH_TRANSITION_INVALID",
+                                        "Act $aid sys.policy_epoch recorded_seq mismatch (act=$recSeq, event=$pevSeq)",
+                                        aid,
+                                    ),
+                                )
+                            }
                             val evEpoch = optLong(requireMap(pev["payload_json"], "sys.policy_epoch.payload_json")["policy_epoch"])
                             val isInitialGenesis = (!sawGenesisPolicyEpoch && t3Seq == 1L && expectedPolicyEpoch == 1L && evEpoch == 1L)
                             val nextEpoch = if (expectedPolicyEpoch == Long.MAX_VALUE) null else expectedPolicyEpoch + 1L
@@ -1149,15 +1205,16 @@ object Sw01OfflineVerifier {
                                 expectedPolicyEpoch = afterEpoch
                             }
                         }
-                    } else if (actCoreSeatEvs.isNotEmpty() || authBasis in setOf("SYS_HANDOVER", "SYS_ABOLISH")) {
-                        // G2-M01: Exact 1:1 pairing for core seat handover/abolish epoch bumps (size == 1, matching act_kind/authority_basis/record_type).
+                    } else if (hasCoreSeatEpochEvidence) {
+                        // G2-M01 + G3-M01: Exact 1:1 pairing for core seat handover/abolish epoch bumps (size == 1, matching act_kind/authority_basis/record_type/recorded_seq).
                         val seatRecType = if (actCoreSeatEvs.size == 1) actCoreSeatEvs[0]["record_type"]?.toString().orEmpty() else ""
-                        if (actCoreSeatEvs.size != 1 || Triple(actKind, authBasis, seatRecType) !in Sw01CanonicalHash.ALLOWED_SEAT_EPOCH_ACT_TRIPLES) {
+                        val seatSeqOk = actCoreSeatEvs.size == 1 && recSeq != null && optLong(actCoreSeatEvs[0]["recorded_seq"]) == recSeq
+                        if (actCoreSeatEvs.size != 1 || !seatSeqOk || Triple(actKind, authBasis, seatRecType) !in Sw01CanonicalHash.ALLOWED_SEAT_EPOCH_ACT_TRIPLES) {
                             errs.add(
                                 VerificationDefect(
                                     "CHK-03",
                                     "ERR_POLICY_EPOCH_TRANSITION_INVALID",
-                                    "Act $aid invalid core seat epoch pairing (actKind=$actKind, authBasis=$authBasis, seatEvents=${actCoreSeatEvs.size}, recType=$seatRecType)",
+                                    "Act $aid invalid core seat epoch pairing (actKind=$actKind, authBasis=$authBasis, seatEvents=${actCoreSeatEvs.size}, recType=$seatRecType, seqOk=$seatSeqOk)",
                                     aid,
                                 ),
                             )
@@ -1173,6 +1230,18 @@ object Sw01OfflineVerifier {
                         } else {
                             expectedPolicyEpoch += 1L
                         }
+                    } else if (actOutcome in setOf("SEALED", "COMMITTED") &&
+                        Sw01CanonicalHash.isMandatoryMetaPolicyEpochAct(actKind, authBasis, actMeta)
+                    ) {
+                        // G3-M01: Mandatory post-upgrade policy-epoch bump pairs MUST carry explicit sealed policy_epoch transition metadata.
+                        errs.add(
+                            VerificationDefect(
+                                "CHK-03",
+                                "ERR_POLICY_EPOCH_METADATA_MISSING",
+                                "Act $aid ($actKind, $authBasis) is a mandatory policy-epoch transition act missing sealed policy_epoch metadata",
+                                aid,
+                            ),
+                        )
                     }
 
                     val recomputed = Sw01CanonicalHash.computeT3EntrySha256(
@@ -1246,7 +1315,10 @@ object Sw01OfflineVerifier {
             val seenTableIds = linkedSetOf<Pair<String, String>>()
             for (a in acts) {
                 val aid = a["act_id"].toString()
-                val aChainId = a["chain_id"]?.toString()
+                val aChainId = (a["chain_id"] as? String)?.takeIf { it.isNotBlank() }
+                if (aChainId == null) {
+                    errs.add(VerificationDefect("CHK-04", "ERR_INVALID_CHAIN_ID", "Act $aid has missing/non-textual/blank chain_id", aid))
+                }
                 for (entry in requireMapList(a["b1_row_hashes_json"], "t3($aid).b1_row_hashes_json")) {
                     checkExactKeys(entry, KEYS_B1_ROW_HASH, "t3($aid).b1_row_hashes_json", errs, "CHK-04")
                     val tbl = entry["table"]?.toString().orEmpty()
@@ -1272,15 +1344,20 @@ object Sw01OfflineVerifier {
             for (ev in events) {
                 val evId = ev["event_id"].toString()
                 val actId = ev["authority_act_id"].toString()
+                val evChainId = (ev["chain_id"] as? String)?.takeIf { it.isNotBlank() }
+                if (evChainId == null) {
+                    errs.add(VerificationDefect("CHK-04", "ERR_INVALID_CHAIN_ID", "Event $evId has missing/non-textual/blank chain_id", evId))
+                }
                 val evAct = actsById[actId]
+                val actChainId = (evAct?.get("chain_id") as? String)?.takeIf { it.isNotBlank() }
                 if (evAct == null) {
                     errs.add(VerificationDefect("CHK-04", "ERR_ORPHAN_B1_AUTHORITY_ACT", "Event $evId references missing act $actId", evId))
-                } else if (ev["chain_id"]?.toString() != evAct["chain_id"]?.toString()) {
+                } else if (evChainId == null || actChainId == null || evChainId != actChainId) {
                     errs.add(
                         VerificationDefect(
                             "CHK-04",
                             "ERR_B1_CHAIN_ID_MISMATCH",
-                            "Event $evId chain_id='${ev["chain_id"]}' != authority act $actId chain_id='${evAct["chain_id"]}'",
+                            "Event $evId chain_id='$evChainId' != authority act $actId chain_id='$actChainId'",
                             evId,
                         ),
                     )

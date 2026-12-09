@@ -606,31 +606,42 @@ object StaffAiAndSplittingGuard {
         var verifiedAgentId: String? = null
         val targetSeatId = when (actor.actorKind) {
             ActorKind.HUMAN -> {
-                // Strictly verify effective_from_utc <= dbNow AND valid_to_utc >= dbNow via WriteGate
-                kr.ai.os.core.WriteGate.verifyActiveHumanSeat(conn, entityId, actor, dbNow)
-                if (expiryFloor.isAfter(dbNow)) {
-                    // Also verify holding has not expired at chainLastAt
-                    val notExpiredAtChain = conn.prepareStatement(
-                        """
-                        SELECT 1
-                        FROM public.t1_seat_holding h
-                        WHERE h.entity_id = ? AND h.seat_id = ? AND h.person_token_id = ?
-                          AND h.valid_to_seq IS NULL
-                          AND h.effective_from_utc <= ?
-                          AND (h.valid_to_utc IS NULL OR h.valid_to_utc >= ?)
-                        LIMIT 1
-                        """.trimIndent(),
-                    ).use { ps ->
-                        ps.setString(1, entityId.value)
-                        ps.setString(2, actor.seatId!!)
-                        ps.setString(3, actor.personTokenId!!)
-                        ps.setTimestamp(4, Timestamp.from(dbNow))
-                        ps.setTimestamp(5, Timestamp.from(expiryFloor))
-                        ps.executeQuery().use { rs -> rs.next() }
-                    }
-                    if (!notExpiredAtChain) {
-                        throw Layer0Error("ERR_STAFF_AI_CROSS_DEPT_READ_REQUIRES_CFO", "CFO seat holding expired at $expiryFloor")
-                    }
+                // G3-M04: Bind both dbNow (effective_from_utc <= dbNow) and expiryFloor (valid_to_utc >= expiryFloor)
+                // to the EXACT same verified (seat_id, person_token_id, principal_key_id) holding row + ACTIVE credential.
+                val (verifiedPrincipal, _) = kr.ai.os.core.WriteGate.verifyActiveHumanSeat(conn, entityId, actor, dbNow)
+                val sameRowValid = conn.prepareStatement(
+                    """
+                    SELECT 1
+                    FROM public.t1_seat_holding h
+                    JOIN public.t1_person_credential c
+                      ON c.entity_id = h.entity_id
+                     AND c.person_token_id = h.person_token_id
+                     AND c.principal_key_id = h.principal_key_id
+                     AND c.valid_to_seq IS NULL
+                     AND c.status = 'ACTIVE'
+                    WHERE h.entity_id = ?
+                      AND h.seat_id = ?
+                      AND h.person_token_id = ?
+                      AND h.principal_key_id = ?
+                      AND h.valid_to_seq IS NULL
+                      AND h.effective_from_utc <= ?
+                      AND (h.valid_to_utc IS NULL OR h.valid_to_utc >= ?)
+                    LIMIT 1
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.setString(2, actor.seatId!!)
+                    ps.setString(3, actor.personTokenId!!)
+                    ps.setString(4, verifiedPrincipal)
+                    ps.setTimestamp(5, Timestamp.from(dbNow))
+                    ps.setTimestamp(6, Timestamp.from(expiryFloor))
+                    ps.executeQuery().use { rs -> rs.next() }
+                }
+                if (!sameRowValid) {
+                    throw Layer0Error(
+                        "ERR_STAFF_AI_CROSS_DEPT_READ_REQUIRES_CFO",
+                        "CFO seat holding ($verifiedPrincipal) not continuously active across [$dbNow, $expiryFloor]",
+                    )
                 }
                 actor.seatId!!
             }

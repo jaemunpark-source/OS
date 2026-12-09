@@ -685,12 +685,22 @@ class ApprovalDeskStage1SecurityTests {
     fun test05_m02Lane5bVelocityQuotaConsumption_andAutomaticDowngradeTo5c() {
         val now = Instant.parse("2026-11-05T01:00:00Z")
         // Unlock C4 Lane 5B for FN-01 on entityA via genuine staged + CFO 5D signed sys.c4_lane5b_unlock act + seed ₩3M SLIDING_24H LANE_5B_VELOCITY quota policy.
+        val s1ReplayCertSha = CanonicalJson.sha256Tagged("s1_replay_cert")
+        A04AutonomyEngine(writerPool, authService, writeGate).recordReplayCertificate(
+            entityId = entityA,
+            moduleId = "FN-01",
+            actionSpec = "ap.internal_reclass",
+            certKind = "R2D_UNDO_REPLAY",
+            certificateSha256 = s1ReplayCertSha,
+            certifier = cfoA,
+            nowUtc = now.minusSeconds(1),
+        )
         val unlockStaged = writeGate.submit(
             SubmitBundle(
                 entityId = entityA, actor = staffA, packId = "sys.core", moduleId = "FN-01",
                 recordType = "sys.c4_lane5b_unlock", occurredOn = LocalDate.of(2026, 11, 5), attributedPeriod = periodNov,
                 compartmentId = "FINANCE", stageAsProposal = true, uiLaneLabel = "5D",
-                payload = mapOf("module_id" to "FN-01", "unlock" to true, "rollout_week" to 5, "replay_certificate_sha256" to "sha256:s1_replay_cert"),
+                payload = mapOf("module_id" to "FN-01", "unlock" to true, "rollout_week" to 5, "replay_certificate_sha256" to s1ReplayCertSha.removePrefix("sha256:")),
                 nowUtc = now,
             ),
         )
@@ -705,7 +715,7 @@ class ApprovalDeskStage1SecurityTests {
         ).t3ActId
         deskEngine.configureLane5bRolloutGate(
             entityId = entityA, moduleId = "FN-01", rolloutWeek = 5, exactUndoReplayPassed = true,
-            replayCertificateSha256 = "sha256:s1_replay_cert", cfoUnlockActId = cfoUnlockAct, enableLane5b = true,
+            replayCertificateSha256 = s1ReplayCertSha, cfoUnlockActId = cfoUnlockAct, enableLane5b = true,
             nowUtc = now.plusSeconds(2),
         )
         writeGate.withEntityChainTx(entityA, requestedNowUtc = now.plusSeconds(3)) { tx ->
@@ -2127,13 +2137,23 @@ class ApprovalDeskStage1SecurityTests {
         // Unlock C4 Lane 5B for OPS-01 and set 5M splitting cap + 10M LANE_5B_VELOCITY quota!
         val kpCfoM45 = genP256()
         enrollSelf(ent, "cred_m45_cfo", cfo, kpCfoM45, now.plusSeconds(3))
+        val m45ReplayCertSha = CanonicalJson.sha256Tagged("m45_replay_ok")
+        A04AutonomyEngine(writerPool, authService, writeGate).recordReplayCertificate(
+            entityId = ent,
+            moduleId = "OPS-01",
+            actionSpec = "ops.internal_tag",
+            certKind = "R2D_UNDO_REPLAY",
+            certificateSha256 = m45ReplayCertSha,
+            certifier = cfo,
+            nowUtc = now.plusSeconds(3),
+        )
         val unlockProp = writeGate.submit(
             SubmitBundle(
                 entityId = ent, actor = staff, packId = "sys.core", moduleId = "OPS-01",
                 recordType = "sys.c4_lane5b_unlock", occurredOn = LocalDate.of(2026, 11, 16),
                 attributedPeriod = periodNov, compartmentId = "GOV", stageAsProposal = true,
                 uiLaneLabel = "5D", requires2fa = true, exposureMinor = 0L,
-                payload = mapOf("module_id" to "OPS-01", "rollout_week" to 6, "replay_certificate_sha256" to "sha256:m45_replay_ok"),
+                payload = mapOf("module_id" to "OPS-01", "rollout_week" to 6, "replay_certificate_sha256" to m45ReplayCertSha.removePrefix("sha256:")),
                 nowUtc = now.plusSeconds(4),
             ),
         )
@@ -2146,7 +2166,7 @@ class ApprovalDeskStage1SecurityTests {
                 nowUtc = now.plusSeconds(5),
             ),
         )
-        deskEngine.configureLane5bRolloutGate(ent, "OPS-01", 6, true, "sha256:m45_replay_ok", unlockSign.t3ActId, true, now.plusSeconds(6))
+        deskEngine.configureLane5bRolloutGate(ent, "OPS-01", 6, true, m45ReplayCertSha, unlockSign.t3ActId, true, now.plusSeconds(6))
         deskEngine.configureEntitySplittingCapPolicy(ent, 5_000_000L, 15_000_000L, caller = cfo, counterpartyId = "CP_5B_SPLIT", contractId = "__ANY__", nowUtc = now.plusSeconds(7))
         writerPool.connection.use { conn ->
             conn.autoCommit = false
@@ -2585,13 +2605,23 @@ class ApprovalDeskStage1SecurityTests {
         assertEquals(beforeP3, countEventsAndLegs(), "Splitting-cap ledger-leg bypass MUST commit 0 events and 0 legs")
 
         // BLOCKER-3: commitLane5bReversibleAction MUST block Commercial Act Art. 398 related parties (both caller counterpartyId AND leg partyId)!
+        val p2b3ReplayCertSha = CanonicalJson.sha256Tagged("p2b3_replay_ok")
+        A04AutonomyEngine(writerPool, authService, writeGate).recordReplayCertificate(
+            entityId = ent,
+            moduleId = "OPS-01",
+            actionSpec = "ops.internal_tag",
+            certKind = "R2D_UNDO_REPLAY",
+            certificateSha256 = p2b3ReplayCertSha,
+            certifier = cfo,
+            nowUtc = t0.plusSeconds(12),
+        )
         val unlockProp = writeGate.submit(
             SubmitBundle(
                 entityId = ent, actor = staff, packId = "sys.core", moduleId = "OPS-01",
                 recordType = "sys.c4_lane5b_unlock", occurredOn = LocalDate.of(2026, 11, 16),
                 attributedPeriod = periodNov, compartmentId = "GOV", stageAsProposal = true,
                 uiLaneLabel = "5D", requires2fa = true, exposureMinor = 0L,
-                payload = mapOf("module_id" to "OPS-01", "rollout_week" to 6, "replay_certificate_sha256" to "sha256:p2b3_replay_ok"),
+                payload = mapOf("module_id" to "OPS-01", "rollout_week" to 6, "replay_certificate_sha256" to p2b3ReplayCertSha.removePrefix("sha256:")),
                 nowUtc = t0.plusSeconds(13),
             ),
         )
@@ -2604,7 +2634,7 @@ class ApprovalDeskStage1SecurityTests {
                 nowUtc = t0.plusSeconds(14),
             ),
         )
-        deskEngine.configureLane5bRolloutGate(ent, "OPS-01", 6, true, "sha256:p2b3_replay_ok", unlockSign.t3ActId, true, t0.plusSeconds(15))
+        deskEngine.configureLane5bRolloutGate(ent, "OPS-01", 6, true, p2b3ReplayCertSha, unlockSign.t3ActId, true, t0.plusSeconds(15))
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             conn.prepareStatement(

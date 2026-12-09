@@ -192,6 +192,11 @@ class M4CfoScoreboardService(
             ps.executeQuery().use { rs ->
                 val rows = mutableListOf<M4MarginCashRow>()
                 while (rs.next()) {
+                    val marginBpsExact = rs.getBigDecimal("realized_margin_bps")?.toBigIntegerExact() ?: BigInteger.ZERO
+                    val marginBpsClamped = marginBpsExact
+                        .max(BigInteger.valueOf(Long.MIN_VALUE))
+                        .min(BigInteger.valueOf(Long.MAX_VALUE))
+                        .toLong()
                     rows.add(
                         M4MarginCashRow(
                             entityId = rs.getString("entity_id"),
@@ -201,9 +206,10 @@ class M4CfoScoreboardService(
                             realizedRevenueMinor = rs.getLong("realized_revenue_minor"),
                             realizedCostMinor = rs.getLong("realized_cost_minor"),
                             realizedMarginMinor = rs.getLong("realized_margin_minor"),
-                            realizedMarginBps = rs.getLong("realized_margin_bps"),
+                            realizedMarginBps = marginBpsClamped,
                             netCashDeltaMinor = rs.getLong("net_cash_delta_minor"),
                             cumulativeCashMinor = rs.getLong("cumulative_cash_minor"),
+                            realizedMarginBpsExact = marginBpsExact,
                         ),
                     )
                 }

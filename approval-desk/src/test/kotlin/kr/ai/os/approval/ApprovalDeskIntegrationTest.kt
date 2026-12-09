@@ -703,6 +703,16 @@ class ApprovalDeskIntegrationTest {
         )
 
         // Unlock Lane 5B strictly at Week 5 with exact undo replay + genuine CFO 5D SIGN: act (maker != checker).
+        val c4ReplayCertSha = CanonicalJson.sha256Tagged("replay_exact_undo_ok")
+        a04Engine.recordReplayCertificate(
+            entityId = mainEntity,
+            moduleId = "FN-01",
+            actionSpec = "ap.internal_reclass",
+            certKind = "R2D_UNDO_REPLAY",
+            certificateSha256 = c4ReplayCertSha,
+            certifier = cfo,
+            nowUtc = now.plusSeconds(9),
+        )
         val unlockStaged = writeGate.submit(
             SubmitBundle(
                 entityId = mainEntity, actor = staffActor, packId = "sys.core", moduleId = "FN-01",
@@ -712,7 +722,7 @@ class ApprovalDeskIntegrationTest {
                 payload = mapOf(
                     "module_id" to "FN-01",
                     "rollout_week" to 5,
-                    "replay_certificate_sha256" to "sha256:replay_exact_undo_ok",
+                    "replay_certificate_sha256" to c4ReplayCertSha.removePrefix("sha256:"),
                 ),
                 nowUtc = now.plusSeconds(10),
             ),
@@ -735,12 +745,12 @@ class ApprovalDeskIntegrationTest {
         assertEquals(
             "ERR_C4_LANE5B_UNLOCK_FORBIDDEN",
             assertFailsWith<Layer0Error> {
-                deskEngine.configureLane5bRolloutGate(peerEntity, "FN-01", rolloutWeek = 5, exactUndoReplayPassed = true, replayCertificateSha256 = "sha256:replay_exact_undo_ok", cfoUnlockActId = cfoUnlockSign.t3ActId, enableLane5b = true, nowUtc = now.plusSeconds(15))
+                deskEngine.configureLane5bRolloutGate(peerEntity, "FN-01", rolloutWeek = 5, exactUndoReplayPassed = true, replayCertificateSha256 = c4ReplayCertSha, cfoUnlockActId = cfoUnlockSign.t3ActId, enableLane5b = true, nowUtc = now.plusSeconds(15))
             }.code,
         )
         deskEngine.configureLane5bRolloutGate(
             mainEntity, "FN-01", rolloutWeek = 5, exactUndoReplayPassed = true,
-            replayCertificateSha256 = "sha256:replay_exact_undo_ok", cfoUnlockActId = cfoUnlockSign.t3ActId, enableLane5b = true, nowUtc = now.plusSeconds(20),
+            replayCertificateSha256 = c4ReplayCertSha, cfoUnlockActId = cfoUnlockSign.t3ActId, enableLane5b = true, nowUtc = now.plusSeconds(20),
         )
         // G2-B08(b) setup: LANE_5B_VELOCITY is fail-closed without an active policy row; seed baseline ₩5M policy (valid_from_seq=0, later superseded by test14 valid_from_seq=1).
         writerPool.connection.use { conn ->
@@ -1364,7 +1374,23 @@ class ApprovalDeskIntegrationTest {
                 entityId = mainEntity, actor = staffActor, packId = "commercial.v1", moduleId = "OPS-01",
                 recordType = "ops.rush_freight_choice", occurredOn = LocalDate.of(2026, 11, 13),
                 attributedPeriod = periodNov, compartmentId = "OPS", stageAsProposal = true,
-                uiLaneLabel = "5C", exposureMinor = 1_600_000L, payload = mapOf("order_ref" to "OEM-RUSH-01"),
+                uiLaneLabel = "5C", exposureMinor = 1_600_000L,
+                payload = mapOf(
+                    "order_ref" to "OEM-RUSH-01",
+                    "options" to listOf(
+                        mapOf("option_code" to "OPT_A", "won_impact_minor" to -4_200_000L, "preflight_bundle_sha256" to "sha256:opt_a"),
+                        mapOf("option_code" to "OPT_B", "won_impact_minor" to -3_000_000L, "preflight_bundle_sha256" to "sha256:opt_b"),
+                        mapOf(
+                            "option_code" to "OPT_C",
+                            "won_impact_minor" to -1_600_000L,
+                            "preflight_bundle_sha256" to "sha256:opt_c",
+                            "legs" to listOf(
+                                mapOf("account_or_bin_id" to "EXP_FREIGHT", "txn_amount" to 1_600_000L, "unit_code" to "KRW", "unit_scale" to 0, "functional_amount" to 1_600_000L),
+                                mapOf("account_or_bin_id" to "AP_FREIGHT", "txn_amount" to -1_600_000L, "unit_code" to "KRW", "unit_scale" to 0, "functional_amount" to -1_600_000L),
+                            ),
+                        ),
+                    ),
+                ),
                 nowUtc = now.plusSeconds(35),
             ),
         )
@@ -3173,6 +3199,31 @@ class ApprovalDeskIntegrationTest {
             }.code,
         )
 
+        val opsOptStagedOverCap = writeGate.submit(
+            SubmitBundle(
+                entityId = mainEntity, actor = staffActor, packId = "commercial.v1", moduleId = "OPS-01",
+                recordType = "ops.rush_freight_choice", occurredOn = LocalDate.of(2026, 11, 21),
+                attributedPeriod = periodNov, compartmentId = "OPS", stageAsProposal = true,
+                uiLaneLabel = "5C", exposureMinor = 1_000_000L, isSpotOverride = true,
+                taint = TaintEnvelope(OriginTaint.EXTERNAL_UNTRUSTED, verified = false),
+                payload = mapOf(
+                    "order_ref" to "OEM-TAINT-OVERCAP",
+                    "options" to listOf(
+                        mapOf(
+                            "option_code" to "OPT_BIG",
+                            "won_impact_minor" to 0L,
+                            "preflight_bundle_sha256" to "sha256:ob",
+                            "legs" to listOf(
+                                mapOf("account_or_bin_id" to "EXP_FREIGHT", "txn_amount" to 50_000_000L, "unit_code" to "KRW", "unit_scale" to 0, "functional_amount" to 50_000_000L),
+                                mapOf("account_or_bin_id" to "AP_FREIGHT", "txn_amount" to -50_000_000L, "unit_code" to "KRW", "unit_scale" to 0, "functional_amount" to -50_000_000L),
+                            ),
+                        ),
+                        mapOf("option_code" to "OPT_SMALL", "won_impact_minor" to -100_000L, "preflight_bundle_sha256" to "sha256:os"),
+                    ),
+                ),
+                nowUtc = now.plusSeconds(2),
+            ),
+        )
         val opsOptStaged = writeGate.submit(
             SubmitBundle(
                 entityId = mainEntity, actor = staffActor, packId = "commercial.v1", moduleId = "OPS-01",
@@ -3180,9 +3231,20 @@ class ApprovalDeskIntegrationTest {
                 attributedPeriod = periodNov, compartmentId = "OPS", stageAsProposal = true,
                 uiLaneLabel = "5C", exposureMinor = 1_000_000L, isSpotOverride = true,
                 taint = TaintEnvelope(OriginTaint.EXTERNAL_UNTRUSTED, verified = false),
-                payload = mapOf("order_ref" to "OEM-TAINT-OPT"),
+                payload = mapOf(
+                    "order_ref" to "OEM-TAINT-OPT",
+                    "options" to listOf(
+                        mapOf(
+                            "option_code" to "OPT_RP",
+                            "won_impact_minor" to -500_000L,
+                            "preflight_bundle_sha256" to "sha256:orp",
+                            "payload" to mapOf("vendor_code" to "CP_CEO_AFFILIATE"),
+                        ),
+                        mapOf("option_code" to "OPT_CLEAN", "won_impact_minor" to -600_000L, "preflight_bundle_sha256" to "sha256:ocl"),
+                    ),
+                ),
                 freeTextSlots = mapOf("note" to "Synthetic encrypted option memo"),
-                nowUtc = now.plusSeconds(2),
+                nowUtc = now.plusSeconds(2).plusMillis(500),
             ),
         )
         // Caller-supplied ₩50M leg debits with wonImpactMinor=0 MUST fail SEAT_OPS_LEAD's ₩20M cap (ERR_EXCEEDS_AUTHORITY_CAP)!
@@ -3201,8 +3263,8 @@ class ApprovalDeskIntegrationTest {
             assertFailsWith<Layer0Error> {
                 deskEngine.signOptionsFirstCard(
                     OptionsFirstSignRequest(
-                        entityId = mainEntity, proposalId = opsOptStaged.stagedProposalId!!, actor = opsLead,
-                        expectedContentSha256 = opsOptStaged.contentSha256!!, attributedPeriod = periodNov,
+                        entityId = mainEntity, proposalId = opsOptStagedOverCap.stagedProposalId!!, actor = opsLead,
+                        expectedContentSha256 = opsOptStagedOverCap.contentSha256!!, attributedPeriod = periodNov,
                         moduleId = "OPS-01", packId = "commercial.v1", recordType = "ops.rush_freight_choice",
                         compartmentId = "OPS", options = overCapLegOpts, chosenOptionCode = "OPT_BIG",
                         outcomeWatch = OutcomeWatchSpec("W2", listOf("R2"), 30), rationaleCode = "LEG_BYPASS",

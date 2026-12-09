@@ -138,10 +138,43 @@ object Sw01CanonicalHash {
         ),
     )
 
-    private val BANNED_MODEL_TOKENS: List<String> = listOf(
-        "qwen", "glm", "deepseek", "kimi", "moonshot", "baichuan", "yi-", "minimax",
-        "doubao", "ernie", "joey-1", "clef", "swe-1.7", "swe-2", "upstage",
+    // G3-M01: Compact alphanumeric banned-lineage tokens (catches separator obfuscation like "deep_seek", "moon-shot", "up.stage")
+    // plus cross-region snapshot endpoints outside Seoul (ap-northeast-2 / asia-northeast3).
+    private val BANNED_COMPACT_TOKENS: List<String> = listOf(
+        "qwen", "glm", "deepseek", "kimi", "moonshot", "baichuan", "minimax",
+        "doubao", "ernie", "joey1", "clef", "swe17", "swe2", "upstage", "zhipu", "alibaba", "bytedance", "baidu", "sensetime",
     )
+
+    private val BANNED_YI_PATTERN = Regex("""(^|[^a-z0-9])yi[-_.]?(1|1\.5|2|6b|9b|34b|large|lightning|vision)([^a-z0-9]|$)""")
+
+    private val NON_SEOUL_REGION_PATTERN = Regex(
+        """(^|[/:._@,-])(us|eu|ca|sa|me|af|il|cn)-(east|west|central|south|north|northwest|northeast|southeast)-[0-9]|""" +
+            """(^|[/:._@,-])ap-(southeast|south|east)-[0-9]|""" +
+            """(^|[/:._@,-])ap-northeast-[13456789]|""" +
+            """(^|[/:._@,-])asia-(northeast[12456789]|southeast[0-9]|south[0-9]|east[0-9])|""" +
+            """(^|[/:._@,-])(us|europe|northamerica|southamerica|australia|me)-(central|west|east|north|south|southwest|southeast)[0-9]|""" +
+            """^(us|eu|apac|global)\.[a-z0-9_-]+\.""",
+    )
+
+    private val MANDATORY_META_POLICY_EPOCH_ACT_PAIRS: Set<Pair<String, String>> = Collections.unmodifiableSet(
+        linkedSetOf(
+            "SYS:SHADOW_POLICY_UPDATE" to "BT03_BT05_SHADOW_POLICY",
+            "SYS:SPLITTING_CAP_POLICY_UPDATE" to "FB13_SPLITTING_POLICY",
+            "SIGN:A04_GRADUATE_ACTION" to "A04_OUTCOME_GATED_GRADUATION",
+            "AUTO_FALLBACK_REVERSAL_BREACH" to "A04_SELF_BRAKING_FALLBACK",
+            "SYS:APPLICATION_FREEZE" to "T1_EMERGENCY_FREEZE",
+            "SYS:SSO_CONFIG_UPDATE" to "T1_SSO_CONFIG",
+        ),
+    )
+
+    fun isMandatoryMetaPolicyEpochAct(actKind: String, authBasis: String, actMeta: Map<String, Any?>): Boolean {
+        if ((actKind to authBasis) in MANDATORY_META_POLICY_EPOCH_ACT_PAIRS) return true
+        if (actKind == "SIGN:SOVEREIGN_RECOVERY" && authBasis == "T1_RECOVERY_QUORUM_24H") {
+            val action = actMeta["recovery_action"] as? String
+            return action in setOf("CREDENTIAL_RESET", "APPLICATION_FREEZE_LIFT")
+        }
+        return false
+    }
 
     private val RAW_PII_PATTERN = Regex(
         """\b\d{6}-[1-4]\d{6}\b|\b01[016789]-\d{3,4}-\d{4}\b""",
@@ -220,10 +253,15 @@ object Sw01CanonicalHash {
     fun isAllowedModelOrigin(modelOrigin: String?): Boolean = modelOrigin != null && modelOrigin in ALLOWED_MODEL_ORIGINS
 
     fun isBannedModel(modelOrigin: String?, modelSnapshotId: String?): Boolean {
-        val orig = (modelOrigin ?: "").lowercase()
-        val snap = (modelSnapshotId ?: "").lowercase()
+        val orig = CanonicalJson.normalizeNfc(modelOrigin ?: "").lowercase()
+        val snap = CanonicalJson.normalizeNfc(modelSnapshotId ?: "").lowercase()
         if (orig == "cn" || orig.startsWith("cn_") || orig.contains("china")) return true
-        return BANNED_MODEL_TOKENS.any { tok -> orig.contains(tok) || snap.contains(tok) }
+        val compactOrig = orig.replace(Regex("[^a-z0-9]"), "")
+        val compactSnap = snap.replace(Regex("[^a-z0-9]"), "")
+        if (BANNED_COMPACT_TOKENS.any { tok -> compactOrig.contains(tok) || compactSnap.contains(tok) }) return true
+        if (BANNED_YI_PATTERN.containsMatchIn(orig) || BANNED_YI_PATTERN.containsMatchIn(snap)) return true
+        if (snap.isNotBlank() && snap != "none" && NON_SEOUL_REGION_PATTERN.containsMatchIn(snap)) return true
+        return false
     }
 
     fun requireIntegralLong(node: JsonNode?, fieldName: String): Long {

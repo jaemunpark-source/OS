@@ -151,7 +151,8 @@ BEGIN
             RAISE EXCEPTION 'ERR_EXEC_PLAN_TERMINAL_IMMUTABLE: cannot mutate execution_plan in terminal state %', OLD.status
                 USING ERRCODE = '22000';
         END IF;
-        IF NEW.entity_id IS DISTINCT FROM OLD.entity_id
+        IF NEW.plan_id IS DISTINCT FROM OLD.plan_id
+           OR NEW.entity_id IS DISTINCT FROM OLD.entity_id
            OR NEW.staged_proposal_id IS DISTINCT FROM OLD.staged_proposal_id
            OR NEW.plan_tier IS DISTINCT FROM OLD.plan_tier
            OR NEW.plan_title_ko IS DISTINCT FROM OLD.plan_title_ko
@@ -545,8 +546,8 @@ CREATE TRIGGER trg_crutch_outcome_immutable
     BEFORE UPDATE OR DELETE ON approval_desk.crutch_settled_outcome
     FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
 
--- G2-M10: Append-only post-settlement reversal observation table so a previously settled clean event
--- can later record an observed reversal without mutating crutch_settled_outcome or failing ERR_A04_OUTCOME_CONFLICT.
+-- G2-M10 + G3-B03: Append-only post-settlement reversal observation table supporting monotonic escalations
+-- (minor reversal -> material reversal or statutory/safety breach) windowed by observed_at_utc in KST.
 CREATE TABLE IF NOT EXISTS approval_desk.crutch_outcome_reversal_obs (
     obs_id UUID PRIMARY KEY,
     entity_id TEXT NOT NULL,
@@ -556,23 +557,63 @@ CREATE TABLE IF NOT EXISTS approval_desk.crutch_outcome_reversal_obs (
     reversal_won_minor BIGINT NOT NULL CHECK (reversal_won_minor >= 0),
     is_statutory_or_safety_breach BOOLEAN NOT NULL DEFAULT FALSE,
     is_material_reversal BOOLEAN NOT NULL DEFAULT FALSE,
-    observed_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (entity_id, module_id, action_spec, settled_event_ref)
+    observed_at_utc TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- G3-B03: Drop legacy single-row UNIQUE constraint so append-only escalations can be recorded on upgraded Round-2 DBs.
+DO $$
+DECLARE
+    v_conname TEXT;
+BEGIN
+    FOR v_conname IN
+        SELECT conname
+          FROM pg_constraint
+         WHERE contype = 'u'
+           AND conrelid = 'approval_desk.crutch_outcome_reversal_obs'::regclass
+    LOOP
+        EXECUTE format('ALTER TABLE approval_desk.crutch_outcome_reversal_obs DROP CONSTRAINT IF EXISTS %I', v_conname);
+    END LOOP;
+END
+$$;
 CREATE INDEX IF NOT EXISTS idx_crutch_rev_obs_lookup
     ON approval_desk.crutch_outcome_reversal_obs (entity_id, module_id, action_spec, settled_event_ref);
+CREATE INDEX IF NOT EXISTS idx_crutch_rev_obs_observed
+    ON approval_desk.crutch_outcome_reversal_obs (entity_id, module_id, action_spec, observed_at_utc DESC);
 CREATE OR REPLACE FUNCTION approval_desk.fn_guard_crutch_reversal_obs() RETURNS trigger
 LANGUAGE plpgsql AS $$
+DECLARE
+    v_base RECORD;
+    v_prev RECORD;
 BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM approval_desk.crutch_settled_outcome o
-        WHERE o.entity_id = NEW.entity_id
-          AND o.module_id = NEW.module_id
-          AND o.action_spec = NEW.action_spec
-          AND o.event_id = NEW.settled_event_ref
-    ) THEN
+    SELECT o.had_reversal, o.reversal_won_minor, o.is_statutory_or_safety_breach, o.is_material_reversal
+      INTO v_base
+      FROM approval_desk.crutch_settled_outcome o
+     WHERE o.entity_id = NEW.entity_id
+       AND o.module_id = NEW.module_id
+       AND o.action_spec = NEW.action_spec
+       AND o.event_id = NEW.settled_event_ref
+     LIMIT 1;
+    IF NOT FOUND THEN
         RAISE EXCEPTION 'ERR_A04_REVERSAL_OBS_ORPHAN: no settled outcome for (%, %, %, %)', NEW.entity_id, NEW.module_id, NEW.action_spec, NEW.settled_event_ref
             USING ERRCODE = '23503';
+    END IF;
+    SELECT COUNT(*) AS cnt,
+           COALESCE(MAX(r.reversal_won_minor), 0) AS max_won,
+           COALESCE(BOOL_OR(r.is_statutory_or_safety_breach), FALSE) AS any_breach,
+           COALESCE(BOOL_OR(r.is_material_reversal), FALSE) AS any_mat
+      INTO v_prev
+      FROM approval_desk.crutch_outcome_reversal_obs r
+     WHERE r.entity_id = NEW.entity_id
+       AND r.module_id = NEW.module_id
+       AND r.action_spec = NEW.action_spec
+       AND r.settled_event_ref = NEW.settled_event_ref;
+    -- G3-B03: Enforce monotonic severity on append-only escalation rows (never downgrade reversal amount or erase breach).
+    IF v_base.had_reversal OR v_prev.cnt > 0 THEN
+        IF NEW.reversal_won_minor < GREATEST(v_base.reversal_won_minor, v_prev.max_won)
+           OR ((v_base.is_statutory_or_safety_breach OR v_prev.any_breach) AND NOT NEW.is_statutory_or_safety_breach)
+           OR ((v_base.is_material_reversal OR v_prev.any_mat) AND NOT NEW.is_material_reversal) THEN
+            RAISE EXCEPTION 'ERR_A04_OUTCOME_CONFLICT: cannot downgrade existing reversal/breach on event %', NEW.settled_event_ref
+                USING ERRCODE = '22000';
+        END IF;
     END IF;
     RETURN NEW;
 END;
@@ -709,8 +750,54 @@ CREATE TABLE IF NOT EXISTS approval_desk.object_intervention_log (
 );
 CREATE INDEX IF NOT EXISTS idx_obj_interv_m4
     ON approval_desk.object_intervention_log (entity_id, module_id, record_type, intervention_tag);
--- G2-B02(c): Reconcile any pre-#30 duplicate object_intervention_log rows before creating idempotency unique index.
+-- G2-B02(c) + G3-M11(f): Reconcile any pre-#30 duplicate object_intervention_log rows before creating idempotency unique index,
+-- preserving the union of distinct high_risk_acks_verified onto the surviving row.
 DROP TRIGGER IF EXISTS trg_obj_interv_immutable ON approval_desk.object_intervention_log;
+WITH ranked AS (
+    SELECT log_id, entity_id, event_id, intervention_tag, authority_act_id, high_risk_acks_verified,
+           ROW_NUMBER() OVER (
+               PARTITION BY entity_id, event_id, intervention_tag, authority_act_id
+               ORDER BY recorded_at_utc ASC, log_id ASC
+           ) AS rn
+      FROM approval_desk.object_intervention_log
+),
+merged_acks AS (
+    SELECT entity_id, event_id, intervention_tag, authority_act_id,
+           ARRAY(
+               SELECT DISTINCT ack
+                 FROM unnest(
+                     ARRAY(
+                         SELECT unnest(r2.high_risk_acks_verified)
+                           FROM ranked r2
+                          WHERE r2.entity_id = r1.entity_id
+                            AND r2.event_id = r1.event_id
+                            AND r2.intervention_tag = r1.intervention_tag
+                            AND r2.authority_act_id = r1.authority_act_id
+                     )
+                 ) AS ack
+                ORDER BY ack
+           ) AS all_acks
+      FROM ranked r1
+     WHERE r1.rn = 1
+       AND EXISTS (
+           SELECT 1 FROM ranked r3
+            WHERE r3.entity_id = r1.entity_id
+              AND r3.event_id = r1.event_id
+              AND r3.intervention_tag = r1.intervention_tag
+              AND r3.authority_act_id = r1.authority_act_id
+              AND r3.rn > 1
+       )
+)
+UPDATE approval_desk.object_intervention_log a
+   SET high_risk_acks_verified = m.all_acks
+  FROM ranked r
+  JOIN merged_acks m
+    ON m.entity_id = r.entity_id
+   AND m.event_id = r.event_id
+   AND m.intervention_tag = r.intervention_tag
+   AND m.authority_act_id = r.authority_act_id
+ WHERE a.log_id = r.log_id
+   AND r.rn = 1;
 DELETE FROM approval_desk.object_intervention_log a
  USING (
      SELECT log_id,
@@ -986,8 +1073,11 @@ CREATE TABLE IF NOT EXISTS approval_desk.t1_webauthn_passkey (
 );
 CREATE INDEX IF NOT EXISTS idx_webauthn_person
     ON approval_desk.t1_webauthn_passkey (entity_id, person_token_id, status);
--- G2-B02(c) + G2-B03: Canonicalize legacy public_key_spki_b64 (padding/whitespace) and revoke legacy duplicate ACTIVE rows BEFORE unique index!
+-- G2-B02(c) + G2-B03 + G3-B01 + G3-B02 + G3-m05:
+-- Drop any prior uq_webauthn_active_pubkey BEFORE canonicalizing public_key_spki_b64 (closes Round-1->Round-2 23505 crash),
+-- validate strict Base64 padding regex, deduplicate tenant-wide on (entity_id, public_key_spki_b64), and create tenant-wide unique index!
 DROP TRIGGER IF EXISTS trg_webauthn_passkey_guard ON approval_desk.t1_webauthn_passkey;
+DROP INDEX IF EXISTS approval_desk.uq_webauthn_active_pubkey;
 DO $$
 DECLARE
     r RECORD;
@@ -1000,7 +1090,7 @@ BEGIN
           FROM approval_desk.t1_webauthn_passkey
     LOOP
         v_clean := regexp_replace(COALESCE(r.public_key_spki_b64, ''), '\s+', '', 'g');
-        IF v_clean ~ '^[A-Za-z0-9+/]+=*$' AND (length(v_clean) % 4) IN (0, 2, 3) THEN
+        IF v_clean ~ '^[A-Za-z0-9+/]+={0,2}$' AND (length(v_clean) % 4) IN (0, 2, 3) THEN
             v_padded := v_clean || repeat('=', (4 - (length(v_clean) % 4)) % 4);
             v_canon := replace(encode(decode(v_padded, 'base64'), 'base64'), E'\n', '');
             IF v_canon IS DISTINCT FROM r.public_key_spki_b64 THEN
@@ -1017,7 +1107,7 @@ BEGIN
       FROM (
           SELECT entity_id, credential_id,
                  ROW_NUMBER() OVER (
-                     PARTITION BY entity_id, person_token_id, public_key_spki_b64
+                     PARTITION BY entity_id, public_key_spki_b64
                      ORDER BY sign_count DESC, registered_at_utc DESC, credential_id DESC
                  ) AS rn
             FROM approval_desk.t1_webauthn_passkey
@@ -1028,9 +1118,10 @@ BEGIN
        AND dup.rn > 1;
 END
 $$;
--- PR30-B11 + G2-B03: Prevent duplicate alias credential_ids sharing the same canonical active public key material (closes sign_count split).
+-- PR30-B11 + G2-B03 + G3-B02: Tenant-wide uniqueness on active canonical SPKI public keys so one physical P-256 key
+-- can NEVER split sign_count OR authenticate two distinct principals/signers in quorum/dual-sign flows.
 CREATE UNIQUE INDEX IF NOT EXISTS uq_webauthn_active_pubkey
-    ON approval_desk.t1_webauthn_passkey (entity_id, person_token_id, public_key_spki_b64)
+    ON approval_desk.t1_webauthn_passkey (entity_id, public_key_spki_b64)
     WHERE status = 'ACTIVE';
 CREATE OR REPLACE FUNCTION approval_desk.fn_guard_webauthn_passkey() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -1387,7 +1478,8 @@ CREATE TABLE IF NOT EXISTS approval_desk.recovery_quorum_vote (
     UNIQUE (request_id, voter_person_token_id),
     UNIQUE (request_id, voter_principal_key_id)
 );
--- G2-B02(b): Ensure upgraded pre-#30 installs enforce composite tenant-bound FK on recovery_quorum_vote!
+-- G2-B02(b) + G3-B01: Ensure upgraded pre-#30 installs enforce composite tenant-bound FK on recovery_quorum_vote
+-- using NOT VALID first so hostile legacy cross-tenant rows never abort migration while all new writes fail 23503!
 DO $$
 BEGIN
     IF NOT EXISTS (
@@ -1399,7 +1491,22 @@ BEGIN
         ALTER TABLE approval_desk.recovery_quorum_vote
             ADD CONSTRAINT fk_rec_vote_request_tenant
             FOREIGN KEY (entity_id, request_id)
-            REFERENCES approval_desk.recovery_quorum_request (entity_id, request_id);
+            REFERENCES approval_desk.recovery_quorum_request (entity_id, request_id)
+            NOT VALID;
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'fk_rec_vote_request_tenant'
+          AND conrelid = 'approval_desk.recovery_quorum_vote'::regclass
+          AND NOT convalidated
+    ) AND NOT EXISTS (
+        SELECT 1 FROM approval_desk.recovery_quorum_vote v
+        LEFT JOIN approval_desk.recovery_quorum_request r
+          ON r.entity_id = v.entity_id AND r.request_id = v.request_id
+        WHERE r.request_id IS NULL
+    ) THEN
+        ALTER TABLE approval_desk.recovery_quorum_vote
+            VALIDATE CONSTRAINT fk_rec_vote_request_tenant;
     END IF;
 END
 $$;
@@ -1512,10 +1619,53 @@ CREATE TABLE IF NOT EXISTS approval_desk.r2d_bank_recall_alert (
 ALTER TABLE approval_desk.r2d_bank_recall_alert
     ALTER COLUMN unwind_ref DROP NOT NULL;
 DROP TRIGGER IF EXISTS trg_r2d_bank_recall_immutable ON approval_desk.r2d_bank_recall_alert;
+-- G3-M11(f): Preserve union of dispatched_refs (and non-null unwind_ref) before deduplicating legacy recall alerts.
+WITH ranked AS (
+    SELECT alert_id, entity_id, root_ref, unwind_ref, dispatched_refs,
+           ROW_NUMBER() OVER (
+               PARTITION BY entity_id, root_ref
+               ORDER BY (unwind_ref IS NOT NULL) DESC, created_at_utc ASC, alert_id ASC
+           ) AS rn
+      FROM approval_desk.r2d_bank_recall_alert
+),
+merged_refs AS (
+    SELECT entity_id, root_ref,
+           ARRAY(
+               SELECT DISTINCT ref_id
+                 FROM unnest(
+                     ARRAY(
+                         SELECT unnest(r2.dispatched_refs)
+                           FROM ranked r2
+                          WHERE r2.entity_id = r1.entity_id
+                            AND r2.root_ref = r1.root_ref
+                     )
+                 ) AS ref_id
+                ORDER BY ref_id
+           ) AS all_refs
+      FROM ranked r1
+     WHERE r1.rn = 1
+       AND EXISTS (
+           SELECT 1 FROM ranked r3
+            WHERE r3.entity_id = r1.entity_id
+              AND r3.root_ref = r1.root_ref
+              AND r3.rn > 1
+       )
+)
+UPDATE approval_desk.r2d_bank_recall_alert a
+   SET dispatched_refs = m.all_refs
+  FROM ranked r
+  JOIN merged_refs m
+    ON m.entity_id = r.entity_id
+   AND m.root_ref = r.root_ref
+ WHERE a.alert_id = r.alert_id
+   AND r.rn = 1;
 DELETE FROM approval_desk.r2d_bank_recall_alert a
  USING (
      SELECT alert_id,
-            ROW_NUMBER() OVER (PARTITION BY entity_id, root_ref ORDER BY created_at_utc ASC, alert_id ASC) AS rn
+            ROW_NUMBER() OVER (
+                PARTITION BY entity_id, root_ref
+                ORDER BY (unwind_ref IS NOT NULL) DESC, created_at_utc ASC, alert_id ASC
+            ) AS rn
        FROM approval_desk.r2d_bank_recall_alert
  ) d
  WHERE a.alert_id = d.alert_id
@@ -1568,10 +1718,27 @@ CREATE TABLE IF NOT EXISTS approval_desk.ignored_card_dedup_key (
         'CARD_4_OPTIONS_FIRST', 'CARD_5U_UNWIND', 'CARD_5O_SPOT_OVERRIDE', 'CARD_5T_TRUTH_CONFLICT'
     )),
     ignored_delta INTEGER NOT NULL CHECK (ignored_delta >= 0),
+    created_delta INTEGER NOT NULL DEFAULT 0 CHECK (created_delta >= 0),
     recorded_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (entity_id, dedup_key)
 );
+-- G3-m04: Add created_delta cleanly on upgraded DBs (backfilling ignored_delta on legacy rows once when column is added).
 DROP TRIGGER IF EXISTS trg_ignored_dedup_immutable ON approval_desk.ignored_card_dedup_key;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'approval_desk'
+          AND table_name = 'ignored_card_dedup_key'
+          AND column_name = 'created_delta'
+    ) THEN
+        ALTER TABLE approval_desk.ignored_card_dedup_key
+            ADD COLUMN created_delta INTEGER NOT NULL DEFAULT 0 CHECK (created_delta >= 0);
+        UPDATE approval_desk.ignored_card_dedup_key
+           SET created_delta = ignored_delta;
+    END IF;
+END
+$$;
 CREATE TRIGGER trg_ignored_dedup_immutable
     BEFORE UPDATE OR DELETE ON approval_desk.ignored_card_dedup_key
     FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
@@ -1594,6 +1761,8 @@ CREATE TABLE IF NOT EXISTS approval_desk.m4_cfo_read_grant (
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     CONSTRAINT chk_m4_cfo_grant_actor CHECK (person_token_id IS NOT NULL OR agent_id IS NOT NULL)
 );
+-- G3-B01: Add chk_m4_cfo_grant_actor NOT VALID first so Round-1 actorless legacy grants never abort upgrade,
+-- while all new writes fail 23514 immediately; validate when table has zero actorless legacy rows.
 DO $$
 BEGIN
     IF NOT EXISTS (
@@ -1603,7 +1772,20 @@ BEGIN
     ) THEN
         ALTER TABLE approval_desk.m4_cfo_read_grant
             ADD CONSTRAINT chk_m4_cfo_grant_actor
-            CHECK (person_token_id IS NOT NULL OR agent_id IS NOT NULL);
+            CHECK (person_token_id IS NOT NULL OR agent_id IS NOT NULL)
+            NOT VALID;
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'chk_m4_cfo_grant_actor'
+          AND conrelid = 'approval_desk.m4_cfo_read_grant'::regclass
+          AND NOT convalidated
+    ) AND NOT EXISTS (
+        SELECT 1 FROM approval_desk.m4_cfo_read_grant
+        WHERE person_token_id IS NULL AND agent_id IS NULL
+    ) THEN
+        ALTER TABLE approval_desk.m4_cfo_read_grant
+            VALIDATE CONSTRAINT chk_m4_cfo_grant_actor;
     END IF;
 END
 $$;
@@ -1631,7 +1813,7 @@ BEGIN
       FROM approval_desk.m4_cfo_read_grant g
      WHERE g.entity_id = v_ent
        AND g.token_sha256 = v_hash
-       AND g.expires_at_utc >= transaction_timestamp()
+       AND g.expires_at_utc >= clock_timestamp()
      LIMIT 1;
     IF NOT FOUND THEN
         RETURN NULL;
@@ -1687,6 +1869,8 @@ $$;
 
 -- View 1 (M-07): Realized margin and cash timeline driven by parameterized entity/pack COA account_class
 -- (6xx/7xx/9xx non-operating accounts are explicitly classified NON_OPERATING_* and never miscategorized as COGS).
+-- G3-M11(e): Drop prior view first and widen realized_margin_bps to NUMERIC(38,0) to prevent BIGINT overflow (22003).
+DROP VIEW IF EXISTS approval_desk.v_m4_realized_margin_cash_timeline;
 CREATE OR REPLACE VIEW approval_desk.v_m4_realized_margin_cash_timeline
 WITH (security_barrier = true) AS
 WITH active_pack_legs AS (
@@ -1776,8 +1960,8 @@ SELECT
     (realized_revenue_minor::NUMERIC - realized_cost_minor::NUMERIC)::BIGINT AS realized_margin_minor,
     CASE
         WHEN realized_revenue_minor > 0
-            THEN DIV((realized_revenue_minor::NUMERIC - realized_cost_minor::NUMERIC) * 10000, realized_revenue_minor::NUMERIC)::BIGINT
-        ELSE 0::BIGINT
+            THEN DIV((realized_revenue_minor::NUMERIC - realized_cost_minor::NUMERIC) * 10000, realized_revenue_minor::NUMERIC)::NUMERIC(38, 0)
+        ELSE 0::NUMERIC(38, 0)
     END AS realized_margin_bps,
     net_cash_delta_minor,
     SUM(net_cash_delta_minor::NUMERIC) OVER (
@@ -1966,7 +2150,8 @@ WHERE r.status = 'PENDING_BOARD_QUORUM'
   AND sp.entity_id = approval_desk.fn_m4_verified_cfo_entity();
 
 -- View 5: A-04 module rung status & exact rolling 30d KST outcome health
--- G2-B01 + G2-M10 + G2-M11(e): Drop prior view first; widen reversals_30d_won_minor to NUMERIC(38,0); include post-settlement reversal obs.
+-- G2-B01 + G2-M10 + G2-M11(e) + G3-B03: Drop prior view first; widen reversals_30d_won_minor to NUMERIC(38,0);
+-- decouple 30d settlement denominator (settled_on) from 30d reversal observations (observed_at_utc in KST) with per-event MAX escalation!
 DROP VIEW IF EXISTS approval_desk.v_m4_a04_module_rung_status;
 CREATE OR REPLACE VIEW approval_desk.v_m4_a04_module_rung_status
 WITH (security_barrier = true) AS
@@ -1987,31 +2172,56 @@ WITH latest_ent AS (
       AND entity_id = approval_desk.fn_m4_verified_cfo_entity()
     ORDER BY entity_id, module_id, valid_from_seq DESC
 ),
-outcomes_30d AS (
+settled_30d AS (
     SELECT
         o.entity_id,
         o.module_id,
-        COUNT(*)::INTEGER AS settled_30d_count,
-        COUNT(*) FILTER (WHERE o.had_reversal = TRUE OR obs.obs_id IS NOT NULL)::INTEGER AS reversals_30d_count,
+        COUNT(*)::INTEGER AS settled_30d_count
+    FROM approval_desk.crutch_settled_outcome o
+    WHERE o.entity_id = approval_desk.fn_m4_verified_cfo_entity()
+      AND o.settled_on BETWEEN ((now() AT TIME ZONE 'Asia/Seoul')::date - 29)
+                           AND (now() AT TIME ZONE 'Asia/Seoul')::date
+    GROUP BY o.entity_id, o.module_id
+),
+obs_per_event_30d AS (
+    SELECT
+        r.entity_id,
+        r.module_id,
+        r.action_spec,
+        r.settled_event_ref,
+        MAX(r.reversal_won_minor) AS max_obs_won
+    FROM approval_desk.crutch_outcome_reversal_obs r
+    WHERE r.entity_id = approval_desk.fn_m4_verified_cfo_entity()
+      AND (r.observed_at_utc AT TIME ZONE 'Asia/Seoul')::date BETWEEN ((now() AT TIME ZONE 'Asia/Seoul')::date - 29)
+                                                                 AND (now() AT TIME ZONE 'Asia/Seoul')::date
+    GROUP BY r.entity_id, r.module_id, r.action_spec, r.settled_event_ref
+),
+reversals_30d AS (
+    SELECT
+        o.entity_id,
+        o.module_id,
+        COUNT(*)::INTEGER AS reversals_30d_count,
         COALESCE(
             SUM(
-                CASE
-                    WHEN o.had_reversal = TRUE THEN o.reversal_won_minor::NUMERIC
-                    WHEN obs.obs_id IS NOT NULL THEN obs.reversal_won_minor::NUMERIC
-                    ELSE 0::NUMERIC
-                END
+                GREATEST(
+                    CASE WHEN o.had_reversal = TRUE AND o.settled_on BETWEEN ((now() AT TIME ZONE 'Asia/Seoul')::date - 29) AND (now() AT TIME ZONE 'Asia/Seoul')::date
+                         THEN o.reversal_won_minor::NUMERIC ELSE 0::NUMERIC END,
+                    COALESCE(obs.max_obs_won::NUMERIC, 0::NUMERIC)
+                )
             ),
             0::NUMERIC
         )::NUMERIC(38, 0) AS reversals_30d_won_minor
     FROM approval_desk.crutch_settled_outcome o
-    LEFT JOIN approval_desk.crutch_outcome_reversal_obs obs
+    LEFT JOIN obs_per_event_30d obs
       ON obs.entity_id = o.entity_id
      AND obs.module_id = o.module_id
      AND obs.action_spec = o.action_spec
      AND obs.settled_event_ref = o.event_id
     WHERE o.entity_id = approval_desk.fn_m4_verified_cfo_entity()
-      AND o.settled_on BETWEEN ((now() AT TIME ZONE 'Asia/Seoul')::date - 29)
-                           AND (now() AT TIME ZONE 'Asia/Seoul')::date
+      AND (
+          (o.had_reversal = TRUE AND o.settled_on BETWEEN ((now() AT TIME ZONE 'Asia/Seoul')::date - 29) AND (now() AT TIME ZONE 'Asia/Seoul')::date)
+          OR obs.settled_event_ref IS NOT NULL
+      )
     GROUP BY o.entity_id, o.module_id
 ),
 latest_fb AS (
@@ -2035,14 +2245,15 @@ SELECT
     e.eval_passed,
     e.graduated_action_specs,
     cardinality(e.graduated_action_specs)::INTEGER AS graduated_action_count,
-    COALESCE(o.settled_30d_count, 0)::INTEGER AS settled_30d_count,
-    COALESCE(o.reversals_30d_count, 0)::INTEGER AS reversals_30d_count,
-    COALESCE(o.reversals_30d_won_minor, 0::NUMERIC)::NUMERIC(38, 0) AS reversals_30d_won_minor,
+    COALESCE(s.settled_30d_count, 0)::INTEGER AS settled_30d_count,
+    COALESCE(rv.reversals_30d_count, 0)::INTEGER AS reversals_30d_count,
+    COALESCE(rv.reversals_30d_won_minor, 0::NUMERIC)::NUMERIC(38, 0) AS reversals_30d_won_minor,
     f.latest_fallback_at_utc,
     COALESCE(f.total_fallback_count, 0)::INTEGER AS total_fallback_count
 FROM latest_ent e
 LEFT JOIN approval_desk.a04_module_catalog c ON c.module_id = e.module_id
-LEFT JOIN outcomes_30d o ON o.entity_id = e.entity_id AND o.module_id = e.module_id
+LEFT JOIN settled_30d s ON s.entity_id = e.entity_id AND s.module_id = e.module_id
+LEFT JOIN reversals_30d rv ON rv.entity_id = e.entity_id AND rv.module_id = e.module_id
 LEFT JOIN latest_fb f ON f.entity_id = e.entity_id AND f.module_id = e.module_id;
 
 -- ============================================================================
