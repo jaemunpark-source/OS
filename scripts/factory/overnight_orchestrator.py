@@ -576,12 +576,12 @@ TOP_LEVEL_CLASS_RX = re.compile(
 )
 TOP_LEVEL_TYPE_DECL_RX = re.compile(
     r"(?:^|[\n;])[ \t]*"
-    r"((?:(?:public|private|internal|protected|open|final|abstract|sealed|data|value|enum|annotation|expect|actual)[ \t\n]+)*)"
-    r"(class|object)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b"
+    r"((?:(?:public|private|internal|protected|open|final|abstract|sealed|data|value|enum|annotation|fun|expect|actual)[ \t\n]+)*)"
+    r"(class|object|interface)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
 NESTED_TYPE_DECL_RX = re.compile(
-    r"\b(?:(?:public|private|internal|protected|open|final|abstract|sealed|data|value|enum|annotation|inner)[ \t\n]+)*"
-    r"(class|object)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b"
+    r"\b(?:(?:public|private|internal|protected|open|final|abstract|sealed|data|value|enum|annotation|fun|inner)[ \t\n]+)*"
+    r"(class|object|interface)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
 TEST_ANNOTATION_RX = re.compile(
     r"@(?:[A-Za-z0-9_.]+\.)?(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b"
@@ -614,9 +614,6 @@ SETUP_STACK_MARKERS = (
     "ClassBasedTestDescriptor.instantiateTestClass",
     "TestMethodTestDescriptor.prepare",
     "NodeTestTask.prepare",
-    # JUnit 4 lifecycle (@Before/@BeforeClass/@After/@AfterClass)
-    "org.junit.internal.runners.statements.RunBefores",
-    "org.junit.internal.runners.statements.RunAfters",
 )
 
 
@@ -831,7 +828,7 @@ def _extract_brace_body_after(masked: str, start_idx: int, limit_idx: int) -> tu
                     bdepth -= 1
                 j += 1
             return masked[i + 1 : j - 1], j
-        elif pdepth == 0 and adepth == 0 and (ch == ";" or ch == "@"):
+        elif pdepth == 0 and adepth == 0 and ch == ";":
             return "", start_idx
         elif pdepth == 0 and adepth == 0 and (i == start_idx or not (masked[i - 1].isalnum() or masked[i - 1] == "_")):
             kw = re.match(r"(?:fun|val|var|interface|typealias|class|object|package|import)\b", masked[i:limit_idx])
@@ -872,7 +869,9 @@ def extract_kotlin_test_fqcns(kotlin_path: Path) -> list[str]:
     pkg = pkg_m.group(1) if pkg_m else ""
 
     if re.search(
-        r"@(?:[A-Za-z0-9_.]+\.)?(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b[\s\S]{0,200}?\bfun\b",
+        r"@(?:[A-Za-z0-9_.]+\.)?(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b"
+        r"(?:(?!\b(?:class|object|interface)\b|;)[\s\S]){0,200}?"
+        r"\bfun\b(?!\s+interface\b)",
         top_level,
     ):
         raise RuntimeError(
@@ -896,6 +895,8 @@ def extract_kotlin_test_fqcns(kotlin_path: Path) -> list[str]:
         _assert_no_nested_test_classes(kotlin_path.name, body)
         has_test_ann = bool(TEST_ANNOTATION_RX.search(header_region) or TEST_ANNOTATION_RX.search(body))
 
+        if kind == "interface":
+            continue
         if kind == "object":
             if has_test_ann:
                 test_classes.append(cls_name)
@@ -984,16 +985,21 @@ def is_assertion_failure(
         if not method_base or method_base in ("<init>", "<clinit>") or not failure_body.strip():
             return False
         escaped_method = re.escape(method_base)
-        method_frame_rx = re.compile(
-            rf"\bat\s+[A-Za-z0-9_$.]+\.{escaped_method}(?:\$[A-Za-z0-9_$]+)?\s*\("
-        )
-        matched_method = bool(method_frame_rx.search(failure_body))
-        if not matched_method and testcase_classname.strip():
-            escaped_cls = re.escape(testcase_classname.strip())
+        tc_cls = testcase_classname.strip()
+        if tc_cls:
+            escaped_cls = re.escape(tc_cls)
+            method_frame_rx = re.compile(
+                rf"\bat\s+{escaped_cls}(?:\$[^.(\s]+)*\.{escaped_method}(?:\$[A-Za-z0-9_$]+)?\s*\("
+            )
             lambda_frame_rx = re.compile(
                 rf"\bat\s+{escaped_cls}\${escaped_method}\$[A-Za-z0-9_$.]+\s*\("
             )
-            matched_method = bool(lambda_frame_rx.search(failure_body))
+            matched_method = bool(method_frame_rx.search(failure_body) or lambda_frame_rx.search(failure_body))
+        else:
+            method_frame_rx = re.compile(
+                rf"\bat\s+[A-Za-z0-9_$.]+\.{escaped_method}(?:\$[A-Za-z0-9_$]+)?\s*\("
+            )
+            matched_method = bool(method_frame_rx.search(failure_body))
         if not matched_method:
             return False
     return True

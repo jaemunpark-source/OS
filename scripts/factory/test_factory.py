@@ -1806,6 +1806,29 @@ class Sync104ReviewerCiAndRedFirstTests(unittest.TestCase):
                 "                   f'<testcase name=\"rejectsBadInput()\" classname=\"{cls}\">'\n"
                 "                   '<failure type=\"java.lang.AssertionError\" message=\"no stack\"/>'\n"
                 "                   '</testcase></testsuite>',\n"
+                "    'junit4_before': f'<testsuite tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\">'\n"
+                "                     f'<testcase name=\"rejectsBadInput\" classname=\"{cls}\">'\n"
+                "                     '<failure type=\"java.lang.AssertionError\" message=\"junit4 @Before failed\">'\n"
+                "                     f'java.lang.AssertionError: junit4 @Before failed\\n\\tat org.junit.Assert.fail(Assert.java:89)\\n'\n"
+                "                     f'\\tat {cls}.setUp(Test.kt:12)\\n'\n"
+                "                     '\\tat org.junit.internal.runners.statements.RunBefores.evaluate(RunBefores.java:24)'\n"
+                "                     '</failure></testcase></testsuite>',\n"
+                "    'colliding_framework_frame': f'<testsuite tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\">'\n"
+                "                                 f'<testcase name=\"fail\" classname=\"{cls}\">'\n"
+                "                                 '<failure type=\"java.lang.AssertionError\" message=\"setup called Assert.fail\">'\n"
+                "                                 f'java.lang.AssertionError: setup called Assert.fail\\n\\tat org.junit.Assert.fail(Assert.java:89)\\n'\n"
+                "                                 f'\\tat {cls}.setUp(Test.kt:12)\\n'\n"
+                "                                 '\\tat org.junit.internal.runners.statements.RunBefores.evaluate(RunBefores.java:24)'\n"
+                "                                 '</failure></testcase></testsuite>',\n"
+                "    'real_junit4': f'<testsuite tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\">'\n"
+                "                   f'<testcase name=\"rejectsBadInput\" classname=\"{cls}\">'\n"
+                "                   '<failure type=\"java.lang.AssertionError\" message=\"expected 403\">'\n"
+                "                   f'java.lang.AssertionError: expected 403\\n\\tat org.junit.Assert.assertEquals(Assert.java:118)\\n'\n"
+                "                   f'\\tat {cls}.rejectsBadInput(Test.kt:42)\\n'\n"
+                "                   '\\tat org.junit.internal.runners.statements.InvokeMethod.evaluate(InvokeMethod.java:17)\\n'\n"
+                "                   '\\tat org.junit.internal.runners.statements.RunBefores.evaluate(RunBefores.java:26)\\n'\n"
+                "                   '\\tat org.junit.internal.runners.statements.RunAfters.evaluate(RunAfters.java:27)'\n"
+                "                   '</failure></testcase></testsuite>',\n"
                 "    'real_junit5': f'<testsuite tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\">'\n"
                 "                   f'<testcase name=\"rejectsBadInput()\" classname=\"{cls}\">'\n"
                 "                   '<failure type=\"org.opentest4j.AssertionFailedError\" message=\"expected 403\">'\n"
@@ -1821,7 +1844,15 @@ class Sync104ReviewerCiAndRedFirstTests(unittest.TestCase):
             )
             gradlew.chmod(0o755)
 
-            for bad_mode in ("before_each", "before_all", "after_each", "setup_only_no_test_frame", "empty_stack"):
+            for bad_mode in (
+                "before_each",
+                "before_all",
+                "after_each",
+                "setup_only_no_test_frame",
+                "empty_stack",
+                "junit4_before",
+                "colliding_framework_frame",
+            ):
                 with self.assertRaisesRegex(
                     RuntimeError,
                     "RED_BEFORE_GREEN_SETUP_OR_RUNTIME_ERROR",
@@ -1831,10 +1862,11 @@ class Sync104ReviewerCiAndRedFirstTests(unittest.TestCase):
                         wt, [test_rel], worker_env={**dict(os.environ), "JUNIT_MODE": bad_mode}
                     )
 
-            res = verify_acceptance_test_fails_red_before_green(
-                wt, [test_rel], worker_env={**dict(os.environ), "JUNIT_MODE": "real_junit5"}
-            )
-            self.assertEqual(res[test_rel]["failures"], 1)
+            for good_mode in ("real_junit4", "real_junit5"):
+                res = verify_acceptance_test_fails_red_before_green(
+                    wt, [test_rel], worker_env={**dict(os.environ), "JUNIT_MODE": good_mode}
+                )
+                self.assertEqual(res[test_rel]["failures"], 1)
 
     def test_red_before_green_verifies_all_top_level_classes_and_rejects_nested_test_classes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1939,6 +1971,54 @@ class Sync104ReviewerCiAndRedFirstTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "RED_BEFORE_GREEN_NESTED_TEST_CLASS"):
                 extract_kotlin_test_fqcns(inner_test_path)
 
+            # Annotated primary constructor must not blind nested-class detection
+            annotated_ctor_path = wt / "web-workbench/src/test/kotlin/kr/ai/os/workbench/AnnotatedCtorAcceptanceLockedTest.kt"
+            annotated_ctor_path.write_text(
+                "package kr.ai.os.workbench\n"
+                "class AnnotatedCtorAcceptanceLockedTest @Suppress(\"UNUSED\") constructor() {\n"
+                "    @Nested inner class SneakyNested {\n"
+                "        @Test fun passVacuously() { assertTrue(true) }\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "RED_BEFORE_GREEN_NESTED_TEST_CLASS"):
+                extract_kotlin_test_fqcns(annotated_ctor_path)
+
+            # Top-level interface hiding a nested test class must fail closed; benign interface is skipped
+            iface_hidden_path = wt / "web-workbench/src/test/kotlin/kr/ai/os/workbench/InterfaceHiddenAcceptanceLockedTest.kt"
+            iface_hidden_path.write_text(
+                "package kr.ai.os.workbench\n"
+                "interface SneakyHolder {\n"
+                "    class HiddenTest {\n"
+                "        @Test fun vacuousPass() { assertTrue(true) }\n"
+                "    }\n"
+                "}\n"
+                "class InterfaceHiddenAcceptanceLockedTest {\n"
+                "    @Test fun redCase() { assertEquals(403, 200) }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "RED_BEFORE_GREEN_NESTED_TEST_CLASS"):
+                extract_kotlin_test_fqcns(iface_hidden_path)
+
+            # Class-level @Test followed by top-level helper fun and benign interface must be accepted
+            class_ann_path = wt / "web-workbench/src/test/kotlin/kr/ai/os/workbench/ShortTestAcceptanceLockedTest.kt"
+            class_ann_path.write_text(
+                "package kr.ai.os.workbench\n"
+                "interface BenignContract { fun marker(): Int }\n"
+                "@org.testng.annotations.Test\n"
+                "class ShortTestAcceptanceLockedTest {\n"
+                "    fun redCase() { assertEquals(403, 200) }\n"
+                "}\n"
+                "private fun helperUtil(): Int = 1\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                extract_kotlin_test_fqcns(class_ann_path),
+                ["kr.ai.os.workbench.ShortTestAcceptanceLockedTest"],
+            )
+
     def test_parse_prior_review_comment_preserves_multiline_findings(self) -> None:
         pr_stub = {
             "number": 37,
@@ -2012,7 +2092,9 @@ class Sync104ReviewerCiAndRedFirstTests(unittest.TestCase):
                 captured_prompts.append(prompt)
                 return ReviewVerdict("PASS", (), (), (), "Clean.", (), reviewer), ""
 
-            with patch.object(smr, "invoke_reviewer_cli", side_effect=_fake_cli):
+            with patch.object(smr, "pick_reviewer", return_value="codex"), patch.object(
+                smr, "invoke_reviewer_cli", side_effect=_fake_cli
+            ):
                 # Same commit (prior_head == head) MUST fall back to full review (never empty delta diff)
                 v_same, _ = review_local_diff(
                     repo_root=repo,
