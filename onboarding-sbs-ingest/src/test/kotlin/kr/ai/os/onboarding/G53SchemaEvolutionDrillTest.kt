@@ -106,18 +106,19 @@ class G53SchemaEvolutionDrillTest {
             conn.commit()
         }
 
-        // Apply forward v1 -> v2 + V004 FORCE RLS migrations on top of live populated 12-month data with ZERO schema drop.
+        // Apply forward v1 -> v2 + V004 FORCE RLS + V005 CG3/CG4 hardening migrations on top of live populated 12-month data with ZERO schema drop.
         val v2Report = OnboardingDatabaseBootstrap.applyForwardMigrations(cfg)
-        assertEquals(2, v2Report.newlyApplied.size)
+        assertEquals(3, v2Report.newlyApplied.size)
         assertEquals("V003__g53_expand_migrate_evolution_v2", v2Report.newlyApplied[0].migrationId)
         assertEquals("V004__onboarding_force_rls_and_constraints", v2Report.newlyApplied[1].migrationId)
+        assertEquals("V005__onboarding_cg3_cg4_hardening", v2Report.newlyApplied[2].migrationId)
         assertEquals(2, v2Report.alreadyAppliedCount)
-        assertEquals(4, v2Report.currentVersion)
+        assertEquals(5, v2Report.currentVersion)
 
-        // Verify idempotent re-run applies 0 migrations and validates all 4 checksums cleanly.
+        // Verify idempotent re-run applies 0 migrations and validates all 5 checksums cleanly.
         val replayReport = OnboardingDatabaseBootstrap.applyForwardMigrations(cfg)
         assertEquals(0, replayReport.newlyApplied.size)
-        assertEquals(4, replayReport.alreadyAppliedCount)
+        assertEquals(5, replayReport.alreadyAppliedCount)
 
         // Verify 0 data loss across all 12 months + new v2 columns populated and constrained (under FORCE RLS tenant GUC).
         var migratedMonths = 0
