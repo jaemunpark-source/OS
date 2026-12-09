@@ -1090,9 +1090,14 @@ BEGIN
           FROM approval_desk.t1_webauthn_passkey
     LOOP
         v_clean := regexp_replace(COALESCE(r.public_key_spki_b64, ''), '\s+', '', 'g');
-        IF v_clean ~ '^[A-Za-z0-9+/]+={0,2}$' AND (length(v_clean) % 4) IN (0, 2, 3) THEN
-            v_padded := v_clean || repeat('=', (4 - (length(v_clean) % 4)) % 4);
-            v_canon := replace(encode(decode(v_padded, 'base64'), 'base64'), E'\n', '');
+        IF (v_clean ~ '^[A-Za-z0-9+/]+$' AND (length(v_clean) % 4) IN (0, 2, 3))
+           OR (length(v_clean) % 4 = 0 AND v_clean ~ '^[A-Za-z0-9+/]+={1,2}$') THEN
+            BEGIN
+                v_padded := v_clean || repeat('=', (4 - (length(v_clean) % 4)) % 4);
+                v_canon := replace(encode(decode(v_padded, 'base64'), 'base64'), E'\n', '');
+            EXCEPTION WHEN data_exception THEN
+                CONTINUE;
+            END;
             IF v_canon IS DISTINCT FROM r.public_key_spki_b64 THEN
                 UPDATE approval_desk.t1_webauthn_passkey
                    SET public_key_spki_b64 = v_canon

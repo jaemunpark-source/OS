@@ -108,23 +108,32 @@ object ApprovalDeskSchemaBootstrap {
     }
 
     /**
-     * Convenience helper that pre-provisions core periods and immediately restores narrow `approval_desk` grants
-     * under a serialized PostgreSQL session advisory lock window so concurrent DDL callers cannot observe widened
-     * privileges during `DatabasePool.preProvisionPeriods` lockdown (G2-m04, G3-M11(g)).
+     * Atomically pre-provisions core periods, executes core post-extension privilege lockdown, and re-applies narrow
+     * `approval_desk` grants within a single PostgreSQL transaction under `pg_advisory_xact_lock`, preventing any
+     * concurrent privilege-widening gap or partial-commit exposure without modifying `:core-layer0`.
      */
     fun preProvisionPeriodsAndReapplyGrants(cfg: PgConfig, periods: List<kr.ai.os.core.PeriodId>) {
-        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { lockConn ->
-            lockConn.autoCommit = true
-            lockConn.prepareStatement("SELECT pg_advisory_lock(hashtext('approval_desk_grant_lockdown'))").use { ps ->
-                ps.executeQuery().close()
-            }
+        val sorted = periods.map { it.value }.distinct().sorted()
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { adminConn ->
+            adminConn.autoCommit = false
             try {
-                DatabasePool.preProvisionPeriods(cfg, periods)
-                reapplyLeastPrivilegeGrants(cfg)
-            } finally {
-                lockConn.prepareStatement("SELECT pg_advisory_unlock(hashtext('approval_desk_grant_lockdown'))").use { ps ->
+                adminConn.prepareStatement("SELECT pg_advisory_xact_lock(hashtext('approval_desk_grant_lockdown'))").use { ps ->
                     ps.executeQuery().close()
                 }
+                for (p in sorted) {
+                    adminConn.prepareStatement("SELECT fn_ensure_period_partitions(?)").use { ps ->
+                        ps.setString(1, p)
+                        ps.execute()
+                    }
+                }
+                adminConn.createStatement().use { st ->
+                    DatabasePool.enforcePostExtensionPrivilegeLockdown(st, cfg)
+                    applyLeastPrivilegeGrants(st, cfg)
+                }
+                adminConn.commit()
+            } catch (e: Throwable) {
+                runCatching { adminConn.rollback() }.onFailure { e.addSuppressed(it) }
+                throw e
             }
         }
     }

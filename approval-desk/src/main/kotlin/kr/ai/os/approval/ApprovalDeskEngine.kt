@@ -916,7 +916,7 @@ class ApprovalDeskEngine(
                     FROM approval_desk.a04_replay_certificate
                     WHERE entity_id = ?
                       AND module_id = ?
-                      AND cert_kind IN ('R2D_UNDO_REPLAY', 'TWELVE_MONTH_REPLAY')
+                      AND cert_kind = 'R2D_UNDO_REPLAY'
                       AND certificate_sha256 = ?
                     ORDER BY certified_at_utc DESC LIMIT 1
                     """.trimIndent(),
@@ -2530,6 +2530,7 @@ class ApprovalDeskEngine(
                         packId = mPack,
                         recordType = mRecType,
                         currencyCode = mCcy,
+                        minorUnitScale = mScale,
                         since24h = since24h,
                         effNow = effNow,
                     )
@@ -2744,7 +2745,7 @@ class ApprovalDeskEngine(
                     }
                 }
                 if (req.planTier == PlanTier.TIER_A_MANDATE_CHILD) {
-                    verifyParentMandateContainment(
+                    val parentValidFromSeq = verifyParentMandateContainment(
                         conn = conn,
                         entityId = req.entityId,
                         parentMandateId = req.parentMandateId!!,
@@ -2754,6 +2755,13 @@ class ApprovalDeskEngine(
                         planValidToUtc = req.validToUtc,
                         allowedSteps = req.allowedSteps,
                         nowUtc = req.nowUtc,
+                    )
+                    assertCrutchGraduatedMandateBinding(
+                        moduleId = req.moduleId,
+                        ent = ent,
+                        parentMandateId = req.parentMandateId,
+                        parentValidFromSeq = parentValidFromSeq,
+                        steps = req.allowedSteps,
                     )
                 }
                 conn.commit()
@@ -2798,7 +2806,7 @@ class ApprovalDeskEngine(
             return writeGate.withEntityChainTx(req.entityId, requestedNowUtc = req.nowUtc) { tx ->
                 val exec = tx.moduleExecutor()
                 if (req.planTier == PlanTier.TIER_A_MANDATE_CHILD) {
-                    verifyParentMandateContainment(
+                    val parentValidFromSeq = verifyParentMandateContainment(
                         exec = exec,
                         entityId = req.entityId,
                         parentMandateId = req.parentMandateId!!,
@@ -2808,6 +2816,14 @@ class ApprovalDeskEngine(
                         planValidToUtc = req.validToUtc,
                         allowedSteps = req.allowedSteps,
                         nowUtc = tx.effNow,
+                    )
+                    val entInTx = loadEntitlementForRouter(exec, req.entityId, req.moduleId)
+                    assertCrutchGraduatedMandateBinding(
+                        moduleId = req.moduleId,
+                        ent = entInTx,
+                        parentMandateId = req.parentMandateId,
+                        parentValidFromSeq = parentValidFromSeq,
+                        steps = req.allowedSteps,
                     )
                 }
                 exec.executeModuleOwnedWrite(
@@ -3073,6 +3089,7 @@ class ApprovalDeskEngine(
                     packId = step.packId,
                     recordType = step.recordType,
                     currencyCode = ccy,
+                    minorUnitScale = planScale,
                     since24h = since24h,
                     effNow = effNow,
                 )
@@ -3083,6 +3100,7 @@ class ApprovalDeskEngine(
                     packId = "sys.core",
                     recordType = "sys.execution_plan",
                     currencyCode = ccy,
+                    minorUnitScale = planScale,
                     since24h = since24h,
                     effNow = effNow,
                 )
@@ -3142,16 +3160,24 @@ class ApprovalDeskEngine(
             }
         }
         if (tier == PlanTier.TIER_A_MANDATE_CHILD) {
-            verifyParentMandateContainment(
+            val parentMandateId = plan["parent_mandate_id"] as String
+            val parentValidFromSeq = verifyParentMandateContainment(
                 exec = exec,
                 entityId = entityId,
-                parentMandateId = plan["parent_mandate_id"] as String,
+                parentMandateId = parentMandateId,
                 aggregateCapMinor = cap,
                 currencyCode = ccy,
                 minorUnitScale = planScale,
                 planValidToUtc = validTo,
                 allowedSteps = steps,
                 nowUtc = effNow,
+            )
+            assertCrutchGraduatedMandateBinding(
+                moduleId = planModuleId,
+                ent = ent,
+                parentMandateId = parentMandateId,
+                parentValidFromSeq = parentValidFromSeq,
+                steps = steps,
             )
         }
 
@@ -3272,15 +3298,53 @@ class ApprovalDeskEngine(
         StaffAiAndSplittingGuard.assertNoDirectWorkspaceCommitOrSign(originSurface, "COMMIT")
         CanonicalJson.assertNoFloats(stepPayload)
         AntiSurveillanceAndF12Guard.assertNoSurveillanceOrPhase1HeldTelemetry(stepPayload, "plan_child.payload")
+        CanonicalJson.assertStructuredPayloadOnly(stepPayload, "plan_child.payload")
         if (amountMinor <= 0L) {
             throw Layer0Error("ERR_INVALID_AMOUNT", "Plan child step amountMinor must be > 0, got $amountMinor")
         }
         WriteGate.assertBalancedLegs(legs)
+        if (requestedLane !in setOf(ApprovalLane.COMMIT_5A, ApprovalLane.STAGE_5C_DEPT)) {
+            throw Layer0Error(
+                "ERR_PLAN_UNSUPPORTED_LANE",
+                "Plan child execution only supports COMMIT_5A or STAGE_5C_DEPT (got $requestedLane)",
+            )
+        }
 
-        var stage5cBundle: SubmitBundle? = null
-        val txDecision = writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
-            val exec = tx.moduleExecutor()
-            val effNow = tx.effNow
+        val childRecordId = UUID.randomUUID()
+        val preflightStageBundle = if (requestedLane == ApprovalLane.STAGE_5C_DEPT) {
+            buildTierAPlanChildStageBundleIfEligible(
+                entityId = entityId,
+                planId = planId,
+                actor = actor,
+                partyId = partyId,
+                amountMinor = amountMinor,
+                unitPriceDriftBps = unitPriceDriftBps,
+                nowUtc = nowUtc,
+                attributedPeriod = attributedPeriod,
+                bookId = bookId,
+                compartmentId = compartmentId,
+                legs = legs,
+                stepPayload = stepPayload,
+                taint = taint,
+                itemId = itemId,
+                childRecordId = childRecordId,
+            )
+        } else {
+            null
+        }
+        val preStagedProposalId: UUID? = preflightStageBundle?.let { pendingStage ->
+            writeGate.submit(pendingStage).stagedProposalId
+                ?: throw Layer0Error("ERR_STAGE_PROPOSAL_FAILED", "Tier-A 5C child step failed to stage proposal")
+        }
+
+        try {
+            return writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
+                val exec = tx.moduleExecutor()
+                val effNow = tx.effNow
+                fun invalidatePreStagedInTxIfPresent(reason: String) {
+                    val pid = preStagedProposalId ?: return
+                    sealPlanChildCompensationInTx(tx, planId, pid, reason)
+                }
             val shadowPolicy = loadEntityShadowPolicy(exec, entityId)
             if (shadowPolicy.applicationFrozen) {
                 throw Layer0Error("ERR_APPLICATION_FROZEN", "Entity '${entityId.value}' application is frozen (${shadowPolicy.freezeReasonCode})")
@@ -3380,6 +3444,7 @@ class ApprovalDeskEngine(
             }
             data class ParentMandateRuntime(
                 val mandateId: String,
+                val validFromSeq: Long,
                 val rollingCapMinor: Long,
                 val windowKind: String,
                 val currencyCode: String,
@@ -3390,7 +3455,7 @@ class ApprovalDeskEngine(
                 val parentMandateId = plan["parent_mandate_id"] as String
                 val parentRow = exec.queryReadOnly(
                     """
-                    SELECT valid_to_utc, rolling_cap_minor, window_kind, currency_code, minor_unit_scale
+                    SELECT valid_from_seq, valid_to_utc, rolling_cap_minor, window_kind, currency_code, minor_unit_scale
                     FROM public.b3a_blanket_mandate
                     WHERE entity_id = ? AND mandate_id = ? AND valid_to_seq IS NULL
                     ORDER BY valid_from_seq DESC LIMIT 1
@@ -3409,6 +3474,7 @@ class ApprovalDeskEngine(
                         } else {
                             ParentMandateRuntime(
                                 mandateId = parentMandateId,
+                                validFromSeq = rs.getLong("valid_from_seq"),
                                 rollingCapMinor = rs.getLong("rolling_cap_minor"),
                                 windowKind = rs.getString("window_kind"),
                                 currencyCode = rs.getString("currency_code"),
@@ -3431,6 +3497,7 @@ class ApprovalDeskEngine(
                     ps.setTimestamp(1, Timestamp.from(effNow))
                     ps.setObject(2, planId)
                 }
+                invalidatePreStagedInTxIfPresent("PLAN_INTERRUPT_UNLISTED_COUNTERPARTY")
                 return@withEntityChainTx LaneRouteDecision(
                     lane = ApprovalLane.STAGE_5C_DEPT,
                     cardPattern = CardPattern.STANDARD,
@@ -3448,6 +3515,16 @@ class ApprovalDeskEngine(
                         "Crutch module '$planModuleId' step (recordType='${matchingStep.recordType}', actionSpec='${matchingStep.actionSpec}') fell back or is not graduated for COMMIT_5A (G3-B05)",
                     )
                 }
+            }
+            if (tier == PlanTier.TIER_A_MANDATE_CHILD && planEnt != null && planEnt.autonomyPolicyClass == "OUTCOME_GATED_CRUTCH") {
+                val pInfo = parentMandateInfo!!
+                assertCrutchGraduatedMandateBinding(
+                    moduleId = planModuleId,
+                    ent = planEnt,
+                    parentMandateId = pInfo.mandateId,
+                    parentValidFromSeq = pInfo.validFromSeq,
+                    steps = listOf(matchingStep),
+                )
             }
             // G3-B05(d): Forbid cash legs (isCashLeg=true OR COA CASH account) on COMMIT_5A plan child execution!
             if (effectiveLane == ApprovalLane.COMMIT_5A) {
@@ -3498,6 +3575,7 @@ class ApprovalDeskEngine(
                     ps.setTimestamp(1, Timestamp.from(effNow))
                     ps.setObject(2, planId)
                 }
+                invalidatePreStagedInTxIfPresent("PLAN_INTERRUPT_UNLISTED_COUNTERPARTY")
                 return@withEntityChainTx LaneRouteDecision(
                     lane = ApprovalLane.STAGE_5C_DEPT,
                     cardPattern = CardPattern.STANDARD,
@@ -3527,6 +3605,7 @@ class ApprovalDeskEngine(
                     ps.setTimestamp(1, Timestamp.from(effNow))
                     ps.setObject(2, planId)
                 }
+                invalidatePreStagedInTxIfPresent("PLAN_INTERRUPT_PRICE_OR_STEP_CAP_BREACH")
                 return@withEntityChainTx LaneRouteDecision(
                     lane = ApprovalLane.STAGE_5C_DEPT,
                     cardPattern = CardPattern.STANDARD,
@@ -3575,6 +3654,7 @@ class ApprovalDeskEngine(
                     ps.setTimestamp(1, Timestamp.from(effNow))
                     ps.setObject(2, planId)
                 }
+                invalidatePreStagedInTxIfPresent("PLAN_INTERRUPT_UNLISTED_ITEM")
                 return@withEntityChainTx LaneRouteDecision(
                     lane = ApprovalLane.STAGE_5C_DEPT,
                     cardPattern = CardPattern.STANDARD,
@@ -3690,6 +3770,13 @@ class ApprovalDeskEngine(
                 }
             }
 
+            if (effectiveLane == ApprovalLane.STAGE_5C_DEPT && tier != PlanTier.TIER_B_DEPT_FRAMING && preStagedProposalId == null) {
+                throw Layer0Error(
+                    "ERR_PLAN_CONCURRENT_STATE_CHANGE",
+                    "Tier-A plan $planId became eligible concurrently during STAGE_5C_DEPT; retry to stage proposal before quota debit",
+                )
+            }
+
             val nextStatus = if (newConsumed == cap) "EXHAUSTED" else "ACTIVE_COMMITTED"
             val mergedPayload = LinkedHashMap<String, Any?>(safeStepPayload).apply {
                 put("plan_id", planId.toString())
@@ -3698,8 +3785,10 @@ class ApprovalDeskEngine(
                 put("amount_minor", effectiveAmountMinor)
                 put("unit_price_drift_bps", unitPriceDriftBps)
                 put("new_consumed_minor", newConsumed)
+                if (preStagedProposalId != null) {
+                    put("staged_proposal_id", preStagedProposalId.toString())
+                }
             }
-            val childRecordId = UUID.randomUUID()
             val committed = tx.commitEventWithAct(
                 actKind = if (effectiveLane == ApprovalLane.COMMIT_5A) "COMMIT:PLAN_CHILD_5A" else "STAGE:PLAN_CHILD_5C",
                 outcome = "COMMITTED",
@@ -3746,19 +3835,21 @@ class ApprovalDeskEngine(
                 )
             }
 
-            for (cp in stepCounterparties) {
-                StaffAiAndSplittingGuard.recordSpendInTx(
-                    exec = exec,
-                    entityId = entityId,
-                    counterpartyId = cp,
-                    contractId = effectiveStepContractId,
-                    recordType = matchingStep.recordType,
-                    functionalKrwMinor = effectiveFunctionalKrw,
-                    recordedAtUtc = effNow,
-                    eventId = committed.eventId,
-                    stagedProposalId = null,
-                    authorityActId = committed.actId,
-                )
+            if (effectiveLane == ApprovalLane.COMMIT_5A) {
+                for (cp in stepCounterparties) {
+                    StaffAiAndSplittingGuard.recordSpendInTx(
+                        exec = exec,
+                        entityId = entityId,
+                        counterpartyId = cp,
+                        contractId = effectiveStepContractId,
+                        recordType = matchingStep.recordType,
+                        functionalKrwMinor = effectiveFunctionalKrw,
+                        recordedAtUtc = effNow,
+                        eventId = committed.eventId,
+                        stagedProposalId = null,
+                        authorityActId = committed.actId,
+                    )
+                }
             }
 
             recordObjectInterventionInTx(
@@ -3787,30 +3878,6 @@ class ApprovalDeskEngine(
                 ps.setObject(4, planId)
             }
 
-            if (effectiveLane == ApprovalLane.STAGE_5C_DEPT && tier != PlanTier.TIER_B_DEPT_FRAMING) {
-                // G3-M07: Stage a real public.staged_proposal for Tier-A 5C child steps so managers can review & sign it on Card 1 / Card 2!
-                stage5cBundle = SubmitBundle(
-                    entityId = entityId,
-                    actor = actor,
-                    packId = matchingStep.packId,
-                    moduleId = planModuleId ?: "OPS-01",
-                    recordType = matchingStep.recordType,
-                    recordId = childRecordId,
-                    occurredOn = effNow.atZone(KST).toLocalDate(),
-                    attributedPeriod = effPeriod,
-                    bookId = bookId,
-                    compartmentId = compartmentId,
-                    stageAsProposal = true,
-                    uiLaneLabel = "5C",
-                    exposureMinor = effectiveAmountMinor,
-                    currencyCode = ccy,
-                    payload = mergedPayload + ("plan_stage_event_id" to committed.eventId.toString()),
-                    taint = taint,
-                    legs = legs,
-                    nowUtc = effNow,
-                )
-            }
-
             LaneRouteDecision(
                 lane = effectiveLane,
                 cardPattern = if (effectiveLane == ApprovalLane.COMMIT_5A) null else CardPattern.SIGN_BATCH,
@@ -3818,15 +3885,279 @@ class ApprovalDeskEngine(
                 reasonCode = if (effectiveLane == ApprovalLane.COMMIT_5A) "PLAN_TIER_A_AUTO_5A" else "PLAN_TIER_B_STAGE_5C",
                 committedEventId = committed.eventId,
                 committedActId = committed.actId,
+                stagedProposalId = preStagedProposalId,
             )
+            }
+        } catch (e: Throwable) {
+            if (preStagedProposalId != null) {
+                compensatePlanChildStagedProposal(entityId, planId, preStagedProposalId, nowUtc, e)
+            }
+            throw e
         }
-        val pendingStage = stage5cBundle
-        return if (pendingStage != null) {
-            val stagedChild = writeGate.submit(pendingStage)
-            txDecision.copy(stagedProposalId = stagedChild.stagedProposalId)
-        } else {
-            txDecision
+    }
+
+    private fun buildTierAPlanChildStageBundleIfEligible(
+        entityId: EntityId,
+        planId: UUID,
+        actor: ActorRef,
+        partyId: String,
+        amountMinor: Long,
+        unitPriceDriftBps: Int,
+        nowUtc: Instant,
+        attributedPeriod: PeriodId?,
+        bookId: String,
+        compartmentId: String,
+        legs: List<LedgerLegInput>,
+        stepPayload: Map<String, Any?>,
+        taint: TaintEnvelope,
+        itemId: String?,
+        childRecordId: UUID,
+    ): SubmitBundle? {
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            try {
+                ApprovalDeskRls.setEntityContextInTx(conn, entityId)
+                val shadowPolicy = loadEntityShadowPolicy(conn, entityId)
+                if (shadowPolicy.applicationFrozen) {
+                    conn.commit()
+                    return null
+                }
+                val lastRecordedAt = conn.prepareStatement(
+                    "SELECT last_recorded_at FROM t3.entity_chain_head WHERE entity_id = ? AND chain_id = 'default'",
+                ).use { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.executeQuery().use { rs -> if (rs.next()) rs.getTimestamp(1)?.toInstant() else null }
+                }
+                val preflightNow = if (lastRecordedAt != null && nowUtc.isBefore(lastRecordedAt)) lastRecordedAt else nowUtc
+                val planRow = conn.prepareStatement(
+                    """
+                    SELECT ep.plan_tier, ep.aggregate_cap_minor, ep.consumed_minor,
+                           ep.currency_code, ep.minor_unit_scale, ep.allowed_steps_json,
+                           ep.valid_from_utc, ep.valid_to_utc, ep.status,
+                           sp.module_id, sp.bundle_payload_json->>'attributed_period' AS staged_period
+                    FROM approval_desk.execution_plan ep
+                    LEFT JOIN public.staged_proposal sp
+                      ON sp.entity_id = ep.entity_id AND sp.proposal_id = ep.staged_proposal_id
+                    WHERE ep.entity_id = ? AND ep.plan_id = ?
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.setObject(2, planId)
+                    ps.executeQuery().use { rs ->
+                        if (!rs.next()) {
+                            null
+                        } else {
+                            mapOf(
+                                "tier" to PlanTier.valueOf(rs.getString("plan_tier")),
+                                "cap" to rs.getLong("aggregate_cap_minor"),
+                                "consumed" to rs.getLong("consumed_minor"),
+                                "ccy" to rs.getString("currency_code"),
+                                "scale" to rs.getShort("minor_unit_scale"),
+                                "steps" to parsePlanSteps(rs.getString("allowed_steps_json")),
+                                "valid_from" to rs.getTimestamp("valid_from_utc").toInstant(),
+                                "valid_to" to rs.getTimestamp("valid_to_utc").toInstant(),
+                                "status" to rs.getString("status"),
+                                "module_id" to rs.getString("module_id"),
+                                "staged_period" to rs.getString("staged_period"),
+                            )
+                        }
+                    }
+                }
+                if (planRow == null || planRow["status"] != "ACTIVE_COMMITTED") {
+                    conn.commit()
+                    return null
+                }
+                val tier = planRow["tier"] as PlanTier
+                if (tier == PlanTier.TIER_B_DEPT_FRAMING) {
+                    conn.commit()
+                    return null
+                }
+                val planModuleId = planRow["module_id"] as? String
+                if (planModuleId != null) {
+                    val ent = loadEntitlementForRouter(conn, entityId, planModuleId)
+                    if (ent == null || ent.activationState != "LIVE" || !ent.evalPassed || ent.evalRung == "RUNG_1_READ") {
+                        conn.commit()
+                        return null
+                    }
+                }
+                val validFrom = planRow["valid_from"] as Instant
+                val validTo = planRow["valid_to"] as Instant
+                if (preflightNow.isBefore(validFrom) || preflightNow.isAfter(validTo)) {
+                    conn.commit()
+                    return null
+                }
+                @Suppress("UNCHECKED_CAST")
+                val steps = planRow["steps"] as List<PlanAllowedStep>
+                val matchingStep = steps.firstOrNull { partyId in it.allowedPartyIds }
+                if (matchingStep == null) {
+                    conn.commit()
+                    return null
+                }
+                val disabledBranch = Bt05DisabledBranchGuard.detectDisabledBranch(
+                    moduleId = planModuleId.orEmpty(),
+                    recordType = matchingStep.recordType,
+                    extraMetadata = stepPayload,
+                    disabledBranches = shadowPolicy.disabledBranches,
+                    legs = legs,
+                )
+                if (disabledBranch != null && disabledBranch in shadowPolicy.disabledBranches) {
+                    conn.commit()
+                    return null
+                }
+                val stepSplitTarget = resolveAuthoritativeCounterpartiesAndContract(
+                    rootNode = null,
+                    legs = legs,
+                    callerCounterpartyId = partyId,
+                    callerContractId = matchingStep.masterContractId,
+                    extraPayload = stepPayload,
+                )
+                val stepCounterparties = linkedSetOf(CanonicalJson.normalizeNfc(partyId).trim()).apply {
+                    addAll(stepSplitTarget.counterparties)
+                }
+                if (stepCounterparties.any { it !in matchingStep.allowedPartyIds }) {
+                    conn.commit()
+                    return null
+                }
+                for (cp in stepCounterparties) {
+                    if (CommercialAct398Guard.lookupRelatedPartyInterest(conn, entityId, cp).isRelatedParty) {
+                        conn.commit()
+                        return null
+                    }
+                }
+                val ccy = planRow["ccy"] as String
+                val scale = planRow["scale"] as Short
+                val mismatchedLegCcy = legs.firstOrNull {
+                    it.resourceClass == "CURRENCY" &&
+                        (it.amount.unitCode != ccy || it.amount.unitScale != scale)
+                }
+                if (mismatchedLegCcy != null) {
+                    conn.commit()
+                    return null
+                }
+                val effectiveAmountMinor = maxOf(amountMinor, sumPositiveTxnCurrencyExposure(legs, ccy))
+                if (abs(unitPriceDriftBps.toLong()) > matchingStep.maxUnitPriceDriftBps.toLong() ||
+                    effectiveAmountMinor > matchingStep.perStepCapMinor
+                ) {
+                    conn.commit()
+                    return null
+                }
+                val projectedConsumed = try {
+                    Math.addExact(planRow["consumed"] as Long, effectiveAmountMinor)
+                } catch (_: ArithmeticException) {
+                    conn.commit()
+                    return null
+                }
+                if (projectedConsumed > (planRow["cap"] as Long)) {
+                    conn.commit()
+                    return null
+                }
+                val argItemId = itemId?.trim()?.takeIf { it.isNotEmpty() }
+                val payloadItemId = stepPayload["item_id"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                if (argItemId != null && payloadItemId != null && argItemId != payloadItemId) {
+                    conn.commit()
+                    return null
+                }
+                val effectiveItemId = argItemId ?: payloadItemId
+                val legItemIds = legs.map { it.itemId.trim() }.filter { it.isNotEmpty() }
+                val blankInventoryLeg = legs.any { it.resourceClass == "INVENTORY_LOT" && it.itemId.trim().isEmpty() }
+                if (matchingStep.allowedItemIds.isNotEmpty() &&
+                    (effectiveItemId == null || effectiveItemId !in matchingStep.allowedItemIds || blankInventoryLeg || legItemIds.any { it !in matchingStep.allowedItemIds })
+                ) {
+                    conn.commit()
+                    return null
+                }
+                val effPeriod = attributedPeriod
+                    ?: (planRow["staged_period"] as? String)?.let { PeriodId(it) }
+                    ?: PeriodId(preflightNow.atZone(KST).toLocalDate().toString().substring(0, 7))
+                Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(conn, entityId, bookId, effPeriod)
+                for (legBook in legs.map { it.bookId }.distinct()) {
+                    if (legBook != bookId) {
+                        Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(conn, entityId, legBook, effPeriod)
+                    }
+                }
+                val stagedPayload = LinkedHashMap<String, Any?>(stepPayload).apply {
+                    put("plan_id", planId.toString())
+                    put("party_id", partyId)
+                    put("master_contract_id", matchingStep.masterContractId)
+                    put("amount_minor", effectiveAmountMinor)
+                    put("unit_price_drift_bps", unitPriceDriftBps)
+                }
+                conn.commit()
+                return SubmitBundle(
+                    entityId = entityId,
+                    actor = actor,
+                    packId = matchingStep.packId,
+                    moduleId = planModuleId ?: "OPS-01",
+                    recordType = matchingStep.recordType,
+                    recordId = childRecordId,
+                    occurredOn = preflightNow.atZone(KST).toLocalDate(),
+                    attributedPeriod = effPeriod,
+                    bookId = bookId,
+                    compartmentId = compartmentId,
+                    stageAsProposal = true,
+                    uiLaneLabel = "5C",
+                    exposureMinor = effectiveAmountMinor,
+                    currencyCode = ccy,
+                    payload = stagedPayload,
+                    taint = taint,
+                    legs = legs,
+                    nowUtc = nowUtc,
+                )
+            } catch (e: Throwable) {
+                runCatching { conn.rollback() }.onFailure { e.addSuppressed(it) }
+                throw e
+            }
         }
+    }
+
+    private fun sealPlanChildCompensationInTx(
+        tx: WriteGate.WriteGateTx,
+        planId: UUID,
+        proposalId: UUID,
+        reason: String,
+    ) {
+        tx.invalidateProposalCas(proposalId)
+        val compSha = CanonicalJson.sha256Tagged(
+            CanonicalJson.serialize(
+                mapOf(
+                    "action" to "PLAN_CHILD_5C_STAGE_COMPENSATED",
+                    "plan_id" to planId.toString(),
+                    "proposal_id" to proposalId.toString(),
+                    "reason" to reason,
+                ),
+            ),
+        )
+        tx.sealAct(
+            bundleSha256 = compSha,
+            actKind = "SYS:PLAN_CHILD_5C_STAGE_COMPENSATED",
+            outcome = "COMPENSATED",
+            uiLaneLabel = "5C",
+            committedIds = listOf(proposalId.toString()),
+            stagedProposalId = proposalId,
+            authorityBasis = "PLAN_CHILD_COMPENSATION",
+            actor = ActorRef(ActorKind.SYSTEM_SCHEDULER, "system:plan_child_compensator"),
+            actPayloadSha256 = compSha,
+            bumpRecordedSeq = false,
+        )
+    }
+
+    private fun compensatePlanChildStagedProposal(
+        entityId: EntityId,
+        planId: UUID,
+        proposalId: UUID,
+        nowUtc: Instant,
+        cause: Throwable,
+    ) {
+        runCatching {
+            writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { compTx ->
+                sealPlanChildCompensationInTx(
+                    compTx,
+                    planId,
+                    proposalId,
+                    cause.message ?: cause::class.java.simpleName,
+                )
+            }
+        }.onFailure { compErr -> cause.addSuppressed(compErr) }
     }
 
     // =========================================================================
@@ -7540,6 +7871,29 @@ class ApprovalDeskEngine(
             ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) to rs.getString(2) else null }
         }
 
+    private fun assertCrutchGraduatedMandateBinding(
+        moduleId: String?,
+        ent: RouterEntRow?,
+        parentMandateId: String,
+        parentValidFromSeq: Long,
+        steps: List<PlanAllowedStep>,
+    ) {
+        if (ent == null || ent.autonomyPolicyClass != "OUTCOME_GATED_CRUTCH") return
+        for (st in steps) {
+            val binding = A04AutonomyEngine.parseGraduatedMandateBinding(ent.graduationEvidenceJson, st.recordType)
+            if (binding == null ||
+                binding.mandateId != parentMandateId ||
+                binding.mandateValidFromSeq != parentValidFromSeq ||
+                binding.packId != st.packId
+            ) {
+                throw Layer0Error(
+                    "ERR_A04_GRADUATION_BAR_UNMET",
+                    "Crutch module '$moduleId' TIER_A_MANDATE_CHILD step (${st.packId}/${st.recordType}) is not bound to graduated parent mandate ($parentMandateId@$parentValidFromSeq; graduated=$binding)",
+                )
+            }
+        }
+    }
+
     private fun verifyParentMandateContainment(
         conn: Connection,
         entityId: EntityId,
@@ -7550,10 +7904,10 @@ class ApprovalDeskEngine(
         planValidToUtc: Instant,
         allowedSteps: List<PlanAllowedStep>,
         nowUtc: Instant,
-    ) {
+    ): Long {
         val parent = conn.prepareStatement(
             """
-            SELECT pack_id, record_type, currency_code, minor_unit_scale, per_tx_cap_minor, rolling_cap_minor,
+            SELECT valid_from_seq, pack_id, record_type, currency_code, minor_unit_scale, per_tx_cap_minor, rolling_cap_minor,
                    approved_party_ids, approved_item_ids, valid_to_utc
             FROM public.b3a_blanket_mandate
             WHERE entity_id = ? AND mandate_id = ? AND valid_to_seq IS NULL
@@ -7571,6 +7925,7 @@ class ApprovalDeskEngine(
                 @Suppress("UNCHECKED_CAST")
                 val items = rs.getArray("approved_item_ids")?.let { (it.array as Array<String>).toSet() }
                 mapOf(
+                    "valid_from_seq" to rs.getLong("valid_from_seq"),
                     "pack_id" to rs.getString("pack_id"),
                     "record_type" to rs.getString("record_type"),
                     "currency_code" to rs.getString("currency_code"),
@@ -7593,6 +7948,7 @@ class ApprovalDeskEngine(
         assertParentMandateContainmentBounds(
             parent, activeSiblingSum, parentMandateId, aggregateCapMinor, currencyCode, minorUnitScale, planValidToUtc, allowedSteps, nowUtc,
         )
+        return parent["valid_from_seq"] as Long
     }
 
     private fun verifyParentMandateContainment(
@@ -7605,10 +7961,10 @@ class ApprovalDeskEngine(
         planValidToUtc: Instant,
         allowedSteps: List<PlanAllowedStep>,
         nowUtc: Instant,
-    ) {
+    ): Long {
         val parent = exec.queryReadOnly(
             """
-            SELECT pack_id, record_type, currency_code, minor_unit_scale, per_tx_cap_minor, rolling_cap_minor,
+            SELECT valid_from_seq, pack_id, record_type, currency_code, minor_unit_scale, per_tx_cap_minor, rolling_cap_minor,
                    approved_party_ids, approved_item_ids, valid_to_utc
             FROM public.b3a_blanket_mandate
             WHERE entity_id = ? AND mandate_id = ? AND valid_to_seq IS NULL
@@ -7627,6 +7983,7 @@ class ApprovalDeskEngine(
             @Suppress("UNCHECKED_CAST")
             val items = rs.getArray("approved_item_ids")?.let { (it.array as Array<String>).toSet() }
             mapOf(
+                "valid_from_seq" to rs.getLong("valid_from_seq"),
                 "pack_id" to rs.getString("pack_id"),
                 "record_type" to rs.getString("record_type"),
                 "currency_code" to rs.getString("currency_code"),
@@ -7648,6 +8005,7 @@ class ApprovalDeskEngine(
         assertParentMandateContainmentBounds(
             parent, activeSiblingSum, parentMandateId, aggregateCapMinor, currencyCode, minorUnitScale, planValidToUtc, allowedSteps, nowUtc,
         )
+        return parent["valid_from_seq"] as Long
     }
 
     private fun assertParentMandateContainmentBounds(
@@ -7881,6 +8239,7 @@ class ApprovalDeskEngine(
             packId = packId,
             recordType = recordType,
             currencyCode = currencyCode,
+            minorUnitScale = minorUnitScale,
             since24h = since24h,
             effNow = effNow,
         )
@@ -7900,6 +8259,7 @@ class ApprovalDeskEngine(
         packId: String,
         recordType: String,
         currencyCode: String,
+        minorUnitScale: Short,
         since24h: Instant,
         effNow: Instant,
     ): BigInteger {
@@ -7911,8 +8271,8 @@ class ApprovalDeskEngine(
                     COALESCE((
                         SELECT SUM(
                             CASE
-                                WHEN ll.unit_code = sp.currency_code AND ll.txn_amount > 0 THEN ll.txn_amount::NUMERIC
-                                WHEN sp.currency_code = 'KRW' AND ll.functional_currency = 'KRW' AND ll.functional_amount > 0 THEN ll.functional_amount::NUMERIC
+                                WHEN ll.unit_code = sp.currency_code AND ll.unit_scale = ? AND ll.txn_amount > 0 THEN ll.txn_amount::NUMERIC
+                                WHEN sp.currency_code = 'KRW' AND ? = 0 AND ll.functional_currency = 'KRW' AND ll.functional_amount > 0 THEN ll.functional_amount::NUMERIC
                                 ELSE 0
                             END
                         )
@@ -7924,29 +8284,84 @@ class ApprovalDeskEngine(
                         WHERE ev.entity_id = sa.entity_id
                           AND ev.authority_act_id = sa.act_id
                           AND ll.resource_class = 'CURRENCY'
+                    ), 0),
+                    COALESCE((
+                        SELECT SUM(
+                            CASE
+                                WHEN (ev.payload_json->>'won_impact_minor') ~ '^-?[0-9]+$'
+                                     AND (
+                                         (sp.currency_code = 'KRW' AND ? = 0)
+                                         OR NOT EXISTS (
+                                             SELECT 1
+                                             FROM public.ledger_leg ll2
+                                             WHERE ll2.entity_id = ev.entity_id
+                                               AND ll2.attributed_period = ev.attributed_period
+                                               AND ll2.event_id = ev.event_id
+                                               AND ll2.resource_class = 'CURRENCY'
+                                         )
+                                     )
+                                THEN ABS((ev.payload_json->>'won_impact_minor')::NUMERIC)
+                                ELSE 0
+                            END
+                        )
+                        FROM public.event ev
+                        WHERE ev.entity_id = sa.entity_id
+                          AND ev.authority_act_id = sa.act_id
+                          AND sa.act_kind = 'SIGN:OPTIONS_FIRST'
                     ), 0)
                 )
             ), 0)::TEXT
             FROM t3.sealed_act sa
             JOIN public.staged_proposal sp
               ON sp.entity_id = sa.entity_id AND sp.proposal_id = sa.staged_proposal_id
+            LEFT JOIN approval_desk.execution_plan ep
+              ON ep.entity_id = sp.entity_id AND ep.staged_proposal_id = sp.proposal_id
             WHERE sa.entity_id = ?
               AND sa.outcome = 'COMMITTED'
               AND sa.actor_ref_json->>'seat_id' = ?
               AND sp.primary_pack_id = ?
               AND sp.record_type = ?
               AND sp.currency_code = ?
+              AND COALESCE(
+                  (
+                      SELECT ll.unit_scale
+                      FROM public.event ev
+                      JOIN public.ledger_leg ll
+                        ON ll.entity_id = ev.entity_id
+                       AND ll.attributed_period = ev.attributed_period
+                       AND ll.event_id = ev.event_id
+                      WHERE ev.entity_id = sa.entity_id
+                        AND ev.authority_act_id = sa.act_id
+                        AND ll.resource_class = 'CURRENCY'
+                        AND ll.unit_code = sp.currency_code
+                      LIMIT 1
+                  ),
+                  ep.minor_unit_scale,
+                  (
+                      SELECT (lg->>'unit_scale')::SMALLINT
+                      FROM jsonb_array_elements(COALESCE(sp.bundle_payload_json->'legs', '[]'::jsonb)) lg
+                      WHERE lg->>'resource_class' = 'CURRENCY'
+                        AND lg->>'unit_code' = sp.currency_code
+                        AND lg->>'unit_scale' ~ '^[0-9]+$'
+                      LIMIT 1
+                  ),
+                  CASE WHEN UPPER(sp.currency_code) IN ('KRW', 'JPY', 'VND') THEN 0::SMALLINT ELSE 2::SMALLINT END
+              ) = ?
               AND sa.recorded_at_utc >= ?
               AND sa.recorded_at_utc <= ?
             """.trimIndent(),
             binder = { ps ->
-                ps.setString(1, entityId.value)
-                ps.setString(2, seatId)
-                ps.setString(3, packId)
-                ps.setString(4, recordType)
-                ps.setString(5, currencyCode)
-                ps.setTimestamp(6, Timestamp.from(since24h))
-                ps.setTimestamp(7, Timestamp.from(effNow))
+                ps.setShort(1, minorUnitScale)
+                ps.setShort(2, minorUnitScale)
+                ps.setShort(3, minorUnitScale)
+                ps.setString(4, entityId.value)
+                ps.setString(5, seatId)
+                ps.setString(6, packId)
+                ps.setString(7, recordType)
+                ps.setString(8, currencyCode)
+                ps.setShort(9, minorUnitScale)
+                ps.setTimestamp(10, Timestamp.from(since24h))
+                ps.setTimestamp(11, Timestamp.from(effNow))
             },
         ) { rs -> if (rs.next()) rs.getString(1) else "0" }
         return BigInteger(raw.substringBefore('.'))
@@ -8214,19 +8629,21 @@ class ApprovalDeskEngine(
                     )
                 }
                 val band = krwBandsPerMajorUnit[uCode]
-                if (band != null) {
-                    val absTxn = BigInteger.valueOf(txnAmt).abs()
-                    val absFunc = BigInteger.valueOf(funcAmt).abs()
-                    val scalePow = BigInteger.TEN.pow(leg.amount.unitScale.toInt())
-                    val scaledFunc = absFunc.multiply(scalePow)
-                    val minExpected = absTxn.multiply(BigInteger.valueOf(band.first))
-                    val maxExpected = absTxn.multiply(BigInteger.valueOf(band.second))
-                    if (scaledFunc < minExpected || scaledFunc > maxExpected) {
-                        throw Layer0Error(
-                            "ERR_INVALID_FX_CONVERSION",
-                            "Spoofed/out-of-band FX conversion on $uCode leg (txn=$txnAmt scale=${leg.amount.unitScale}, functionalKrw=$funcAmt; expected KRW/unit in ${band.first}..${band.second}) (G3-M05)",
-                        )
-                    }
+                    ?: throw Layer0Error(
+                        "ERR_INVALID_FX_CONVERSION",
+                        "Unsupported non-KRW currency '$uCode' lacks verified KRW FX sanity band (txn=$txnAmt scale=${leg.amount.unitScale}, functionalKrw=$funcAmt)",
+                    )
+                val absTxn = BigInteger.valueOf(txnAmt).abs()
+                val absFunc = BigInteger.valueOf(funcAmt).abs()
+                val scalePow = BigInteger.TEN.pow(leg.amount.unitScale.toInt())
+                val scaledFunc = absFunc.multiply(scalePow)
+                val minExpected = absTxn.multiply(BigInteger.valueOf(band.first))
+                val maxExpected = absTxn.multiply(BigInteger.valueOf(band.second))
+                if (scaledFunc < minExpected || scaledFunc > maxExpected) {
+                    throw Layer0Error(
+                        "ERR_INVALID_FX_CONVERSION",
+                        "Spoofed/out-of-band FX conversion on $uCode leg (txn=$txnAmt scale=${leg.amount.unitScale}, functionalKrw=$funcAmt; expected KRW/unit in ${band.first}..${band.second}) (G3-M05)",
+                    )
                 }
             }
         }
