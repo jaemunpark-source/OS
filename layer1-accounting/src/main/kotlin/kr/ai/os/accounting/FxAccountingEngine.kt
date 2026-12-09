@@ -757,7 +757,7 @@ class FxAccountingService(
         var persistedPackId: UUID? = null
         val res = writeGate.submit(bundle) { conn, eventId ->
             if (touchesFixedAssets) {
-                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(conn, req.entityId)
+                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(conn, req.entityId, lockRowInTx = true)
             }
             Layer1PeriodLockGuard.assertPeriodWritableInTx(conn, req.entityId, "STATUTORY", req.attributedPeriod, req.actor)
             val actId = lookupAuthorityActId(conn, req.entityId, req.attributedPeriod, eventId)

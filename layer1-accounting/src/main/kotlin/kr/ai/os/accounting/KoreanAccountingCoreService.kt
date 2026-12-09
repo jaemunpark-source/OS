@@ -409,12 +409,29 @@ object Layer1FixedAssetOffSwitchGuard {
         }
     }
 
-    fun assertFixedAssetsEntitledLive(conn: Connection, entityId: EntityId) {
+    /**
+     * Verifies `FA-01` is actively entitled (`LIVE`, `eval_passed = TRUE`, writable `eval_rung`).
+     * When `lockRowInTx = true` (required inside `WriteGate.submit` pre-commit hooks), acquires a
+     * PostgreSQL `FOR SHARE` row lock on the active `FA-01` row through commit, blocking both
+     * authorized `WriteGate.withEntityChainTx` revocations and any out-of-band `UPDATE` until commit.
+     */
+    fun assertFixedAssetsEntitledLive(
+        conn: Connection,
+        entityId: EntityId,
+        lockRowInTx: Boolean = false,
+    ) {
+        if (lockRowInTx && conn.autoCommit) {
+            throw Layer0Error(
+                "ERR_DISABLED_VERIFIED_BRANCH",
+                "In-transaction fixed-asset entitlement lock requires an active transaction (autoCommit=false)",
+            )
+        }
+        val lockClause = if (lockRowInTx) " FOR SHARE" else ""
         val sql = """
             SELECT activation_state, eval_passed, eval_rung
             FROM public.entitlement_module
             WHERE entity_id = ? AND module_id = ? AND valid_to_seq IS NULL
-            ORDER BY valid_from_seq DESC LIMIT 1
+            ORDER BY valid_from_seq DESC LIMIT 1$lockClause
         """.trimIndent()
         conn.prepareStatement(sql).use { ps ->
             ps.setString(1, entityId.value)
@@ -433,6 +450,11 @@ object Layer1FixedAssetOffSwitchGuard {
         }
     }
 
+    /**
+     * In-transaction `FA-01` verification for `WriteGate.submitWithTx` pre-commit hooks.
+     * Serializes with `WriteGate.withEntityChainTx` (`appendEntitlementModuleVersion`) via the
+     * shared `t3.entity_chain_head FOR UPDATE` lock held across the entire commit transaction.
+     */
     fun assertFixedAssetsEntitledLive(exec: ModuleTxExecutor, entityId: EntityId) {
         val row = exec.queryReadOnly(
             sql = """
@@ -705,7 +727,7 @@ class KoreanAccountingCoreService(
             ),
         ) { conn, _ ->
             if (touchesFixedAssets) {
-                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(conn, req.entityId)
+                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(conn, req.entityId, lockRowInTx = true)
             }
             Layer1PeriodLockGuard.assertPeriodWritableInTx(
                 conn = conn,
@@ -921,7 +943,7 @@ class KoreanAccountingCoreService(
             ),
         ) { conn, eventId ->
             if (touchesFixedAssets) {
-                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(conn, req.entityId)
+                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(conn, req.entityId, lockRowInTx = true)
             }
             Layer1PeriodLockGuard.assertPeriodWritableInTx(conn, req.entityId, "STATUTORY", req.attributedPeriod, req.actor)
             val match = verifyThreeWayMatch(conn, req.entityId, req.threeWayMatch)
