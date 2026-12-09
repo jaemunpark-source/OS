@@ -54,25 +54,36 @@ data class XlsBiff8Inspection(
  */
 object XlsBiff8Parser {
     private const val BIFF8_BOF = 0x0809
+    private const val BIFF8_EOF = 0x000A
     private const val BIFF8_FILEPASS = 0x002F
+    private const val BIFF8_CONTINUE = 0x003C
     private const val BIFF8_BOUNDSHEET = 0x0085
     private const val BIFF8_FORMULA = 0x0006
     private const val BIFF8_MERGEDCELLS = 0x00E5
+    private const val BIFF8_SST = 0x00FC
     private const val BIFF8_SHEET_TYPE_XLM_MACRO = 0x01
     private const val BIFF8_SHEET_TYPE_VB_MODULE = 0x06
+    // MS-XLS 2.1.4: BIFF8 record payload cap is strictly 8224 bytes (larger payloads split into CONTINUE).
+    private const val MAX_BIFF8_RECORD_DATA_BYTES = 8_224
+    private const val MAX_BIFF8_RECORDS = 500_000
 
     /**
      * Independent low-level BIFF8 record header walker over the raw OLE2 `Workbook` stream.
-     * Detects `FILEPASS` encryption (`0x002F`), Excel 4.0 XLM macro sheets (`BOUNDSHEET` dt=`0x01`)
+     * Enforces MS-XLS 8224-byte record cap, BOF/EOF framing, SST header & unique-count bounds,
+     * `FILEPASS` encryption (`0x002F`), Excel 4.0 XLM macro sheets (`BOUNDSHEET` dt=`0x01`)
      * and BIFF8 Visual Basic module sheets (`dt=0x06`), sheet names, formula count, and merged ranges
      * independently of HSSFWorkbook.
      */
     fun scanBiff8RecordHeaders(workbookStreamBytes: ByteArray): Biff8RawScanSummary {
+        if (workbookStreamBytes.isEmpty()) {
+            throw Layer0Error("ERR_XLS_MALFORMED_BIFF8", "Empty BIFF8 Workbook stream")
+        }
         val buf = ByteBuffer.wrap(workbookStreamBytes).order(ByteOrder.LITTLE_ENDIAN)
         val n = workbookStreamBytes.size
         var offset = 0
         var recordCount = 0
         var bofCount = 0
+        var eofCount = 0
         val boundSheets = mutableListOf<String>()
         var formulaCount = 0
         var mergedCount = 0
@@ -80,9 +91,21 @@ object XlsBiff8Parser {
         var hasXlmMacro = false
 
         while (offset + 4 <= n) {
+            if (recordCount >= MAX_BIFF8_RECORDS) {
+                throw Layer0Error(
+                    "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+                    "BIFF8 stream exceeded maxRecords=$MAX_BIFF8_RECORDS",
+                )
+            }
             val opcode = buf.getShort(offset).toInt() and 0xFFFF
             val length = buf.getShort(offset + 2).toInt() and 0xFFFF
             offset += 4
+            if (length > MAX_BIFF8_RECORD_DATA_BYTES) {
+                throw Layer0Error(
+                    "ERR_XLS_MALFORMED_BIFF8",
+                    "Oversized BIFF8 record opcode=0x${opcode.toString(16)} len=$length exceeds cap=$MAX_BIFF8_RECORD_DATA_BYTES",
+                )
+            }
             if (length > n - offset) {
                 throw Layer0Error(
                     "ERR_XLS_MALFORMED_BIFF8",
@@ -91,7 +114,18 @@ object XlsBiff8Parser {
             }
             recordCount++
             when (opcode) {
-                BIFF8_BOF -> bofCount++
+                BIFF8_BOF -> {
+                    if (length < 4) {
+                        throw Layer0Error("ERR_XLS_MALFORMED_BIFF8", "Truncated BIFF8 BOF record len=$length")
+                    }
+                    bofCount++
+                }
+                BIFF8_EOF -> {
+                    if (length != 0) {
+                        throw Layer0Error("ERR_XLS_MALFORMED_BIFF8", "Malformed BIFF8 EOF record with non-zero len=$length")
+                    }
+                    eofCount++
+                }
                 BIFF8_FILEPASS -> hasFilePass = true
                 BIFF8_FORMULA -> formulaCount++
                 BIFF8_MERGEDCELLS -> {
@@ -99,26 +133,62 @@ object XlsBiff8Parser {
                         mergedCount += buf.getShort(offset).toInt() and 0xFFFF
                     }
                 }
-                BIFF8_BOUNDSHEET -> {
-                    if (length >= 8) {
-                        val sheetTypeByte = workbookStreamBytes[offset + 5].toInt() and 0xFF
-                        if (sheetTypeByte == BIFF8_SHEET_TYPE_XLM_MACRO || sheetTypeByte == BIFF8_SHEET_TYPE_VB_MODULE) {
-                            hasXlmMacro = true
-                        }
-                        val charLen = workbookStreamBytes[offset + 6].toInt() and 0xFF
-                        val flags = workbookStreamBytes[offset + 7].toInt() and 0xFF
-                        val isUtf16 = (flags and 0x01) != 0
-                        val byteLen = if (isUtf16) charLen * 2 else charLen
-                        val strStart = offset + 8
-                        if (strStart + byteLen <= offset + length) {
-                            val sheetName = if (isUtf16) {
-                                String(workbookStreamBytes, strStart, byteLen, StandardCharsets.UTF_16LE)
-                            } else {
-                                String(workbookStreamBytes, strStart, byteLen, StandardCharsets.ISO_8859_1)
-                            }
-                            boundSheets.add(CanonicalJson.normalizeNfc(sheetName))
+                BIFF8_SST -> {
+                    if (length < 8) {
+                        throw Layer0Error("ERR_XLS_MALFORMED_BIFF8", "Truncated BIFF8 SST header len=$length")
+                    }
+                    val cstTotal = buf.getInt(offset)
+                    val cstUnique = buf.getInt(offset + 4)
+                    if (cstTotal < 0 || cstUnique < 0) {
+                        throw Layer0Error(
+                            "ERR_XLS_MALFORMED_BIFF8",
+                            "Negative BIFF8 SST counts total=$cstTotal unique=$cstUnique",
+                        )
+                    }
+                    val remainingAfterHeader = (n - offset - 8).toLong()
+                    // MS-XLS 2.5.293: each unique XLUnicodeRichExtendedString occupies >= 3 bytes (cch:2 + flags:1).
+                    if (cstUnique.toLong() * 3L > remainingAfterHeader) {
+                        throw Layer0Error(
+                            "ERR_XLS_MALFORMED_BIFF8",
+                            "Malformed BIFF8 SST cstUnique=$cstUnique exceeds remaining stream bytes=$remainingAfterHeader",
+                        )
+                    }
+                    if (cstUnique > 0 && length == 8) {
+                        val nextOffset = offset + length
+                        val nextOpcode = if (nextOffset + 4 <= n) buf.getShort(nextOffset).toInt() and 0xFFFF else -1
+                        if (nextOpcode != BIFF8_CONTINUE) {
+                            throw Layer0Error(
+                                "ERR_XLS_MALFORMED_BIFF8",
+                                "Truncated BIFF8 SST with cstUnique=$cstUnique and no string payload or CONTINUE record",
+                            )
                         }
                     }
+                }
+                BIFF8_BOUNDSHEET -> {
+                    if (length < 8) {
+                        throw Layer0Error("ERR_XLS_MALFORMED_BIFF8", "Truncated BIFF8 BOUNDSHEET header len=$length")
+                    }
+                    val sheetTypeByte = workbookStreamBytes[offset + 5].toInt() and 0xFF
+                    if (sheetTypeByte == BIFF8_SHEET_TYPE_XLM_MACRO || sheetTypeByte == BIFF8_SHEET_TYPE_VB_MODULE) {
+                        hasXlmMacro = true
+                    }
+                    val charLen = workbookStreamBytes[offset + 6].toInt() and 0xFF
+                    val flags = workbookStreamBytes[offset + 7].toInt() and 0xFF
+                    val isUtf16 = (flags and 0x01) != 0
+                    val byteLen = if (isUtf16) charLen * 2 else charLen
+                    val strStart = offset + 8
+                    if (strStart + byteLen > offset + length) {
+                        throw Layer0Error(
+                            "ERR_XLS_MALFORMED_BIFF8",
+                            "Truncated BIFF8 BOUNDSHEET sheet name byteLen=$byteLen in record len=$length",
+                        )
+                    }
+                    val sheetName = if (isUtf16) {
+                        String(workbookStreamBytes, strStart, byteLen, StandardCharsets.UTF_16LE)
+                    } else {
+                        String(workbookStreamBytes, strStart, byteLen, StandardCharsets.ISO_8859_1)
+                    }
+                    boundSheets.add(CanonicalJson.normalizeNfc(sheetName))
                 }
             }
             offset += length
@@ -127,6 +197,15 @@ object XlsBiff8Parser {
             throw Layer0Error(
                 "ERR_XLS_MALFORMED_BIFF8",
                 "Trailing incomplete BIFF8 bytes at EOF: offset=$offset streamLen=$n (${n - offset} trailing bytes)",
+            )
+        }
+        if (bofCount == 0) {
+            throw Layer0Error("ERR_XLS_MALFORMED_BIFF8", "Missing BIFF8 BOF record in Workbook stream")
+        }
+        if (eofCount == 0 || eofCount < bofCount) {
+            throw Layer0Error(
+                "ERR_XLS_MALFORMED_BIFF8",
+                "Missing or unbalanced BIFF8 EOF record (bof=$bofCount, eof=$eofCount)",
             )
         }
         return Biff8RawScanSummary(
@@ -185,7 +264,8 @@ object XlsBiff8Parser {
         limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
         rejectMacros: Boolean = true,
     ): XlsBiff8Inspection {
-        val rawBytes = ArchiveXmlSecurityGuard.readBoundedFileBytes(file, limits.maxOle2TotalBytes)
+        val effectiveTotalCap = minOf(limits.maxOle2TotalBytes, limits.maxTotalUncompressedBytes)
+        val rawBytes = ArchiveXmlSecurityGuard.readBoundedFileBytes(file, effectiveTotalCap)
         return inspectBytes(rawBytes, docId, limits, rejectMacros)
     }
 
@@ -195,19 +275,22 @@ object XlsBiff8Parser {
         limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
         rejectMacros: Boolean = true,
     ): XlsBiff8Inspection {
-        if (rawBytes.size.toLong() > limits.maxOle2TotalBytes) {
+        val effectiveStreamCap = minOf(limits.maxOle2StreamBytes, limits.maxEntryUncompressedBytes)
+        val effectiveTotalCap = minOf(limits.maxOle2TotalBytes, limits.maxTotalUncompressedBytes)
+        if (rawBytes.size.toLong() > effectiveTotalCap) {
             throw Layer0Error("ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED", "XLS input size exceeds cap")
         }
         if (!HwpV5BinaryParser.hasOle2Magic(rawBytes)) {
             throw Layer0Error("ERR_XLS_INVALID_CONTAINER", "Input does not start with OLE2/CFB magic bytes")
         }
 
-        val budget = ArchiveBudget(
-            limits.copy(
-                maxEntryUncompressedBytes = limits.maxOle2StreamBytes,
-                maxTotalUncompressedBytes = limits.maxOle2TotalBytes,
-            ),
+        val effectiveLimits = limits.copy(
+            maxOle2StreamBytes = effectiveStreamCap,
+            maxOle2TotalBytes = effectiveTotalCap,
+            maxEntryUncompressedBytes = effectiveStreamCap,
+            maxTotalUncompressedBytes = effectiveTotalCap,
         )
+        val budget = ArchiveBudget(effectiveLimits)
 
         val fs = try {
             POIFSFileSystem(ByteArrayInputStream(rawBytes))
@@ -238,17 +321,18 @@ object XlsBiff8Parser {
             }
             val wbEntry = root.getEntryCaseInsensitive(wbEntryName) as? DocumentEntry
                 ?: throw Layer0Error("ERR_XLS_MISSING_WORKBOOK", "$wbEntryName is not a document stream")
-            if (wbEntry.size.toLong() > limits.maxOle2StreamBytes) {
+            val wbDeclared = wbEntry.size.toLong()
+            if (wbDeclared < 0L || wbDeclared > effectiveStreamCap) {
                 throw Layer0Error("ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED", "Workbook stream size exceeds cap")
             }
             val wbBytes = try {
                 DocumentInputStream(wbEntry).use { din ->
                     ArchiveXmlSecurityGuard.readBoundedStreamBytes(
                         input = din,
-                        maxBytes = limits.maxOle2StreamBytes,
+                        maxBytes = effectiveStreamCap,
                         context = wbEntryName,
                         budget = budget,
-                        limits = limits,
+                        limits = effectiveLimits,
                     )
                 }
             } catch (ex: Layer0Error) {
