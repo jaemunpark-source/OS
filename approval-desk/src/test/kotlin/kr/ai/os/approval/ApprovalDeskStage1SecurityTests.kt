@@ -210,8 +210,9 @@ class ApprovalDeskStage1SecurityTests {
         credId: String,
         kp: KeyPair,
         nextSignCount: Long,
+        caller: ActorRef = cfoA,
     ): WebAuthnAssertion {
-        val (_, docSha) = deskEngine.previewPlanFirstWysiwysDoc(entityId, planId)
+        val (_, docSha) = deskEngine.previewPlanFirstWysiwysDoc(entityId, planId, caller)
         return buildAssertion(credId, kp, docSha, nextSignCount)
     }
 
@@ -1058,9 +1059,13 @@ class ApprovalDeskStage1SecurityTests {
             )
             val voteHash = CanonicalJson.sha256Tagged(T1AuthAndRecoveryService.buildRecoveryVoteWysiwysDoc(entityA, req))
             authService.castRecoveryVote(entityA, req.requestId, cfoA, buildAssertion("cred_s1_cfo", cfoKeyPair, voteHash, ++cfoSignCount), rpId, originUrl, "TLSv1.3", t0.plusSeconds(2))
-            authService.castRecoveryVote(entityA, req.requestId, ceoA, buildAssertion("cred_s1_ceo", ceoKeyPair, voteHash, ++ceoSignCount), rpId, originUrl, "TLSv1.3", t0.plusSeconds(4))
+            val afterV2 = authService.castRecoveryVote(entityA, req.requestId, ceoA, buildAssertion("cred_s1_ceo", ceoKeyPair, voteHash, ++ceoSignCount), rpId, originUrl, "TLSv1.3", t0.plusSeconds(4))
             val execHash = CanonicalJson.sha256Tagged(T1AuthAndRecoveryService.buildRecoveryExecuteWysiwysDoc(entityA, req))
-            return authService.executeRecoveryAfterTimelock(
+            val postTimelockAuth = T1AuthAndRecoveryService(
+                writerPool,
+                authorityClock = java.time.Clock.fixed(afterV2.executableAfterUtc!!.plusSeconds(3600), java.time.ZoneOffset.UTC),
+            )
+            return postTimelockAuth.executeRecoveryAfterTimelock(
                 entityId = entityA, requestId = req.requestId, executor = dirA, attributedPeriod = periodNov,
                 passkeyAssertion = buildAssertion("cred_s1_dir", dirKeyPair, execHash, ++dirSignCount),
                 tlsVersion = "TLSv1.3",
@@ -1659,7 +1664,7 @@ class ApprovalDeskStage1SecurityTests {
         )
         val voteHash = CanonicalJson.sha256Tagged(T1AuthAndRecoveryService.buildRecoveryVoteWysiwysDoc(ent, req))
         authService.castRecoveryVote(ent, req.requestId, cfo, buildAssertion("cred_b3_cfo", kpCfo, voteHash, 1L), rpId, originUrl, "TLSv1.3", t0.plusSeconds(8))
-        authService.castRecoveryVote(ent, req.requestId, ceo, buildAssertion("cred_b3_ceo", kpCeo, voteHash, 1L), rpId, originUrl, "TLSv1.3", t0.plusSeconds(10))
+        val afterB3V2 = authService.castRecoveryVote(ent, req.requestId, ceo, buildAssertion("cred_b3_ceo", kpCeo, voteHash, 1L), rpId, originUrl, "TLSv1.3", t0.plusSeconds(10))
 
         // Direct DB mutation of bound handover target MUST be blocked by immutability trigger!
         writerPool.connection.use { conn ->
@@ -1679,10 +1684,14 @@ class ApprovalDeskStage1SecurityTests {
 
         // Execution attempting to substitute unvoted attacker MUST fail closed with ERR_HANDOVER_TARGET_MISMATCH!
         val execHash = CanonicalJson.sha256Tagged(T1AuthAndRecoveryService.buildRecoveryExecuteWysiwysDoc(ent, req))
+        val postTimelockB3Auth = T1AuthAndRecoveryService(
+            writerPool,
+            authorityClock = java.time.Clock.fixed(afterB3V2.executableAfterUtc!!.plusSeconds(3600), java.time.ZoneOffset.UTC),
+        )
         assertEquals(
             "ERR_HANDOVER_TARGET_MISMATCH",
             assertFailsWith<Layer0Error> {
-                authService.executeRecoveryAfterTimelock(
+                postTimelockB3Auth.executeRecoveryAfterTimelock(
                     entityId = ent, requestId = req.requestId, executor = dir, attributedPeriod = periodNov,
                     passkeyAssertion = buildAssertion("cred_b3_dir", kpDir, execHash, 1L),
                     tlsVersion = "TLSv1.3",
@@ -1843,7 +1852,7 @@ class ApprovalDeskStage1SecurityTests {
         )
         deskEngine.approvePlanFirstCard(
             ent, expPlanId, cfo, periodNov,
-            passkeyAssertion = buildPlanAssertion(ent, expPlanId, PlanTier.TIER_A_MANDATE_CHILD, 5_000_000L, "cred_m12_cfo", kpCfoM12, ++m12SignCnt),
+            passkeyAssertion = buildPlanAssertion(ent, expPlanId, PlanTier.TIER_A_MANDATE_CHILD, 5_000_000L, "cred_m12_cfo", kpCfoM12, ++m12SignCnt, caller = cfo),
             nowUtc = t0.plusSeconds(10),
         )
         // Advance entity chain past validToUtc (t0 + 3600s)
@@ -1875,7 +1884,7 @@ class ApprovalDeskStage1SecurityTests {
         )
         deskEngine.approvePlanFirstCard(
             ent, rpPlanId, cfo, periodNov,
-            passkeyAssertion = buildPlanAssertion(ent, rpPlanId, PlanTier.TIER_A_MANDATE_CHILD, 5_000_000L, "cred_m12_cfo", kpCfoM12, ++m12SignCnt),
+            passkeyAssertion = buildPlanAssertion(ent, rpPlanId, PlanTier.TIER_A_MANDATE_CHILD, 5_000_000L, "cred_m12_cfo", kpCfoM12, ++m12SignCnt, caller = cfo),
             nowUtc = tPlan2.plusSeconds(5),
         )
         deskEngine.registerRelatedParty(ent, "CP_MRO_S1", "SEAT_CEO", "pers_ceo_m12", "pkey_ceo_m12", "CONTROLLED_CORP", caller = cfo, nowUtc = tPlan2.plusSeconds(10))
@@ -2488,7 +2497,7 @@ class ApprovalDeskStage1SecurityTests {
         )
         deskEngine.approvePlanFirstCard(
             ent, plan1Id, cfo, periodNov,
-            passkeyAssertion = buildPlanAssertion(ent, plan1Id, PlanTier.TIER_A_MANDATE_CHILD, 10_000_000L, "cred_p2b23_cfo", kpCfoP2, ++p2SignCnt),
+            passkeyAssertion = buildPlanAssertion(ent, plan1Id, PlanTier.TIER_A_MANDATE_CHILD, 10_000_000L, "cred_p2b23_cfo", kpCfoP2, ++p2SignCnt, caller = cfo),
             nowUtc = t0.plusSeconds(3),
         )
         val beforeP1 = countEventsAndLegs()
@@ -2520,7 +2529,7 @@ class ApprovalDeskStage1SecurityTests {
         )
         deskEngine.approvePlanFirstCard(
             ent, plan2Id, cfo, periodNov,
-            passkeyAssertion = buildPlanAssertion(ent, plan2Id, PlanTier.TIER_A_MANDATE_CHILD, 4_000_000L, "cred_p2b23_cfo", kpCfoP2, ++p2SignCnt),
+            passkeyAssertion = buildPlanAssertion(ent, plan2Id, PlanTier.TIER_A_MANDATE_CHILD, 4_000_000L, "cred_p2b23_cfo", kpCfoP2, ++p2SignCnt, caller = cfo),
             nowUtc = t0.plusSeconds(7),
         )
         val beforeP2 = countEventsAndLegs()
@@ -2555,7 +2564,7 @@ class ApprovalDeskStage1SecurityTests {
         )
         deskEngine.approvePlanFirstCard(
             ent, plan3Id, cfo, periodNov,
-            passkeyAssertion = buildPlanAssertion(ent, plan3Id, PlanTier.TIER_A_MANDATE_CHILD, 10_000_000L, "cred_p2b23_cfo", kpCfoP2, ++p2SignCnt),
+            passkeyAssertion = buildPlanAssertion(ent, plan3Id, PlanTier.TIER_A_MANDATE_CHILD, 10_000_000L, "cred_p2b23_cfo", kpCfoP2, ++p2SignCnt, caller = cfo),
             nowUtc = t0.plusSeconds(11),
         )
         val beforeP3 = countEventsAndLegs()
@@ -2808,7 +2817,7 @@ class ApprovalDeskStage1SecurityTests {
         enrollSelf(ent, "cred_d3_cfo", cfo, kpCfoD3, t0.plusSeconds(2))
         deskEngine.approvePlanFirstCard(
             ent, planId, cfo, periodNov,
-            passkeyAssertion = buildPlanAssertion(ent, planId, PlanTier.TIER_A_MANDATE_CHILD, 10_000_000L, "cred_d3_cfo", kpCfoD3, 1L),
+            passkeyAssertion = buildPlanAssertion(ent, planId, PlanTier.TIER_A_MANDATE_CHILD, 10_000_000L, "cred_d3_cfo", kpCfoD3, 1L, caller = cfo),
             nowUtc = t0.plusSeconds(3),
         )
 

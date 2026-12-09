@@ -250,6 +250,37 @@ ALTER TABLE approval_desk.entity_shadow_policy
     ADD COLUMN IF NOT EXISTS coa_pack_id TEXT;
 ALTER TABLE approval_desk.entity_shadow_policy
     ADD COLUMN IF NOT EXISTS freeze_generation BIGINT NOT NULL DEFAULT 0;
+-- G2-B02(a)+(c): Reconcile pre-#30 entity_shadow_policy rows BEFORE enforcing freeze triggers & mandatory disabled_branches CHECK!
+DROP TRIGGER IF EXISTS trg_shadow_policy_guard ON approval_desk.entity_shadow_policy;
+UPDATE approval_desk.entity_shadow_policy
+   SET freeze_generation = 1
+ WHERE application_frozen = TRUE
+   AND freeze_generation = 0;
+UPDATE approval_desk.entity_shadow_policy
+   SET disabled_branches = (
+       SELECT ARRAY(
+           SELECT DISTINCT b
+             FROM unnest(
+                 COALESCE(approval_desk.entity_shadow_policy.disabled_branches, ARRAY[]::TEXT[]) || ARRAY[
+                     'fixed_assets_ledger_and_depreciation_20xx_8180',
+                     'multi_entity_rollup_consolidation',
+                     'employee_wage_payroll_hr03',
+                     'multi_stage_plant_standard_costing_tx03b',
+                     'live_popbill_etax_issuance_keys'
+                 ]::TEXT[]
+             ) AS b
+            ORDER BY b
+       )
+   )
+ WHERE NOT (
+     disabled_branches @> ARRAY[
+         'fixed_assets_ledger_and_depreciation_20xx_8180',
+         'multi_entity_rollup_consolidation',
+         'employee_wage_payroll_hr03',
+         'multi_stage_plant_standard_costing_tx03b',
+         'live_popbill_etax_issuance_keys'
+     ]::TEXT[]
+ );
 DO $$
 BEGIN
     IF NOT EXISTS (
@@ -514,6 +545,47 @@ CREATE TRIGGER trg_crutch_outcome_immutable
     BEFORE UPDATE OR DELETE ON approval_desk.crutch_settled_outcome
     FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
 
+-- G2-M10: Append-only post-settlement reversal observation table so a previously settled clean event
+-- can later record an observed reversal without mutating crutch_settled_outcome or failing ERR_A04_OUTCOME_CONFLICT.
+CREATE TABLE IF NOT EXISTS approval_desk.crutch_outcome_reversal_obs (
+    obs_id UUID PRIMARY KEY,
+    entity_id TEXT NOT NULL,
+    module_id TEXT NOT NULL,
+    action_spec TEXT NOT NULL,
+    settled_event_ref UUID NOT NULL,
+    reversal_won_minor BIGINT NOT NULL CHECK (reversal_won_minor >= 0),
+    is_statutory_or_safety_breach BOOLEAN NOT NULL DEFAULT FALSE,
+    is_material_reversal BOOLEAN NOT NULL DEFAULT FALSE,
+    observed_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (entity_id, module_id, action_spec, settled_event_ref)
+);
+CREATE INDEX IF NOT EXISTS idx_crutch_rev_obs_lookup
+    ON approval_desk.crutch_outcome_reversal_obs (entity_id, module_id, action_spec, settled_event_ref);
+CREATE OR REPLACE FUNCTION approval_desk.fn_guard_crutch_reversal_obs() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM approval_desk.crutch_settled_outcome o
+        WHERE o.entity_id = NEW.entity_id
+          AND o.module_id = NEW.module_id
+          AND o.action_spec = NEW.action_spec
+          AND o.event_id = NEW.settled_event_ref
+    ) THEN
+        RAISE EXCEPTION 'ERR_A04_REVERSAL_OBS_ORPHAN: no settled outcome for (%, %, %, %)', NEW.entity_id, NEW.module_id, NEW.action_spec, NEW.settled_event_ref
+            USING ERRCODE = '23503';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_crutch_rev_obs_guard ON approval_desk.crutch_outcome_reversal_obs;
+CREATE TRIGGER trg_crutch_rev_obs_guard
+    BEFORE INSERT ON approval_desk.crutch_outcome_reversal_obs
+    FOR EACH ROW EXECUTE FUNCTION approval_desk.fn_guard_crutch_reversal_obs();
+DROP TRIGGER IF EXISTS trg_crutch_rev_obs_immutable ON approval_desk.crutch_outcome_reversal_obs;
+CREATE TRIGGER trg_crutch_rev_obs_immutable
+    BEFORE UPDATE OR DELETE ON approval_desk.crutch_outcome_reversal_obs
+    FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
+
 CREATE TABLE IF NOT EXISTS approval_desk.crutch_blind_check (
     check_id UUID PRIMARY KEY,
     entity_id TEXT NOT NULL,
@@ -562,19 +634,25 @@ CREATE TRIGGER trg_a04_fallback_immutable
     BEFORE UPDATE OR DELETE ON approval_desk.a04_fallback_log
     FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
 
--- Authoritative sealed replay & pre-dispatch cutoff certificates for A-04 C3 graduation (CG4-AD-B14).
+-- Authoritative sealed replay & pre-dispatch cutoff certificates for A-04 C3 graduation (CG4-AD-B14, G2-M10).
 CREATE TABLE IF NOT EXISTS approval_desk.a04_replay_certificate (
     cert_id UUID PRIMARY KEY,
     entity_id TEXT NOT NULL,
     module_id TEXT NOT NULL,
     action_spec TEXT NOT NULL,
     cert_kind TEXT NOT NULL CHECK (cert_kind IN ('R2D_UNDO_REPLAY', 'TWELVE_MONTH_REPLAY', 'PRE_DISPATCH_CUTOFF')),
-    certificate_sha256 TEXT NOT NULL CHECK (char_length(btrim(certificate_sha256)) >= 16),
+    certificate_sha256 TEXT NOT NULL CHECK (certificate_sha256 ~ '^sha256:[0-9a-f]{64}$'),
     mandate_id TEXT,
+    mandate_valid_from_seq BIGINT,
+    pack_id TEXT,
     certified_by_seat_id TEXT NOT NULL CHECK (certified_by_seat_id !~* '^(AI_|AGENT_)'),
     sealed_cert_ref UUID NOT NULL,
     certified_at_utc TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE approval_desk.a04_replay_certificate
+    ADD COLUMN IF NOT EXISTS mandate_valid_from_seq BIGINT;
+ALTER TABLE approval_desk.a04_replay_certificate
+    ADD COLUMN IF NOT EXISTS pack_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_a04_replay_cert_lookup
     ON approval_desk.a04_replay_certificate (entity_id, module_id, action_spec, cert_kind, certified_at_utc DESC);
 CREATE OR REPLACE FUNCTION approval_desk.fn_guard_a04_replay_cert() RETURNS trigger
@@ -631,9 +709,21 @@ CREATE TABLE IF NOT EXISTS approval_desk.object_intervention_log (
 );
 CREATE INDEX IF NOT EXISTS idx_obj_interv_m4
     ON approval_desk.object_intervention_log (entity_id, module_id, record_type, intervention_tag);
+-- G2-B02(c): Reconcile any pre-#30 duplicate object_intervention_log rows before creating idempotency unique index.
+DROP TRIGGER IF EXISTS trg_obj_interv_immutable ON approval_desk.object_intervention_log;
+DELETE FROM approval_desk.object_intervention_log a
+ USING (
+     SELECT log_id,
+            ROW_NUMBER() OVER (
+                PARTITION BY entity_id, event_id, intervention_tag, authority_act_id
+                ORDER BY recorded_at_utc ASC, log_id ASC
+            ) AS rn
+       FROM approval_desk.object_intervention_log
+ ) d
+ WHERE a.log_id = d.log_id
+   AND d.rn > 1;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_obj_interv_idempotency
     ON approval_desk.object_intervention_log (entity_id, event_id, intervention_tag, authority_act_id);
-DROP TRIGGER IF EXISTS trg_obj_interv_immutable ON approval_desk.object_intervention_log;
 CREATE TRIGGER trg_obj_interv_immutable
     BEFORE UPDATE OR DELETE ON approval_desk.object_intervention_log
     FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
@@ -896,7 +986,49 @@ CREATE TABLE IF NOT EXISTS approval_desk.t1_webauthn_passkey (
 );
 CREATE INDEX IF NOT EXISTS idx_webauthn_person
     ON approval_desk.t1_webauthn_passkey (entity_id, person_token_id, status);
--- PR30-B11: Prevent duplicate alias credential_ids sharing the same active public key material (closes sign_count split).
+-- G2-B02(c) + G2-B03: Canonicalize legacy public_key_spki_b64 (padding/whitespace) and revoke legacy duplicate ACTIVE rows BEFORE unique index!
+DROP TRIGGER IF EXISTS trg_webauthn_passkey_guard ON approval_desk.t1_webauthn_passkey;
+DO $$
+DECLARE
+    r RECORD;
+    v_clean TEXT;
+    v_padded TEXT;
+    v_canon TEXT;
+BEGIN
+    FOR r IN
+        SELECT entity_id, credential_id, public_key_spki_b64
+          FROM approval_desk.t1_webauthn_passkey
+    LOOP
+        v_clean := regexp_replace(COALESCE(r.public_key_spki_b64, ''), '\s+', '', 'g');
+        IF v_clean ~ '^[A-Za-z0-9+/]+=*$' AND (length(v_clean) % 4) IN (0, 2, 3) THEN
+            v_padded := v_clean || repeat('=', (4 - (length(v_clean) % 4)) % 4);
+            v_canon := replace(encode(decode(v_padded, 'base64'), 'base64'), E'\n', '');
+            IF v_canon IS DISTINCT FROM r.public_key_spki_b64 THEN
+                UPDATE approval_desk.t1_webauthn_passkey
+                   SET public_key_spki_b64 = v_canon
+                 WHERE entity_id = r.entity_id
+                   AND credential_id = r.credential_id;
+            END IF;
+        END IF;
+    END LOOP;
+    UPDATE approval_desk.t1_webauthn_passkey p
+       SET status = 'REVOKED',
+           updated_at_utc = now()
+      FROM (
+          SELECT entity_id, credential_id,
+                 ROW_NUMBER() OVER (
+                     PARTITION BY entity_id, person_token_id, public_key_spki_b64
+                     ORDER BY sign_count DESC, registered_at_utc DESC, credential_id DESC
+                 ) AS rn
+            FROM approval_desk.t1_webauthn_passkey
+           WHERE status = 'ACTIVE'
+      ) dup
+     WHERE p.entity_id = dup.entity_id
+       AND p.credential_id = dup.credential_id
+       AND dup.rn > 1;
+END
+$$;
+-- PR30-B11 + G2-B03: Prevent duplicate alias credential_ids sharing the same canonical active public key material (closes sign_count split).
 CREATE UNIQUE INDEX IF NOT EXISTS uq_webauthn_active_pubkey
     ON approval_desk.t1_webauthn_passkey (entity_id, person_token_id, public_key_spki_b64)
     WHERE status = 'ACTIVE';
@@ -1255,6 +1387,22 @@ CREATE TABLE IF NOT EXISTS approval_desk.recovery_quorum_vote (
     UNIQUE (request_id, voter_person_token_id),
     UNIQUE (request_id, voter_principal_key_id)
 );
+-- G2-B02(b): Ensure upgraded pre-#30 installs enforce composite tenant-bound FK on recovery_quorum_vote!
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE contype = 'f'
+          AND conrelid = 'approval_desk.recovery_quorum_vote'::regclass
+          AND pg_get_constraintdef(oid) LIKE '%FOREIGN KEY (entity_id, request_id)%'
+    ) THEN
+        ALTER TABLE approval_desk.recovery_quorum_vote
+            ADD CONSTRAINT fk_rec_vote_request_tenant
+            FOREIGN KEY (entity_id, request_id)
+            REFERENCES approval_desk.recovery_quorum_request (entity_id, request_id);
+    END IF;
+END
+$$;
 CREATE OR REPLACE FUNCTION approval_desk.fn_guard_recovery_vote_tenant() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -1299,12 +1447,19 @@ CREATE TABLE IF NOT EXISTS approval_desk.r2d_unwind_packet (
     urgency_tier TEXT NOT NULL CHECK (urgency_tier IN ('STATUTORY_DEADLINE', 'CASH_BLOCKING', 'ROUTINE')),
     card_mode TEXT NOT NULL CHECK (card_mode IN ('STANDARD_REVERSAL', 'POST_CMS_RECOVERY_5D')),
     reversal_event_ids UUID[] NOT NULL DEFAULT '{}',
+    compensated_event_ids UUID[] NOT NULL DEFAULT '{}',
     authority_act_id UUID REFERENCES t3.sealed_act(act_id),
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE approval_desk.r2d_unwind_packet
+    ADD COLUMN IF NOT EXISTS compensated_event_ids UUID[] NOT NULL DEFAULT '{}';
+DROP TRIGGER IF EXISTS trg_r2d_unwind_immutable ON approval_desk.r2d_unwind_packet;
+UPDATE approval_desk.r2d_unwind_packet
+   SET compensated_event_ids = affected_event_ids || second_order_event_ids
+ WHERE card_mode = 'STANDARD_REVERSAL'
+   AND cardinality(compensated_event_ids) = 0;
 CREATE INDEX IF NOT EXISTS idx_r2d_unwind_entity
     ON approval_desk.r2d_unwind_packet (entity_id, created_at_utc DESC);
-DROP TRIGGER IF EXISTS trg_r2d_unwind_immutable ON approval_desk.r2d_unwind_packet;
 CREATE TRIGGER trg_r2d_unwind_immutable
     BEFORE UPDATE OR DELETE ON approval_desk.r2d_unwind_packet
     FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
@@ -1341,25 +1496,62 @@ CREATE TRIGGER trg_r2d_rev_alloc_immutable
     BEFORE UPDATE OR DELETE ON approval_desk.r2d_reversed_noncash_alloc
     FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
 
--- Durable treasury/bank recall alert queue for post-CMS cash-crossed unwinds (Major #6).
+-- Durable treasury/bank recall alert queue for post-CMS cash-crossed unwinds (Major #6, G2-M08(a)).
 CREATE TABLE IF NOT EXISTS approval_desk.r2d_bank_recall_alert (
     alert_id UUID PRIMARY KEY,
     entity_id TEXT NOT NULL,
-    unwind_ref UUID NOT NULL,
+    unwind_ref UUID,
     root_ref UUID NOT NULL,
     dispatched_refs UUID[] NOT NULL DEFAULT '{}',
     urgency_tier TEXT NOT NULL CHECK (urgency_tier IN ('STATUTORY_DEADLINE', 'CASH_BLOCKING', 'ROUTINE')),
     -- PR30-M05: Append-only recall alert record (immutable once raised; acknowledgements belong to separate T3 acts).
     alert_status TEXT NOT NULL DEFAULT 'PENDING_TREASURY_ACTION' CHECK (alert_status IN ('PENDING_TREASURY_ACTION')),
-    created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (entity_id, root_ref)
 );
+ALTER TABLE approval_desk.r2d_bank_recall_alert
+    ALTER COLUMN unwind_ref DROP NOT NULL;
+DROP TRIGGER IF EXISTS trg_r2d_bank_recall_immutable ON approval_desk.r2d_bank_recall_alert;
+DELETE FROM approval_desk.r2d_bank_recall_alert a
+ USING (
+     SELECT alert_id,
+            ROW_NUMBER() OVER (PARTITION BY entity_id, root_ref ORDER BY created_at_utc ASC, alert_id ASC) AS rn
+       FROM approval_desk.r2d_bank_recall_alert
+ ) d
+ WHERE a.alert_id = d.alert_id
+   AND d.rn > 1;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_r2d_bank_recall_entity_root
+    ON approval_desk.r2d_bank_recall_alert (entity_id, root_ref);
 CREATE INDEX IF NOT EXISTS idx_r2d_bank_recall_entity
     ON approval_desk.r2d_bank_recall_alert (entity_id, created_at_utc DESC);
+CREATE OR REPLACE FUNCTION approval_desk.fn_guard_r2d_bank_recall_alert() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.unwind_ref IS NOT NULL THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM approval_desk.r2d_unwind_packet p
+            WHERE p.unwind_id = NEW.unwind_ref
+              AND p.entity_id = NEW.entity_id
+        ) THEN
+            RAISE EXCEPTION 'ERR_R2D_CHILD_CROSS_TENANT_UNWIND: unwind_ref does not belong to entity_id %', NEW.entity_id
+                USING ERRCODE = '23503';
+        END IF;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM public.event e
+        WHERE e.event_id = NEW.root_ref
+          AND e.entity_id = NEW.entity_id
+    ) THEN
+        RAISE EXCEPTION 'ERR_R2D_RECALL_UNKNOWN_ROOT_EVENT: root_ref does not belong to entity_id %', NEW.entity_id
+            USING ERRCODE = '23503';
+    END IF;
+    RETURN NEW;
+END;
+$$;
 DROP TRIGGER IF EXISTS trg_r2d_bank_recall_guard ON approval_desk.r2d_bank_recall_alert;
 CREATE TRIGGER trg_r2d_bank_recall_guard
     BEFORE INSERT ON approval_desk.r2d_bank_recall_alert
-    FOR EACH ROW EXECUTE FUNCTION approval_desk.fn_guard_r2d_child_unwind_ref();
-DROP TRIGGER IF EXISTS trg_r2d_bank_recall_immutable ON approval_desk.r2d_bank_recall_alert;
+    FOR EACH ROW EXECUTE FUNCTION approval_desk.fn_guard_r2d_bank_recall_alert();
 CREATE TRIGGER trg_r2d_bank_recall_immutable
     BEFORE UPDATE OR DELETE ON approval_desk.r2d_bank_recall_alert
     FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
@@ -1388,7 +1580,7 @@ CREATE TRIGGER trg_ignored_dedup_immutable
 -- 11. M4 Read-Only CFO Scoreboard (5 Fixed SQL Views — ZERO LLM Digits, ZERO Person IDs)
 -- ============================================================================
 
--- CG4-AD-B09: DB-side verified CFO read-grant ledger + SECURITY DEFINER verifier.
+-- CG4-AD-B09 + G2-M03: DB-side verified CFO read-grant ledger + SECURITY DEFINER verifier.
 -- Direct queries from shared l0_pack_reader without a live verified CFO token + active seat holding return strictly 0 rows.
 CREATE TABLE IF NOT EXISTS approval_desk.m4_cfo_read_grant (
     grant_id UUID PRIMARY KEY,
@@ -1399,8 +1591,22 @@ CREATE TABLE IF NOT EXISTS approval_desk.m4_cfo_read_grant (
     agent_id TEXT,
     verified_as_of_utc TIMESTAMPTZ NOT NULL,
     expires_at_utc TIMESTAMPTZ NOT NULL,
-    created_at_utc TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+    created_at_utc TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT chk_m4_cfo_grant_actor CHECK (person_token_id IS NOT NULL OR agent_id IS NOT NULL)
 );
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'chk_m4_cfo_grant_actor'
+          AND conrelid = 'approval_desk.m4_cfo_read_grant'::regclass
+    ) THEN
+        ALTER TABLE approval_desk.m4_cfo_read_grant
+            ADD CONSTRAINT chk_m4_cfo_grant_actor
+            CHECK (person_token_id IS NOT NULL OR agent_id IS NOT NULL);
+    END IF;
+END
+$$;
 DROP TRIGGER IF EXISTS trg_m4_cfo_read_grant_immutable ON approval_desk.m4_cfo_read_grant;
 CREATE TRIGGER trg_m4_cfo_read_grant_immutable
     BEFORE UPDATE OR DELETE ON approval_desk.m4_cfo_read_grant
@@ -1437,8 +1643,8 @@ BEGIN
             ON h.entity_id = s.entity_id
            AND h.seat_id = s.seat_id
            AND h.valid_to_seq IS NULL
-           AND h.effective_from_utc <= v_grant.verified_as_of_utc
-           AND (h.valid_to_utc IS NULL OR h.valid_to_utc >= v_grant.verified_as_of_utc)
+           AND h.effective_from_utc <= clock_timestamp()
+           AND (h.valid_to_utc IS NULL OR h.valid_to_utc >= clock_timestamp())
           JOIN public.t1_person_credential c
             ON c.entity_id = h.entity_id
            AND c.person_token_id = h.person_token_id
@@ -1449,6 +1655,7 @@ BEGIN
            AND s.seat_id = v_grant.cfo_seat_id
            AND s.valid_to_seq IS NULL
            AND s.status = 'ACTIVE'
+           AND (v_grant.person_token_id IS NOT NULL OR v_grant.agent_id IS NOT NULL)
            AND (
                s.seat_id = 'SEAT_CFO'
                OR UPPER(s.seat_code) = 'CFO'
@@ -1581,6 +1788,8 @@ SELECT
 FROM monthly;
 
 -- View 2: Pending pumeui queue + aggregate ignored-card counts (exact 1:1 grain, 0 person IDs)
+-- G2-B01: Drop prior view definition first so upgrades widening column types (INTEGER -> BIGINT) succeed cleanly.
+DROP VIEW IF EXISTS approval_desk.v_m4_pending_pumeui_and_ignored_queue;
 CREATE OR REPLACE VIEW approval_desk.v_m4_pending_pumeui_and_ignored_queue
 WITH (security_barrier = true) AS
 WITH pending AS (
@@ -1631,7 +1840,8 @@ FULL OUTER JOIN ignored i
 WHERE COALESCE(p.entity_id, i.entity_id) = approval_desk.fn_m4_verified_cfo_entity();
 
 -- View 3: Object-level reversal and edit rates (strictly module/record_type level; 0 person IDs)
--- PR30-M01 + PR30-M05: COUNT(DISTINCT event_id) denominator & NUMERIC(38,0) sum (zero BIGINT overflow on Long.MIN_VALUE).
+-- PR30-M01 + PR30-M05 + G2-B01: Drop prior view first for safe BIGINT -> NUMERIC(38,0) upgrade; COUNT(DISTINCT event_id) denominator.
+DROP VIEW IF EXISTS approval_desk.v_m4_object_reversal_edit_rates;
 CREATE OR REPLACE VIEW approval_desk.v_m4_object_reversal_edit_rates
 WITH (security_barrier = true) AS
 SELECT
@@ -1658,8 +1868,74 @@ WHERE entity_id = approval_desk.fn_m4_verified_cfo_entity()
 GROUP BY entity_id, module_id, record_type;
 
 -- View 4: Commercial Act Art. 398 related-party pending board queue
+-- G2-B01 + G2-M07: Drop prior view first and align denominator + valid votes with live active board roster & active director holdings!
+DROP VIEW IF EXISTS approval_desk.v_m4_comm398_pending_queue;
 CREATE OR REPLACE VIEW approval_desk.v_m4_comm398_pending_queue
 WITH (security_barrier = true) AS
+WITH live_board AS (
+    SELECT
+        s.entity_id,
+        COUNT(DISTINCT s.seat_id)::INTEGER AS active_board_directors
+    FROM public.t1_org_seat s
+    WHERE s.entity_id = approval_desk.fn_m4_verified_cfo_entity()
+      AND s.valid_to_seq IS NULL
+      AND s.status = 'ACTIVE'
+      AND (
+          s.seat_id IN ('SEAT_CFO', 'SEAT_CEO', 'SEAT_DIR_IND')
+          OR UPPER(s.seat_code) IN ('CFO', 'CEO', 'DIR_IND', 'DIRECTOR')
+          OR EXISTS (SELECT 1 FROM unnest(s.role_tags) rt WHERE UPPER(rt) = 'BOARD_DIRECTOR')
+      )
+    GROUP BY s.entity_id
+),
+live_votes AS (
+    SELECT
+        r0.entity_id,
+        r0.resolution_id,
+        COUNT(DISTINCT v.voter_person_token_id)::INTEGER AS live_valid_approvals
+    FROM approval_desk.board_398_resolution r0
+    JOIN approval_desk.board_398_vote v
+      ON v.entity_id = r0.entity_id
+     AND v.resolution_id = r0.resolution_id
+    JOIN public.t1_org_seat s
+      ON s.entity_id = v.entity_id
+     AND s.seat_id = v.voter_seat_id
+     AND s.valid_to_seq IS NULL
+     AND s.status = 'ACTIVE'
+     AND (
+         s.seat_id IN ('SEAT_CFO', 'SEAT_CEO', 'SEAT_DIR_IND')
+         OR UPPER(s.seat_code) IN ('CFO', 'CEO', 'DIR_IND', 'DIRECTOR')
+         OR EXISTS (SELECT 1 FROM unnest(s.role_tags) rt WHERE UPPER(rt) = 'BOARD_DIRECTOR')
+     )
+    JOIN public.t1_seat_holding h
+      ON h.entity_id = v.entity_id
+     AND h.seat_id = v.voter_seat_id
+     AND h.person_token_id = v.voter_person_token_id
+     AND h.principal_key_id = v.voter_principal_key_id
+     AND h.valid_to_seq IS NULL
+     AND h.effective_from_utc <= clock_timestamp()
+     AND (h.valid_to_utc IS NULL OR h.valid_to_utc >= clock_timestamp())
+    JOIN public.t1_person_credential c
+      ON c.entity_id = h.entity_id
+     AND c.person_token_id = h.person_token_id
+     AND c.principal_key_id = h.principal_key_id
+     AND c.valid_to_seq IS NULL
+     AND c.status = 'ACTIVE'
+    WHERE r0.entity_id = approval_desk.fn_m4_verified_cfo_entity()
+      AND NOT (v.voter_person_token_id = ANY(r0.recused_person_tokens))
+      AND NOT (v.voter_principal_key_id = ANY(r0.recused_principal_keys))
+      AND NOT EXISTS (
+          SELECT 1 FROM approval_desk.related_party_registry rp
+          WHERE rp.entity_id = r0.entity_id
+            AND rp.counterparty_id = r0.counterparty_id
+            AND rp.valid_to_seq IS NULL
+            AND (
+                rp.interested_seat_id = v.voter_seat_id
+                OR rp.interested_person_token_id = v.voter_person_token_id
+                OR rp.interested_principal_key_id = v.voter_principal_key_id
+            )
+      )
+    GROUP BY r0.entity_id, r0.resolution_id
+)
 SELECT
     r.resolution_id,
     r.entity_id,
@@ -1667,11 +1943,11 @@ SELECT
     r.counterparty_id,
     r.exposure_minor,
     r.currency_code,
-    r.total_board_directors,
-    ((r.total_board_directors::BIGINT * 2 + 2) / 3)::INTEGER AS required_two_thirds_votes,
-    cardinality(r.approving_person_tokens)::INTEGER AS valid_disinterested_approvals,
+    GREATEST(r.total_board_directors, COALESCE(lb.active_board_directors, r.total_board_directors))::INTEGER AS total_board_directors,
+    ((GREATEST(r.total_board_directors, COALESCE(lb.active_board_directors, r.total_board_directors))::BIGINT * 2 + 2) / 3)::INTEGER AS required_two_thirds_votes,
+    COALESCE(lv.live_valid_approvals, 0)::INTEGER AS valid_disinterested_approvals,
     cardinality(r.recused_person_tokens)::INTEGER AS recused_director_count,
-    (cardinality(r.approving_person_tokens)::BIGINT * 3 >= r.total_board_directors::BIGINT * 2) AS quorum_met,
+    (COALESCE(lv.live_valid_approvals, 0)::BIGINT * 3 >= GREATEST(r.total_board_directors, COALESCE(lb.active_board_directors, r.total_board_directors))::BIGINT * 2) AS quorum_met,
     r.status,
     r.created_at_utc,
     sp.urgency_tier,
@@ -1680,11 +1956,18 @@ FROM approval_desk.board_398_resolution r
 JOIN public.staged_proposal sp
   ON sp.proposal_id = r.proposal_id
  AND sp.entity_id = r.entity_id
+LEFT JOIN live_board lb
+  ON lb.entity_id = r.entity_id
+LEFT JOIN live_votes lv
+  ON lv.entity_id = r.entity_id
+ AND lv.resolution_id = r.resolution_id
 WHERE r.status = 'PENDING_BOARD_QUORUM'
   AND r.entity_id = approval_desk.fn_m4_verified_cfo_entity()
   AND sp.entity_id = approval_desk.fn_m4_verified_cfo_entity();
 
 -- View 5: A-04 module rung status & exact rolling 30d KST outcome health
+-- G2-B01 + G2-M10 + G2-M11(e): Drop prior view first; widen reversals_30d_won_minor to NUMERIC(38,0); include post-settlement reversal obs.
+DROP VIEW IF EXISTS approval_desk.v_m4_a04_module_rung_status;
 CREATE OR REPLACE VIEW approval_desk.v_m4_a04_module_rung_status
 WITH (security_barrier = true) AS
 WITH latest_ent AS (
@@ -1706,16 +1989,30 @@ WITH latest_ent AS (
 ),
 outcomes_30d AS (
     SELECT
-        entity_id,
-        module_id,
+        o.entity_id,
+        o.module_id,
         COUNT(*)::INTEGER AS settled_30d_count,
-        COUNT(*) FILTER (WHERE had_reversal = TRUE)::INTEGER AS reversals_30d_count,
-        COALESCE(SUM(reversal_won_minor), 0)::BIGINT AS reversals_30d_won_minor
-    FROM approval_desk.crutch_settled_outcome
-    WHERE entity_id = approval_desk.fn_m4_verified_cfo_entity()
-      AND settled_on BETWEEN ((now() AT TIME ZONE 'Asia/Seoul')::date - 29)
-                         AND (now() AT TIME ZONE 'Asia/Seoul')::date
-    GROUP BY entity_id, module_id
+        COUNT(*) FILTER (WHERE o.had_reversal = TRUE OR obs.obs_id IS NOT NULL)::INTEGER AS reversals_30d_count,
+        COALESCE(
+            SUM(
+                CASE
+                    WHEN o.had_reversal = TRUE THEN o.reversal_won_minor::NUMERIC
+                    WHEN obs.obs_id IS NOT NULL THEN obs.reversal_won_minor::NUMERIC
+                    ELSE 0::NUMERIC
+                END
+            ),
+            0::NUMERIC
+        )::NUMERIC(38, 0) AS reversals_30d_won_minor
+    FROM approval_desk.crutch_settled_outcome o
+    LEFT JOIN approval_desk.crutch_outcome_reversal_obs obs
+      ON obs.entity_id = o.entity_id
+     AND obs.module_id = o.module_id
+     AND obs.action_spec = o.action_spec
+     AND obs.settled_event_ref = o.event_id
+    WHERE o.entity_id = approval_desk.fn_m4_verified_cfo_entity()
+      AND o.settled_on BETWEEN ((now() AT TIME ZONE 'Asia/Seoul')::date - 29)
+                           AND (now() AT TIME ZONE 'Asia/Seoul')::date
+    GROUP BY o.entity_id, o.module_id
 ),
 latest_fb AS (
     SELECT
@@ -1740,7 +2037,7 @@ SELECT
     cardinality(e.graduated_action_specs)::INTEGER AS graduated_action_count,
     COALESCE(o.settled_30d_count, 0)::INTEGER AS settled_30d_count,
     COALESCE(o.reversals_30d_count, 0)::INTEGER AS reversals_30d_count,
-    COALESCE(o.reversals_30d_won_minor, 0)::BIGINT AS reversals_30d_won_minor,
+    COALESCE(o.reversals_30d_won_minor, 0::NUMERIC)::NUMERIC(38, 0) AS reversals_30d_won_minor,
     f.latest_fallback_at_utc,
     COALESCE(f.total_fallback_count, 0)::INTEGER AS total_fallback_count
 FROM latest_ent e
@@ -1784,7 +2081,8 @@ BEGIN
         'r2d_bank_recall_alert',
         'ignored_card_dedup_key',
         'a04_replay_certificate',
-        'm4_cfo_read_grant'
+        'm4_cfo_read_grant',
+        'crutch_outcome_reversal_obs'
     ] LOOP
         EXECUTE format('ALTER TABLE approval_desk.%I ENABLE ROW LEVEL SECURITY', v_tbl);
         EXECUTE format('ALTER TABLE approval_desk.%I FORCE ROW LEVEL SECURITY', v_tbl);

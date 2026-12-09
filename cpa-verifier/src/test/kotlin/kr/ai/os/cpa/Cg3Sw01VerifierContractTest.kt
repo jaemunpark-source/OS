@@ -311,7 +311,100 @@ class Cg3Sw01VerifierContractTest {
         )
     }
 
-    private fun appendPolicyEpochEventAndAct(dir: Path, authorityBasis: String, claimedEpoch: Long?) {
+    @Test
+    fun test05_g2M01_g2m01_unmodifiableSetsStrictActBasisPairingCrossChainAndContradictoryMeta() {
+        // G2-m01: All Sw01CanonicalHash allowlist sets MUST be unmodifiable at runtime!
+        val policySetRef: Set<String> = Sw01CanonicalHash.POLICY_EPOCH_AUTHORITY_BASES
+        assertTrue(
+            runCatching {
+                @Suppress("UNCHECKED_CAST")
+                (policySetRef as MutableSet<String>).add("FORGED_BASIS")
+            }.exceptionOrNull() is UnsupportedOperationException,
+            "G2-m01: POLICY_EPOCH_AUTHORITY_BASES must be unmodifiable",
+        )
+        assertFalse("SYSTEM_NOTARY" in Sw01CanonicalHash.POLICY_EPOCH_AUTHORITY_BASES, "G2-M01: SYSTEM_NOTARY must NOT be in POLICY_EPOCH_AUTHORITY_BASES")
+
+        // G2-M01(a): Unrelated actKind/basis pair (SYS:STATUTORY_KEY_SMT_SEAL + SYSTEM_NOTARY) claiming policy_epoch_bumped=true MUST fail!
+        val notaryBumpDir = copyCleanBundle("g2_m01_notary_meta_bump")
+        appendSealedActToHead(
+            dir = notaryBumpDir,
+            actKind = "SYS:STATUTORY_KEY_SMT_SEAL",
+            authorityBasis = "SYSTEM_NOTARY",
+            actMetadata = mapOf("action" to "FORGED_NOTARY_BUMP"),
+            bumpPolicyEpoch = true,
+        )
+        val notaryReport = Sw01OfflineVerifier.verifyBundle(notaryBumpDir)
+        assertEquals("FAIL", notaryReport.verdict)
+        assertTrue(
+            notaryReport.defects.any { it.errorCode == "ERR_POLICY_EPOCH_UNAUTHORIZED" },
+            "G2-M01: SYS:STATUTORY_KEY_SMT_SEAL/SYSTEM_NOTARY metadata bump must fail ERR_POLICY_EPOCH_UNAUTHORIZED, got: ${notaryReport.defects}",
+        )
+
+        // G2-M01(b): Mismatched (actKind, authorityBasis) pair even when both individually exist MUST fail!
+        val mismatchedPairDir = copyCleanBundle("g2_m01_mismatched_pair")
+        appendSealedActToHead(
+            dir = mismatchedPairDir,
+            actKind = "SYS:SHADOW_POLICY_UPDATE",
+            authorityBasis = "T1_EMERGENCY_FREEZE",
+            actMetadata = mapOf("action" to "MISMATCHED_PAIR"),
+            bumpPolicyEpoch = true,
+        )
+        val pairReport = Sw01OfflineVerifier.verifyBundle(mismatchedPairDir)
+        assertEquals("FAIL", pairReport.verdict)
+        assertTrue(
+            pairReport.defects.any { it.errorCode == "ERR_POLICY_EPOCH_UNAUTHORIZED" },
+            "G2-M01: Mismatched (actKind, authorityBasis) must fail ERR_POLICY_EPOCH_UNAUTHORIZED, got: ${pairReport.defects}",
+        )
+
+        // G2-M01(c): Event-backed sys.policy_epoch transition with contradictory act_metadata_json MUST fail!
+        val contraMetaDir = copyCleanBundle("g2_m01_contradictory_meta")
+        appendPolicyEpochEventAndAct(
+            contraMetaDir,
+            authorityBasis = "STATUTORY_GOVERNANCE",
+            claimedEpoch = null,
+            actMetadata = mapOf("policy_epoch_bumped" to false, "policy_epoch_before" to 99L, "policy_epoch" to null),
+        )
+        val contraReport = Sw01OfflineVerifier.verifyBundle(contraMetaDir)
+        assertEquals("FAIL", contraReport.verdict)
+        assertTrue(
+            contraReport.defects.any { it.errorCode == "ERR_POLICY_EPOCH_TRANSITION_INVALID" },
+            "G2-M01: Contradictory act_metadata_json on sys.policy_epoch must fail ERR_POLICY_EPOCH_TRANSITION_INVALID, got: ${contraReport.defects}",
+        )
+
+        // G2-M01(d): Duplicate genesis policy_epoch=1 declaration in same chain MUST fail!
+        val dupGenDir = copyCleanBundle("g2_m01_duplicate_genesis")
+        appendPolicyEpochEventAndAct(dupGenDir, authorityBasis = "STATUTORY_GOVERNANCE", claimedEpoch = 1L)
+        appendPolicyEpochEventAndAct(dupGenDir, authorityBasis = "STATUTORY_GOVERNANCE", claimedEpoch = 1L)
+        val dupGenReport = Sw01OfflineVerifier.verifyBundle(dupGenDir)
+        assertEquals("FAIL", dupGenReport.verdict)
+        assertTrue(
+            dupGenReport.defects.any { it.errorCode == "ERR_POLICY_EPOCH_TRANSITION_INVALID" },
+            "G2-M01: Duplicate genesis policy_epoch=1 declaration must fail ERR_POLICY_EPOCH_TRANSITION_INVALID, got: ${dupGenReport.defects}",
+        )
+
+        // G2-M01(e): Cross-chain event chain_id mismatch in CHK-03 + CHK-04 MUST fail ERR_B1_CHAIN_ID_MISMATCH!
+        val crossChainDir = copyCleanBundle("g2_m01_cross_chain_event")
+        appendPolicyEpochEventAndAct(
+            crossChainDir,
+            authorityBasis = "STATUTORY_GOVERNANCE",
+            claimedEpoch = null,
+            overrideEventChainId = "alt_chain",
+        )
+        val crossReport = Sw01OfflineVerifier.verifyBundle(crossChainDir)
+        assertEquals("FAIL", crossReport.verdict)
+        assertTrue(
+            crossReport.defects.any { it.errorCode == "ERR_B1_CHAIN_ID_MISMATCH" },
+            "G2-M01: Cross-chain event chain_id mismatch must fail ERR_B1_CHAIN_ID_MISMATCH, got: ${crossReport.defects}",
+        )
+    }
+
+    private fun appendPolicyEpochEventAndAct(
+        dir: Path,
+        authorityBasis: String,
+        claimedEpoch: Long?,
+        actMetadata: Map<String, Any?> = emptyMap(),
+        overrideEventChainId: String? = null,
+    ) {
         val mastersFile = dir.resolve("t1_masters_and_periods.json")
         @Suppress("UNCHECKED_CAST")
         val masters = (Sw01CanonicalHash.jsonNodeToPlainValue(
@@ -336,6 +429,13 @@ class Cg3Sw01VerifierContractTest {
         val seatedPersonTok = activeHolding["person_token_id"].toString()
         val seatedPrincipalKey = activeHolding["principal_key_id"].toString()
 
+        val evFile = dir.resolve("b1_events.jsonl")
+        val evLines = Files.readAllLines(evFile, StandardCharsets.UTF_8).filter { it.isNotBlank() }.toMutableList()
+        @Suppress("UNCHECKED_CAST")
+        val templateEv = (Sw01CanonicalHash.jsonNodeToPlainValue(
+            Sw01CanonicalHash.parseJsonStrictNoFloats(evLines.last(), "b1_events.jsonl"),
+        ) as Map<String, Any?>).toMutableMap()
+
         val actId = UUID.randomUUID().toString()
         val eventId = UUID.randomUUID().toString()
         val recordId = UUID.randomUUID().toString()
@@ -351,46 +451,39 @@ class Cg3Sw01VerifierContractTest {
             "agent_id" to null,
             "sponsor_seat_id" to null,
         )
-        val evRow = linkedMapOf<String, Any?>(
-            "event_id" to eventId,
-            "entity_id" to entityId.value,
-            "recorded_seq" to nextRecSeq,
-            "occurred_on" to "2026-06-15",
-            "recorded_at_utc" to nextIso,
-            "recorded_at_epoch_us" to nextMicros,
-            "attributed_period" to "2026-06",
-            "book_id" to "STATUTORY",
-            "pack_id" to "sys.core",
-            "pack_semver" to "1.0.0",
-            "record_type" to "sys.policy_epoch",
-            "record_id" to recordId,
-            "version_no" to 1,
-            "status" to "COMMITTED",
-            "compartment_id" to "GOV",
-            "security_fence_tags" to emptyList<String>(),
-            "intervention_tag" to "STANDARD",
-            "authority_act_id" to actId,
-            "parent_event_id" to null,
-            "causal_root_event_id" to null,
-            "causal_hop_depth" to 0,
-            "target_ref" to null,
-            "payload_json" to evPayload,
-            "text_envelopes_json" to emptyMap<String, Any?>(),
-            "taint_envelope_json" to mapOf("origin" to "INTERNAL_TRUSTED", "verified" to true, "fence_tags" to emptyList<String>(), "overlay_ids" to emptyList<String>(), "crosswalk_state" to 1),
-            "context_provenance_json" to null,
-            "declined_options_json" to null,
-            "outcome_watch_json" to null,
-            "payload_sha256" to payloadSha,
-        )
-        val b1Hash = Sw01CanonicalHash.computeEventRowHash(evRow)
-        val b1RowHashes = listOf(mapOf("table" to "public.event", "id" to eventId, "row_sha256" to b1Hash))
+        templateEv["event_id"] = eventId
+        templateEv["entity_id"] = entityId.value
+        templateEv["chain_id"] = overrideEventChainId ?: chainId
+        templateEv["recorded_seq"] = nextRecSeq
+        templateEv["occurred_on"] = "$fiscalYear-06-15"
+        templateEv["recorded_at"] = nextIso
+        templateEv["recorded_at_epoch_us"] = nextMicros
+        templateEv["attributed_period"] = "$fiscalYear-06"
+        templateEv["book_id"] = "STATUTORY"
+        templateEv["pack_id"] = "sys.core"
+        templateEv["pack_semver"] = "1.0.0"
+        templateEv["record_type"] = "sys.policy_epoch"
+        templateEv["record_id"] = recordId
+        templateEv["version_no"] = 1L
+        templateEv["status"] = "COMMITTED"
+        templateEv["compartment_id"] = "GOV"
+        templateEv["authority_act_id"] = actId
+        templateEv["parent_event_id"] = null
+        templateEv["causal_root_event_id"] = null
+        templateEv["causal_hop_depth"] = 0L
+        templateEv["target_ref"] = null
+        templateEv["payload_json"] = evPayload
+        templateEv["content_sha256"] = payloadSha
+        templateEv["actor_ref"] = actor
+        val b1Hash = Sw01CanonicalHash.computeEventRowHash(templateEv)
+        val b1RowHashes = listOf(mapOf("table" to "event", "id" to eventId, "sha256" to b1Hash))
         val entrySha = Sw01CanonicalHash.computeT3EntrySha256(
             actId = actId, coreSchemaVersion = 5, entityId = entityId.value, chainId = chainId,
             timelineEpoch = timelineEpoch, t3Seq = nextSeq, recordedSeq = nextRecSeq,
             actKind = "COMMIT:sys.policy_epoch", outcome = "COMMITTED", uiLaneLabel = "DIRECT",
             committedIds = listOf(eventId), stagedProposalId = null, signatureScope = null,
             authorityBasis = authorityBasis, signerSawSha256 = null, highRiskAcks = emptyMap<String, Any?>(),
-            parentBatchActId = null, actMetadata = emptyMap<String, Any?>(), actorRef = actor,
+            parentBatchActId = null, actMetadata = actMetadata, actorRef = actor,
             principalKeyId = seatedPrincipalKey, modelOrigin = "NONE", modelSnapshotId = "NONE",
             promptTemplateSha256 = null, networkState = "ROOM1_ZERO_EGRESS",
             sigAlg = CpaVerifierModule.HARDENED_SIG_ALG, keyEpoch = 1, bundleId = bundleId,
@@ -404,16 +497,14 @@ class Cg3Sw01VerifierContractTest {
             "outcome" to "COMMITTED", "ui_lane_label" to "DIRECT", "committed_ids" to listOf(eventId),
             "staged_proposal_id" to null, "signature_scope" to null, "authority_basis" to authorityBasis,
             "signer_saw_text" to null, "signer_saw_sha256" to null, "high_risk_acks_json" to emptyMap<String, Any?>(),
-            "parent_batch_act_id" to null, "act_metadata_json" to emptyMap<String, Any?>(), "actor_ref_json" to actor,
+            "parent_batch_act_id" to null, "act_metadata_json" to actMetadata, "actor_ref_json" to actor,
             "principal_key_id" to seatedPrincipalKey, "model_origin" to "NONE", "model_snapshot_id" to "NONE",
             "prompt_template_sha256" to null, "network_state" to "ROOM1_ZERO_EGRESS",
             "sig_alg" to CpaVerifierModule.HARDENED_SIG_ALG, "key_epoch" to 1, "act_payload_sha256" to payloadSha,
             "b1_row_hashes_json" to b1RowHashes, "prev_entry_sha256" to prevEntrySha, "entry_sha256" to entrySha,
             "recorded_at_utc" to nextIso, "recorded_at_epoch_us" to nextMicros, "shipped_external" to false,
         )
-        val evFile = dir.resolve("b1_events.jsonl")
-        val evLines = Files.readAllLines(evFile, StandardCharsets.UTF_8).filter { it.isNotBlank() }.toMutableList()
-        evLines.add(CanonicalJson.serialize(evRow))
+        evLines.add(CanonicalJson.serialize(templateEv))
         Files.writeString(evFile, evLines.joinToString("\n") + "\n", StandardCharsets.UTF_8)
 
         val actsFile = dir.resolve("t3_sealed_acts.jsonl")
@@ -606,7 +697,7 @@ class Cg3Sw01VerifierContractTest {
             @Suppress("UNCHECKED_CAST")
             val counts = (root["statutory_counts"] as Map<String, Any?>).toMutableMap()
             if (updatedT3ActCount != null) counts["t3_sealed_acts"] = updatedT3ActCount.toLong()
-            if (updatedEventCount != null) counts["b1_events"] = updatedEventCount.toLong()
+            if (updatedEventCount != null) counts["events"] = updatedEventCount.toLong()
             root["statutory_counts"] = counts
         }
         Files.writeString(mPath, "${CanonicalJson.serialize(root)}\n", StandardCharsets.UTF_8)

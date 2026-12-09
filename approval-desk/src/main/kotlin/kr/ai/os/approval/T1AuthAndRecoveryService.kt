@@ -23,8 +23,10 @@ import java.security.spec.ECFieldFp
 import java.security.spec.X509EncodedKeySpec
 import java.sql.Connection
 import java.sql.Timestamp
+import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
+import java.time.temporal.ChronoUnit
 import java.util.Base64
 import java.util.UUID
 import javax.xml.XMLConstants
@@ -41,6 +43,7 @@ import javax.xml.parsers.DocumentBuilderFactory
 class T1AuthAndRecoveryService(
     private val writerPool: HikariDataSource,
     private val writeGate: WriteGate = WriteGate(writerPool),
+    private val authorityClock: Clock? = null,
 ) {
     companion object {
         const val MIN_ML_DSA_HEADROOM_BYTES = 4096
@@ -119,10 +122,14 @@ class T1AuthAndRecoveryService(
                 "target_seat_id" to reqRow.targetSeatId,
                 "recovery_action" to reqRow.recoveryAction,
             )
+            if (reqRow.recoveryAction == "CREDENTIAL_RESET") {
+                voteDocMap["target_person_token_id"] = reqRow.targetPersonTokenId
+                voteDocMap["target_principal_key_id"] = reqRow.targetPrincipalKeyId
+            }
             if (reqRow.recoveryAction == "EMERGENCY_SEAT_HANDOVER") {
                 voteDocMap["new_holder_person_token_id"] = reqRow.newHolderPersonTokenId
                 voteDocMap["new_holder_principal_key_id"] = reqRow.newHolderPrincipalKeyId
-                voteDocMap["handover_effective_from_utc"] = reqRow.handoverEffectiveFromUtc?.toString() ?: "EXECUTION_EFF_NOW"
+                voteDocMap["handover_effective_from_utc"] = reqRow.handoverEffectiveFromUtc?.truncatedTo(ChronoUnit.MICROS)?.toString() ?: "EXECUTION_EFF_NOW"
             }
             if (reqRow.recoveryAction == "APPLICATION_FREEZE_LIFT") {
                 voteDocMap["target_freeze_generation"] = reqRow.targetFreezeGeneration
@@ -145,10 +152,14 @@ class T1AuthAndRecoveryService(
                 "target_seat_id" to reqRow.targetSeatId,
                 "recovery_action" to reqRow.recoveryAction,
             )
+            if (reqRow.recoveryAction == "CREDENTIAL_RESET") {
+                execDocMap["target_person_token_id"] = reqRow.targetPersonTokenId
+                execDocMap["target_principal_key_id"] = reqRow.targetPrincipalKeyId
+            }
             if (reqRow.recoveryAction == "EMERGENCY_SEAT_HANDOVER") {
                 execDocMap["new_holder_person_token_id"] = reqRow.newHolderPersonTokenId
                 execDocMap["new_holder_principal_key_id"] = reqRow.newHolderPrincipalKeyId
-                execDocMap["handover_effective_from_utc"] = reqRow.handoverEffectiveFromUtc?.toString() ?: "EXECUTION_EFF_NOW"
+                execDocMap["handover_effective_from_utc"] = reqRow.handoverEffectiveFromUtc?.truncatedTo(ChronoUnit.MICROS)?.toString() ?: "EXECUTION_EFF_NOW"
             }
             if (reqRow.recoveryAction == "APPLICATION_FREEZE_LIFT") {
                 execDocMap["target_freeze_generation"] = reqRow.targetFreezeGeneration
@@ -159,7 +170,24 @@ class T1AuthAndRecoveryService(
             return CanonicalJson.serialize(execDocMap)
         }
 
+        /** Structural ASN.1 DER SEQUENCE { INTEGER r, INTEGER s } check (G2-m02: no blind length guessing). */
+        fun isValidAsn1DerEcdsaSignature(sigBytes: ByteArray): Boolean {
+            if (sigBytes.size < 8 || sigBytes[0] != 0x30.toByte()) return false
+            val seqLen = sigBytes[1].toInt() and 0xff
+            if ((seqLen and 0x80) != 0 || 2 + seqLen != sigBytes.size) return false
+            var idx = 2
+            if (idx + 2 > sigBytes.size || sigBytes[idx] != 0x02.toByte()) return false
+            val rLen = sigBytes[idx + 1].toInt() and 0xff
+            if (rLen <= 0 || idx + 2 + rLen > sigBytes.size) return false
+            idx += 2 + rLen
+            if (idx + 2 > sigBytes.size || sigBytes[idx] != 0x02.toByte()) return false
+            val sLen = sigBytes[idx + 1].toInt() and 0xff
+            if (sLen <= 0 || idx + 2 + sLen != sigBytes.size) return false
+            return true
+        }
+
         fun verifyP256DerSignature(publicKey: PublicKey, payload: ByteArray, signatureDer: ByteArray): Boolean {
+            if (!isValidAsn1DerEcdsaSignature(signatureDer)) return false
             val verifier = Signature.getInstance("SHA256withECDSA")
             verifier.initVerify(publicKey)
             verifier.update(payload)
@@ -167,10 +195,12 @@ class T1AuthAndRecoveryService(
         }
 
         /**
-         * Converts 64-byte raw IEEE P1363 (r || s) ES256 JWS signature to ASN.1 DER if needed.
+         * Converts 64-byte raw IEEE P1363 (r || s) ES256 JWS signature to ASN.1 DER (RFC 7515).
          */
-        fun normalizeEs256SignatureToDer(sigBytes: ByteArray): ByteArray {
-            if (sigBytes.size != 64) return sigBytes
+        fun p1363ToDerEs256Signature(sigBytes: ByteArray): ByteArray {
+            if (sigBytes.size != 64) {
+                throw Layer0Error("ERR_OIDC_SIGNATURE_INVALID", "IEEE P1363 ES256 signature must be exactly 64 bytes, got ${sigBytes.size}")
+            }
             fun trimAndPadPositive(part: ByteArray): ByteArray {
                 var offset = 0
                 while (offset < part.size - 1 && part[offset] == 0.toByte()) offset++
@@ -193,6 +223,21 @@ class T1AuthAndRecoveryService(
             System.arraycopy(s, 0, out, idx, s.size)
             return out
         }
+
+        /**
+         * Explicit OIDC ES256 verifier supporting RFC 7515 64-byte IEEE P1363 (and structural ASN.1 DER when unambiguously DER).
+         */
+        fun verifyOidcEs256Signature(publicKey: PublicKey, signingInput: ByteArray, sigBytes: ByteArray): Boolean = when {
+            isValidAsn1DerEcdsaSignature(sigBytes) -> verifyP256DerSignature(publicKey, signingInput, sigBytes)
+            sigBytes.size == 64 -> verifyP256DerSignature(publicKey, signingInput, p1363ToDerEs256Signature(sigBytes))
+            else -> false
+        }
+
+        /**
+         * Backward-compatible helper delegating strictly to structural DER check vs 64-byte P1363 conversion.
+         */
+        fun normalizeEs256SignatureToDer(sigBytes: ByteArray): ByteArray =
+            if (isValidAsn1DerEcdsaSignature(sigBytes)) sigBytes else if (sigBytes.size == 64) p1363ToDerEs256Signature(sigBytes) else sigBytes
 
         fun buildWebAuthnChallengeB64Url(wysiwysSha256: String): String =
             Base64.getUrlEncoder().withoutPadding()
@@ -366,9 +411,11 @@ class T1AuthAndRecoveryService(
         if (keyAlg != "ES256_P256") {
             throw Layer0Error("ERR_WEBAUTHN_UNSUPPORTED_ALG", "Only ES256_P256 WebAuthn passkeys are supported, got '$keyAlg'")
         }
-        val normSpki = publicKeySpkiB64.trim()
-        val pubKey = decodeEcPublicKey(normSpki)
-        val spkiSha256 = CanonicalJson.sha256Tagged(normSpki)
+        val pubKey = decodeEcPublicKey(publicKeySpkiB64)
+        // G2-B03: Always canonicalize decoded SPKI bytes to standard padded Base64 so unpadded vs padded encodings
+        // cannot bypass uq_webauthn_active_pubkey and split sign_count across duplicate active credentials.
+        val canonicalSpki = Base64.getEncoder().encodeToString(pubKey.encoded)
+        val spkiSha256 = CanonicalJson.sha256Tagged(canonicalSpki)
         val normRpId = CanonicalJson.normalizeNfc(rpId).trim()
         return writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
             val exec = tx.moduleExecutor()
@@ -573,7 +620,7 @@ class T1AuthAndRecoveryService(
                 binder = { ps ->
                     ps.setString(1, entityId.value)
                     ps.setString(2, personTokenId)
-                    ps.setString(3, normSpki)
+                    ps.setString(3, canonicalSpki)
                 },
             ) { rs -> if (rs.next()) rs.getString(1) else null }
             if (dupActiveKey != null) {
@@ -598,7 +645,7 @@ class T1AuthAndRecoveryService(
                 ps.setString(3, personTokenId)
                 ps.setString(4, principalKeyId)
                 ps.setString(5, normRpId)
-                ps.setString(6, normSpki)
+                ps.setString(6, canonicalSpki)
                 ps.setString(7, keyAlg)
                 ps.setLong(8, initialSignCount)
             }
@@ -1131,6 +1178,11 @@ class T1AuthAndRecoveryService(
                 val headerNode = runCatching {
                     CanonicalJson.mapper.readTree(String(urlDec.decode(parts[0]), StandardCharsets.UTF_8))
                 }.getOrElse { throw Layer0Error("ERR_OIDC_TOKEN_MALFORMED", "Invalid JWS header") }
+                // G2-M04: Reject RFC 7515 JWS crit headers unconditionally (fail closed on unsupported critical extensions).
+                val critNode = headerNode.get("crit")
+                if (critNode != null && !critNode.isNull) {
+                    throw Layer0Error("ERR_OIDC_UNSUPPORTED_CRIT_HEADER", "RFC 7515 JWS 'crit' header extensions are not supported")
+                }
                 val alg = headerNode.get("alg")?.asText().orEmpty()
                 if (alg != "ES256") {
                     throw Layer0Error("ERR_OIDC_ALG_FORBIDDEN", "Only ES256 allowed on OIDC default (got '$alg'; alg=none/HS256 banned)")
@@ -1138,7 +1190,7 @@ class T1AuthAndRecoveryService(
                 val sigBytes = runCatching { urlDec.decode(parts[2]) }
                     .getOrElse { throw Layer0Error("ERR_OIDC_SIGNATURE_INVALID", "Invalid base64url signature") }
                 val signingInput = "${parts[0]}.${parts[1]}".toByteArray(StandardCharsets.US_ASCII)
-                if (!verifyP256DerSignature(pubKey, signingInput, normalizeEs256SignatureToDer(sigBytes))) {
+                if (!verifyOidcEs256Signature(pubKey, signingInput, sigBytes)) {
                     throw Layer0Error("ERR_OIDC_SIGNATURE_INVALID", "OIDC ES256 signature verification failed")
                 }
 
@@ -1169,9 +1221,18 @@ class T1AuthAndRecoveryService(
                     ps.setString(1, req.entityId.value)
                     ps.executeQuery().use { rs -> if (rs.next()) rs.getTimestamp(1)?.toInstant() else null }
                 }
-                val seatNow = if (chainLastAt != null && chainLastAt.isAfter(dbNow)) chainLastAt else dbNow
-                val exp = claims.get("exp")?.asLong() ?: throw Layer0Error("ERR_OIDC_EXPIRED", "Missing exp claim")
-                val nbf = claims.get("nbf")?.asLong() ?: 0L
+                // G2-M04: Strictly require integral numeric exp/nbf (never coerce non-numeric strings to 0L).
+                val expNode = claims.get("exp")
+                if (expNode == null || !expNode.isIntegralNumber) {
+                    throw Layer0Error("ERR_OIDC_EXPIRED", "Missing or non-integral exp claim")
+                }
+                val exp = expNode.asLong()
+                val nbfNode = claims.get("nbf")
+                val nbf = when {
+                    nbfNode == null || nbfNode.isNull -> 0L
+                    nbfNode.isIntegralNumber -> nbfNode.asLong()
+                    else -> throw Layer0Error("ERR_OIDC_EXPIRED", "Non-integral nbf claim")
+                }
                 val nowSec = dbNow.epochSecond
                 if (nowSec >= exp || nowSec < nbf - 30L) {
                     throw Layer0Error("ERR_OIDC_EXPIRED", "OIDC token outside authoritative server clock window (dbNow=$nowSec, nbf=$nbf, exp=$exp)")
@@ -1189,12 +1250,13 @@ class T1AuthAndRecoveryService(
                 val seatId = claims.get("seat_id")?.asText()?.takeIf { it.isNotBlank() }
                     ?: throw Layer0Error("ERR_OIDC_SEAT_CLAIM_MISSING", "Missing seat_id claim")
 
-                val (principalKey, _) = WriteGate.verifyActiveHumanSeat(
-                    conn,
-                    req.entityId,
-                    ActorRef(kr.ai.os.core.ActorKind.HUMAN, "oidc:$sub", seatId, personTok, claims.get("principal_key_id")?.asText()),
-                    seatNow,
-                )
+                // G2-M03: Strictly check effective_from_utc <= clock_timestamp() (never advance effective_from_utc with future chain timestamp),
+                // and also enforce valid_to_utc >= chainLastAt when chainLastAt > dbNow.
+                val oidcActor = ActorRef(kr.ai.os.core.ActorKind.HUMAN, "oidc:$sub", seatId, personTok, claims.get("principal_key_id")?.asText())
+                val (principalKey, _) = WriteGate.verifyActiveHumanSeat(conn, req.entityId, oidcActor, dbNow)
+                if (chainLastAt != null && chainLastAt.isAfter(dbNow)) {
+                    WriteGate.verifyActiveHumanSeat(conn, req.entityId, oidcActor, chainLastAt)
+                }
                 conn.commit()
                 return VerifiedSsoPrincipal(
                     entityId = req.entityId,
@@ -1302,7 +1364,6 @@ class T1AuthAndRecoveryService(
                     ps.setString(1, req.entityId.value)
                     ps.executeQuery().use { rs -> if (rs.next()) rs.getTimestamp(1)?.toInstant() else null }
                 }
-                val seatNow = if (chainLastAt != null && chainLastAt.isAfter(dbNow)) chainLastAt else dbNow
 
                 val condEl = requireSingleElement("Conditions", "ERR_SAML_CONDITIONS_MISSING")
                 val notBefore = runCatching { Instant.parse(condEl.getAttribute("NotBefore").trim()) }
@@ -1312,13 +1373,33 @@ class T1AuthAndRecoveryService(
                 if (dbNow.isBefore(notBefore) || !dbNow.isBefore(notOnOrAfter)) {
                     throw Layer0Error("ERR_SAML_EXPIRED", "SAML Assertion outside authoritative server clock NotBefore..NotOnOrAfter window (dbNow=$dbNow)")
                 }
-                // PR30-M07: Validate SAML SubjectConfirmationData (NotOnOrAfter / Recipient) whenever present!
-                val scDataNodes = doc.getElementsByTagNameNS(saml2Ns, "SubjectConfirmationData")
-                if (scDataNodes.length > 1) {
-                    throw Layer0Error("ERR_SAML_XML_INVALID", "Ambiguous multiple SAML SubjectConfirmationData elements (${scDataNodes.length})")
+                // PR30-M07 + G2-M04: Scope SubjectConfirmationData strictly under <Subject>/<SubjectConfirmation>
+                // and fail closed if expectedRecipient is specified but SubjectConfirmationData is absent!
+                val subjectEl = requireSingleElement("Subject", "ERR_SAML_SUBJECT_MISSING")
+                val allScDataNodes = doc.getElementsByTagNameNS(saml2Ns, "SubjectConfirmationData")
+                val scopedScDataEls = mutableListOf<org.w3c.dom.Element>()
+                val subjectConfs = subjectEl.getElementsByTagNameNS(saml2Ns, "SubjectConfirmation")
+                for (i in 0 until subjectConfs.length) {
+                    val confEl = subjectConfs.item(i) as org.w3c.dom.Element
+                    val childData = confEl.getElementsByTagNameNS(saml2Ns, "SubjectConfirmationData")
+                    for (j in 0 until childData.length) {
+                        scopedScDataEls.add(childData.item(j) as org.w3c.dom.Element)
+                    }
                 }
-                if (scDataNodes.length == 1) {
-                    val scEl = scDataNodes.item(0) as org.w3c.dom.Element
+                if (allScDataNodes.length != scopedScDataEls.size || scopedScDataEls.size > 1) {
+                    throw Layer0Error(
+                        "ERR_SAML_XML_INVALID",
+                        "Invalid or ambiguous SAML SubjectConfirmationData placement (total=${allScDataNodes.length}, underSubject=${scopedScDataEls.size})",
+                    )
+                }
+                if (scopedScDataEls.isEmpty() && !req.expectedRecipient.isNullOrBlank()) {
+                    throw Layer0Error(
+                        "ERR_SAML_RECIPIENT_MISMATCH",
+                        "SAML Assertion missing <Subject>/<SubjectConfirmation>/<SubjectConfirmationData> for required recipient '${req.expectedRecipient}'",
+                    )
+                }
+                if (scopedScDataEls.size == 1) {
+                    val scEl = scopedScDataEls[0]
                     val scNotOnOrAfterStr = scEl.getAttribute("NotOnOrAfter").trim()
                     if (scNotOnOrAfterStr.isNotEmpty()) {
                         val scNotOnOrAfter = runCatching { Instant.parse(scNotOnOrAfterStr) }
@@ -1374,18 +1455,19 @@ class T1AuthAndRecoveryService(
                 ).toByteArray(StandardCharsets.UTF_8)
                 val sigBytes = runCatching { Base64.getDecoder().decode(req.signatureDerB64.trim()) }
                     .getOrElse { throw Layer0Error("ERR_SAML_SIGNATURE_INVALID", "Malformed base64 SAML signature") }
-                if (!verifyP256DerSignature(pubKey, canonicalDigestInput, normalizeEs256SignatureToDer(sigBytes))) {
+                // G2-m02: SAML bridge strictly requires ASN.1 DER P-256 signature (no ambiguous 64-byte P1363 fallback).
+                if (!verifyP256DerSignature(pubKey, canonicalDigestInput, sigBytes)) {
                     throw Layer0Error("ERR_SAML_SIGNATURE_INVALID", "Isolated SAML bridge signature verification failed")
                 }
 
                 consumeReplayTokenInTx(conn, req.entityId, "SAML_ASSERTION_ID", assertionId, notOnOrAfter)
 
-                val (principalKey, _) = WriteGate.verifyActiveHumanSeat(
-                    conn,
-                    req.entityId,
-                    ActorRef(ActorKind.HUMAN, "saml:$nameId", seatId, personTok, attrs["principal_key_id"]),
-                    seatNow,
-                )
+                // G2-M03: Strictly check effective_from_utc <= clock_timestamp() and unexpired at chainLastAt.
+                val samlActor = ActorRef(ActorKind.HUMAN, "saml:$nameId", seatId, personTok, attrs["principal_key_id"])
+                val (principalKey, _) = WriteGate.verifyActiveHumanSeat(conn, req.entityId, samlActor, dbNow)
+                if (chainLastAt != null && chainLastAt.isAfter(dbNow)) {
+                    WriteGate.verifyActiveHumanSeat(conn, req.entityId, samlActor, chainLastAt)
+                }
                 conn.commit()
                 return VerifiedSsoPrincipal(
                     entityId = req.entityId,
@@ -1641,7 +1723,8 @@ class T1AuthAndRecoveryService(
                     }
                     targetFreezeGen = freezeState
                 }
-                // PR30-B11: Pin the original reset target principal on CREDENTIAL_RESET so passkey enrollment cannot be hijacked to another holder.
+                // PR30-B11 + G2-M05: Pin the original reset target principal on CREDENTIAL_RESET (required non-null)
+                // so neither revocation nor passkey enrollment can ever drift to a replacement holder.
                 var resetTargetPerson: String? = null
                 var resetTargetPrincipal: String? = null
                 if (recoveryAction == "CREDENTIAL_RESET") {
@@ -1662,7 +1745,15 @@ class T1AuthAndRecoveryService(
                             }
                         }
                     }
+                    if (resetTargetPerson.isNullOrBlank() || resetTargetPrincipal.isNullOrBlank()) {
+                        throw Layer0Error(
+                            "ERR_RECOVERY_TARGET_NOT_SEATED",
+                            "CREDENTIAL_RESET requires an active holder on target seat '$targetSeatId'",
+                        )
+                    }
                 }
+                // G2-m02: Truncate handoverEffectiveFromUtc to microsecond precision up front so JVM view matches PG TIMESTAMPTZ.
+                val normHandoverEffFrom = handoverEffectiveFromUtc?.truncatedTo(ChronoUnit.MICROS)
                 val reqId = UUID.randomUUID()
                 conn.prepareStatement(
                     """
@@ -1691,8 +1782,8 @@ class T1AuthAndRecoveryService(
                     ps.setLong(12, quorum.validFromSeq)
                     ps.setString(13, quorum.rosterSha256)
                     if (targetFreezeGen != null) ps.setLong(14, targetFreezeGen) else ps.setNull(14, java.sql.Types.BIGINT)
-                    if (handoverEffectiveFromUtc != null) {
-                        ps.setTimestamp(15, Timestamp.from(handoverEffectiveFromUtc))
+                    if (normHandoverEffFrom != null) {
+                        ps.setTimestamp(15, Timestamp.from(normHandoverEffFrom))
                     } else {
                         ps.setNull(15, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
                     }
@@ -1722,7 +1813,7 @@ class T1AuthAndRecoveryService(
                     quorumValidFromSeq = quorum.validFromSeq,
                     quorumRosterSha256 = quorum.rosterSha256,
                     targetFreezeGeneration = targetFreezeGen,
-                    handoverEffectiveFromUtc = handoverEffectiveFromUtc,
+                    handoverEffectiveFromUtc = normHandoverEffFrom,
                     targetPasskeySpkiSha256 = normPasskeySha,
                     targetPersonTokenId = resetTargetPerson,
                     targetPrincipalKeyId = resetTargetPrincipal,
@@ -1842,9 +1933,14 @@ class T1AuthAndRecoveryService(
         var reachedAt: Instant? = null
         var execAfter: Instant? = null
         if (newVoteCount >= reqRow.minApprovals) {
+            // G2-M05: Anchor recovery timelock start strictly to authoritative clock_timestamp() (or injected authorityClock),
+            // never to caller-supplied request nowUtc.
+            val timelockAnchor = (authorityClock?.instant()
+                ?: exec.queryReadOnly("SELECT clock_timestamp()") { rs -> rs.next(); rs.getTimestamp(1).toInstant() })
+                .truncatedTo(ChronoUnit.MICROS)
             nextState = RecoveryQuorumState.TIMELOCK_ACTIVE
-            reachedAt = effNow
-            execAfter = effNow.plusSeconds(reqRow.timelockHours.toLong() * 3600L)
+            reachedAt = timelockAnchor
+            execAfter = timelockAnchor.plusSeconds(reqRow.timelockHours.toLong() * 3600L)
             exec.executeModuleOwnedWrite(
                 "approval_desk",
                 """
@@ -1941,15 +2037,49 @@ class T1AuthAndRecoveryService(
         }
         val execAfter = reqRow.executableAfterUtc
             ?: throw Layer0Error("ERR_RECOVERY_INVALID_STATE", "Missing executable_after_utc")
-        if (effNow.isBefore(execAfter)) {
+        // G2-M05: Enforce timelock maturity strictly against authoritative clock_timestamp() (or injected authorityClock),
+        // NEVER trusting caller-supplied request nowUtc to skip the 24h timelock!
+        val timelockNow = (authorityClock?.instant()
+            ?: exec.queryReadOnly("SELECT clock_timestamp()") { rs -> rs.next(); rs.getTimestamp(1).toInstant() })
+            .truncatedTo(ChronoUnit.MICROS)
+        if (timelockNow.isBefore(execAfter)) {
             throw Layer0Error(
                 "ERR_RECOVERY_TIMELOCK_ACTIVE",
-                "24h recovery timelock still active until $execAfter (now=$effNow)",
+                "24h recovery timelock still active until $execAfter (authoritativeNow=$timelockNow)",
             )
+        }
+        // G2-M05: For CREDENTIAL_RESET, verify the active holder on target_seat_id has NOT drifted since initiation!
+        if (reqRow.recoveryAction == "CREDENTIAL_RESET") {
+            val pinnedPerson = reqRow.targetPersonTokenId?.trim()?.takeIf { it.isNotEmpty() }
+            val pinnedPrincipal = reqRow.targetPrincipalKeyId?.trim()?.takeIf { it.isNotEmpty() }
+            if (pinnedPerson != null && pinnedPrincipal != null) {
+                val liveHolders = exec.queryReadOnly(
+                    """
+                    SELECT person_token_id, principal_key_id
+                    FROM public.t1_seat_holding
+                    WHERE entity_id = ? AND seat_id = ? AND valid_to_seq IS NULL
+                    """.trimIndent(),
+                    binder = { ps ->
+                        ps.setString(1, entityId.value)
+                        ps.setString(2, reqRow.targetSeatId)
+                    },
+                ) { rs ->
+                    val rows = mutableListOf<Pair<String, String>>()
+                    while (rs.next()) rows.add(rs.getString(1) to rs.getString(2))
+                    rows
+                }
+                if (liveHolders.isEmpty() || liveHolders.any { it.first != pinnedPerson || it.second != pinnedPrincipal }) {
+                    throw Layer0Error(
+                        "ERR_RECOVERY_TARGET_HOLDER_DRIFTED",
+                        "CREDENTIAL_RESET target seat '${reqRow.targetSeatId}' holder drifted from quorum-bound ($pinnedPerson/$pinnedPrincipal) to $liveHolders; open a new recovery request",
+                    )
+                }
+            }
         }
         var resolvedHandoverPerson: String? = null
         var resolvedHandoverPrincipal: String? = null
         var resolvedHandoverEffFrom: Instant? = null
+        val normReqHandoverEff = handoverEffectiveFromUtc?.truncatedTo(ChronoUnit.MICROS)
         if (reqRow.recoveryAction == "EMERGENCY_SEAT_HANDOVER") {
             val boundPerson = reqRow.newHolderPersonTokenId?.trim()?.takeIf { it.isNotEmpty() }
                 ?: throw Layer0Error(
@@ -1973,17 +2103,18 @@ class T1AuthAndRecoveryService(
                     "Execution handover principal '$newHolderPrincipalKeyId' mismatches quorum-voted recipient '$boundPrincipal'",
                 )
             }
-            // CG4-AD-B11: Bind handoverEffectiveFromUtc strictly to quorum votes or authoritative effNow (never unvoted caller override).
-            resolvedHandoverEffFrom = if (reqRow.handoverEffectiveFromUtc != null) {
-                if (handoverEffectiveFromUtc != null && handoverEffectiveFromUtc != reqRow.handoverEffectiveFromUtc) {
+            // CG4-AD-B11 + G2-m02: Bind handoverEffectiveFromUtc strictly to quorum votes (microsecond-truncated) or authoritative effNow.
+            val pinnedHandoverEff = reqRow.handoverEffectiveFromUtc?.truncatedTo(ChronoUnit.MICROS)
+            resolvedHandoverEffFrom = if (pinnedHandoverEff != null) {
+                if (normReqHandoverEff != null && normReqHandoverEff != pinnedHandoverEff) {
                     throw Layer0Error(
                         "ERR_HANDOVER_EFFECTIVE_TIME_MISMATCH",
-                        "Execution handoverEffectiveFromUtc ($handoverEffectiveFromUtc) mismatches quorum-voted time (${reqRow.handoverEffectiveFromUtc})",
+                        "Execution handoverEffectiveFromUtc ($normReqHandoverEff) mismatches quorum-voted time ($pinnedHandoverEff)",
                     )
                 }
-                reqRow.handoverEffectiveFromUtc
+                pinnedHandoverEff
             } else {
-                if (handoverEffectiveFromUtc != null) {
+                if (normReqHandoverEff != null) {
                     throw Layer0Error(
                         "ERR_HANDOVER_EFFECTIVE_TIME_MISMATCH",
                         "Unvoted execution-time handoverEffectiveFromUtc override rejected; pin handoverEffectiveFromUtc at initiateRecoveryRequest or omit to use authoritative effNow",

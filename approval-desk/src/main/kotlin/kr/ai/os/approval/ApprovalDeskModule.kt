@@ -22,6 +22,7 @@ object ApprovalDeskModule {
         "approval_desk.lane_5a_simulation_log",
         "approval_desk.bt03_diff_review_log",
         "approval_desk.crutch_settled_outcome",
+        "approval_desk.crutch_outcome_reversal_obs",
         "approval_desk.crutch_blind_check",
         "approval_desk.a04_fallback_log",
         "approval_desk.a04_replay_certificate",
@@ -88,6 +89,29 @@ object ApprovalDeskSchemaBootstrap {
             }
             adminConn.commit()
         }
+    }
+
+    /**
+     * Re-applies least-privilege append-only grants on `approval_desk` (e.g., after `DatabasePool.preProvisionPeriods`
+     * invokes `enforcePostExtensionPrivilegeLockdown`) without modifying `:core-layer0` (G2-m04).
+     */
+    fun reapplyLeastPrivilegeGrants(cfg: PgConfig) {
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { adminConn ->
+            adminConn.autoCommit = false
+            adminConn.createStatement().use { st ->
+                applyLeastPrivilegeGrants(st, cfg)
+            }
+            adminConn.commit()
+        }
+    }
+
+    /**
+     * Convenience helper that pre-provisions core periods and immediately restores narrow `approval_desk` grants
+     * so `DatabasePool.preProvisionPeriods` lockdown can never widen append-only table privileges (G2-m04).
+     */
+    fun preProvisionPeriodsAndReapplyGrants(cfg: PgConfig, periods: List<kr.ai.os.core.PeriodId>) {
+        DatabasePool.preProvisionPeriods(cfg, periods)
+        reapplyLeastPrivilegeGrants(cfg)
     }
 
     private fun roleExists(st: java.sql.Statement, roleName: String): Boolean {

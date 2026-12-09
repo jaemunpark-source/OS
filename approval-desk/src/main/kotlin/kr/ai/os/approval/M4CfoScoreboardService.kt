@@ -241,6 +241,9 @@ class M4CfoScoreboardService(
             ps.executeQuery().use { rs ->
                 val rows = mutableListOf<M4PendingPumeuiRow>()
                 while (rs.next()) {
+                    val aggIgnoredExact = rs.getLong("aggregate_ignored_cards")
+                    val createdExact = rs.getLong("total_cards_created")
+                    val clearedExact = rs.getLong("total_cards_cleared")
                     rows.add(
                         M4PendingPumeuiRow(
                             entityId = rs.getString("entity_id"),
@@ -250,9 +253,12 @@ class M4CfoScoreboardService(
                             pendingCount = rs.getInt("pending_count"),
                             pendingExposureMinor = rs.getLong("pending_exposure_minor"),
                             oldestPendingUtc = rs.getTimestamp("oldest_pending_utc")?.toInstant(),
-                            aggregateIgnoredCards = rs.getLong("aggregate_ignored_cards").coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
-                            totalCardsCreated = rs.getLong("total_cards_created").coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
-                            totalCardsCleared = rs.getLong("total_cards_cleared").coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                            aggregateIgnoredCards = aggIgnoredExact.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                            totalCardsCreated = createdExact.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                            totalCardsCleared = clearedExact.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                            aggregateIgnoredCardsExact = aggIgnoredExact,
+                            totalCardsCreatedExact = createdExact,
+                            totalCardsClearedExact = clearedExact,
                         ),
                     )
                 }
@@ -288,6 +294,7 @@ class M4CfoScoreboardService(
             ps.executeQuery().use { rs ->
                 val rows = mutableListOf<M4ObjectInterventionRateRow>()
                 while (rs.next()) {
+                    val exactRev = BigInteger(rs.getString("total_reversed_won_minor").substringBefore('.'))
                     rows.add(
                         M4ObjectInterventionRateRow(
                             entityId = rs.getString("entity_id"),
@@ -299,9 +306,8 @@ class M4CfoScoreboardService(
                             spotOverrideCount = rs.getInt("spot_override_count"),
                             editRateBps = rs.getLong("edit_rate_bps"),
                             reversalRateBps = rs.getLong("reversal_rate_bps"),
-                            totalReversedWonMinor = BigInteger(rs.getString("total_reversed_won_minor").substringBefore('.'))
-                                .min(BigInteger.valueOf(Long.MAX_VALUE))
-                                .toLong(),
+                            totalReversedWonMinor = exactRev.min(BigInteger.valueOf(Long.MAX_VALUE)).toLong(),
+                            totalReversedWonMinorExact = exactRev,
                         ),
                     )
                 }
@@ -392,6 +398,7 @@ class M4CfoScoreboardService(
                 while (rs.next()) {
                     @Suppress("UNCHECKED_CAST")
                     val grads = (rs.getArray("graduated_action_specs")?.array as? Array<String>)?.toList() ?: emptyList()
+                    val exactRev30d = BigInteger(rs.getString("reversals_30d_won_minor").substringBefore('.'))
                     rows.add(
                         M4A04ModuleRungRow(
                             entityId = rs.getString("entity_id"),
@@ -406,9 +413,10 @@ class M4CfoScoreboardService(
                             graduatedActionCount = rs.getInt("graduated_action_count"),
                             settled30dCount = rs.getInt("settled_30d_count"),
                             reversals30dCount = rs.getInt("reversals_30d_count"),
-                            reversals30dWonMinor = rs.getLong("reversals_30d_won_minor"),
+                            reversals30dWonMinor = exactRev30d.min(BigInteger.valueOf(Long.MAX_VALUE)).toLong(),
                             latestFallbackAtUtc = rs.getTimestamp("latest_fallback_at_utc")?.toInstant(),
                             totalFallbackCount = rs.getInt("total_fallback_count"),
+                            reversals30dWonMinorExact = exactRev30d,
                         ),
                     )
                 }

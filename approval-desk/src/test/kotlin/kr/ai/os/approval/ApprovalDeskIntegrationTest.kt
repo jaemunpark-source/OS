@@ -72,11 +72,15 @@ class ApprovalDeskIntegrationTest {
     private lateinit var ceoKeyPair: KeyPair
     private lateinit var dirKeyPair: KeyPair
     private lateinit var opsLeadKeyPair: KeyPair
+    private lateinit var qaLeadKeyPair: KeyPair
+    private lateinit var finMgrKeyPair: KeyPair
     private lateinit var idpKeyPair: KeyPair
     private var cfoSignCount = 0L
     private var ceoSignCount = 0L
     private var dirSignCount = 0L
     private var opsLeadSignCount = 0L
+    private var qaLeadSignCount = 0L
+    private var finMgrSignCount = 0L
 
     private val rpId = "approval.os.kr"
     private val originUrl = "https://approval.os.kr"
@@ -108,6 +112,8 @@ class ApprovalDeskIntegrationTest {
         ceoKeyPair = generateP256KeyPair()
         dirKeyPair = generateP256KeyPair()
         opsLeadKeyPair = generateP256KeyPair()
+        qaLeadKeyPair = generateP256KeyPair()
+        finMgrKeyPair = generateP256KeyPair()
         idpKeyPair = generateP256KeyPair()
 
         seedTenant(mainEntity)
@@ -118,6 +124,8 @@ class ApprovalDeskIntegrationTest {
         enrollPasskeySelf(mainEntity, "cred_ceo_p256", ceo, ceoKeyPair, bootTs.plusSeconds(1))
         enrollPasskeySelf(mainEntity, "cred_dir_p256", outsideDir, dirKeyPair, bootTs.plusSeconds(2))
         enrollPasskeySelf(mainEntity, "cred_ops_p256", opsLead, opsLeadKeyPair, bootTs.plusSeconds(3))
+        enrollPasskeySelf(mainEntity, "cred_qa_p256", qaLead, qaLeadKeyPair, bootTs.plusSeconds(4))
+        enrollPasskeySelf(mainEntity, "cred_fin_p256", finMgr, finMgrKeyPair, bootTs.plusSeconds(5))
     }
 
     private fun buildCard1Assertion(
@@ -160,8 +168,9 @@ class ApprovalDeskIntegrationTest {
         credId: String,
         kp: KeyPair,
         nextSignCount: Long,
+        caller: ActorRef = cfo,
     ): WebAuthnAssertion {
-        val (_, docSha) = deskEngine.previewPlanFirstWysiwysDoc(entityId, planId)
+        val (_, docSha) = deskEngine.previewPlanFirstWysiwysDoc(entityId, planId, caller)
         return buildValidWebAuthnAssertion(credId, kp, docSha, nextSignCount)
     }
 
@@ -171,6 +180,7 @@ class ApprovalDeskIntegrationTest {
         contentSha256: String,
         options: List<OptionCandidate>,
         chosenOptionCode: String,
+        outcomeWatch: OutcomeWatchSpec,
         rationaleCode: String,
         credId: String,
         kp: KeyPair,
@@ -178,25 +188,29 @@ class ApprovalDeskIntegrationTest {
     ): WebAuthnAssertion {
         val chosen = options.first { it.optionCode == chosenOptionCode }
         val declined = options.filter { it.optionCode != chosenOptionCode }
-        val doc = CanonicalJson.serialize(
-            mapOf(
-                "schema" to "SignerSawCanonicalDoc_V1",
-                "kind" to "CARD_4_OPTIONS_FIRST",
-                "entity_id" to entityId.value,
-                "proposal_id" to proposalId.toString(),
-                "proposal_content_sha256" to contentSha256,
-                "chosen_option" to chosen.toCanonicalMap(),
-                "declined_options" to declined.map { it.toCanonicalMap() },
-                "rationale_code" to rationaleCode,
-            ),
+        val doc = ApprovalDeskEngine.buildOptionsFirstWysiwysDoc(
+            entityId = entityId,
+            proposalId = proposalId,
+            proposalContentSha256 = contentSha256,
+            chosen = chosen,
+            declined = declined,
+            outcomeWatch = outcomeWatch,
+            rationaleCode = rationaleCode,
         )
         return buildValidWebAuthnAssertion(credId, kp, CanonicalJson.sha256Tagged(doc), nextSignCount)
     }
 
     private fun signGradReq(req: A04GraduationRequest): A04GraduationRequest {
         val (_, docSha) = a04Engine.previewGraduationWysiwysDoc(req)
+        val ownerAssertion = when (req.ownerActor.seatId) {
+            "SEAT_QA_LEAD" -> buildValidWebAuthnAssertion("cred_qa_p256", qaLeadKeyPair, docSha, ++qaLeadSignCount)
+            "SEAT_FIN_MGR" -> buildValidWebAuthnAssertion("cred_fin_p256", finMgrKeyPair, docSha, ++finMgrSignCount)
+            "SEAT_OPS_LEAD" -> buildValidWebAuthnAssertion("cred_ops_p256", opsLeadKeyPair, docSha, ++opsLeadSignCount)
+            else -> error("Unexpected owner seat in signGradReq: ${req.ownerActor.seatId}")
+        }
         return req.copy(
             cfoPasskeyAssertion = buildValidWebAuthnAssertion("cred_cfo_p256", cfoKeyPair, docSha, ++cfoSignCount),
+            ownerPasskeyAssertion = ownerAssertion,
         )
     }
 
@@ -728,6 +742,18 @@ class ApprovalDeskIntegrationTest {
             mainEntity, "FN-01", rolloutWeek = 5, exactUndoReplayPassed = true,
             replayCertificateSha256 = "sha256:replay_exact_undo_ok", cfoUnlockActId = cfoUnlockSign.t3ActId, enableLane5b = true, nowUtc = now.plusSeconds(20),
         )
+        // G2-B08(b) setup: LANE_5B_VELOCITY is fail-closed without an active policy row; seed baseline ₩5M policy (valid_from_seq=0, later superseded by test14 valid_from_seq=1).
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                """
+                INSERT INTO public.quota_policy (
+                    row_id, entity_id, counter_namespace, scope_key, window_kind, limit_minor, unit_code, unit_scale, breach_action, valid_from_seq
+                ) VALUES (?,?,'LANE_5B_VELOCITY','FN-01','SLIDING_24H',5000000,'KRW',0,'STAGE',0)
+                """.trimIndent(),
+            ).use { ps -> ps.setObject(1, UUID.randomUUID()); ps.setString(2, mainEntity.value); ps.executeUpdate() }
+            conn.commit()
+        }
         val lane5bOk = deskEngine.routeAction(
             LaneRouteRequest(
                 entityId = mainEntity, actor = agentOps, actionSpec = apSpec, attributedPeriod = periodNov,
@@ -2836,11 +2862,16 @@ class ApprovalDeskIntegrationTest {
         assertNotNull(afterV2.executableAfterUtc)
 
         val execDocHash = CanonicalJson.sha256Tagged(T1AuthAndRecoveryService.buildRecoveryExecuteWysiwysDoc(mainEntity, recReq))
+        // G2-M05: Recovery timelock maturity uses authoritative Clock (not spoofed caller nowUtc); inject +25h authoritative Clock to test post-timelock execution cleanly.
+        val postTimelockAuth = T1AuthAndRecoveryService(
+            writerPool,
+            authorityClock = java.time.Clock.fixed(afterV2.executableAfterUtc!!.plusSeconds(3600), java.time.ZoneOffset.UTC),
+        )
         // Non-quorum seat trying to execute after timelock MUST fail ERR_RECOVERY_SEAT_NOT_IN_QUORUM!
         assertEquals(
             "ERR_RECOVERY_SEAT_NOT_IN_QUORUM",
             assertFailsWith<Layer0Error> {
-                authService.executeRecoveryAfterTimelock(
+                postTimelockAuth.executeRecoveryAfterTimelock(
                     mainEntity, recReq.requestId, opsLead, periodNov,
                     buildValidWebAuthnAssertion("cred_dir_p256", dirKeyPair, execDocHash, dirSignCount + 1),
                     tlsVersion = "TLSv1.3",
@@ -2861,7 +2892,7 @@ class ApprovalDeskIntegrationTest {
             }.code,
         )
         // Execution at +25h by active quorum member with valid Passkey WYSIWYS assertion succeeds cleanly!
-        val executed = authService.executeRecoveryAfterTimelock(
+        val executed = postTimelockAuth.executeRecoveryAfterTimelock(
             mainEntity, recReq.requestId, outsideDir, periodNov,
             buildValidWebAuthnAssertion("cred_dir_p256", dirKeyPair, execDocHash, ++dirSignCount),
             tlsVersion = "TLSv1.3",
@@ -3027,6 +3058,7 @@ class ApprovalDeskIntegrationTest {
                     recordType = "fin.ap_voucher", occurredOn = LocalDate.of(2026, 11, 20),
                     attributedPeriod = periodNov, compartmentId = "FINANCE", stageAsProposal = true,
                     uiLaneLabel = "5C", exposureMinor = 50_000L + idx,
+                    taint = TaintEnvelope(origin = OriginTaint.INTERNAL_TRUSTED, verified = false, fenceTags = listOf("STAGED_UNVERIFIED")),
                     payload = mapOf("unverified_idx" to idx), nowUtc = digestMorning.plusSeconds(50L + idx),
                 ),
             ).stagedProposalId!!
@@ -3229,7 +3261,7 @@ class ApprovalDeskIntegrationTest {
                 outcomeWatch = OutcomeWatchSpec("W4", listOf("R4"), 30), rationaleCode = "SPOT_VERIFIED",
                 passkeyAssertion = buildOptionsAssertion(
                     mainEntity, opsOptStaged.stagedProposalId!!, opsOptStaged.contentSha256!!,
-                    rpPayloadOpts, "OPT_CLEAN", "SPOT_VERIFIED",
+                    rpPayloadOpts, "OPT_CLEAN", OutcomeWatchSpec("W4", listOf("R4"), 30), "SPOT_VERIFIED",
                     "cred_ops_p256", opsLeadKeyPair, ++opsLeadSignCount,
                 ),
                 nowUtc = now.plusSeconds(6),

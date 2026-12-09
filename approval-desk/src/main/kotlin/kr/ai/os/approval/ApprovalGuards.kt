@@ -581,15 +581,16 @@ object StaffAiAndSplittingGuard {
     /**
      * Verifies in PostgreSQL (`t1_org_seat`, `t1_seat_holding`, `t1_agent_identity`) that the acting human
      * or sponsoring human seat holds active CFO authority so `isCfoCrossDepartmentRead` can never be caller-spoofed.
-     * Clamps seat verification time to `GREATEST(dbClockNow, entityChainLastAt, nowUtc)` so backdated `nowUtc`
-     * cannot resurrect expired acting CFO holdings.
-     * Returns verified `(cfoSeatId, clampedNow, personTokenId, agentId)` for DB-side M4 read-grant issuance (PR30-B02).
+     * G2-M03: Checks `effective_from_utc <= clock_timestamp()` strictly against authoritative PostgreSQL wall-clock
+     * (never advancing `effective_from_utc` with caller `nowUtc` or future chain timestamps), while checking expiry
+     * against `GREATEST(clock_timestamp(), chainLastAt)` so neither future holdings nor expired holdings pass.
+     * Returns verified `(cfoSeatId, dbNow, personTokenId, agentId)` for DB-side M4 read-grant issuance (PR30-B02).
      */
     fun verifyCfoCrossDeptReadAuthority(
         conn: Connection,
         entityId: EntityId,
         actor: ActorRef,
-        nowUtc: Instant,
+        @Suppress("UNUSED_PARAMETER") nowUtc: Instant,
     ): VerifiedCfoReadContext {
         val dbNow = conn.prepareStatement("SELECT clock_timestamp()").use { ps ->
             ps.executeQuery().use { rs -> rs.next(); rs.getTimestamp(1).toInstant() }
@@ -600,15 +601,37 @@ object StaffAiAndSplittingGuard {
             ps.setString(1, entityId.value)
             ps.executeQuery().use { rs -> if (rs.next()) rs.getTimestamp(1)?.toInstant() else null }
         }
-        var clampedNow = if (nowUtc.isAfter(dbNow)) nowUtc else dbNow
-        if (chainLastAt != null && chainLastAt.isAfter(clampedNow)) {
-            clampedNow = chainLastAt
-        }
+        val expiryFloor = if (chainLastAt != null && chainLastAt.isAfter(dbNow)) chainLastAt else dbNow
 
         var verifiedAgentId: String? = null
         val targetSeatId = when (actor.actorKind) {
             ActorKind.HUMAN -> {
-                kr.ai.os.core.WriteGate.verifyActiveHumanSeat(conn, entityId, actor, clampedNow)
+                // Strictly verify effective_from_utc <= dbNow AND valid_to_utc >= dbNow via WriteGate
+                kr.ai.os.core.WriteGate.verifyActiveHumanSeat(conn, entityId, actor, dbNow)
+                if (expiryFloor.isAfter(dbNow)) {
+                    // Also verify holding has not expired at chainLastAt
+                    val notExpiredAtChain = conn.prepareStatement(
+                        """
+                        SELECT 1
+                        FROM public.t1_seat_holding h
+                        WHERE h.entity_id = ? AND h.seat_id = ? AND h.person_token_id = ?
+                          AND h.valid_to_seq IS NULL
+                          AND h.effective_from_utc <= ?
+                          AND (h.valid_to_utc IS NULL OR h.valid_to_utc >= ?)
+                        LIMIT 1
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setString(1, entityId.value)
+                        ps.setString(2, actor.seatId!!)
+                        ps.setString(3, actor.personTokenId!!)
+                        ps.setTimestamp(4, Timestamp.from(dbNow))
+                        ps.setTimestamp(5, Timestamp.from(expiryFloor))
+                        ps.executeQuery().use { rs -> rs.next() }
+                    }
+                    if (!notExpiredAtChain) {
+                        throw Layer0Error("ERR_STAFF_AI_CROSS_DEPT_READ_REQUIRES_CFO", "CFO seat holding expired at $expiryFloor")
+                    }
+                }
                 actor.seatId!!
             }
             ActorKind.AGENT -> {
@@ -629,7 +652,7 @@ object StaffAiAndSplittingGuard {
                     }
                 } ?: throw Layer0Error("ERR_STAFF_AI_CROSS_DEPT_READ_REQUIRES_CFO", "Agent '$aid' has no active sponsoring seat")
 
-                // CG4-AD-B09: Require an active human seat holding + ACTIVE human credential on the sponsoring CFO seat.
+                // CG4-AD-B09 + G2-M03: Require active human seat holding effective at clock_timestamp() (never future-boosted) & unexpired at expiryFloor.
                 val hasActiveHumanSponsor = conn.prepareStatement(
                     """
                     SELECT 1
@@ -650,14 +673,14 @@ object StaffAiAndSplittingGuard {
                 ).use { ps ->
                     ps.setString(1, entityId.value)
                     ps.setString(2, sponsor)
-                    ps.setTimestamp(3, Timestamp.from(clampedNow))
-                    ps.setTimestamp(4, Timestamp.from(clampedNow))
+                    ps.setTimestamp(3, Timestamp.from(dbNow))
+                    ps.setTimestamp(4, Timestamp.from(expiryFloor))
                     ps.executeQuery().use { rs -> rs.next() }
                 }
                 if (!hasActiveHumanSponsor) {
                     throw Layer0Error(
                         "ERR_STAFF_AI_CROSS_DEPT_READ_REQUIRES_CFO",
-                        "Agent '$aid' sponsoring CFO seat '$sponsor' has no active human seat holding / credential at $clampedNow",
+                        "Agent '$aid' sponsoring CFO seat '$sponsor' has no active human seat holding / credential at $dbNow",
                     )
                 }
                 verifiedAgentId = aid
@@ -695,7 +718,7 @@ object StaffAiAndSplittingGuard {
         }
         return VerifiedCfoReadContext(
             cfoSeatId = targetSeatId,
-            clampedNow = clampedNow,
+            clampedNow = dbNow,
             personTokenId = if (actor.actorKind == ActorKind.HUMAN) actor.personTokenId else null,
             agentId = verifiedAgentId,
         )
@@ -755,9 +778,13 @@ object StaffAiAndSplittingGuard {
             ps.setLong(1, CanonicalJson.advisoryKeyInt64("AD_SPLIT_GUARD", "${entityId.value}:$normCp"))
             ps.execute()
         }
-        val effNow = clampMonotonicSpendClock(conn, entityId, nowUtc)
-        val prior24h = sumRollingSpend(conn, entityId, normCp, normContract, effNow.minusSeconds(86_400L), effNow, sumAllContracts)
-        val prior30d = sumRollingSpend(conn, entityId, normCp, normContract, effNow.minusSeconds(30L * 86_400L), effNow, sumAllContracts)
+        val (effNow, dbNow) = clampMonotonicSpendClockWithDbNow(conn, entityId, nowUtc)
+        // G2-M06: Anchor rolling 24h/30d lookback start to LEAST(clock_timestamp(), effNow) - window so a future-dated
+        // T3 chain seal can never age real-time wall-clock spend out of the anti-splitting window!
+        val lookbackAnchor = if (dbNow.isBefore(effNow)) dbNow else effNow
+        val upperEnd = if (effNow.isAfter(dbNow)) effNow else dbNow
+        val prior24h = sumRollingSpend(conn, entityId, normCp, normContract, lookbackAnchor.minusSeconds(86_400L), upperEnd, sumAllContracts)
+        val prior30d = sumRollingSpend(conn, entityId, normCp, normContract, lookbackAnchor.minusSeconds(30L * 86_400L), upperEnd, sumAllContracts)
         val aiFlag = if (actor.actorKind == ActorKind.AGENT) " [HIGH_SEV_AI_SPLITTING_DEFECT]" else ""
         val cum24h = try {
             Math.addExact(prior24h, functionalKrwMinor)
@@ -808,7 +835,7 @@ object StaffAiAndSplittingGuard {
             ps.setLong(1, CanonicalJson.advisoryKeyInt64("AD_SPLIT_GUARD", "${entityId.value}:$normCp"))
             ps.execute()
         }
-        val effNow = clampMonotonicSpendClock(conn, entityId, recordedAtUtc)
+        val (effNow, _) = clampMonotonicSpendClockWithDbNow(conn, entityId, recordedAtUtc)
         conn.prepareStatement(
             """
             INSERT INTO approval_desk.splitting_spend_ledger
@@ -832,10 +859,11 @@ object StaffAiAndSplittingGuard {
         return spendId
     }
 
-    private fun clampMonotonicSpendClock(conn: Connection, entityId: EntityId, requested: Instant): Instant {
-        // PR30-M07: Enforce BOTH lower monotonic bound (max prior spend/chain ts) AND upper authoritative DB clock bound
-        // so neither backdating NOR future-dating (+31d) can evade rolling 24h/30d transaction-splitting caps.
+    private fun clampMonotonicSpendClockWithDbNow(conn: Connection, entityId: EntityId, requested: Instant): Pair<Instant, Instant> {
+        // PR30-M07 + G2-M06: Enforce BOTH lower monotonic bound (max prior spend/chain ts) AND upper authoritative DB clock bound,
+        // returning (effNow, dbNow) so lookback windows always anchor to LEAST(clock_timestamp(), effNow).
         var eff = requested
+        var dbNow = requested
         conn.prepareStatement(
             """
             SELECT clock_timestamp(),
@@ -849,7 +877,7 @@ object StaffAiAndSplittingGuard {
             ps.setString(2, entityId.value)
             ps.executeQuery().use { rs ->
                 if (rs.next()) {
-                    val dbNow = rs.getTimestamp(1).toInstant()
+                    dbNow = rs.getTimestamp(1).toInstant()
                     val maxTs = rs.getTimestamp(2)?.toInstant()
                     val upperBound = if (maxTs != null && maxTs.isAfter(dbNow)) maxTs else dbNow
                     if (maxTs != null && eff.isBefore(maxTs)) eff = maxTs
@@ -857,7 +885,7 @@ object StaffAiAndSplittingGuard {
                 }
             }
         }
-        return eff
+        return eff to dbNow
     }
 
     private fun sumRollingSpend(
@@ -927,9 +955,12 @@ object StaffAiAndSplittingGuard {
         val sumAllContracts = normContract == "__ANY__"
         // CG4-AD-B06: Lock strictly on (entityId, normCp) matching Connection overload.
         exec.advisoryXactLock("AD_SPLIT_GUARD", normCp)
-        val effNow = clampMonotonicSpendClock(exec, entityId, nowUtc)
-        val prior24h = sumRollingSpend(exec, entityId, normCp, normContract, effNow.minusSeconds(86_400L), effNow, sumAllContracts)
-        val prior30d = sumRollingSpend(exec, entityId, normCp, normContract, effNow.minusSeconds(30L * 86_400L), effNow, sumAllContracts)
+        val (effNow, dbNow) = clampMonotonicSpendClockWithDbNow(exec, entityId, nowUtc)
+        // G2-M06: Anchor rolling 24h/30d lookback start to LEAST(clock_timestamp(), effNow) - window!
+        val lookbackAnchor = if (dbNow.isBefore(effNow)) dbNow else effNow
+        val upperEnd = if (effNow.isAfter(dbNow)) effNow else dbNow
+        val prior24h = sumRollingSpend(exec, entityId, normCp, normContract, lookbackAnchor.minusSeconds(86_400L), upperEnd, sumAllContracts)
+        val prior30d = sumRollingSpend(exec, entityId, normCp, normContract, lookbackAnchor.minusSeconds(30L * 86_400L), upperEnd, sumAllContracts)
         val aiFlag = if (actor.actorKind == ActorKind.AGENT) " [HIGH_SEV_AI_SPLITTING_DEFECT]" else ""
         val cum24h = try {
             Math.addExact(prior24h, functionalKrwMinor)
@@ -977,7 +1008,7 @@ object StaffAiAndSplittingGuard {
         val normCp = CanonicalJson.normalizeNfc(counterpartyId).trim()
         val normContract = CanonicalJson.normalizeNfc(contractId.orEmpty()).trim().ifEmpty { NO_CONTRACT_BUCKET }
         exec.advisoryXactLock("AD_SPLIT_GUARD", normCp)
-        val effNow = clampMonotonicSpendClock(exec, entityId, recordedAtUtc)
+        val (effNow, _) = clampMonotonicSpendClockWithDbNow(exec, entityId, recordedAtUtc)
         exec.executeModuleOwnedWrite(
             allowedSchema = "approval_desk",
             sql = """
@@ -1002,12 +1033,12 @@ object StaffAiAndSplittingGuard {
         return spendId
     }
 
-    private fun clampMonotonicSpendClock(
+    private fun clampMonotonicSpendClockWithDbNow(
         exec: kr.ai.os.core.ModuleTxExecutor,
         entityId: EntityId,
         requested: Instant,
-    ): Instant {
-        // PR30-M07: Enforce BOTH lower monotonic bound AND upper authoritative DB clock bound against future-clock cap evasion.
+    ): Pair<Instant, Instant> {
+        // PR30-M07 + G2-M06: Enforce BOTH lower monotonic bound AND upper authoritative DB clock bound, returning (effNow, dbNow).
         val (dbNow, maxTs) = exec.queryReadOnly(
             sql = """
                 SELECT clock_timestamp(),
@@ -1029,7 +1060,7 @@ object StaffAiAndSplittingGuard {
         var eff = requested
         if (maxTs != null && eff.isBefore(maxTs)) eff = maxTs
         if (eff.isAfter(upperBound)) eff = upperBound
-        return eff
+        return eff to dbNow
     }
 
     private fun sumRollingSpend(

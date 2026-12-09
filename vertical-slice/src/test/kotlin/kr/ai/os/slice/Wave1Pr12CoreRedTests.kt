@@ -1233,38 +1233,43 @@ class Wave1Pr12CoreRedTests {
             val qaLead = ActorRef(ActorKind.HUMAN, "human:qa_d5", "SEAT_QA_LEAD", "pers_qa_d5", "pkey_qa_d5")
             val cfo = ActorRef(ActorKind.HUMAN, "human:cfo_d5", "SEAT_CFO", "pers_cfo_d5", "pkey_cfo_d5", hw2faVerified = true)
             val cfoKpByEntity = mutableMapOf<EntityId, KeyPair>()
+            val qaKpByEntity = mutableMapOf<EntityId, KeyPair>()
 
             fun seedA04Tenant(entity: EntityId) {
                 seedA04CrutchEntity(writerPool, entity, qaLead, cfo)
-                val kp = generateP256KeyPair()
-                cfoKpByEntity[entity] = kp
-                val ch = authService.issueWebAuthnEnrollmentChallenge(entity, "approval.os.kr", cfo, nowUtc = now.minusSeconds(7200))
-                val cd = CanonicalJson.serialize(
-                    mapOf("type" to "webauthn.create", "challenge" to ch.challengeB64, "origin" to "https://approval.os.kr"),
-                )
-                val ad = T1AuthAndRecoveryService.buildAuthenticatorData("approval.os.kr", 0x05, 0L)
-                val sig = Signature.getInstance("SHA256withECDSA").apply {
-                    initSign(kp.private)
-                    update(ad + CanonicalJson.sha256Bytes(cd.toByteArray(StandardCharsets.UTF_8)))
-                }.sign()
-                authService.registerWebAuthnPasskey(
-                    entity,
-                    "cred_cfo_d5_${entity.value}",
-                    cfo.personTokenId!!,
-                    cfo.principalKeyId!!,
-                    "approval.os.kr",
-                    Base64.getEncoder().encodeToString(kp.public.encoded),
-                    caller = cfo,
-                    nowUtc = now.minusSeconds(7100),
-                    enrollmentProof = WebAuthnEnrollmentProof(
-                        challengeId = ch.challengeId,
-                        clientDataJson = cd,
-                        authenticatorData = ad,
-                        signatureDer = sig,
-                        expectedOrigin = "https://approval.os.kr",
-                        tlsVersion = "TLSv1.3",
-                    ),
-                )
+                fun enrollOwnerOrCfo(actor: ActorRef, credId: String, enrollTs: Instant): KeyPair {
+                    val kp = generateP256KeyPair()
+                    val ch = authService.issueWebAuthnEnrollmentChallenge(entity, "approval.os.kr", actor, nowUtc = enrollTs)
+                    val cd = CanonicalJson.serialize(
+                        mapOf("type" to "webauthn.create", "challenge" to ch.challengeB64, "origin" to "https://approval.os.kr"),
+                    )
+                    val ad = T1AuthAndRecoveryService.buildAuthenticatorData("approval.os.kr", 0x05, 0L)
+                    val sig = Signature.getInstance("SHA256withECDSA").apply {
+                        initSign(kp.private)
+                        update(ad + CanonicalJson.sha256Bytes(cd.toByteArray(StandardCharsets.UTF_8)))
+                    }.sign()
+                    authService.registerWebAuthnPasskey(
+                        entity,
+                        credId,
+                        actor.personTokenId!!,
+                        actor.principalKeyId!!,
+                        "approval.os.kr",
+                        Base64.getEncoder().encodeToString(kp.public.encoded),
+                        caller = actor,
+                        nowUtc = enrollTs.plusSeconds(10),
+                        enrollmentProof = WebAuthnEnrollmentProof(
+                            challengeId = ch.challengeId,
+                            clientDataJson = cd,
+                            authenticatorData = ad,
+                            signatureDer = sig,
+                            expectedOrigin = "https://approval.os.kr",
+                            tlsVersion = "TLSv1.3",
+                        ),
+                    )
+                    return kp
+                }
+                cfoKpByEntity[entity] = enrollOwnerOrCfo(cfo, "cred_cfo_d5_${entity.value}", now.minusSeconds(7200))
+                qaKpByEntity[entity] = enrollOwnerOrCfo(qaLead, "cred_qa_d5_${entity.value}", now.minusSeconds(7100))
                 a04Engine.recordReplayCertificate(
                     entityId = entity,
                     moduleId = "MF-01",
@@ -1339,8 +1344,10 @@ class Wave1Pr12CoreRedTests {
                 )
                 val (_, docSha) = a04Engine.previewGraduationWysiwysDoc(base)
                 val kp = cfoKpByEntity.getValue(entity)
+                val qaKp = qaKpByEntity.getValue(entity)
                 return base.copy(
                     cfoPasskeyAssertion = buildValidWebAuthnAssertion("cred_cfo_d5_${entity.value}", kp, docSha, 1L),
+                    ownerPasskeyAssertion = buildValidWebAuthnAssertion("cred_qa_d5_${entity.value}", qaKp, docSha, 1L),
                 )
             }
 

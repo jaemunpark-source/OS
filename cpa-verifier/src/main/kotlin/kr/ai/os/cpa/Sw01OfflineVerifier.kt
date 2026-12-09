@@ -977,12 +977,13 @@ object Sw01OfflineVerifier {
                 }
             }
 
-            val policyEpochEventsByActId = events
+            // G2-M01: Partition policy_epoch and core seat events by (chain_id, authority_act_id) so cross-chain events can NEVER influence another chain's policy_epoch!
+            val policyEpochEventsByChainAndActId = events
                 .filter { it["record_type"] == "sys.policy_epoch" }
-                .groupBy { it["authority_act_id"].toString() }
-            val coreSeatEpochEventsByActId = events
+                .groupBy { it["chain_id"].toString() to it["authority_act_id"].toString() }
+            val coreSeatEpochEventsByChainAndActId = events
                 .filter { it["record_type"] in setOf("sys.org_seat_handover", "sys.org_seat_abolish") }
-                .groupBy { it["authority_act_id"].toString() }
+                .groupBy { it["chain_id"].toString() to it["authority_act_id"].toString() }
 
             for ((cid, chainActsRaw) in actsByChain) {
                 val head = headsByChain[cid] ?: continue
@@ -996,6 +997,7 @@ object Sw01OfflineVerifier {
                 var maxRecSeq = 0L
                 var expectedKeyStateSmtRoot = Sw01CanonicalHash.GENESIS_HASH
                 var expectedPolicyEpoch = 1L
+                var sawGenesisPolicyEpoch = false
 
                 for (a in sorted) {
                     val aid = a["act_id"].toString()
@@ -1057,59 +1059,75 @@ object Sw01OfflineVerifier {
                         expectedKeyStateSmtRoot = metaKeySmt
                     }
 
-                    val actPolicyEvs = policyEpochEventsByActId[aid].orEmpty().sortedBy { toLong(it["recorded_seq"]) }
+                    val actKind = a["act_kind"]?.toString().orEmpty()
+                    val actPolicyEvs = policyEpochEventsByChainAndActId[cid to aid].orEmpty().sortedBy { toLong(it["recorded_seq"]) }
+                    val actCoreSeatEvs = coreSeatEpochEventsByChainAndActId[cid to aid].orEmpty()
                     val hasMetaEpochBump = actMeta.containsKey("policy_epoch_bumped") ||
                         actMeta.containsKey("policy_epoch") ||
                         actMeta.containsKey("policy_epoch_before")
                     if (actPolicyEvs.isNotEmpty()) {
-                        // PR30-B01: Enforce authorized policy_epoch basis, strict +1 transition (except initial genesis=1), and overflow safety.
-                        if (authBasis !in Sw01CanonicalHash.POLICY_EPOCH_AUTHORITY_BASES) {
+                        // PR30-B01 + G2-M01: Enforce strict (act_kind, authority_basis) pairing, single genesis=1 per chain,
+                        // strict +1 transition without overflow, and non-contradictory act_metadata_json when present.
+                        if (authBasis !in Sw01CanonicalHash.POLICY_EPOCH_AUTHORITY_BASES ||
+                            (actKind to authBasis) !in Sw01CanonicalHash.ALLOWED_EVENT_POLICY_EPOCH_ACT_PAIRS
+                        ) {
                             errs.add(
                                 VerificationDefect(
                                     "CHK-03",
                                     "ERR_POLICY_EPOCH_UNAUTHORIZED",
-                                    "Act $aid sys.policy_epoch authority_basis='$authBasis' is not authorized to bump policy_epoch",
+                                    "Act $aid sys.policy_epoch pair ($actKind, $authBasis) is not authorized to bump policy_epoch",
                                     aid,
                                 ),
                             )
                         }
+                        val epochBeforeAct = expectedPolicyEpoch
                         for (pev in actPolicyEvs) {
                             val evEpoch = optLong(requireMap(pev["payload_json"], "sys.policy_epoch.payload_json")["policy_epoch"])
-                            val isInitialGenesis = (t3Seq == 1L && expectedPolicyEpoch == 1L && evEpoch == 1L)
+                            val isInitialGenesis = (!sawGenesisPolicyEpoch && t3Seq == 1L && expectedPolicyEpoch == 1L && evEpoch == 1L)
                             val nextEpoch = if (expectedPolicyEpoch == Long.MAX_VALUE) null else expectedPolicyEpoch + 1L
                             if (evEpoch == null || (!isInitialGenesis && (nextEpoch == null || evEpoch != nextEpoch))) {
                                 errs.add(
                                     VerificationDefect(
                                         "CHK-03",
                                         "ERR_POLICY_EPOCH_TRANSITION_INVALID",
-                                        "Act $aid sys.policy_epoch invalid transition $expectedPolicyEpoch -> $evEpoch (strict +1 required without overflow)",
+                                        "Act $aid sys.policy_epoch invalid transition $expectedPolicyEpoch -> $evEpoch (strict +1 required without overflow; at most one genesis=1)",
                                         aid,
                                     ),
                                 )
                             } else {
+                                if (isInitialGenesis) sawGenesisPolicyEpoch = true
                                 expectedPolicyEpoch = evEpoch
                             }
                         }
                         if (hasMetaEpochBump) {
+                            val bumpedFlag = actMeta["policy_epoch_bumped"] as? Boolean
+                            val metaBefore = optLong(actMeta["policy_epoch_before"])
                             val metaEpoch = optLong(actMeta["policy_epoch"])
-                            if (metaEpoch != null && metaEpoch != expectedPolicyEpoch) {
+                            val expectedBumped = expectedPolicyEpoch > epochBeforeAct
+                            val metaContradicts = metaEpoch == null ||
+                                metaEpoch != expectedPolicyEpoch ||
+                                (actMeta.containsKey("policy_epoch_bumped") && bumpedFlag != expectedBumped) ||
+                                (actMeta.containsKey("policy_epoch_before") && metaBefore != epochBeforeAct)
+                            if (metaContradicts) {
                                 errs.add(
                                     VerificationDefect(
                                         "CHK-03",
                                         "ERR_POLICY_EPOCH_TRANSITION_INVALID",
-                                        "Act $aid act_metadata_json policy_epoch=$metaEpoch != sys.policy_epoch=$expectedPolicyEpoch",
+                                        "Act $aid act_metadata_json contradicts sys.policy_epoch (flag=$bumpedFlag, before=$metaBefore/$epochBeforeAct, after=$metaEpoch/$expectedPolicyEpoch)",
                                         aid,
                                     ),
                                 )
                             }
                         }
                     } else if (hasMetaEpochBump) {
-                        if (authBasis !in Sw01CanonicalHash.POLICY_EPOCH_AUTHORITY_BASES) {
+                        if (authBasis !in Sw01CanonicalHash.POLICY_EPOCH_AUTHORITY_BASES ||
+                            (actKind to authBasis) !in Sw01CanonicalHash.ALLOWED_META_POLICY_EPOCH_ACT_PAIRS
+                        ) {
                             errs.add(
                                 VerificationDefect(
                                     "CHK-03",
                                     "ERR_POLICY_EPOCH_UNAUTHORIZED",
-                                    "Act $aid authority_basis='$authBasis' is not authorized to bump policy_epoch",
+                                    "Act $aid pair ($actKind, $authBasis) is not authorized for metadata policy_epoch bump",
                                     aid,
                                 ),
                             )
@@ -1131,19 +1149,29 @@ object Sw01OfflineVerifier {
                                 expectedPolicyEpoch = afterEpoch
                             }
                         }
-                    } else if (coreSeatEpochEventsByActId[aid].orEmpty().isNotEmpty() && authBasis in setOf("SYS_HANDOVER", "SYS_ABOLISH")) {
-                        val delta = coreSeatEpochEventsByActId[aid].orEmpty().size.toLong()
-                        if (delta < 0L || expectedPolicyEpoch > Long.MAX_VALUE - delta) {
+                    } else if (actCoreSeatEvs.isNotEmpty() || authBasis in setOf("SYS_HANDOVER", "SYS_ABOLISH")) {
+                        // G2-M01: Exact 1:1 pairing for core seat handover/abolish epoch bumps (size == 1, matching act_kind/authority_basis/record_type).
+                        val seatRecType = if (actCoreSeatEvs.size == 1) actCoreSeatEvs[0]["record_type"]?.toString().orEmpty() else ""
+                        if (actCoreSeatEvs.size != 1 || Triple(actKind, authBasis, seatRecType) !in Sw01CanonicalHash.ALLOWED_SEAT_EPOCH_ACT_TRIPLES) {
                             errs.add(
                                 VerificationDefect(
                                     "CHK-03",
                                     "ERR_POLICY_EPOCH_TRANSITION_INVALID",
-                                    "Act $aid policy_epoch overflow on $authBasis (+$delta from $expectedPolicyEpoch)",
+                                    "Act $aid invalid core seat epoch pairing (actKind=$actKind, authBasis=$authBasis, seatEvents=${actCoreSeatEvs.size}, recType=$seatRecType)",
+                                    aid,
+                                ),
+                            )
+                        } else if (expectedPolicyEpoch == Long.MAX_VALUE) {
+                            errs.add(
+                                VerificationDefect(
+                                    "CHK-03",
+                                    "ERR_POLICY_EPOCH_TRANSITION_INVALID",
+                                    "Act $aid policy_epoch overflow on $authBasis from $expectedPolicyEpoch",
                                     aid,
                                 ),
                             )
                         } else {
-                            expectedPolicyEpoch += delta
+                            expectedPolicyEpoch += 1L
                         }
                     }
 
@@ -1212,12 +1240,13 @@ object Sw01OfflineVerifier {
 
         // CHK-04: 100% Multiset B1 <-> T3 Sealing (all 6 tables), Event ISO<->Micros, Ciphertext Integrity, Content Hash & ZK Leaf Parity
         recordCheck("CHK-04", "B1-to-T3 Multiset Sealing & Ciphertext") { errs ->
-            data class SealTuple(val actId: String, val table: String, val id: String, val sha256: String)
+            data class SealTuple(val actId: String, val table: String, val id: String, val sha256: String, val chainId: String? = null)
 
             val expectedMultiset = linkedMapOf<SealTuple, Int>()
             val seenTableIds = linkedSetOf<Pair<String, String>>()
             for (a in acts) {
                 val aid = a["act_id"].toString()
+                val aChainId = a["chain_id"]?.toString()
                 for (entry in requireMapList(a["b1_row_hashes_json"], "t3($aid).b1_row_hashes_json")) {
                     checkExactKeys(entry, KEYS_B1_ROW_HASH, "t3($aid).b1_row_hashes_json", errs, "CHK-04")
                     val tbl = entry["table"]?.toString().orEmpty()
@@ -1229,22 +1258,32 @@ object Sw01OfflineVerifier {
                     if (!seenTableIds.add(tbl to rowId)) {
                         errs.add(VerificationDefect("CHK-04", "ERR_DUPLICATE_B1_SEAL_ENTRY", "Duplicate b1_row_hashes_json entry for $tbl:$rowId", rowId))
                     }
-                    val key = SealTuple(aid, tbl, rowId, sha)
+                    val key = SealTuple(aid, tbl, rowId, sha, if (tbl == "event") aChainId else null)
                     expectedMultiset[key] = (expectedMultiset[key] ?: 0) + 1
                 }
             }
 
             val actualMultiset = linkedMapOf<SealTuple, Int>()
-            fun addActual(actId: String, table: String, id: String, sha: String) {
-                val key = SealTuple(actId, table, id, sha)
+            fun addActual(actId: String, table: String, id: String, sha: String, chainId: String? = null) {
+                val key = SealTuple(actId, table, id, sha, chainId)
                 actualMultiset[key] = (actualMultiset[key] ?: 0) + 1
             }
 
             for (ev in events) {
                 val evId = ev["event_id"].toString()
                 val actId = ev["authority_act_id"].toString()
-                if (actId !in actsById) {
+                val evAct = actsById[actId]
+                if (evAct == null) {
                     errs.add(VerificationDefect("CHK-04", "ERR_ORPHAN_B1_AUTHORITY_ACT", "Event $evId references missing act $actId", evId))
+                } else if (ev["chain_id"]?.toString() != evAct["chain_id"]?.toString()) {
+                    errs.add(
+                        VerificationDefect(
+                            "CHK-04",
+                            "ERR_B1_CHAIN_ID_MISMATCH",
+                            "Event $evId chain_id='${ev["chain_id"]}' != authority act $actId chain_id='${evAct["chain_id"]}'",
+                            evId,
+                        ),
+                    )
                 }
                 val evMicros = toLong(ev["recorded_at_epoch_us"])
                 if (!Sw01CanonicalHash.isCanonicalIsoEqualToMicros(ev["recorded_at"], evMicros)) {
@@ -1335,7 +1374,7 @@ object Sw01OfflineVerifier {
                     }
                 }
 
-                addActual(actId, "event", evId, Sw01CanonicalHash.computeEventRowHash(ev))
+                addActual(actId, "event", evId, Sw01CanonicalHash.computeEventRowHash(ev), ev["chain_id"]?.toString())
             }
 
             for (leg in legs) {
