@@ -25,13 +25,31 @@ data class Sw01ExportSummary(
  * Runs exclusively under `l0_auditor_readonly` against `audit_ro.*` zero-PII security_barrier views.
  */
 object Sw01BundleExporter {
+    @JvmOverloads
     fun exportBundle(
         auditorConn: Connection,
         entityId: EntityId,
         fiscalYear: Int,
         outputDir: Path,
+        expectedRole: String = CpaAuditSchemaBootstrap.CANONICAL_AUDITOR_ROLE,
+    ): Sw01ExportSummary = CpaAuditSchemaBootstrap.withAuditorEntityContext(auditorConn, entityId, expectedRole = expectedRole) {
+        exportBundleScoped(auditorConn, entityId, fiscalYear, outputDir)
+    }
+
+    fun exportBundle(
+        auditorConn: Connection,
+        auditorCfg: CpaAuditorPgConfig,
+        entityId: EntityId,
+        fiscalYear: Int,
+        outputDir: Path,
+    ): Sw01ExportSummary = exportBundle(auditorConn, entityId, fiscalYear, outputDir, expectedRole = auditorCfg.auditorRole)
+
+    private fun exportBundleScoped(
+        auditorConn: Connection,
+        entityId: EntityId,
+        fiscalYear: Int,
+        outputDir: Path,
     ): Sw01ExportSummary {
-        Tx05aPbcPackager.assertAuditorReadOnlyConnection(auditorConn)
         Files.createDirectories(outputDir)
         Files.createDirectories(outputDir.resolve("pii_governance"))
         Files.createDirectories(outputDir.resolve("raw_voucher_blobs"))

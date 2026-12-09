@@ -166,7 +166,8 @@ object Tx05aPbcPackager {
         val valuationMethod: String,
     )
 
-    fun assertAuditorReadOnlyConnection(conn: Connection, expectedRole: String = "l0_auditor_readonly") {
+    fun assertAuditorReadOnlyConnection(conn: Connection, expectedRole: String = CpaAuditSchemaBootstrap.CANONICAL_AUDITOR_ROLE) {
+        CpaAuditSchemaBootstrap.validateAuditorRoleName(expectedRole)
         val currentUser = conn.prepareStatement("SELECT current_user").use { ps ->
             ps.executeQuery().use { rs ->
                 rs.next()
@@ -181,13 +182,31 @@ object Tx05aPbcPackager {
         }
     }
 
+    @JvmOverloads
     fun generatePackage(
         auditorConn: Connection,
         entityId: EntityId,
         fiscalYear: Int,
         outputDir: Path,
+        expectedRole: String = CpaAuditSchemaBootstrap.CANONICAL_AUDITOR_ROLE,
+    ): PbcTieOutReport = CpaAuditSchemaBootstrap.withAuditorEntityContext(auditorConn, entityId, expectedRole = expectedRole) {
+        generatePackageScoped(auditorConn, entityId, fiscalYear, outputDir)
+    }
+
+    fun generatePackage(
+        auditorConn: Connection,
+        auditorCfg: CpaAuditorPgConfig,
+        entityId: EntityId,
+        fiscalYear: Int,
+        outputDir: Path,
+    ): PbcTieOutReport = generatePackage(auditorConn, entityId, fiscalYear, outputDir, expectedRole = auditorCfg.auditorRole)
+
+    private fun generatePackageScoped(
+        auditorConn: Connection,
+        entityId: EntityId,
+        fiscalYear: Int,
+        outputDir: Path,
     ): PbcTieOutReport {
-        assertAuditorReadOnlyConnection(auditorConn)
         Files.createDirectories(outputDir)
         val asOfDate = LocalDate.of(fiscalYear, 12, 31)
         val fyPrefix = "$fiscalYear-"
