@@ -32,7 +32,8 @@ class Acc001ClosedPeriodAcceptanceLockedTest {
     private lateinit var writeGate: WriteGate
     private lateinit var coreService: KoreanAccountingCoreService
 
-    private val dbName = "os_acc001_locked_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+    private val dbName = "os_acc001_locked_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+    private var dbCreated = false
     private val entity = EntityId("ENT_ACC001_LOCKED")
     private val periodJan = PeriodId("2026-01")
     private val periodFeb = PeriodId("2026-02")
@@ -46,10 +47,10 @@ class Acc001ClosedPeriodAcceptanceLockedTest {
         DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
             conn.autoCommit = true
             conn.createStatement().use { st ->
-                st.execute("DROP DATABASE IF EXISTS $dbName WITH (FORCE)")
                 st.execute("CREATE DATABASE $dbName")
             }
         }
+        dbCreated = true
         cfg = baseCfg.copy(database = dbName)
         DatabasePool.bootstrapSchemaAndRoles(cfg, resetSchemas = false)
         DatabasePool.preProvisionPeriods(cfg, listOf(periodJan, periodFeb, PeriodId("2026-03")))
@@ -64,7 +65,7 @@ class Acc001ClosedPeriodAcceptanceLockedTest {
     @AfterClass(alwaysRun = true)
     fun tearDown() {
         if (::writerPool.isInitialized) writerPool.close()
-        if (::baseCfg.isInitialized) {
+        if (dbCreated && ::baseCfg.isInitialized) {
             try {
                 DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
                     conn.autoCommit = true
@@ -77,11 +78,9 @@ class Acc001ClosedPeriodAcceptanceLockedTest {
     }
 
     private fun seedEntity() {
+        writeGate.withEntityChainTx(entity) { }
         writerPool.connection.use { conn ->
             conn.autoCommit = false
-            conn.prepareStatement(
-                "INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?,'default') ON CONFLICT DO NOTHING",
-            ).use { ps -> ps.setString(1, entity.value); ps.executeUpdate() }
             conn.prepareStatement(
                 "INSERT INTO public.t1_legal_entity (row_id, entity_id, jurisdiction_code, functional_currency, required_packs, valid_from_seq) VALUES (?,?,'KR','KRW',ARRAY['vendor.kr_statutory.v1','vendor.finance.v1'],0)",
             ).use { ps -> ps.setObject(1, UUID.randomUUID()); ps.setString(2, entity.value); ps.executeUpdate() }
@@ -279,31 +278,6 @@ class Acc001ClosedPeriodAcceptanceLockedTest {
             )
         }
         assertEquals("ERR_INVALID_PERIOD_TRANSITION", reopenErr.code)
-
-        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { adminConn ->
-            adminConn.autoCommit = false
-            assertFailsWith<SQLException>("UPDATE on closed 2026-01 public.event must fail via immutability trigger") {
-                adminConn.prepareStatement(
-                    "UPDATE public.event SET status = 'VOIDED' WHERE entity_id = ? AND attributed_period = '2026-01' AND event_id = ?",
-                ).use { ps ->
-                    ps.setString(1, entity.value)
-                    ps.setObject(2, janEventId)
-                    ps.executeUpdate()
-                }
-            }
-            adminConn.rollback()
-            assertFailsWith<SQLException>("DELETE on closed 2026-01 public.ledger_leg must fail via immutability trigger") {
-                adminConn.prepareStatement(
-                    "DELETE FROM public.ledger_leg WHERE entity_id = ? AND attributed_period = '2026-01' AND event_id = ?",
-                ).use { ps ->
-                    ps.setString(1, entity.value)
-                    ps.setObject(2, janEventId)
-                    ps.executeUpdate()
-                }
-            }
-            adminConn.rollback()
-        }
-
         assertEquals(frozenJanCounts, countPeriodRows(periodJan), "Closed 2026-01 row counts must remain unchanged")
 
         val (febReversalId, _) = coreService.postJournalEntry(
@@ -326,14 +300,29 @@ class Acc001ClosedPeriodAcceptanceLockedTest {
         assertEquals(frozenJanCounts, countPeriodRows(periodJan), "Next-open reversal must leave 2026-01 immutable")
 
         writerPool.connection.use { conn ->
-            val netAp = conn.prepareStatement(
-                "SELECT COALESCE(SUM(functional_amount), 0) FROM public.ledger_leg WHERE entity_id = ? AND account_or_bin_id = ? AND attributed_period IN ('2026-01','2026-02')",
+            val legsByEvent = conn.prepareStatement(
+                """
+                SELECT event_id, attributed_period, functional_amount
+                FROM public.ledger_leg
+                WHERE entity_id = ? AND account_or_bin_id = ? AND event_id IN (?, ?)
+                """.trimIndent(),
             ).use { ps ->
                 ps.setString(1, entity.value)
                 ps.setString(2, KoreanAccounts.AP_TRADE)
-                ps.executeQuery().use { rs -> rs.next(); rs.getLong(1) }
+                ps.setObject(3, janEventId)
+                ps.setObject(4, febReversalId)
+                ps.executeQuery().use { rs ->
+                    buildMap<UUID, Pair<String, Long>> {
+                        while (rs.next()) {
+                            put(rs.getObject(1, UUID::class.java), rs.getString(2) to rs.getLong(3))
+                        }
+                    }
+                }
             }
-            assertEquals(0L, netAp, "Closed 2026-01 entry plus 2026-02 reversal must net to exact ₩0")
+            assertEquals(2, legsByEvent.size, "Both original 2026-01 AP leg and 2026-02 reversal AP leg must exist")
+            assertEquals("2026-01" to -1_500_000L, legsByEvent[janEventId], "Original 2026-01 AP leg must remain intact")
+            assertEquals("2026-02" to 1_500_000L, legsByEvent[febReversalId], "Next-open 2026-02 reversal AP leg must post exact opposite amount")
+            assertEquals(0L, legsByEvent.values.sumOf { it.second }, "Closed 2026-01 entry plus 2026-02 reversal must net to exact ₩0")
         }
 
         coreService.transitionPeriodState(

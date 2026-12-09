@@ -27,6 +27,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class Acc006SbsWatermarkAtomicityAcceptanceLockedTest {
@@ -36,7 +37,8 @@ class Acc006SbsWatermarkAtomicityAcceptanceLockedTest {
     private lateinit var writeGate: WriteGate
     private lateinit var sbsService: SbsErpTransferService
 
-    private val dbName = "os_acc006_sbs_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+    private val dbName = "os_acc006_sbs_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+    private var dbCreated = false
     private val entity = EntityId("ENT_ACC006_SBS")
     private val periodDec = PeriodId("2026-12")
     private val cfo = ActorRef(ActorKind.HUMAN, "human:acc006_sbs_cfo", "SEAT_CFO", "pers_sbs_cfo", "pkey_sbs_cfo", hw2faVerified = true)
@@ -47,10 +49,10 @@ class Acc006SbsWatermarkAtomicityAcceptanceLockedTest {
         DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
             conn.autoCommit = true
             conn.createStatement().use { st ->
-                st.execute("DROP DATABASE IF EXISTS $dbName WITH (FORCE)")
                 st.execute("CREATE DATABASE $dbName")
             }
         }
+        dbCreated = true
         cfg = baseCfg.copy(database = dbName)
         DatabasePool.bootstrapSchemaAndRoles(cfg, resetSchemas = false)
         DatabasePool.preProvisionPeriods(cfg, listOf(PeriodId("2026-11"), periodDec))
@@ -65,7 +67,7 @@ class Acc006SbsWatermarkAtomicityAcceptanceLockedTest {
     @AfterClass(alwaysRun = true)
     fun tearDown() {
         if (::writerPool.isInitialized) writerPool.close()
-        if (::baseCfg.isInitialized) {
+        if (dbCreated && ::baseCfg.isInitialized) {
             try {
                 DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
                     conn.autoCommit = true
@@ -78,11 +80,9 @@ class Acc006SbsWatermarkAtomicityAcceptanceLockedTest {
     }
 
     private fun seedEntity() {
+        writeGate.withEntityChainTx(entity) { }
         writerPool.connection.use { conn ->
             conn.autoCommit = false
-            conn.prepareStatement("INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?,'default') ON CONFLICT DO NOTHING").use { ps ->
-                ps.setString(1, entity.value); ps.executeUpdate()
-            }
             conn.prepareStatement("INSERT INTO public.t1_legal_entity (row_id, entity_id, jurisdiction_code, functional_currency, required_packs, valid_from_seq) VALUES (?,?,'KR','KRW',ARRAY['vendor.kr_statutory.v1','vendor.finance.v1','vendor.onboarding.v1'],0)").use { ps ->
                 ps.setObject(1, UUID.randomUUID()); ps.setString(2, entity.value); ps.executeUpdate()
             }
@@ -136,23 +136,6 @@ class Acc006SbsWatermarkAtomicityAcceptanceLockedTest {
         sbsService.persistMasterSnapshot(master)
         val vouchers = buildVouchers(bizDate)
 
-        val submitRes = writeGate.submit(
-            SubmitBundle(
-                entityId = entity,
-                actor = cfo,
-                packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
-                moduleId = "SBS_TRANSFER",
-                recordType = "sbs.daily_batch",
-                occurredOn = bizDate,
-                attributedPeriod = periodDec,
-                compartmentId = "FINANCE",
-                payload = mapOf("batch_ref" to "ACC006-SBS-BATCH-1"),
-                queueOutboxExportKey = "ACC006-SBS-KEY-1",
-                queueOutboxChannel = "SBS_ERP_FILE",
-                nowUtc = Instant.parse("2026-12-05T07:00:00Z"),
-            ),
-        )
-        val outboxClaim = assertNotNull(writeGate.outboxClaim(entity, "acc006-sbs-worker"))
         val bundle = SbsTransferProtocol.exportDailyBatch(
             batchId = "ACC006-SBS-BATCH-1",
             entityId = entity,
@@ -163,6 +146,26 @@ class Acc006SbsWatermarkAtomicityAcceptanceLockedTest {
             masterSnapshot = master,
             nowUtc = Instant.parse("2026-12-05T07:30:00Z"),
         )
+        val submitRes = writeGate.submit(
+            SubmitBundle(
+                entityId = entity,
+                actor = cfo,
+                packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
+                moduleId = "SBS_TRANSFER",
+                recordType = "sbs.daily_batch",
+                occurredOn = bizDate,
+                attributedPeriod = periodDec,
+                compartmentId = "FINANCE",
+                payload = mapOf(
+                    "batch_ref" to bundle.manifest.batchId,
+                    "manifest_sha256" to bundle.manifest.manifestSha256.removePrefix("sha256:"),
+                ),
+                queueOutboxExportKey = "${bundle.manifest.batchId}-KEY",
+                queueOutboxChannel = "SBS_ERP_FILE",
+                nowUtc = Instant.parse("2026-12-05T07:00:00Z"),
+            ),
+        )
+        val outboxClaim = assertNotNull(writeGate.outboxClaim(entity, "acc006-sbs-worker"))
         sbsService.persistExportBundle(bundle, outboxId = submitRes.outboxId)
 
         val erpLog = bundle.manifest.vouchers.mapIndexed { idx, v ->
@@ -171,16 +174,18 @@ class Acc006SbsWatermarkAtomicityAcceptanceLockedTest {
         val cleanTb = bundle.manifest.trialBalanceVector.map { (acct, net) -> ErpTrialBalanceEntry(acct, net) }
         val t1 = Instant.parse("2026-12-05T08:05:00Z")
 
-        assertFailsWith<IllegalStateException>("Mid-step beforeCommitHook fault must roll back reconciliation & watermark atomically") {
+        val injectedFault = IllegalStateException("SIMULATED_SBS_BEFORE_COMMIT_CRASH_${UUID.randomUUID()}")
+        val caughtFault = assertFailsWith<IllegalStateException>("Mid-step beforeCommitHook fault must roll back reconciliation & watermark atomically") {
             sbsService.reconcileAndStampWatermark(
                 originalManifest = bundle.manifest,
                 erpPostingLog = erpLog,
                 erpTrialBalance = cleanTb,
                 outboxClaim = outboxClaim,
                 nowUtc = t1,
-                beforeCommitHook = { throw IllegalStateException("SIMULATED_SBS_BEFORE_COMMIT_CRASH") },
+                beforeCommitHook = { throw injectedFault },
             )
         }
+        assertSame(injectedFault, caughtFault, "Exact injected beforeCommitHook exception instance must propagate to caller")
 
         writerPool.connection.use { conn ->
             OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entity.value)
@@ -248,6 +253,16 @@ class Acc006SbsWatermarkAtomicityAcceptanceLockedTest {
         assertTrue(cleanSuccesses.get() >= 1, "At least one concurrent reconciler must cleanly finalize watermark and outbox")
 
         writerPool.connection.use { conn ->
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entity.value)
+            val durableReconCount = conn.prepareStatement(
+                "SELECT COUNT(*) FROM onboarding.sbs_reconciliation_run WHERE entity_id = ? AND batch_id = ?",
+            ).use { ps ->
+                ps.setString(1, entity.value)
+                ps.setString(2, bundle.manifest.batchId)
+                ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
+            }
+            assertEquals(1, durableReconCount, "Strictly 1 durable reconciliation run may be persisted for batch ${bundle.manifest.batchId} after 6-thread race")
+
             val outboxState = conn.prepareStatement("SELECT status FROM public.outbound_dispatch_outbox WHERE outbox_id = ?").use { ps ->
                 ps.setObject(1, submitRes.outboxId!!)
                 ps.executeQuery().use { rs -> rs.next(); rs.getString(1) }

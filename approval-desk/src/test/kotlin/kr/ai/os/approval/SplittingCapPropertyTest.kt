@@ -33,14 +33,15 @@ class SplittingCapPropertyTest {
     @Test
     fun test01_seededRolling24hAnd30dSplittingCapMatchesIndependentReferenceOracle() {
         val baseCfg = PgConfig()
-        val dbName = "os_prop_split_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+        val dbName = "os_prop_split_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        var dbCreated = false
         DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
             conn.autoCommit = true
             conn.createStatement().use { st ->
-                st.execute("DROP DATABASE IF EXISTS $dbName WITH (FORCE)")
                 st.execute("CREATE DATABASE $dbName")
             }
         }
+        dbCreated = true
         val cfg = baseCfg.copy(database = dbName)
         var writerPool: HikariDataSource? = null
         try {
@@ -55,12 +56,10 @@ class SplittingCapPropertyTest {
             val humanActor = ActorRef(ActorKind.HUMAN, "human:prop_split", "SEAT_FIN", "pers_ps", "pkey_ps")
             val agentActor = ActorRef(ActorKind.AGENT, "agent:prop_split", agentId = "AG_PS", sponsorSeatId = "SEAT_FIN")
             val writeGate = WriteGate(pool)
+            writeGate.withEntityChainTx(entity) { }
 
             pool.connection.use { conn ->
                 conn.autoCommit = false
-                conn.prepareStatement("INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?,'default') ON CONFLICT DO NOTHING").use { ps ->
-                    ps.setString(1, entity.value); ps.executeUpdate()
-                }
                 conn.prepareStatement("INSERT INTO public.t1_legal_entity (row_id, entity_id, jurisdiction_code, functional_currency, required_packs, valid_from_seq) VALUES (?,?,'KR','KRW',ARRAY['vendor.finance.v1'],0)").use { ps ->
                     ps.setObject(1, UUID.randomUUID()); ps.setString(2, entity.value); ps.executeUpdate()
                 }
@@ -208,13 +207,15 @@ class SplittingCapPropertyTest {
             }
         } finally {
             writerPool?.close()
-            try {
-                DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
-                    conn.autoCommit = true
-                    conn.createStatement().use { it.execute("DROP DATABASE IF EXISTS $dbName WITH (FORCE)") }
+            if (dbCreated) {
+                try {
+                    DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
+                        conn.autoCommit = true
+                        conn.createStatement().use { it.execute("DROP DATABASE IF EXISTS $dbName WITH (FORCE)") }
+                    }
+                } catch (ex: SQLException) {
+                    System.err.println("Splitting property teardown warning for $dbName: ${ex.message}")
                 }
-            } catch (ex: SQLException) {
-                System.err.println("Splitting property teardown warning for $dbName: ${ex.message}")
             }
         }
     }

@@ -16,7 +16,6 @@ import kr.ai.os.core.LedgerLegInput
 import kr.ai.os.core.MinorAmount
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.PgConfig
-import kr.ai.os.core.PiiVault
 import kr.ai.os.core.SubmitBundle
 import kr.ai.os.core.WriteGate
 import kr.ai.os.cpa.CpaAuditSchemaBootstrap
@@ -64,7 +63,8 @@ class Acc005CrossTenantAuditorIsolationAcceptanceLockedTest {
     private lateinit var m4Scoreboard: M4CfoScoreboardService
     private lateinit var workDir: Path
 
-    private val dbName = "os_acc005_locked_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+    private val dbName = "os_acc005_locked_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+    private var dbCreated = false
     private val tenantA = EntityId("ENT_ACC005_TENANT_A")
     private val tenantB = EntityId("ENT_ACC005_TENANT_B")
     private val periodNov = PeriodId("2026-11")
@@ -81,10 +81,10 @@ class Acc005CrossTenantAuditorIsolationAcceptanceLockedTest {
         DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
             conn.autoCommit = true
             conn.createStatement().use { st ->
-                st.execute("DROP DATABASE IF EXISTS $dbName WITH (FORCE)")
                 st.execute("CREATE DATABASE $dbName")
             }
         }
+        dbCreated = true
         cfg = baseCfg.copy(database = dbName)
         cpaCfg = CpaAuditorPgConfig(base = cfg)
 
@@ -112,7 +112,7 @@ class Acc005CrossTenantAuditorIsolationAcceptanceLockedTest {
         if (::readerPool.isInitialized) readerPool.close()
         if (::writerPool.isInitialized) writerPool.close()
         if (::workDir.isInitialized) workDir.toFile().deleteRecursively()
-        if (::baseCfg.isInitialized) {
+        if (dbCreated && ::baseCfg.isInitialized) {
             try {
                 DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
                     conn.autoCommit = true
@@ -125,11 +125,9 @@ class Acc005CrossTenantAuditorIsolationAcceptanceLockedTest {
     }
 
     private fun seedTenant(entityId: EntityId, cfo: ActorRef, seatId: String) {
+        writeGate.withEntityChainTx(entityId) { }
         writerPool.connection.use { conn ->
             conn.autoCommit = false
-            conn.prepareStatement("INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?,'default') ON CONFLICT DO NOTHING").use { ps ->
-                ps.setString(1, entityId.value); ps.executeUpdate()
-            }
             conn.prepareStatement("INSERT INTO public.t1_legal_entity (row_id, entity_id, jurisdiction_code, functional_currency, required_packs, valid_from_seq) VALUES (?,?,'KR','KRW',ARRAY['vendor.kr_statutory.v1','vendor.finance.v1'],0)").use { ps ->
                 ps.setObject(1, UUID.randomUUID()); ps.setString(2, entityId.value); ps.executeUpdate()
             }
@@ -176,17 +174,29 @@ class Acc005CrossTenantAuditorIsolationAcceptanceLockedTest {
             ),
         )
 
+        val tenantBCommit = writeGate.submit(
+            SubmitBundle(
+                entityId = tenantB,
+                actor = cfoB,
+                packId = Layer1AccountingModule.PACK_ID_FINANCE,
+                moduleId = Layer1AccountingModule.MOD_TX01_GL_CLOSE,
+                recordType = "gl.journal_entry",
+                occurredOn = LocalDate.of(2026, 11, 10),
+                attributedPeriod = periodNov,
+                compartmentId = "FINANCE",
+                uiLaneLabel = "5D",
+                payload = mapOf("memo_code" to "TENANT_B_EXCLUDED_CANARY_999"),
+                legs = listOf(
+                    LedgerLegInput(compartmentId = "FINANCE", accountOrBinId = KoreanAccounts.CONTRACTOR_SERVICE_EXPENSE, amount = MinorAmount(7_777_000L, "KRW", 0), partyId = "V_TENANT_B"),
+                    LedgerLegInput(compartmentId = "FINANCE", accountOrBinId = KoreanAccounts.AP_TRADE, amount = MinorAmount(-7_777_000L, "KRW", 0), partyId = "V_TENANT_B"),
+                ),
+                nowUtc = now.plusSeconds(5),
+            ),
+        )
+        assertTrue(tenantBCommit.eventId != null, "Distinct Tenant B statutory record must commit cleanly")
+
         writerPool.connection.use { conn ->
             conn.autoCommit = false
-            PiiVault.upsertPersonPii(
-                conn = conn,
-                entityId = tenantA,
-                subjectKind = "OFFICER",
-                fullName = canaryName,
-                govIdNumber = canaryRrn,
-                phone = "010-9999-8888",
-                piiTokenId = "pii_tenant_a_ceo",
-            )
             ApprovalDeskRls.setEntityContextInTx(conn, tenantA)
             conn.prepareStatement(
                 "INSERT INTO approval_desk.entity_shadow_policy (entity_id, shadow_year_5a_simulate, bt03_diff_review_enabled) VALUES (?, TRUE, TRUE)",
@@ -255,7 +265,7 @@ class Acc005CrossTenantAuditorIsolationAcceptanceLockedTest {
             }
             assertTrue(unforcedTables.isEmpty(), "All approval_desk tenant tables must enable FORCE ROW LEVEL SECURITY; missing=$unforcedTables")
 
-            // Verify 0 INSERT/UPDATE/DELETE privileges for both l0_auditor_readonly and l0_pack_reader across all schemas.
+            // Verify 0 table-level INSERT/UPDATE/DELETE/TRUNCATE and 0 column-level INSERT/UPDATE privileges for both read-only roles across all schemas.
             for (role in listOf("l0_auditor_readonly", "l0_pack_reader")) {
                 val writeGrants = adminConn.prepareStatement(
                     """
@@ -268,17 +278,41 @@ class Acc005CrossTenantAuditorIsolationAcceptanceLockedTest {
                           has_table_privilege(?, c.oid, 'INSERT')
                           OR has_table_privilege(?, c.oid, 'UPDATE')
                           OR has_table_privilege(?, c.oid, 'DELETE')
+                          OR has_table_privilege(?, c.oid, 'TRUNCATE')
                       )
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setString(1, role)
                     ps.setString(2, role)
                     ps.setString(3, role)
+                    ps.setString(4, role)
                     ps.executeQuery().use { rs ->
                         buildList { while (rs.next()) add(rs.getString(1)) }
                     }
                 }
-                assertTrue(writeGrants.isEmpty(), "Role $role must hold 0 INSERT/UPDATE/DELETE grants; found=$writeGrants")
+                assertTrue(writeGrants.isEmpty(), "Role $role must hold 0 INSERT/UPDATE/DELETE/TRUNCATE grants; found=$writeGrants")
+
+                val colWriteGrants = adminConn.prepareStatement(
+                    """
+                    SELECT n.nspname || '.' || c.relname || '.' || a.attname
+                    FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                    WHERE n.nspname IN ('public', 't3', 'pii_vault', 'approval_desk', 'core_memory', 'brain', 'l1_acct', 'audit_ro')
+                      AND c.relkind IN ('r', 'p', 'v')
+                      AND (
+                          has_column_privilege(?, c.oid, a.attnum, 'INSERT')
+                          OR has_column_privilege(?, c.oid, a.attnum, 'UPDATE')
+                      )
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, role)
+                    ps.setString(2, role)
+                    ps.executeQuery().use { rs ->
+                        buildList { while (rs.next()) add(rs.getString(1)) }
+                    }
+                }
+                assertTrue(colWriteGrants.isEmpty(), "Role $role must hold 0 column-level INSERT/UPDATE grants; found=$colWriteGrants")
             }
         }
 
@@ -399,6 +433,10 @@ class Acc005CrossTenantAuditorIsolationAcceptanceLockedTest {
                         val text = Files.readString(f, StandardCharsets.UTF_8)
                         assertFalse(text.contains(canaryRrn), "Exported auditor file ${f.fileName} leaked raw RRN")
                         assertFalse(text.contains(canaryName), "Exported auditor file ${f.fileName} leaked raw person PII")
+                        assertFalse(text.contains(tenantB.value), "Tenant A auditor export ${f.fileName} leaked Tenant B entity_id")
+                        assertFalse(text.contains("TENANT_B_EXCLUDED_CANARY_999"), "Tenant A auditor export ${f.fileName} leaked Tenant B payload")
+                        assertFalse(text.contains("V_TENANT_B"), "Tenant A auditor export ${f.fileName} leaked Tenant B counterparty")
+                        assertFalse(text.contains("7777000"), "Tenant A auditor export ${f.fileName} leaked Tenant B ledger amount")
                     }
                 }
             }

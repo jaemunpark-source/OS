@@ -189,13 +189,21 @@ class StatutoryMathAndUnwindPropertyTest {
                 val countedQty = (availableQty + rng.nextLong(-3L, 4L)).coerceAtLeast(0L)
                 val calc = InventoryCostingCalculator.computeMonthEndClose(method, movements, countedQty)
 
+                val expOpeningQty = movements.filter { it.movementKind == InventoryMovementKind.OPENING }.sumOf { it.qty }
+                val expOpeningCost = movements.filter { it.movementKind == InventoryMovementKind.OPENING }.sumOf { it.totalCostKrw }
+                val expReceiptQty = movements.filter { it.movementKind == InventoryMovementKind.RECEIPT }.sumOf { it.qty }
+                val expReceiptCost = movements.filter { it.movementKind == InventoryMovementKind.RECEIPT }.sumOf { it.totalCostKrw }
+                val expIssuedQty = movements.filter { it.movementKind == InventoryMovementKind.ISSUE }.sumOf { it.qty }
+                val expEndingQty = expOpeningQty + expReceiptQty - expIssuedQty
+
+                assertEquals(expOpeningQty, calc.openingQty, "Opening qty mismatch ($method trial=$trial)")
+                assertEquals(expOpeningCost, calc.openingCostKrw, "Opening cost mismatch ($method trial=$trial)")
+                assertEquals(expReceiptQty, calc.totalReceiptQty, "Receipt qty mismatch ($method trial=$trial)")
+                assertEquals(expReceiptCost, calc.totalReceiptCostKrw, "Receipt cost mismatch ($method trial=$trial)")
+                assertEquals(expIssuedQty, calc.totalIssuedQty, "Issued qty mismatch ($method trial=$trial)")
+                assertEquals(expEndingQty, calc.bookEndingQty, "Book ending qty mismatch ($method trial=$trial)")
                 assertEquals(
-                    calc.openingQty + calc.totalReceiptQty - calc.totalIssuedQty,
-                    calc.bookEndingQty,
-                    "Qty conservation failed for $method trial=$trial",
-                )
-                assertEquals(
-                    calc.openingCostKrw + calc.totalReceiptCostKrw,
+                    expOpeningCost + expReceiptCost,
                     calc.cogsKrw + calc.bookEndingCostKrw,
                     "₩0 COGS+Ending conservation failed for $method trial=$trial",
                 )
@@ -205,12 +213,12 @@ class StatutoryMathAndUnwindPropertyTest {
                     "Stock-count valuation conservation failed for $method trial=$trial",
                 )
                 assertTrue(calc.cogsKrw >= 0L && calc.bookEndingCostKrw >= 0L && calc.finalEndingCostKrw >= 0L)
-                val totalAvailCost = calc.openingCostKrw + calc.totalReceiptCostKrw
-                val totalAvailQty = calc.openingQty + calc.totalReceiptQty
-                if (calc.totalIssuedQty > 0L && totalAvailCost > 0L) {
+                val totalAvailCost = expOpeningCost + expReceiptCost
+                val totalAvailQty = expOpeningQty + expReceiptQty
+                if (expIssuedQty > 0L && totalAvailCost > 0L) {
                     assertTrue(calc.cogsKrw > 0L, "Positive issue qty with positive cost must yield non-zero COGS ($method trial=$trial)")
                 }
-                if (calc.bookEndingQty == 0L) {
+                if (expEndingQty == 0L) {
                     assertEquals(0L, calc.bookEndingCostKrw, "Zero ending qty must yield ₩0 ending cost ($method trial=$trial)")
                     assertEquals(totalAvailCost, calc.cogsKrw, "Full issue must allocate 100% of available cost to COGS ($method trial=$trial)")
                 }
@@ -229,13 +237,13 @@ class StatutoryMathAndUnwindPropertyTest {
                 )
                 val (expectedCogs, expectedEndingCost) = when (method) {
                     InventoryValuationMethod.PERIODIC_WEIGHTED_AVG -> {
-                        val cogs = if (calc.totalIssuedQty == 0L) {
+                        val cogs = if (expIssuedQty == 0L) {
                             0L
-                        } else if (calc.totalIssuedQty == totalAvailQty) {
+                        } else if (expIssuedQty == totalAvailQty) {
                             totalAvailCost
                         } else {
                             BigInteger.valueOf(totalAvailCost)
-                                .multiply(BigInteger.valueOf(calc.totalIssuedQty))
+                                .multiply(BigInteger.valueOf(expIssuedQty))
                                 .divide(BigInteger.valueOf(totalAvailQty))
                                 .longValueExact()
                         }
@@ -310,14 +318,15 @@ class StatutoryMathAndUnwindPropertyTest {
     @Test
     fun test04_seededLivePg18CascadeUnwindZeroWonConservationAndDoubleUnwindRefusal() {
         val baseCfg = PgConfig()
-        val dbName = "os_prop_unwind_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+        val dbName = "os_prop_unwind_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        var dbCreated = false
         DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
             conn.autoCommit = true
             conn.createStatement().use { st ->
-                st.execute("DROP DATABASE IF EXISTS $dbName WITH (FORCE)")
                 st.execute("CREATE DATABASE $dbName")
             }
         }
+        dbCreated = true
         val cfg = baseCfg.copy(database = dbName)
         var writerPool: HikariDataSource? = null
         try {
@@ -335,11 +344,9 @@ class StatutoryMathAndUnwindPropertyTest {
             val cfo = ActorRef(ActorKind.HUMAN, "human:prop_cfo", "SEAT_CFO", "pers_prop_cfo", "pkey_prop_cfo", hw2faVerified = true)
             val finMgr = ActorRef(ActorKind.HUMAN, "human:prop_fin", "SEAT_FIN_MGR", "pers_prop_fin", "pkey_prop_fin")
 
+            writeGate.withEntityChainTx(entity) { }
             pool.connection.use { conn ->
                 conn.autoCommit = false
-                conn.prepareStatement("INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?,'default') ON CONFLICT DO NOTHING").use { ps ->
-                    ps.setString(1, entity.value); ps.executeUpdate()
-                }
                 conn.prepareStatement("INSERT INTO public.t1_legal_entity (row_id, entity_id, jurisdiction_code, functional_currency, required_packs, valid_from_seq) VALUES (?,?,'KR','KRW',ARRAY['vendor.kr_statutory.v1','vendor.finance.v1'],0)").use { ps ->
                     ps.setObject(1, UUID.randomUUID()); ps.setString(2, entity.value); ps.executeUpdate()
                 }
@@ -475,13 +482,15 @@ class StatutoryMathAndUnwindPropertyTest {
             }
         } finally {
             writerPool?.close()
-            try {
-                DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
-                    conn.autoCommit = true
-                    conn.createStatement().use { it.execute("DROP DATABASE IF EXISTS $dbName WITH (FORCE)") }
+            if (dbCreated) {
+                try {
+                    DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
+                        conn.autoCommit = true
+                        conn.createStatement().use { it.execute("DROP DATABASE IF EXISTS $dbName WITH (FORCE)") }
+                    }
+                } catch (ex: SQLException) {
+                    System.err.println("Property unwind teardown warning for $dbName: ${ex.message}")
                 }
-            } catch (ex: SQLException) {
-                System.err.println("Property unwind teardown warning for $dbName: ${ex.message}")
             }
         }
     }

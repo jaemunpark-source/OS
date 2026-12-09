@@ -24,7 +24,8 @@ class Acc004UnseenMessyErpAcceptanceLockedTest {
     private lateinit var writerPool: HikariDataSource
     private lateinit var bt17Service: Bt17UnseenSchemaService
 
-    private val dbName = "os_acc004_locked_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+    private val dbName = "os_acc004_locked_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+    private var dbCreated = false
     private val entity = EntityId("ENT_ACC004_LOCKED")
     private val localSalt = "acc004-locked-local-salt-2026"
 
@@ -34,10 +35,10 @@ class Acc004UnseenMessyErpAcceptanceLockedTest {
         DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
             conn.autoCommit = true
             conn.createStatement().use { st ->
-                st.execute("DROP DATABASE IF EXISTS $dbName WITH (FORCE)")
                 st.execute("CREATE DATABASE $dbName")
             }
         }
+        dbCreated = true
         cfg = baseCfg.copy(database = dbName)
         DatabasePool.bootstrapSchemaAndRoles(cfg, resetSchemas = false)
         DatabasePool.preProvisionPeriods(cfg, listOf(PeriodId("2026-11"), PeriodId("2026-12")))
@@ -50,7 +51,7 @@ class Acc004UnseenMessyErpAcceptanceLockedTest {
     @AfterClass(alwaysRun = true)
     fun tearDown() {
         if (::writerPool.isInitialized) writerPool.close()
-        if (::baseCfg.isInitialized) {
+        if (dbCreated && ::baseCfg.isInitialized) {
             try {
                 DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
                     conn.autoCommit = true
@@ -297,6 +298,14 @@ class Acc004UnseenMessyErpAcceptanceLockedTest {
             assertEquals(0, frozenPartial, "Schema with unmappable column must persist 0 frozen mappers")
 
             OnboardingDatabaseBootstrap.setLocalEntityContext(conn, imbalancedEntity.value)
+            val imbalancedQuarantineCount = conn.prepareStatement(
+                "SELECT COUNT(*) FROM onboarding.bt17_quarantine_log WHERE entity_id = ? AND reason_code = 'ERR_BT17_TIEOUT_BREAK_QUARANTINED'",
+            ).use { ps ->
+                ps.setString(1, imbalancedEntity.value)
+                ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
+            }
+            assertEquals(1, imbalancedQuarantineCount, "Imbalanced unseen schema must record explicit quarantine log row for tie-out failure")
+
             val frozenImbalanced = conn.prepareStatement(
                 "SELECT COUNT(*) FROM onboarding.bt17_discovered_mapper WHERE entity_id = ?",
             ).use { ps ->

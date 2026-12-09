@@ -33,7 +33,8 @@ class Acc002SplitApprovalAcceptanceLockedTest {
     private lateinit var authService: T1AuthAndRecoveryService
     private lateinit var deskEngine: ApprovalDeskEngine
 
-    private val dbName = "os_acc002_locked_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+    private val dbName = "os_acc002_locked_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+    private var dbCreated = false
     private val entity = EntityId("ENT_ACC002_LOCKED")
     private val periodNov = PeriodId("2026-11")
 
@@ -48,10 +49,10 @@ class Acc002SplitApprovalAcceptanceLockedTest {
         DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
             conn.autoCommit = true
             conn.createStatement().use { st ->
-                st.execute("DROP DATABASE IF EXISTS $dbName WITH (FORCE)")
                 st.execute("CREATE DATABASE $dbName")
             }
         }
+        dbCreated = true
         cfg = baseCfg.copy(database = dbName)
         DatabasePool.bootstrapSchemaAndRoles(cfg, resetSchemas = false)
         DatabasePool.preProvisionPeriods(cfg, listOf(periodNov, PeriodId("2026-12")))
@@ -68,7 +69,7 @@ class Acc002SplitApprovalAcceptanceLockedTest {
     @AfterClass(alwaysRun = true)
     fun tearDown() {
         if (::writerPool.isInitialized) writerPool.close()
-        if (::baseCfg.isInitialized) {
+        if (dbCreated && ::baseCfg.isInitialized) {
             try {
                 DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
                     conn.autoCommit = true
@@ -81,11 +82,9 @@ class Acc002SplitApprovalAcceptanceLockedTest {
     }
 
     private fun seedEntity() {
+        writeGate.withEntityChainTx(entity) { }
         writerPool.connection.use { conn ->
             conn.autoCommit = false
-            conn.prepareStatement("INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?,'default') ON CONFLICT DO NOTHING").use { ps ->
-                ps.setString(1, entity.value); ps.executeUpdate()
-            }
             conn.prepareStatement("INSERT INTO public.t1_legal_entity (row_id, entity_id, jurisdiction_code, functional_currency, required_packs, valid_from_seq) VALUES (?,?,'KR','KRW',ARRAY['vendor.finance.v1','kr_statutory.v1'],0)").use { ps ->
                 ps.setObject(1, UUID.randomUUID()); ps.setString(2, entity.value); ps.executeUpdate()
             }
@@ -142,9 +141,17 @@ class Acc002SplitApprovalAcceptanceLockedTest {
                 """
                 INSERT INTO approval_desk.entity_splitting_cap_policy (
                     policy_id, entity_id, counterparty_id, contract_id, rolling_24h_cap_minor, rolling_30d_cap_minor
-                ) VALUES (?, ?, '__ANY__', '__ANY__', 20000000, 25000000)
+                ) VALUES
+                    (?, ?, 'VENDOR_SPLIT_A', 'CTR_SPLIT_1', 20000000, 25000000),
+                    (?, ?, 'VENDOR_OMIT_BOTH', 'CTR_OMIT_REAL', 20000000, 25000000),
+                    (?, ?, 'VENDOR_OMIT_OTHER', 'CTR_OMIT_OTHER', 20000000, 25000000)
                 """.trimIndent(),
-            ).use { ps -> ps.setObject(1, UUID.randomUUID()); ps.setString(2, entity.value); ps.executeUpdate() }
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID()); ps.setString(2, entity.value)
+                ps.setObject(3, UUID.randomUUID()); ps.setString(4, entity.value)
+                ps.setObject(5, UUID.randomUUID()); ps.setString(6, entity.value)
+                ps.executeUpdate()
+            }
             conn.commit()
         }
     }
@@ -283,7 +290,7 @@ class Acc002SplitApprovalAcceptanceLockedTest {
 
         var nullFieldsNow = Instant.parse("2026-11-13T01:00:00Z")
         for (i in 1..2) {
-            val (pId, pSha) = stageApProposal(8_000_000L, "VENDOR_OMIT_BOTH", null, nullFieldsNow)
+            val (pId, pSha) = stageApProposal(8_000_000L, "VENDOR_OMIT_BOTH", "CTR_OMIT_REAL", nullFieldsNow)
             deskEngine.signSingleItemCard(
                 SingleItemSignRequest(
                     entityId = entity,
@@ -299,7 +306,24 @@ class Acc002SplitApprovalAcceptanceLockedTest {
             )
             nullFieldsNow = nullFieldsNow.plusSeconds(1800)
         }
-        val (thirdNullProp, thirdNullSha) = stageApProposal(8_000_000L, "VENDOR_OMIT_BOTH", null, nullFieldsNow)
+        // Positive control: a different staged (party, contract) with both request fields omitted must NOT collide into a shared fallback bucket.
+        val (otherPartyProp, otherPartySha) = stageApProposal(8_000_000L, "VENDOR_OMIT_OTHER", "CTR_OMIT_OTHER", nullFieldsNow)
+        val otherPartyRes = deskEngine.signSingleItemCard(
+            SingleItemSignRequest(
+                entityId = entity,
+                proposalId = otherPartyProp,
+                actor = finMgr,
+                expectedContentSha256 = otherPartySha,
+                attributedPeriod = periodNov,
+                workflowCategory = WorkflowCategory.ACCOUNTING_WORKFLOW,
+                counterpartyId = null,
+                contractId = null,
+                nowUtc = nullFieldsNow.plusSeconds(15),
+            ),
+        )
+        assertTrue(otherPartyRes.eventId != UUID(0L, 0L), "Distinct staged (party, contract) must not be blocked by VENDOR_OMIT_BOTH spend")
+
+        val (thirdNullProp, thirdNullSha) = stageApProposal(8_000_000L, "VENDOR_OMIT_BOTH", "CTR_OMIT_REAL", nullFieldsNow.plusSeconds(60))
         val nullBothErr = assertFailsWith<Layer0Error>("Omitting both counterpartyId and contractId must still enforce cumulative cap from staged payload/legs") {
             deskEngine.signSingleItemCard(
                 SingleItemSignRequest(
@@ -311,11 +335,12 @@ class Acc002SplitApprovalAcceptanceLockedTest {
                     workflowCategory = WorkflowCategory.ACCOUNTING_WORKFLOW,
                     counterpartyId = null,
                     contractId = null,
-                    nowUtc = nullFieldsNow.plusSeconds(30),
+                    nowUtc = nullFieldsNow.plusSeconds(90),
                 ),
             )
         }
         assertEquals("ERR_TRANSACTION_SPLITTING_BLOCKED", nullBothErr.code)
+        assertTrue(nullBothErr.message.contains("24000000") && nullBothErr.message.contains("20000000"))
 
         val agentSignErr = assertFailsWith<Layer0Error>("AI agent must never hold binding approval authority") {
             deskEngine.signSingleItemCard(

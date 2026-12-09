@@ -83,11 +83,16 @@ class KrDocsMoneyAndFormulaPropertyTest {
             }
             assertEquals("ERR_FLOAT_FORBIDDEN", err.code, "Fractional money '$rawFloat' must emit ERR_FLOAT_FORBIDDEN")
         }
-        for (overflowRaw in listOf("9223372036854775808", "-9223372036854775808", "99999999999999999999")) {
-            assertFailsWith<Layer0Error>("Int64 overflow amount '$overflowRaw' must fail closed") {
+        for (overflowRaw in listOf("9223372036854775808", "-9223372036854775809", "99999999999999999999")) {
+            val err = assertFailsWith<Layer0Error>("Int64 overflow/underflow amount '$overflowRaw' must fail closed") {
                 KoreanAmountParser.parseKoreanAmountMinor(overflowRaw)
             }
+            assertEquals("ERR_INVALID_KOREAN_AMOUNT", err.code)
         }
+        val minLongErr = assertFailsWith<Layer0Error>("Long.MIN_VALUE exceeds parser's symmetric [-Long.MAX_VALUE, Long.MAX_VALUE] range") {
+            KoreanAmountParser.parseKoreanAmountMinor(Long.MIN_VALUE.toString())
+        }
+        assertEquals("ERR_INVALID_KOREAN_AMOUNT", minLongErr.code)
         for (bad in listOf("(-100)", "△-150,000", "--500", "▲(20,000)", toFullWidthDigits("1,234"))) {
             assertFailsWith<Layer0Error>("Malformed/double-sign/non-ASCII amount '$bad' must fail closed") {
                 KoreanAmountParser.parseKoreanAmountMinor(bad)

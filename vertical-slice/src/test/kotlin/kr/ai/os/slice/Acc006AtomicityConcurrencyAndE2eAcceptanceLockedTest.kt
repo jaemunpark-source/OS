@@ -76,6 +76,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertFalse
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class Acc006AtomicityConcurrencyAndE2eAcceptanceLockedTest {
@@ -91,7 +92,8 @@ class Acc006AtomicityConcurrencyAndE2eAcceptanceLockedTest {
     private lateinit var workDir: Path
     private lateinit var policyAnchorActId: UUID
 
-    private val dbName = "os_acc006_locked_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+    private val dbName = "os_acc006_locked_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+    private var dbCreated = false
     private val entity = EntityId("ENT_ACC006_E2E")
     private val periodJan = PeriodId("2026-01")
     private val periodOct = PeriodId("2026-10")
@@ -109,10 +111,10 @@ class Acc006AtomicityConcurrencyAndE2eAcceptanceLockedTest {
         DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
             conn.autoCommit = true
             conn.createStatement().use { st ->
-                st.execute("DROP DATABASE IF EXISTS $dbName WITH (FORCE)")
                 st.execute("CREATE DATABASE $dbName")
             }
         }
+        dbCreated = true
         cfg = baseCfg.copy(database = dbName)
         cpaCfg = CpaAuditorPgConfig(base = cfg)
 
@@ -141,7 +143,7 @@ class Acc006AtomicityConcurrencyAndE2eAcceptanceLockedTest {
         if (::auditorPool.isInitialized) auditorPool.close()
         if (::writerPool.isInitialized) writerPool.close()
         if (::workDir.isInitialized) workDir.toFile().deleteRecursively()
-        if (::baseCfg.isInitialized) {
+        if (dbCreated && ::baseCfg.isInitialized) {
             try {
                 DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
                     conn.autoCommit = true
@@ -173,11 +175,9 @@ class Acc006AtomicityConcurrencyAndE2eAcceptanceLockedTest {
         val itemAttr = mapOf("tier" to "ACC006_E2E")
         val reqPacks = listOf(Layer1AccountingModule.PACK_ID_STATUTORY, Layer1AccountingModule.PACK_ID_FINANCE)
 
+        writeGate.withEntityChainTx(entity) { }
         writerPool.connection.use { conn ->
             conn.autoCommit = false
-            conn.prepareStatement("INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?,'default') ON CONFLICT DO NOTHING").use { ps ->
-                ps.setString(1, eid); ps.executeUpdate()
-            }
             conn.prepareStatement(
                 "INSERT INTO t1_legal_entity (row_id, entity_id, jurisdiction_code, functional_currency, functional_minor_unit_scale, external_reg_ids_json, iana_timezone, fiscal_year_end_mmdd, required_packs, attributes_json, valid_from_seq) VALUES (?,?,'KR','KRW',0,?::jsonb,'Asia/Seoul','12-31',?,?::jsonb,0)",
             ).use { ps ->
@@ -361,7 +361,10 @@ class Acc006AtomicityConcurrencyAndE2eAcceptanceLockedTest {
     fun test01_acc006SingleTransactionCrashAtomicityConcurrencyAndFullCrossModuleE2eToSw01Verifier() {
         val beforeFault = countCoreTables()
         val faultTs = Instant.parse("2026-11-05T01:00:00Z")
-        assertFailsWith<IllegalStateException>("Injected mid-step fault after staging outbox + spend log must roll back atomically") {
+        val injectedCrash = IllegalStateException("SIMULATED_MID_TX_CRASH_${UUID.randomUUID()}")
+        var sawOutboxInTx = false
+        var sawSpendInTx = false
+        val caughtCrash = assertFailsWith<IllegalStateException>("Injected mid-step fault after staging outbox + spend log must roll back atomically") {
             writeGate.submit(
                 SubmitBundle(
                     entityId = entity,
@@ -396,9 +399,24 @@ class Acc006AtomicityConcurrencyAndE2eAcceptanceLockedTest {
                     actorSeatId = finMgr.seatId,
                     authorityActId = policyAnchorActId,
                 )
-                throw IllegalStateException("SIMULATED_MID_TX_CRASH")
+                sawOutboxInTx = conn.prepareStatement(
+                    "SELECT COUNT(*) FROM public.outbound_dispatch_outbox WHERE entity_id = ? AND export_batch_key = 'ACC006-FAULT-OUTBOX-KEY'",
+                ).use { ps ->
+                    ps.setString(1, entity.value)
+                    ps.executeQuery().use { rs -> rs.next() && rs.getInt(1) == 1 }
+                }
+                sawSpendInTx = conn.prepareStatement(
+                    "SELECT COUNT(*) FROM l1_acct.counterparty_contract_spend_log WHERE entity_id = ? AND contract_id = 'CTR_FAULT_ROLLBACK'",
+                ).use { ps ->
+                    ps.setString(1, entity.value)
+                    ps.executeQuery().use { rs -> rs.next() && rs.getInt(1) == 1 }
+                }
+                throw injectedCrash
             }
         }
+        assertSame(injectedCrash, caughtCrash, "Exact injected crash exception must propagate from preCommitHook")
+        assertTrue(sawOutboxInTx, "In-flight outbox row must exist inside transaction before injected fault")
+        assertTrue(sawSpendInTx, "In-flight spend row must exist inside transaction before injected fault")
         assertEquals(beforeFault, countCoreTables(), "Injected mid-step fault must roll back event, legs, sealed_act, outbox, and spend log atomically")
 
         // Concurrent 8-thread double-finalize race on ONE staged proposal: strictly 1 COMMITTED, 7 rejected.
@@ -471,6 +489,40 @@ class Acc006AtomicityConcurrencyAndE2eAcceptanceLockedTest {
             assertTrue(unexpected.isEmpty(), "Unexpected double-finalize errors: $unexpected")
             assertEquals(1, wins.get(), "Strictly 1 of 8 concurrent signers may finalize a single proposal")
             assertEquals(7, rejected.get(), "Remaining 7 concurrent signers must fail closed")
+
+            writerPool.connection.use { conn ->
+                val committedEventIds = conn.prepareStatement(
+                    "SELECT event_id FROM public.event WHERE entity_id = ? AND payload_json->>'voucher_no' = 'RACE-DOUBLE-FIN'",
+                ).use { ps ->
+                    ps.setString(1, entity.value)
+                    ps.executeQuery().use { rs ->
+                        buildList { while (rs.next()) add(rs.getObject(1, UUID::class.java)) }
+                    }
+                }
+                assertEquals(1, committedEventIds.size, "Strictly 1 committed event must exist for double-finalize proposal")
+                val legAmounts = conn.prepareStatement(
+                    "SELECT account_or_bin_id, functional_amount FROM public.ledger_leg WHERE entity_id = ? AND event_id = ? ORDER BY account_or_bin_id",
+                ).use { ps ->
+                    ps.setString(1, entity.value)
+                    ps.setObject(2, committedEventIds.single())
+                    ps.executeQuery().use { rs ->
+                        buildMap<String, Long> { while (rs.next()) put(rs.getString(1), rs.getLong(2)) }
+                    }
+                }
+                assertEquals(
+                    mapOf(
+                        KoreanAccounts.AP_TRADE to -1_000_000L,
+                        KoreanAccounts.CONTRACTOR_SERVICE_EXPENSE to 1_000_000L,
+                    ),
+                    legAmounts,
+                    "Double-finalize winner must persist exact single set of ledger legs with zero duplicates",
+                )
+                val propState = conn.prepareStatement("SELECT status FROM public.staged_proposal WHERE proposal_id = ?").use { ps ->
+                    ps.setObject(1, doubleRaceStaged.stagedProposalId!!)
+                    ps.executeQuery().use { rs -> rs.next(); rs.getString(1) }
+                }
+                assertEquals("APPROVED_COMMITTED", propState)
+            }
         }
 
         // Batch approval atomic cap block: 3 x ₩8M (= ₩24M > ₩20M cap) fails closed with 0 partial batch commits.
@@ -520,19 +572,33 @@ class Acc006AtomicityConcurrencyAndE2eAcceptanceLockedTest {
             }
         }
 
-        // Concurrent closed-period TOCTOU race: 6 posters racing 1 period-close transition on 2026-10.
+        // Concurrent closed-period TOCTOU race: hold entity chain lock while both posters and close pass pre-lock OPEN check and queue on advisory lock simultaneously.
         run {
             val postThreads = 6
-            val start = CountDownLatch(1)
-            val done = CountDownLatch(postThreads + 1)
-            val pool = Executors.newFixedThreadPool(postThreads + 1)
+            val lockHeld = CountDownLatch(1)
+            val releaseLock = CountDownLatch(1)
+            val done = CountDownLatch(postThreads + 2)
+            val pool = Executors.newFixedThreadPool(postThreads + 2)
             val unexpected = CopyOnWriteArrayList<Throwable>()
             val octRaceTs = Instant.parse("2026-11-05T04:00:00Z")
             try {
+                pool.submit {
+                    try {
+                        writeGate.withEntityChainTx(entity) {
+                            lockHeld.countDown()
+                            releaseLock.await(10, TimeUnit.SECONDS)
+                        }
+                    } catch (t: Throwable) {
+                        unexpected.add(t)
+                    } finally {
+                        done.countDown()
+                    }
+                }
+                assertTrue(lockHeld.await(10, TimeUnit.SECONDS), "Barrier thread failed to acquire entity chain lock")
+
                 for (i in 0 until postThreads) {
                     pool.submit {
                         try {
-                            start.await()
                             coreService.postJournalEntry(
                                 JournalEntryRequest(
                                     entityId = entity,
@@ -558,7 +624,6 @@ class Acc006AtomicityConcurrencyAndE2eAcceptanceLockedTest {
                 }
                 pool.submit {
                     try {
-                        start.await()
                         coreService.transitionPeriodState(entity, "STATUTORY", periodOct, "CLOSED_CORRECTION_WINDOW", cfo, octRaceTs.plusSeconds(20))
                     } catch (t: Throwable) {
                         unexpected.add(t)
@@ -566,9 +631,33 @@ class Acc006AtomicityConcurrencyAndE2eAcceptanceLockedTest {
                         done.countDown()
                     }
                 }
-                start.countDown()
+                // Wait until PostgreSQL confirms multiple contending sessions passed their unlocked pre-check and are simultaneously queued on the entity advisory lock.
+                var blockedContenders = 0
+                DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { adminConn ->
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                    while (System.nanoTime() < deadline && blockedContenders < postThreads + 1) {
+                        blockedContenders = adminConn.prepareStatement(
+                            """
+                            SELECT COUNT(*)
+                            FROM pg_stat_activity
+                            WHERE datname = current_database()
+                              AND wait_event_type = 'Lock'
+                              AND wait_event = 'advisory'
+                            """.trimIndent(),
+                        ).use { ps ->
+                            ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
+                        }
+                        if (blockedContenders < postThreads + 1) Thread.sleep(25)
+                    }
+                }
+                assertTrue(
+                    blockedContenders >= 2,
+                    "Expected >=2 contending poster/close threads simultaneously queued at entity advisory lock boundary, observed $blockedContenders",
+                )
+                releaseLock.countDown()
                 assertTrue(done.await(30, TimeUnit.SECONDS), "Period-close TOCTOU race timed out")
             } finally {
+                releaseLock.countDown()
                 pool.shutdownNow()
             }
             assertTrue(unexpected.isEmpty(), "Unexpected period-close TOCTOU errors: $unexpected")
@@ -699,8 +788,13 @@ class Acc006AtomicityConcurrencyAndE2eAcceptanceLockedTest {
             .toByteArray(Charset.forName("x-windows-949"))
         val parsed = Cp949ApParser.parseDirtyCsvBytesStrict(cp949Csv)
         assertEquals(1, parsed.vouchers.size)
-        val parsedSupply = KoreanAmountParser.parseKoreanAmountMinor(parsed.vouchers.first().supplyAmountKrw.toString())
+        val parsedVoucher = parsed.vouchers.first()
+        val parsedSupply = KoreanAmountParser.parseKoreanAmountMinor(parsedVoucher.supplyAmountKrw.toString())
+        val parsedVat = KoreanAmountParser.parseKoreanAmountMinor(parsedVoucher.vatAmountKrw.toString())
+        val parsedTotal = KoreanAmountParser.parseKoreanAmountMinor(parsedVoucher.totalAmountKrw.toString())
         assertEquals(2_000_000L, parsedSupply)
+        assertEquals(200_000L, parsedVat)
+        assertEquals(2_200_000L, parsedTotal)
 
         val memAnchor = writeGate.submit(
             SubmitBundle(
@@ -761,11 +855,18 @@ class Acc006AtomicityConcurrencyAndE2eAcceptanceLockedTest {
                 compartmentId = "FINANCE",
                 stageAsProposal = true,
                 uiLaneLabel = "5C",
-                exposureMinor = parsedSupply,
-                payload = mapOf("counterparty_id" to "VENDOR_ACC006", "voucher_no" to "AP-E2E-1"),
+                exposureMinor = parsedTotal,
+                payload = mapOf(
+                    "counterparty_id" to "VENDOR_ACC006",
+                    "voucher_no" to "AP-E2E-1",
+                    "supply_amount_krw" to parsedSupply,
+                    "vat_amount_krw" to parsedVat,
+                    "total_payable_krw" to parsedTotal,
+                ),
                 legs = listOf(
                     LedgerLegInput(compartmentId = "FINANCE", accountOrBinId = KoreanAccounts.CONTRACTOR_SERVICE_EXPENSE, amount = MinorAmount(parsedSupply, "KRW", 0), partyId = "VENDOR_ACC006"),
-                    LedgerLegInput(compartmentId = "FINANCE", accountOrBinId = KoreanAccounts.AP_TRADE, amount = MinorAmount(-parsedSupply, "KRW", 0), partyId = "VENDOR_ACC006"),
+                    LedgerLegInput(compartmentId = "FINANCE", accountOrBinId = KoreanAccounts.VAT_INPUT, amount = MinorAmount(parsedVat, "KRW", 0), partyId = "VENDOR_ACC006"),
+                    LedgerLegInput(compartmentId = "FINANCE", accountOrBinId = KoreanAccounts.AP_TRADE, amount = MinorAmount(-parsedTotal, "KRW", 0), partyId = "VENDOR_ACC006"),
                 ),
                 nowUtc = Instant.parse("2026-11-10T01:10:00Z"),
             ),
@@ -831,6 +932,17 @@ class Acc006AtomicityConcurrencyAndE2eAcceptanceLockedTest {
 
         val cleanReport = Sw01OfflineVerifier.verifyBundle(sw01Dir)
         assertTrue(cleanReport.isPass(), "Cross-module E2E SW01 audit bundle must verify PASS; defects=${cleanReport.defects}")
+
+        val exportedLegsText = Files.readAllLines(sw01Dir.resolve("b1_ledger_legs.jsonl"), StandardCharsets.UTF_8)
+            .filter { it.contains(signedCard.eventId.toString()) }
+        assertTrue(
+            exportedLegsText.any { it.contains(KoreanAccounts.VAT_INPUT) && it.contains("\"functional_amount\":200000") },
+            "Exported SW01 ledger must include ₩200,000 VAT_INPUT leg for approved invoice ${signedCard.eventId}; lines=$exportedLegsText",
+        )
+        assertTrue(
+            exportedLegsText.any { it.contains(KoreanAccounts.AP_TRADE) && it.contains("\"functional_amount\":-2200000") },
+            "Exported SW01 ledger must include -₩2,200,000 AP_TRADE payable leg for approved invoice ${signedCard.eventId}; lines=$exportedLegsText",
+        )
 
         val tamperDir = workDir.resolve("acc006_sw01_tampered")
         Files.walk(sw01Dir).use { stream ->

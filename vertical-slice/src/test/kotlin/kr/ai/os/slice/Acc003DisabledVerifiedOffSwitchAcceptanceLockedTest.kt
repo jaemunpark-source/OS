@@ -54,7 +54,8 @@ class Acc003DisabledVerifiedOffSwitchAcceptanceLockedTest {
     private lateinit var whtService: WithholdingService
     private lateinit var deskEngine: ApprovalDeskEngine
 
-    private val dbName = "os_acc003_locked_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+    private val dbName = "os_acc003_locked_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+    private var dbCreated = false
     private val entity = EntityId("ENT_ACC003_LOCKED")
     private val periodNov = PeriodId("2026-11")
     private val cfo = ActorRef(ActorKind.HUMAN, "human:acc003_cfo", "SEAT_CFO", "pers_acc003_cfo", "pkey_acc003_cfo", hw2faVerified = true)
@@ -68,10 +69,10 @@ class Acc003DisabledVerifiedOffSwitchAcceptanceLockedTest {
         DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
             conn.autoCommit = true
             conn.createStatement().use { st ->
-                st.execute("DROP DATABASE IF EXISTS $dbName WITH (FORCE)")
                 st.execute("CREATE DATABASE $dbName")
             }
         }
+        dbCreated = true
         cfg = baseCfg.copy(database = dbName)
         DatabasePool.bootstrapSchemaAndRoles(cfg, resetSchemas = false)
         DatabasePool.preProvisionPeriods(cfg, listOf(periodNov, PeriodId("2026-12")))
@@ -90,7 +91,7 @@ class Acc003DisabledVerifiedOffSwitchAcceptanceLockedTest {
     @AfterClass(alwaysRun = true)
     fun tearDown() {
         if (::writerPool.isInitialized) writerPool.close()
-        if (::baseCfg.isInitialized) {
+        if (dbCreated && ::baseCfg.isInitialized) {
             try {
                 DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
                     conn.autoCommit = true
@@ -103,11 +104,9 @@ class Acc003DisabledVerifiedOffSwitchAcceptanceLockedTest {
     }
 
     private fun seedEntity() {
+        writeGate.withEntityChainTx(entity) { }
         writerPool.connection.use { conn ->
             conn.autoCommit = false
-            conn.prepareStatement("INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?,'default') ON CONFLICT DO NOTHING").use { ps ->
-                ps.setString(1, entity.value); ps.executeUpdate()
-            }
             conn.prepareStatement("INSERT INTO public.t1_legal_entity (row_id, entity_id, jurisdiction_code, functional_currency, required_packs, valid_from_seq) VALUES (?,?,'KR','KRW',ARRAY['vendor.kr_statutory.v1','vendor.finance.v1'],0)").use { ps ->
                 ps.setObject(1, UUID.randomUUID()); ps.setString(2, entity.value); ps.executeUpdate()
             }
@@ -124,27 +123,29 @@ class Acc003DisabledVerifiedOffSwitchAcceptanceLockedTest {
         }
     }
 
-    private fun snapshotAllRowCounts(): Map<String, Long> =
-        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
-            val tables = conn.prepareStatement(
-                """
-                SELECT n.nspname, c.relname
-                FROM pg_catalog.pg_class c
-                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                WHERE n.nspname IN ('public', 't3', 'pii_vault', 'l1_acct', 'approval_desk', 'core_memory', 'brain')
-                  AND c.relkind = 'r'
-                  AND NOT c.relispartition
-                ORDER BY n.nspname, c.relname
-                """.trimIndent(),
-            ).use { ps ->
-                ps.executeQuery().use { rs ->
-                    buildList {
-                        while (rs.next()) add(rs.getString(1) to rs.getString(2))
-                    }
+    private fun listAllBaseAndPartitionTables(conn: java.sql.Connection): List<Pair<String, String>> =
+        conn.prepareStatement(
+            """
+            SELECT n.nspname, c.relname
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname IN ('public', 't3', 'pii_vault', 'l1_acct', 'approval_desk', 'core_memory', 'brain')
+              AND c.relkind = 'r'
+            ORDER BY n.nspname, c.relname
+            """.trimIndent(),
+        ).use { ps ->
+            ps.executeQuery().use { rs ->
+                buildList {
+                    while (rs.next()) add(rs.getString(1) to rs.getString(2))
                 }
             }
+        }
+
+    private fun snapshotAllRowCounts(): Map<String, Long> =
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
+            val tables = listAllBaseAndPartitionTables(conn)
             require(tables.size >= 50) {
-                "Expected full bootstrapped DB inventory (>=50 base tables), found only ${tables.size}"
+                "Expected full bootstrapped DB inventory (>=50 storage tables & partitions), found only ${tables.size}"
             }
             linkedMapOf<String, Long>().apply {
                 for ((schema, table) in tables) {
@@ -160,6 +161,44 @@ class Acc003DisabledVerifiedOffSwitchAcceptanceLockedTest {
             }
         }
 
+    private fun <T> withZeroWriteGuardTriggers(block: () -> T): T {
+        val tables = DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
+            conn.autoCommit = true
+            val found = listAllBaseAndPartitionTables(conn)
+            conn.createStatement().use { st ->
+                st.execute(
+                    """
+                    CREATE OR REPLACE FUNCTION public.fn_acc003_forbid_any_dml() RETURNS trigger AS $$
+                    BEGIN
+                        RAISE EXCEPTION 'ERR_DISABLED_VERIFIED_WRITE_DETECTED: % on %.%', TG_OP, TG_TABLE_SCHEMA, TG_TABLE_NAME
+                            USING ERRCODE = 'P0001';
+                    END;
+                    $$ LANGUAGE plpgsql;
+                    """.trimIndent(),
+                )
+                for ((schema, table) in found) {
+                    st.execute(
+                        "CREATE TRIGGER trg_acc003_zero_write BEFORE INSERT OR UPDATE OR DELETE ON \"$schema\".\"$table\" FOR EACH STATEMENT EXECUTE FUNCTION public.fn_acc003_forbid_any_dml()",
+                    )
+                }
+            }
+            found
+        }
+        try {
+            return block()
+        } finally {
+            DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
+                conn.autoCommit = true
+                conn.createStatement().use { st ->
+                    for ((schema, table) in tables) {
+                        st.execute("DROP TRIGGER IF EXISTS trg_acc003_zero_write ON \"$schema\".\"$table\"")
+                    }
+                    st.execute("DROP FUNCTION IF EXISTS public.fn_acc003_forbid_any_dml()")
+                }
+            }
+        }
+    }
+
     @Test
     fun test01_acc003DisabledVerifiedCapabilitiesRefuseImmediatelyWithZeroDbWritesAndZeroModelCalls() {
         val before = snapshotAllRowCounts()
@@ -172,93 +211,95 @@ class Acc003DisabledVerifiedOffSwitchAcceptanceLockedTest {
         }
         val sink = IntakePersistenceSink { _ -> sinkCalls.incrementAndGet() }
 
-        for ((name, bytes) in listOf("invoice_scan.pdf" to pdfBytes, "receipt_photo.png" to pngBytes)) {
-            val err = assertFailsWith<Layer0Error>("BT-02 OCR intake must refuse '$name'") {
-                Bt02OcrIntakeGateway.intakeImageOrPdf(
-                    entityId = entity,
-                    fileName = name,
-                    rawBytes = bytes,
-                    claimedSourceChannel = "PDF_UPLOAD",
-                    policy = Bt02IntakePolicy.DEFAULT_DISABLED,
-                    ocrModelInvoker = invoker,
-                    persistenceSink = sink,
+        withZeroWriteGuardTriggers {
+            for ((name, bytes) in listOf("invoice_scan.pdf" to pdfBytes, "receipt_photo.png" to pngBytes)) {
+                val err = assertFailsWith<Layer0Error>("BT-02 OCR intake must refuse '$name'") {
+                    Bt02OcrIntakeGateway.intakeImageOrPdf(
+                        entityId = entity,
+                        fileName = name,
+                        rawBytes = bytes,
+                        claimedSourceChannel = "PDF_UPLOAD",
+                        policy = Bt02IntakePolicy.DEFAULT_DISABLED,
+                        ocrModelInvoker = invoker,
+                        persistenceSink = sink,
+                    )
+                }
+                assertEquals(Bt02OcrIntakeGateway.ERR_DISABLED_VERIFIED, err.code)
+            }
+            val spoofErr = assertFailsWith<Layer0Error>("PDF magic disguised as CSV must fail closed") {
+                Cp949ApParser.parseDirtyCsvBytesStrict(pdfBytes)
+            }
+            assertEquals(Bt02OcrIntakeGateway.ERR_DISABLED_VERIFIED, spoofErr.code)
+            assertEquals(0, ocrCalls.get(), "DISABLED_VERIFIED OCR gate must make 0 model calls")
+            assertEquals(0, sinkCalls.get(), "DISABLED_VERIFIED OCR gate must invoke 0 persistence sinks")
+
+            val fixedAssetErr = assertFailsWith<Layer0Error>("Firm #1 shadow fixed-asset branch must refuse in Approval Desk") {
+                deskEngine.routeAction(
+                    LaneRouteRequest(
+                        entityId = entity,
+                        actor = cfo,
+                        actionSpec = ActionSpecMeta("vendor.finance.v1", "FN-01", "fin.fixed_asset_post", "fin.fixed_asset", WorkflowCategory.ACCOUNTING_WORKFLOW),
+                        attributedPeriod = periodNov,
+                        amount = MinorAmount(5_000_000L, "KRW", 0),
+                        extraMetadata = mapOf("account_or_bin_id" to "20100"),
+                        nowUtc = Instant.parse("2026-11-15T01:00:00Z"),
+                    ),
                 )
             }
-            assertEquals(Bt02OcrIntakeGateway.ERR_DISABLED_VERIFIED, err.code)
-        }
-        val spoofErr = assertFailsWith<Layer0Error>("PDF magic disguised as CSV must fail closed") {
-            Cp949ApParser.parseDirtyCsvBytesStrict(pdfBytes)
-        }
-        assertEquals(Bt02OcrIntakeGateway.ERR_DISABLED_VERIFIED, spoofErr.code)
-        assertEquals(0, ocrCalls.get(), "DISABLED_VERIFIED OCR gate must make 0 model calls")
-        assertEquals(0, sinkCalls.get(), "DISABLED_VERIFIED OCR gate must invoke 0 persistence sinks")
+            assertEquals("ERR_DISABLED_VERIFIED_BRANCH", fixedAssetErr.code)
 
-        val fixedAssetErr = assertFailsWith<Layer0Error>("Firm #1 shadow fixed-asset branch must refuse in Approval Desk") {
-            deskEngine.routeAction(
-                LaneRouteRequest(
-                    entityId = entity,
-                    actor = cfo,
-                    actionSpec = ActionSpecMeta("vendor.finance.v1", "FN-01", "fin.fixed_asset_post", "fin.fixed_asset", WorkflowCategory.ACCOUNTING_WORKFLOW),
-                    attributedPeriod = periodNov,
-                    amount = MinorAmount(5_000_000L, "KRW", 0),
-                    extraMetadata = mapOf("account_or_bin_id" to "20100"),
-                    nowUtc = Instant.parse("2026-11-15T01:00:00Z"),
-                ),
-            )
-        }
-        assertEquals("ERR_DISABLED_VERIFIED_BRANCH", fixedAssetErr.code)
-
-        val deskOcrErr = assertFailsWith<Layer0Error>("Phase-1 OCR intake must refuse in Approval Desk") {
-            deskEngine.routeAction(
-                LaneRouteRequest(
-                    entityId = entity,
-                    actor = cfo,
-                    actionSpec = ActionSpecMeta("vendor.finance.v1", "FN-01", "doc.ocr_ingest", "fin.ap_voucher", WorkflowCategory.ACCOUNTING_WORKFLOW),
-                    attributedPeriod = periodNov,
-                    amount = MinorAmount(500_000L, "KRW", 0),
-                    extraMetadata = mapOf("intake_format" to "PDF"),
-                    nowUtc = Instant.parse("2026-11-15T01:05:00Z"),
-                ),
-            )
-        }
-        assertEquals("ERR_DISABLED_VERIFIED_BRANCH", deskOcrErr.code)
-
-        val consolErr = assertFailsWith<Layer0Error>("Multi-entity consolidation must refuse in Layer-1") {
-            coreService.postJournalEntry(
-                JournalEntryRequest(
-                    entityId = entity,
-                    actor = cfo,
-                    occurredOn = LocalDate.of(2026, 11, 15),
-                    attributedPeriod = periodNov,
-                    recordType = "gl.multi_entity_rollup_consolidation",
-                    legs = listOf(
-                        LedgerLegInput(compartmentId = "FINANCE", accountOrBinId = KoreanAccounts.CONTRACTOR_SERVICE_EXPENSE, amount = MinorAmount(100_000L, "KRW", 0)),
-                        LedgerLegInput(compartmentId = "FINANCE", accountOrBinId = KoreanAccounts.AP_TRADE, amount = MinorAmount(-100_000L, "KRW", 0)),
+            val deskOcrErr = assertFailsWith<Layer0Error>("Phase-1 OCR intake must refuse in Approval Desk") {
+                deskEngine.routeAction(
+                    LaneRouteRequest(
+                        entityId = entity,
+                        actor = cfo,
+                        actionSpec = ActionSpecMeta("vendor.finance.v1", "FN-01", "doc.ocr_ingest", "fin.ap_voucher", WorkflowCategory.ACCOUNTING_WORKFLOW),
+                        attributedPeriod = periodNov,
+                        amount = MinorAmount(500_000L, "KRW", 0),
+                        extraMetadata = mapOf("intake_format" to "PDF"),
+                        nowUtc = Instant.parse("2026-11-15T01:05:00Z"),
                     ),
-                    payload = mapOf("consolidation_entity_ids" to listOf("ENT_A", "ENT_B")),
-                    nowUtc = Instant.parse("2026-11-15T01:10:00Z"),
-                ),
-            )
-        }
-        assertEquals("ERR_DISABLED_VERIFIED_BRANCH", consolErr.code)
+                )
+            }
+            assertEquals("ERR_DISABLED_VERIFIED_BRANCH", deskOcrErr.code)
 
-        val hr03Err = assertFailsWith<Layer0Error>("HR-03 employee payroll must refuse in Phase-1 Layer-1") {
-            whtService.postContractorWithholding(
-                ContractorWithholdingPostRequest(
-                    entityId = entity,
-                    actor = cfo,
-                    paymentDate = LocalDate.of(2026, 11, 15),
-                    attributedPeriod = periodNov,
-                    contractorPartyId = "EMP_001",
-                    piiSubjectToken = "pii_tok_emp_001",
-                    incomeKind = ContractorIncomeKind.EMPLOYEE_PAYROLL_HR03,
-                    grossAmountKrw = 3_000_000L,
-                    nowUtc = Instant.parse("2026-11-15T01:15:00Z"),
-                ),
-            )
-        }
-        assertEquals("ERR_HR03_PAYROLL_OUT_OF_PHASE1_SCOPE", hr03Err.code)
+            val consolErr = assertFailsWith<Layer0Error>("Multi-entity consolidation must refuse in Layer-1") {
+                coreService.postJournalEntry(
+                    JournalEntryRequest(
+                        entityId = entity,
+                        actor = cfo,
+                        occurredOn = LocalDate.of(2026, 11, 15),
+                        attributedPeriod = periodNov,
+                        recordType = "gl.multi_entity_rollup_consolidation",
+                        legs = listOf(
+                            LedgerLegInput(compartmentId = "FINANCE", accountOrBinId = KoreanAccounts.CONTRACTOR_SERVICE_EXPENSE, amount = MinorAmount(100_000L, "KRW", 0)),
+                            LedgerLegInput(compartmentId = "FINANCE", accountOrBinId = KoreanAccounts.AP_TRADE, amount = MinorAmount(-100_000L, "KRW", 0)),
+                        ),
+                        payload = mapOf("consolidation_entity_ids" to listOf("ENT_A", "ENT_B")),
+                        nowUtc = Instant.parse("2026-11-15T01:10:00Z"),
+                    ),
+                )
+            }
+            assertEquals("ERR_DISABLED_VERIFIED_BRANCH", consolErr.code)
 
-        assertEquals(before, snapshotAllRowCounts(), "All DISABLED_VERIFIED refusals combined must write 0 database rows")
+            val hr03Err = assertFailsWith<Layer0Error>("HR-03 employee payroll must refuse in Phase-1 Layer-1") {
+                whtService.postContractorWithholding(
+                    ContractorWithholdingPostRequest(
+                        entityId = entity,
+                        actor = cfo,
+                        paymentDate = LocalDate.of(2026, 11, 15),
+                        attributedPeriod = periodNov,
+                        contractorPartyId = "EMP_001",
+                        piiSubjectToken = "pii_tok_emp_001",
+                        incomeKind = ContractorIncomeKind.EMPLOYEE_PAYROLL_HR03,
+                        grossAmountKrw = 3_000_000L,
+                        nowUtc = Instant.parse("2026-11-15T01:15:00Z"),
+                    ),
+                )
+            }
+            assertEquals("ERR_HR03_PAYROLL_OUT_OF_PHASE1_SCOPE", hr03Err.code)
+        }
+
+        assertEquals(before, snapshotAllRowCounts(), "All DISABLED_VERIFIED refusals combined must write 0 database rows across all tables and partitions")
     }
 }
