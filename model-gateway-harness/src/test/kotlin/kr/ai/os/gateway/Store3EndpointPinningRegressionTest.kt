@@ -6,6 +6,7 @@ import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
 import kr.ai.os.core.PgConfig
+import kr.ai.os.core.WriteGate
 import org.testng.annotations.AfterClass
 import org.testng.annotations.BeforeClass
 import org.testng.annotations.Test
@@ -26,6 +27,7 @@ class Store3EndpointPinningRegressionTest {
     private lateinit var testCfg: PgConfig
     private lateinit var dbName: String
     private lateinit var writerPool: HikariDataSource
+    private lateinit var writeGate: WriteGate
 
     private lateinit var mockStore3Server: HttpServer
     private var mockStore3Port: Int = 0
@@ -53,6 +55,7 @@ class Store3EndpointPinningRegressionTest {
         GatewayDatabaseBootstrap.bootstrapGatewaySchema(testCfg, resetGatewaySchema = true)
 
         writerPool = DatabasePool.createPool(testCfg, testCfg.writerRole, testCfg.writerPassword, "store3-pin-writer", maxPoolSize = 4)
+        writeGate = WriteGate(writerPool)
         seedEntity(entityMain)
         seedEntity(entityFrozen)
 
@@ -296,6 +299,53 @@ class Store3EndpointPinningRegressionTest {
         assertEquals(0L, countExportRows(entityFrozen))
     }
 
+    @Test
+    fun `test04 malformed and missing-host Store 3 URLs return fixed error text without echoing credentials or URL content`() {
+        val envelope = validBox2Envelope()
+        val callsBefore = httpCallCount.get()
+        val rowsBefore = countExportRows(entityMain)
+        val credsPrefix = "apiuser:super-secret-pass" + "@"
+
+        val malformedUrls = listOf(
+            "https://${credsPrefix}store3.kr.internal/store3/ingest?bad={cust-kim-rrn}",
+            "http://${credsPrefix}127.0.0.1:$mockStore3Port/store3/ingest?q=secret value",
+            "https://${credsPrefix}store3.kr.internal/store3/ingest%ZZ",
+        )
+        for (badUrl in malformedUrls) {
+            val err = assertFailsWith<Layer0Error>("Malformed Store 3 URL must fail: $badUrl") {
+                telemetryService.exportToStore3(entityMain, badUrl, envelope, baseNow)
+            }
+            assertEquals("ERR_INVALID_ENDPOINT_URL", err.code)
+            assertEquals("Malformed Store 3 URL", err.message)
+            assertFalse(err.message.orEmpty().contains("super-secret-pass"))
+            assertFalse(err.message.orEmpty().contains("apiuser"))
+            assertFalse(err.message.orEmpty().contains("cust-kim-rrn"))
+            assertFalse(err.message.orEmpty().contains("secret"))
+        }
+
+        val missingHostUrls = listOf(
+            "https://${credsPrefix}/store3/ingest",
+            "https:///store3/ingest?token=super-secret-pass&memo=cust-kim-rrn",
+            "/store3/ingest?secret=super-secret-pass",
+            "https://${credsPrefix}bad_host/store3/ingest",
+        )
+        for (badUrl in missingHostUrls) {
+            val err = assertFailsWith<Layer0Error>("Missing-host Store 3 URL must fail: $badUrl") {
+                telemetryService.exportToStore3(entityMain, badUrl, envelope, baseNow)
+            }
+            assertEquals("ERR_INVALID_ENDPOINT_URL", err.code)
+            assertEquals("Store 3 URL missing host", err.message)
+            assertFalse(err.message.orEmpty().contains("super-secret-pass"))
+            assertFalse(err.message.orEmpty().contains("apiuser"))
+            assertFalse(err.message.orEmpty().contains("cust-kim-rrn"))
+            assertFalse(err.message.orEmpty().contains("bad_host"))
+            assertFalse(err.message.orEmpty().contains("/store3/ingest"))
+        }
+
+        assertEquals(callsBefore, httpCallCount.get(), "Zero live HTTP requests may leave on malformed or missing-host URLs")
+        assertEquals(rowsBefore, countExportRows(entityMain), "Zero export rows may be logged on malformed or missing-host URLs")
+    }
+
     private fun validBox2Envelope(): Map<String, Any?> = mapOf(
         "schema_version" to "Store3NumbersOnlyV1",
         "tenant_opaque_hash" to "tnt_0123456789abcdef",
@@ -304,10 +354,6 @@ class Store3EndpointPinningRegressionTest {
         "workflow_code" to "FN-01",
         "trigger_kind" to "USER_INTERACTIVE",
         "error_code" to "NONE",
-        "run_count" to 1L,
-        "pass_count" to 1L,
-        "fail_count" to 0L,
-        "retry_count" to 0L,
         "step_latency_ms" to 120L,
         "input_tokens" to 1_000L,
         "output_tokens" to 250L,
@@ -317,16 +363,7 @@ class Store3EndpointPinningRegressionTest {
     )
 
     private fun seedEntity(entityId: EntityId) {
-        writerPool.connection.use { conn ->
-            conn.autoCommit = false
-            conn.prepareStatement(
-                "INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?, 'default') ON CONFLICT DO NOTHING",
-            ).use { ps ->
-                ps.setString(1, entityId.value)
-                ps.executeUpdate()
-            }
-            conn.commit()
-        }
+        writeGate.withEntityChainTx(entityId, requestedNowUtc = baseNow) { }
     }
 
     private fun countExportRows(entityId: EntityId): Long {

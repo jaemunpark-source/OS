@@ -949,14 +949,14 @@ class TwoBoxTelemetryService(
     fun validateStore3Destination(entityId: EntityId, destinationUrl: String, nowUtc: Instant = Instant.now()): URI {
         val uri = try {
             URI(CanonicalJson.normalizeNfc(destinationUrl).trim())
-        } catch (ex: Exception) {
-            throw Layer0Error("ERR_INVALID_ENDPOINT_URL", "Malformed Store 3 URL: ${ex.message}")
+        } catch (_: Exception) {
+            throw Layer0Error("ERR_INVALID_ENDPOINT_URL", "Malformed Store 3 URL")
         }
         if (uri.isOpaque) {
             throw Layer0Error("ERR_INVALID_ENDPOINT_URL", "Store 3 URL must be hierarchical")
         }
         val host = uri.host?.lowercase()?.trimEnd('.')?.takeIf { it.isNotEmpty() }
-            ?: throw Layer0Error("ERR_INVALID_ENDPOINT_URL", "Store 3 URL missing host: '$destinationUrl'")
+            ?: throw Layer0Error("ERR_INVALID_ENDPOINT_URL", "Store 3 URL missing host")
         if (uri.port == 0 || uri.port > 65535 || uri.rawAuthority?.endsWith(":") == true) {
             throw Layer0Error("ERR_INVALID_ENDPOINT_URL", "Store 3 URL has invalid port")
         }
