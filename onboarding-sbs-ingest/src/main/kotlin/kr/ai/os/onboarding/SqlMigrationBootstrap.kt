@@ -65,17 +65,23 @@ object SqlMigrationBootstrap {
     private val SCHEMA_NAME_REGEX = Regex("""^[a-z][a-z0-9_]{1,47}$""")
     private val FORBIDDEN_PROD_MIGRATION_SQL = Regex("""\bDROP\s+SCHEMA\b""", RegexOption.IGNORE_CASE)
 
+    private val DOLLAR_TAG_REGEX = Regex("""^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$""")
+    private val LAST_SQL_WORD_REGEX = Regex("""([A-Za-z_][A-Za-z0-9_]*)\s*$""")
+
     /**
-     * G3-m01 & G4-m01: Strips SQL line (`-- ...`) and block (`/* ... */`, including nested) comments and masks
-     * single-quoted string literal contents (`'...'` -> `''`) so comment prose and benign string literals
-     * (`VALUES ('DROP SCHEMA')`) cannot trigger false positives while inline comments (`DROP /* x */ SCHEMA`)
-     * cannot evade destructive-DDL detection.
+     * G3-m01, G4-m01 & D4-M04: Strips SQL line (`-- ...`) and block (`/* ... */`, including nested) comments and masks
+     * standard `'...'`, PostgreSQL escape `E'...'` (properly honoring `\'` & `\\`), and non-executable dollar-quoted
+     * `$$...$$` / `$tag$...$tag$` string literals (while preserving `DO $$ ... $$` / `AS $$ ... $$` PL/pgSQL DDL bodies
+     * bounded cleanly by their closing tag so an apostrophe inside dollar-quoted strings can never desync quoting!).
      */
     internal fun stripSqlComments(sql: String): String {
         val sb = StringBuilder(sql.length)
         var i = 0
         val n = sql.length
         var inSingleQuote = false
+        var inEscapeString = false
+        var maskedDollarTag: String? = null
+        var execDollarTag: String? = null
         var blockDepth = 0
         while (i < n) {
             val c = sql[i]
@@ -93,21 +99,75 @@ object SqlMigrationBootstrap {
                         i++
                     }
                 }
+                maskedDollarTag != null -> {
+                    val tag = maskedDollarTag
+                    if (sql.startsWith(tag, i)) {
+                        sb.append(tag)
+                        i += tag.length
+                        maskedDollarTag = null
+                    } else {
+                        i++
+                    }
+                }
                 inSingleQuote -> {
-                    if (c == '\'' && next == '\'') {
+                    if (inEscapeString && c == '\\' && i + 1 < n) {
+                        i += 2
+                    } else if (c == '\'' && next == '\'') {
                         i += 2
                     } else if (c == '\'') {
                         inSingleQuote = false
+                        inEscapeString = false
                         sb.append('\'')
                         i++
                     } else {
                         i++
                     }
                 }
+                (c == 'E' || c == 'e') && next == '\'' && (i == 0 || (!sql[i - 1].isLetterOrDigit() && sql[i - 1] != '_' && sql[i - 1] != '$')) -> {
+                    inSingleQuote = true
+                    inEscapeString = true
+                    sb.append(c).append('\'')
+                    i += 2
+                }
                 c == '\'' -> {
                     inSingleQuote = true
+                    inEscapeString = false
                     sb.append('\'')
                     i++
+                }
+                c == '$' -> {
+                    val tagMatch = DOLLAR_TAG_REGEX.find(sql.substring(i))
+                    if (tagMatch != null) {
+                        val tag = tagMatch.value
+                        if (execDollarTag != null) {
+                            if (tag == execDollarTag) {
+                                // Closing tag of an executable DO/AS PL/pgSQL block — resume normal top-level scanning!
+                                sb.append(tag)
+                                i += tag.length
+                                execDollarTag = null
+                            } else {
+                                // Nested dollar-quoted string literal ($q$...$q$) inside an executable block.
+                                sb.append(tag)
+                                i += tag.length
+                                maskedDollarTag = tag
+                            }
+                        } else {
+                            val prevWord = LAST_SQL_WORD_REGEX.find(sb.toString())?.groupValues?.get(1)?.uppercase()
+                            // Preserve DO/AS PL/pgSQL executable bodies for DDL scanning; mask plain string literals ($tag$...$tag$).
+                            if (prevWord == "DO" || prevWord == "AS" || prevWord == "PLPGSQL") {
+                                sb.append(tag)
+                                i += tag.length
+                                execDollarTag = tag
+                            } else {
+                                sb.append(tag)
+                                i += tag.length
+                                maskedDollarTag = tag
+                            }
+                        }
+                    } else {
+                        sb.append(c)
+                        i++
+                    }
                 }
                 c == '-' && next == '-' -> {
                     i += 2

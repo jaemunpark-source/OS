@@ -329,9 +329,11 @@ object RuleReplyCompiler {
                                     "Line in voucher '$voucherNo' was already split by an earlier rule (rule=${rule.ruleId})",
                                 )
                             }
-                            // G3-M05 & G4-M04(a): Dynamically re-check VAT legs across already-emitted legs + current voucher!
+                            // G3-M05, G4-M04(a) & D4-m01: Dynamically re-check VAT legs AND voucherDidSplitVat so even
+                            // a custom non-standard vatAccountCode (e.g. "99999") can NEVER split twice in one voucher!
                             val emittedHasVatLeg = nextLines.any { isVatAccount(it.accountCode, it.accountName) }
                             if (voucherInitiallyHadVatLeg ||
+                                voucherDidSplitVat ||
                                 emittedHasVatLeg ||
                                 (cur.vatAmountKrw != null && cur.vatAmountKrw != 0L) ||
                                 isVatAccount(cur.accountCode, cur.accountName)

@@ -431,31 +431,39 @@ object Sw00FreeScanAnalyzer {
                 memberVouchers?.forEach { v -> if (v != null) tier1ExcludedDocs.add(v.toString()) }
             }
         }
-        val tier2ByDoc = linkedMapOf<String, Long>()
+        val tier2ByDoc = linkedMapOf<Triple<String, String, Int?>, Long>()
         val tier2BaseDocs = linkedSetOf<String>()
         for (f in rawActiveFindings) {
             val baseDocId = f.detail["base_voucher_doc_id"]?.toString() ?: f.sourceDocId
+            val disambigLineNo = f.detail["disambiguated_line_no"] as? Int
+            val tierKey = Triple(f.sourceDocId, baseDocId, disambigLineNo)
             if (f.reportingTier == ReportingTier.TIER2_WORKING_CAPITAL_SPEED &&
-                f.sourceDocId !in tier1ExcludedDocs &&
-                baseDocId !in tier1ExcludedDocs
+                baseDocId !in tier1ExcludedDocs &&
+                (disambigLineNo != null || f.sourceDocId !in tier1ExcludedDocs)
             ) {
-                val prev = tier2ByDoc[f.sourceDocId] ?: 0L
-                tier2ByDoc[f.sourceDocId] = maxOf(prev, f.amountKrw)
+                val prev = tier2ByDoc[tierKey] ?: 0L
+                tier2ByDoc[tierKey] = maxOf(prev, f.amountKrw)
                 tier2BaseDocs.add(baseDocId)
             }
         }
-        val tier3ByDoc = linkedMapOf<String, Long>()
+        // D4-m02: Key Tier-3 deduplication by non-colliding Triple(sourceDocId, baseDocId, disambiguatedLineNo)
+        // so a separate voucher literally named "V:L2" NEVER collides with WF22/WF36's disambiguated line key!
+        val tier3ByDoc = linkedMapOf<Triple<String, String, Int?>, Long>()
         var tier4Sum = 0L
         for (f in rawActiveFindings) {
             val baseDocId = f.detail["base_voucher_doc_id"]?.toString() ?: f.sourceDocId
+            val disambigLineNo = f.detail["disambiguated_line_no"] as? Int
+            val tierKey = Triple(f.sourceDocId, baseDocId, disambigLineNo)
             when (f.reportingTier) {
                 ReportingTier.TIER1_SETTLED_HARD_WON, ReportingTier.TIER2_WORKING_CAPITAL_SPEED -> Unit
                 ReportingTier.TIER3_STATUTORY_CONTROL_FLOOR -> {
-                    if (f.sourceDocId !in tier1ExcludedDocs && baseDocId !in tier1ExcludedDocs &&
-                        f.sourceDocId !in tier2ByDoc && baseDocId !in tier2BaseDocs
+                    if (baseDocId !in tier1ExcludedDocs &&
+                        (disambigLineNo != null || f.sourceDocId !in tier1ExcludedDocs) &&
+                        baseDocId !in tier2BaseDocs &&
+                        tierKey !in tier2ByDoc
                     ) {
-                        val prev = tier3ByDoc[f.sourceDocId] ?: 0L
-                        tier3ByDoc[f.sourceDocId] = maxOf(prev, f.amountKrw)
+                        val prev = tier3ByDoc[tierKey] ?: 0L
+                        tier3ByDoc[tierKey] = maxOf(prev, f.amountKrw)
                     }
                 }
                 ReportingTier.TIER4_STATEMENT_BRIDGE -> {
@@ -976,7 +984,15 @@ object Sw00FreeScanAnalyzer {
             // 법인세법 §75의8: 2% statutory penalty exposure on missing qualifying evidence >₩30,000 (overflow-safe).
             val penaltyExposure = ratioFloorExactKrw(line.debitKrw, 2L, 100L, "wf22.penalty")
             val baseDocId = disambiguatedVoucherDocId(line, datesByVoucherNo)
-            val docId = if ((countsByDoc[baseDocId] ?: 0) > 1) "$baseDocId:L${line.sourceLineNo}" else baseDocId
+            val isMultiLine = (countsByDoc[baseDocId] ?: 0) > 1
+            val docId = if (isMultiLine) "$baseDocId:L${line.sourceLineNo}" else baseDocId
+            val detailMap = linkedMapOf<String, Any>(
+                "base_voucher_doc_id" to baseDocId,
+                "expense_krw" to line.debitKrw,
+                "account_code" to line.accountCode,
+                "evidence_type" to line.evidenceType,
+            )
+            if (isMultiLine) detailMap["disambiguated_line_no"] = line.sourceLineNo
             findings.add(
                 Sw00DiagnosticFinding(
                     workflowRowNo = 22,
@@ -985,12 +1001,7 @@ object Sw00FreeScanAnalyzer {
                     sourceDocId = docId,
                     amountKrw = penaltyExposure,
                     isMisconductOrStatutory = true,
-                    detail = mapOf(
-                        "base_voucher_doc_id" to baseDocId,
-                        "expense_krw" to line.debitKrw,
-                        "account_code" to line.accountCode,
-                        "evidence_type" to line.evidenceType,
-                    ),
+                    detail = detailMap,
                 ),
             )
         }
@@ -1170,9 +1181,18 @@ object Sw00FreeScanAnalyzer {
         val deemedCountsByDoc = deemedGapRows.groupingBy { disambiguatedVoucherDocId(it.first, datesByVoucherNo) }.eachCount()
         for ((line, eligibleCredit, claimedVat) in deemedGapRows) {
             val baseDocId = disambiguatedVoucherDocId(line, datesByVoucherNo)
-            val docId = if ((deemedCountsByDoc[baseDocId] ?: 0) > 1) "$baseDocId:L${line.sourceLineNo}" else baseDocId
+            val isMultiLine = (deemedCountsByDoc[baseDocId] ?: 0) > 1
+            val docId = if (isMultiLine) "$baseDocId:L${line.sourceLineNo}" else baseDocId
             val gap = absExactKrw(subtractExactKrw(eligibleCredit, claimedVat, "wf36.gap"), "wf36.absGap")
             val gapKind = if (claimedVat < eligibleCredit) "UNCLAIMED_DEEMED_VAT" else "OVERCLAIMED_DEEMED_VAT"
+            val detailMap = linkedMapOf<String, Any>(
+                "base_voucher_doc_id" to baseDocId,
+                "gap_kind" to gapKind,
+                "purchase_krw" to line.debitKrw,
+                "eligible_4_104_krw" to eligibleCredit,
+                "claimed_krw" to claimedVat,
+            )
+            if (isMultiLine) detailMap["disambiguated_line_no"] = line.sourceLineNo
             findings.add(
                 Sw00DiagnosticFinding(
                     workflowRowNo = 36,
@@ -1181,13 +1201,7 @@ object Sw00FreeScanAnalyzer {
                     sourceDocId = docId,
                     amountKrw = gap,
                     isMisconductOrStatutory = true,
-                    detail = mapOf(
-                        "base_voucher_doc_id" to baseDocId,
-                        "gap_kind" to gapKind,
-                        "purchase_krw" to line.debitKrw,
-                        "eligible_4_104_krw" to eligibleCredit,
-                        "claimed_krw" to claimedVat,
-                    ),
+                    detail = detailMap,
                 ),
             )
         }
@@ -1466,12 +1480,17 @@ class Sw00FreeScanService(
                 "SW00 scan persistence requires an active human finance/accounting actor (got ${actor.actorKind})",
             )
         }
+        // D4-m03: Snapshot caller-supplied frozenMapper.canonicalToColumnIndex into an immutable Map ONCE before
+        // shadow pre-check, DB registration verification, and execution (eliminates MutableMap TOCTOU).
+        val snapshottedFrozenMapper = frozenMapper?.copy(
+            canonicalToColumnIndex = frozenMapper.canonicalToColumnIndex.toMap(),
+        )
         // Air-lock artifact + bank statements and verify BT-05 journal lines in-memory BEFORE opening any DB tx!
         Sw00LocalPiiScrubber.assertZeroRawPiiInBankStatements(bankStatements)
         Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact, verifierKey = serviceVerifierKey)
         if (shadowScope != null) {
-            val preLedger = if (frozenMapper != null) {
-                Bt17UnseenSchemaMapper.applyFrozenMapper(artifact, frozenMapper, verifierKey = serviceVerifierKey)
+            val preLedger = if (snapshottedFrozenMapper != null) {
+                Bt17UnseenSchemaMapper.applyFrozenMapper(artifact, snapshottedFrozenMapper, verifierKey = serviceVerifierKey)
             } else {
                 Sw00ErpNormalizer.normalizeScrubbedArtifact(artifact, profileOverride, verifierKey = serviceVerifierKey)
             }
@@ -1489,28 +1508,42 @@ class Sw00FreeScanService(
                 allowedRoleCodes = audienceRoles.map { it.name }.toSet(),
             )
 
-            // G4-B07: Require caller-supplied frozenMapper to exist in onboarding.bt17_discovered_mapper for this exact entity & SHA-256!
-            if (frozenMapper != null) {
-                val registeredMapper = tx.queryReadOnly(
+            // G4-B07 & D4-m03: Require caller-supplied frozenMapper to exist in onboarding.bt17_discovered_mapper AND
+            // execute using the DB-persisted column_map_json snapshot (immune to caller MutableMap TOCTOU!).
+            val effectiveFrozenMapper = if (snapshottedFrozenMapper != null) {
+                val persistedColMapJson = tx.queryReadOnly(
                     sql = """
-                        SELECT 1
+                        SELECT column_map_json::text
                         FROM onboarding.bt17_discovered_mapper
                         WHERE entity_id = ? AND mapper_sha256 = ? AND header_fingerprint_sha256 = ?
                         LIMIT 1
                     """.trimIndent(),
                     binder = { ps ->
                         ps.setString(1, artifact.certificate.entityId.value)
-                        ps.setString(2, frozenMapper.mapperSha256)
-                        ps.setString(3, frozenMapper.headerFingerprintSha256)
+                        ps.setString(2, snapshottedFrozenMapper.mapperSha256)
+                        ps.setString(3, snapshottedFrozenMapper.headerFingerprintSha256)
                     },
-                    mapper = { rs -> rs.next() },
+                    mapper = { rs -> if (rs.next()) rs.getString(1) else null },
+                ) ?: throw OnboardingError(
+                    "ERR_BT17_UNREGISTERED_MAPPER",
+                    "FrozenDeterministicErpMapper '${snapshottedFrozenMapper.discoveredProfileId.value}' is not persisted in onboarding.bt17_discovered_mapper for entity '${artifact.certificate.entityId.value}'",
                 )
-                if (!registeredMapper) {
-                    throw OnboardingError(
-                        "ERR_BT17_UNREGISTERED_MAPPER",
-                        "FrozenDeterministicErpMapper '${frozenMapper.discoveredProfileId.value}' is not persisted in onboarding.bt17_discovered_mapper for entity '${artifact.certificate.entityId.value}'",
-                    )
+                val parsedColMap = linkedMapOf<String, Int>()
+                val colMapNode = CanonicalJson.mapper.readTree(persistedColMapJson)
+                if (!colMapNode.isObject) {
+                    throw OnboardingError("ERR_BT17_CORRUPT_CACHED_MAPPER", "Persisted column_map_json is not a JSON object")
                 }
+                val itFields = colMapNode.fields()
+                while (itFields.hasNext()) {
+                    val (k, v) = itFields.next()
+                    if (!v.isIntegralNumber || !v.canConvertToInt()) {
+                        throw OnboardingError("ERR_BT17_CORRUPT_CACHED_MAPPER", "Persisted column_map_json entry '$k' is not a valid Int")
+                    }
+                    parsedColMap[k] = v.intValue()
+                }
+                snapshottedFrozenMapper.copy(canonicalToColumnIndex = parsedColMap.toMap())
+            } else {
+                null
             }
 
             // G3-M03(f): Load tenant's persisted ratified cluster keys from PG18 unconditionally and intersect
@@ -1542,7 +1575,7 @@ class Sw00FreeScanService(
                 asOfDate = asOfDate,
                 profileOverride = profileOverride,
                 nowUtc = nowUtc,
-                frozenMapper = frozenMapper,
+                frozenMapper = effectiveFrozenMapper,
                 resolvedClusterKeys = effectiveResolvedKeys,
                 shadowScope = shadowScope,
                 workflowCode = workflowCode,

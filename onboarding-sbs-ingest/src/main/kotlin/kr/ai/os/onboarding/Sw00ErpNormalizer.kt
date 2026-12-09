@@ -81,7 +81,8 @@ object KoreanAccountClassifier {
         "단기금융상품", "장기금융상품", "금융상품", "유가증권", "단기매매증권", "매도가능증권", "만기보유증권",
     )
     private val INVENTORY_NAMES = listOf("재고자산", "원재료", "부재료", "재공품", "반제품", "제품", "상품", "저장품", "INVENTORY")
-    private val WHITESPACE_COLLAPSE_REGEX = Regex("""[\s\u00A0]+""")
+    // D4-B05: Collapse ALL Unicode separators (\p{Z}) and format chars (\p{Cf}) consistently with Bt05ShadowScopeGate.
+    private val WHITESPACE_COLLAPSE_REGEX = Regex("""[\s\p{Z}\p{Cf}]+""")
     private val VAT_INPUT_NAMES = listOf("부가세대급금", "선급부가세", "VAT_INPUT")
     private val AP_NAMES = listOf("외상매입금", "매입채무", "지급어음", "ACCOUNTS_PAYABLE", "AP_TRADE")
     private val VAT_OUTPUT_NAMES = listOf("부가세예수금", "예수부가세", "VAT_OUTPUT")
@@ -196,7 +197,8 @@ object Sw00ErpNormalizer {
         DateTimeFormatter.ofPattern("uuuuMMdd").withResolverStyle(ResolverStyle.STRICT)
     private val STRICT_DASH_DATE_FMT: DateTimeFormatter =
         DateTimeFormatter.ofPattern("uuuu-M-d").withResolverStyle(ResolverStyle.STRICT)
-    private val SUBTOTAL_TOKENS = setOf("소계", "합계", "월계", "누계", "총계", "일계", "TOTAL", "SUBTOTAL", "GRAND TOTAL")
+    // D4-M02(1): Use space-collapsed "GRANDTOTAL" to match `cell.uppercase().replace(" ", "")`.
+    private val SUBTOTAL_TOKENS = setOf("소계", "합계", "월계", "누계", "총계", "일계", "TOTAL", "SUBTOTAL", "GRANDTOTAL")
     private val LUMPED_SUMMARY_TOKENS = listOf(
         "월합계", "일괄기표", "세무사일괄", "세무사 일괄", "월말합계", "매입총괄", "매출총괄",
         "월간일괄", "LUMPED_MONTHLY", "TAX_AGENT_SUMMARY",
@@ -963,7 +965,8 @@ object Sw00ErpNormalizer {
                     // G2-m01: Trim <v> whitespace consistently with scrubber/air-lock (e.g. `<v> 0 </v>`).
                     type == "s" && vText != null -> vText.trim().toIntOrNull()?.let { sharedStrings.getOrNull(it) } ?: ""
                     type == "inlineStr" && isText != null -> CanonicalJson.normalizeNfc(isText)
-                    vText != null && !(hasFormula && vText.isBlank() && type != "str") -> CanonicalJson.normalizeNfc(vText)
+                    // D4-M02(2): Any <f> cell whose <v> is empty/blank (including t="str" `<v/>`) MUST emit UNCACHED_XLSX_FORMULA_SENTINEL!
+                    vText != null && !(hasFormula && vText.isBlank()) -> CanonicalJson.normalizeNfc(vText)
                     // G4-M06(c): Emit sentinel for uncached <f> formula cells so monetary/date reads fail closed instead of coercing to 0 KRW!
                     hasFormula -> UNCACHED_XLSX_FORMULA_SENTINEL
                     else -> ""
@@ -1007,13 +1010,20 @@ object Sw00ErpNormalizer {
         use1904Epoch: Boolean = false,
         accountColIdx: Int? = null,
     ): Boolean {
+        // D4-M02(4): Never silently drop a row with an uncached XLSX formula in the date column OR in any cell
+        // alongside a non-blank account_code (forces ERR_SW00_UNCACHED_XLSX_FORMULA instead of silent skip!).
+        val dateRaw = dateColIdx?.let { cols.getOrNull(it) } ?: ""
+        if (dateRaw == UNCACHED_XLSX_FORMULA_SENTINEL) return false
+        val accountBlank = accountColIdx != null &&
+            cols.getOrNull(accountColIdx).let { it.isNullOrBlank() || it == UNCACHED_XLSX_FORMULA_SENTINEL }
+        if (accountColIdx != null && !accountBlank && cols.any { it == UNCACHED_XLSX_FORMULA_SENTINEL }) {
+            return false
+        }
         val firstNonEmpty = cols.firstOrNull { it.isNotEmpty() && it != UNCACHED_XLSX_FORMULA_SENTINEL }
             ?.removePrefix("'")?.uppercase() ?: return true
         // M-11, G3-M07(d) & G4-B09: Check valid date BEFORE `---`/`===`, `PAGE `, and subtotal skipping!
         // Never drop valid dated posting rows such as `---ADJ-001, 2026-11-15, 50100, ₩999,999`.
-        val dateRaw = dateColIdx?.let { cols.getOrNull(it) } ?: ""
         val hasValidDate = dateColIdx != null &&
-            dateRaw != UNCACHED_XLSX_FORMULA_SENTINEL &&
             parseFlexibleDate(dateRaw, use1904Epoch) != null
         val hasSubtotalMarker = cols.any { cell ->
             val u = cell.uppercase().replace(" ", "")
@@ -1021,8 +1031,6 @@ object Sw00ErpNormalizer {
         }
         if (hasValidDate) {
             // Only skip a dated summary row when account_code is explicitly blank AND row carries a subtotal token.
-            val accountBlank = accountColIdx != null &&
-                cols.getOrNull(accountColIdx).let { it.isNullOrBlank() || it == UNCACHED_XLSX_FORMULA_SENTINEL }
             return accountBlank && hasSubtotalMarker
         }
         if (firstNonEmpty.startsWith("---") || firstNonEmpty.startsWith("===")) return true

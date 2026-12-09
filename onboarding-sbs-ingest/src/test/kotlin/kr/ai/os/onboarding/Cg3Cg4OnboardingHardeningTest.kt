@@ -5956,4 +5956,415 @@ class Cg3Cg4OnboardingHardeningTest {
         assertEquals(0L, hugeRevScan.financialBridge.trialBalanceDriftKrw)
         assertEquals(BouncerTier.GREEN, hugeRevScan.bouncer.tier)
     }
+
+    @Test
+    fun test18Round41HotfixAll14LiveRepros() {
+        val testKey = ByteArray(32) { (0xB7 + it).toByte() }
+        val nonShadowSvc = Sw00FreeScanService(
+            writerPool = writerPool,
+            shadowScope = null,
+            executionMode = Sw00ExecutionMode.NON_SHADOW_FREE_SCAN,
+            writeGate = writeGate,
+            verifierKey = testKey,
+        )
+        val bt17Svc = Bt17UnseenSchemaService(writerPool, verifierKey = testKey)
+
+        // =========================================================================
+        // D4-B01: "Company Debit Amount" MUST remain a money column (12345678901 untouched, NOT turned into TOK_BANK_!);
+        // AND "Credit Card Invoice Number" MUST scrub compact PAN 4111111111111111 (not suppressed by serial keyword "invoice")!
+        // =========================================================================
+        val d4b01Csv = """
+            전표일자,전표번호,계정코드,계정과목,Company Debit Amount,대변금액,Credit Card Invoice Number
+            2026-11-15,V-D4B01,50100,상품매입,12345678901,0,4111111111111111
+            2026-11-15,V-D4B01,25100,외상매입금,0,12345678901,4111111111111111
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val d4b01Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("d4b01_company_and_cc_inv.csv", d4b01Csv), localSalt, entityA, verifierKey = testKey)
+        val d4b01Out = String(d4b01Art.scrubbedBytes, StandardCharsets.UTF_8)
+        assertTrue(d4b01Out.contains("12345678901"), "D4-B01: 'Company Debit Amount' must stay a money column (12345678901 preserved)")
+        assertFalse(d4b01Out.contains("4111111111111111"), "D4-B01: 'Credit Card Invoice Number' must scrub compact PAN 4111111111111111")
+        assertTrue(d4b01Out.contains("TOK_CARD_"), "D4-B01: PAN in 'Credit Card Invoice Number' must tokenize as TOK_CARD_")
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(d4b01Art, verifierKey = testKey)
+        val d4b01Ledger = Sw00ErpNormalizer.normalizeScrubbedArtifact(d4b01Art, verifierKey = testKey)
+        assertEquals(12_345_678_901L, d4b01Ledger.lines[0].debitKrw, "D4-B01: Normalizer must parse Company Debit Amount cleanly")
+        val forgedD4b01 = Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(d4b01Art.copy(scrubbedBytes = d4b01Csv), verifierKey = testKey)
+        assertEquals(
+            "ERR_SW00_UNREDACTED_PII_LEAK",
+            assertFailsWith<OnboardingError> { Sw00LocalPiiScrubber.assertAirLockZeroPii(forgedD4b01, verifierKey = testKey) }.code,
+            "D4-B01: Air-lock must reject unredacted PAN in 'Credit Card Invoice Number'",
+        )
+
+        // =========================================================================
+        // D4-B02: Stacked honorific+particle "담당자: 김하늘빛님께 전달" MUST scrub & air-lock catch "김하늘빛"
+        // while "대표이사 결재 완료" remains 0 false positives!
+        // =========================================================================
+        val d4b02Csv = """
+            전표일자,전표번호,계정코드,계정과목,거래처코드,차변금액,대변금액,적요
+            2026-11-15,V-D4B02,50100,상품매입,V-01,100000,0,담당자: 김하늘빛님께 전달
+            2026-11-15,V-D4B02,25100,외상매입금,V-01,0,100000,대표이사 결재 완료
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val d4b02Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("d4b02_honorific_particle.csv", d4b02Csv), localSalt, entityA, verifierKey = testKey)
+        val d4b02Out = String(d4b02Art.scrubbedBytes, StandardCharsets.UTF_8)
+        assertFalse(d4b02Out.contains("김하늘빛"), "D4-B02: '담당자: 김하늘빛님께 전달' must redact 김하늘빛")
+        assertTrue(d4b02Out.contains("대표이사 결재 완료"), "D4-B02: '대표이사 결재 완료' must remain untouched")
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(d4b02Art, verifierKey = testKey)
+        assertTrue(
+            Sw00LocalPiiScrubber.detectResidualPiiInText("TEST", "담당자: 김하늘빛님께 전달").isNotEmpty(),
+            "D4-B02: Air-lock must catch raw '담당자: 김하늘빛님께 전달'",
+        )
+        assertTrue(Sw00LocalPiiScrubber.detectResidualPiiInText("TEST", "대표이사 결재 완료").isEmpty())
+
+        // =========================================================================
+        // D4-B03: Full_Name="Doe, John" + Memo="Doe,John 검수" (zero space after comma) MUST scrub & air-lock catch!
+        // =========================================================================
+        val d4b03Csv = """
+            전표일자,전표번호,계정코드,계정과목,거래처코드,차변금액,대변금액,Full_Name,적요
+            2026-11-15,V-D4B03,50100,상품매입,V-01,100000,0,"Doe, John","Doe,John 검수 완료"
+            2026-11-15,V-D4B03,25100,외상매입금,V-01,0,100000,"Doe, John",외상매입
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val d4b03Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("d4b03_comma_nospace.csv", d4b03Csv), localSalt, entityA, verifierKey = testKey)
+        val d4b03Out = String(d4b03Art.scrubbedBytes, StandardCharsets.UTF_8)
+        assertFalse(d4b03Out.contains("Doe,John") || d4b03Out.contains("Doe, John"), "D4-B03: 'Doe,John' without space after comma must be scrubbed")
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(d4b03Art, verifierKey = testKey)
+        val forgedNoSpace = Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(
+            d4b03Art.copy(scrubbedBytes = d4b03Out.replaceFirst("외상매입", "Doe,John 누출").toByteArray(StandardCharsets.UTF_8)),
+            verifierKey = testKey,
+        )
+        assertEquals(
+            "ERR_SW00_UNREDACTED_PII_LEAK",
+            assertFailsWith<OnboardingError> { Sw00LocalPiiScrubber.assertAirLockZeroPii(forgedNoSpace, verifierKey = testKey) }.code,
+            "D4-B03: Air-lock fingerprint scan must catch 'Doe,John' with zero space after comma",
+        )
+
+        // =========================================================================
+        // D4-B04: BT-17 header PII check MUST accept clean ERP header "Warehouse Location" AND reject "Mark Price"!
+        // =========================================================================
+        val whCsv = """
+            기장일,전표키,과목코드,차금액,대금액,Warehouse Location
+            2026-11-15,V-WH-1,50100,100000,0,SEOUL-WH-01
+            2026-11-15,V-WH-1,25100,0,100000,SEOUL-WH-01
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val whArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("d4b04_wh_loc.csv", whCsv), localSalt, entityA, verifierKey = testKey)
+        val whHyg = Bt17UnseenSchemaMapper.extractHygienicTabularData(whArt, verifierKey = testKey)
+        val whProbe = Bt17UnseenSchemaMapper.buildZeroPiiStructuralProbe(entityA, Sw00InputFormat.CSV, whHyg)
+        assertEquals(6, whProbe.columns.size, "D4-B04: Clean ERP header 'Warehouse Location' must pass buildZeroPiiStructuralProbe")
+
+        val markPriceCsv = """
+            기장일,전표키,과목코드,차금액,대금액,Mark Price
+            2026-11-15,V-MP-1,50100,100000,0,memo
+            2026-11-15,V-MP-1,25100,0,100000,memo
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val mpArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("d4b04_mark_price.csv", markPriceCsv), localSalt, entityA, verifierKey = testKey)
+        val mpHyg = Bt17UnseenSchemaMapper.extractHygienicTabularData(mpArt, verifierKey = testKey)
+        assertEquals(
+            "ERR_SW00_UNREDACTED_PII_LEAK",
+            assertFailsWith<OnboardingError> {
+                Bt17UnseenSchemaMapper.buildZeroPiiStructuralProbe(entityA, Sw00InputFormat.CSV, mpHyg)
+            }.code,
+            "D4-B04: Personal name header 'Mark Price' must be rejected (one vocab token 'price' must NOT exempt 'mark')",
+        )
+
+        // =========================================================================
+        // D4-B05 & D4-M05: Bt05ShadowScopeGate collapses Unicode U+2028 line separator (`89990 / 급\u2028여`)
+        // AND redacts non-allowlisted extension `.01012345678` from refusal messages!
+        // =========================================================================
+        val firm1Scope = Firm1ShadowScopeConfig(allowedEntityId = entityA, allowedFormat = Sw00InputFormat.CSV)
+        val u2028PayrollLine = NormalizedJournalLine(1, Sw00ErpProfile.DOUZONE, "V-U2028", LocalDate.of(2026, 11, 15), "89990", "급\u2028여", "EMP-1", 100000L, 0L, "정산")
+        assertEquals(
+            "ERR_BT05_HR03_PAYROLL_DISABLED_VERIFIED",
+            assertFailsWith<OnboardingError> {
+                Bt05ShadowScopeGate.assertJournalLinesWithinShadowScope(firm1Scope, listOf(u2028PayrollLine))
+            }.code,
+            "D4-B05: Unicode U+2028 line separator inside '급\\u2028여' must still trigger HR-03 refusal",
+        )
+        val phoneExtErr = assertFailsWith<OnboardingError> {
+            Bt05ShadowScopeGate.assertSourceFileWithinShadowScope(firm1Scope, entityA, ".01012345678", "x".toByteArray())
+        }
+        assertEquals("ERR_BT05_SCOPE_FORMAT_MISMATCH", phoneExtErr.code)
+        assertFalse(phoneExtErr.message.orEmpty().contains("01012345678"), "D4-M05: Refusal message must NOT echo raw phone extension '.01012345678'")
+
+        // =========================================================================
+        // D4-M01: Live PG 18.7 sticky monetary ancestor catches `{"amount_krw":{"value":1000000}}` AND `{"amount_krw":"+1000000."}`!
+        // =========================================================================
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityA)
+            val redCertId = UUID.randomUUID()
+            val redScanId = UUID.randomUUID()
+            conn.prepareStatement(
+                """
+                INSERT INTO onboarding.sw00_zero_pii_certificate (
+                    cert_id, entity_id, scan_id, input_format, erp_profile, input_sha256,
+                    scrubbed_output_sha256, redaction_counts_json, total_redactions,
+                    residual_leak_count, pipa_basis, certificate_sha256, created_at_utc
+                ) VALUES (?, ?, ?, 'CSV', 'DOUZONE', 'sha256:d4m01_in', 'sha256:d4m01_out', '{}'::jsonb, 0, 0, 'PIPA_58_2_LOCAL_ZERO_PII', 'sha256:d4m01_cert', now())
+                """.trimIndent(),
+            ).use { ps -> ps.setObject(1, redCertId); ps.setString(2, entityA.value); ps.setObject(3, redScanId); ps.executeUpdate() }
+            conn.prepareStatement(
+                """
+                INSERT INTO onboarding.sw00_scan_run (
+                    scan_id, entity_id, erp_profile, zero_pii_cert_id, audience_roles,
+                    public_privacy_policy_edit_required, bouncer_tier, abstained_for_lumped_books,
+                    joinable_rate_bps, lumped_summary_rate_bps, unexplained_residual_rate_bps,
+                    total_voucher_count, total_line_count, total_debit_krw, total_credit_krw,
+                    trial_balance_drift_krw, tier1_settled_hard_won_krw, tier2_working_capital_krw,
+                    tier3_control_exposure_krw, tier4_statement_bridge_krw, ebit_krw,
+                    working_capital_net_krw, workflows_executed_count, scorecard_sha256, created_at_utc
+                ) VALUES (?, ?, 'DOUZONE', ?, ARRAY['CFO'], FALSE, 'RED', FALSE,
+                          5000, 0, 0, 1, 2, 1000, 1000, 0, 0, 0, 0, 0, 0, 0, 12, 'sha256:d4m01_sc', now())
+                """.trimIndent(),
+            ).use { ps -> ps.setObject(1, redScanId); ps.setString(2, entityA.value); ps.setObject(3, redCertId); ps.executeUpdate() }
+            for ((idx, payload) in listOf("""{"amount_krw":{"value":1000000}}""", """{"amount_krw":"+1000000."}""").withIndex()) {
+                val sp = conn.setSavepoint("sp_d4m01_$idx")
+                val err = assertFailsWith<PSQLException> {
+                    conn.prepareStatement(
+                        """
+                        INSERT INTO onboarding.sw00_diagnostic_finding (
+                            finding_id, scan_id, entity_id, workflow_row_no, workflow_code,
+                            reporting_tier, source_doc_id, amount_krw, is_misconduct_or_statutory,
+                            collapsed_by_brake_b, detail_json, created_at_utc
+                        ) VALUES (?, ?, ?, 4, 'WF04_DUPLICATE_PAYMENT', 'TIER1_SETTLED_HARD_WON',
+                                  'V-D4M01-$idx', 0, TRUE, FALSE, ?::jsonb, now())
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setObject(1, UUID.randomUUID()); ps.setObject(2, redScanId); ps.setString(3, entityA.value); ps.setString(4, payload); ps.executeUpdate()
+                    }
+                }
+                assertEquals("23514", err.sqlState, "D4-M01: RED detail_json=$payload must fail with 23514")
+                conn.rollback(sp)
+            }
+            conn.rollback()
+        }
+
+        // =========================================================================
+        // D4-M02: (1) Dated GRAND TOTAL skipped cleanly; (2) `<c t="str"><f>...</f><v/></c>` uncached fails closed;
+        // (3) `<c><f>LEN("Ａ")</f></c>` preserves empty `<f/>` after scrub -> fails closed;
+        // (4) `---ADJ-001` with uncached `<f>` date fails closed instead of silently dropping!
+        // =========================================================================
+        val grandTotalCsv = """
+            전표일자,전표번호,계정코드,계정과목,거래처코드,차변금액,대변금액,적요
+            2026-11-15,V-GT-1,50100,상품매입,V-01,1000000,0,정상 차변
+            2026-11-15,V-GT-1,25100,외상매입금,V-01,0,1000000,정상 대변
+            2026-11-30,GRAND TOTAL,,, ,1000000,1000000,총합계
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val gtArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("d4m02_grandtotal.csv", grandTotalCsv), localSalt, entityA, verifierKey = testKey)
+        val gtLedger = Sw00ErpNormalizer.normalizeScrubbedArtifact(gtArt, verifierKey = testKey)
+        assertEquals(2, gtLedger.lines.size, "D4-M02(1): Dated GRAND TOTAL with blank account_code must be skipped cleanly")
+        assertEquals(1, gtLedger.skippedSubtotalLines)
+
+        fun buildFormulaXlsx(row2CellsXml: String): ByteArray = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                fun put(name: String, content: String) {
+                    zos.putNextEntry(ZipEntry(name)); zos.write(content.toByteArray(StandardCharsets.UTF_8)); zos.closeEntry()
+                }
+                put("[Content_Types].xml", """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>""")
+                put("xl/workbook.xml", """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Sheet1" sheetId="1"/></sheets></workbook>""")
+                put(
+                    "xl/worksheets/sheet1.xml",
+                    """<?xml version="1.0" encoding="UTF-8"?>
+                    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                      <sheetData>
+                        <row r="1">
+                          <c r="A1" t="str"><v>전표번호</v></c>
+                          <c r="B1" t="str"><v>전표일자</v></c>
+                          <c r="C1" t="str"><v>계정코드</v></c>
+                          <c r="D1" t="str"><v>차변금액</v></c>
+                          <c r="E1" t="str"><v>대변금액</v></c>
+                        </row>
+                        <row r="2">$row2CellsXml</row>
+                      </sheetData>
+                    </worksheet>""".trimIndent(),
+                )
+            }
+            baos.toByteArray()
+        }
+        val emptyStrFormulaArt = Sw00LocalPiiScrubber.scrubOffline(
+            Sw00IntakeDescriptor("d4m02_str_empty_v.xlsx", buildFormulaXlsx("""<c r="A2" t="str"><v>V1</v></c><c r="B2" t="str"><v>2026-11-15</v></c><c r="C2" t="str"><v>50100</v></c><c r="D2" t="str"><f>TEXT(100,"0")</f><v/></c><c r="E2"><v>0</v></c>""")),
+            localSalt, entityA, verifierKey = testKey,
+        )
+        assertEquals(
+            "ERR_SW00_UNCACHED_XLSX_FORMULA",
+            assertFailsWith<OnboardingError> { Sw00ErpNormalizer.normalizeScrubbedArtifact(emptyStrFormulaArt, verifierKey = testKey) }.code,
+            "D4-M02(2): <c t='str'><f>...</f><v/></c> must fail closed as ERR_SW00_UNCACHED_XLSX_FORMULA",
+        )
+        val fullWidthFormulaArt = Sw00LocalPiiScrubber.scrubOffline(
+            Sw00IntakeDescriptor("d4m02_fw_f.xlsx", buildFormulaXlsx("""<c r="A2" t="str"><v>V1</v></c><c r="B2" t="str"><v>2026-11-15</v></c><c r="C2" t="str"><v>50100</v></c><c r="D2"><f>LEN("Ａ")</f></c><c r="E2"><v>0</v></c>""")),
+            localSalt, entityA, verifierKey = testKey,
+        )
+        assertEquals(
+            "ERR_SW00_UNCACHED_XLSX_FORMULA",
+            assertFailsWith<OnboardingError> { Sw00ErpNormalizer.normalizeScrubbedArtifact(fullWidthFormulaArt, verifierKey = testKey) }.code,
+            "D4-M02(3): Full-width uncached <f>LEN('Ａ')</f> must preserve <f/> marker and fail closed",
+        )
+        val fullWidthEmptyVFormulaArt = Sw00LocalPiiScrubber.scrubOffline(
+            Sw00IntakeDescriptor("d4m02_fw_f_empty_v.xlsx", buildFormulaXlsx("""<c r="A2" t="str"><v>V1</v></c><c r="B2" t="str"><v>2026-11-15</v></c><c r="C2" t="str"><v>50100</v></c><c r="D2"><f>LEN("Ａ")</f><v/></c><c r="E2"><v>0</v></c>""")),
+            localSalt, entityA, verifierKey = testKey,
+        )
+        assertEquals(
+            "ERR_SW00_UNCACHED_XLSX_FORMULA",
+            assertFailsWith<OnboardingError> { Sw00ErpNormalizer.normalizeScrubbedArtifact(fullWidthEmptyVFormulaArt, verifierKey = testKey) }.code,
+            "D4-M02(3b): Full-width uncached <f>LEN('Ａ')</f><v/> (blank <v/>) must preserve <f/> marker and fail closed",
+        )
+        val dashDateFormulaArt = Sw00LocalPiiScrubber.scrubOffline(
+            Sw00IntakeDescriptor("d4m02_dash_fdate.xlsx", buildFormulaXlsx("""<c r="A2" t="str"><v>---ADJ-001</v></c><c r="B2"><f>TODAY()</f></c><c r="C2" t="str"><v>50100</v></c><c r="D2"><v>999999</v></c><c r="E2"><v>0</v></c>""")),
+            localSalt, entityA, verifierKey = testKey,
+        )
+        assertEquals(
+            "ERR_SW00_UNCACHED_XLSX_FORMULA",
+            assertFailsWith<OnboardingError> { Sw00ErpNormalizer.normalizeScrubbedArtifact(dashDateFormulaArt, verifierKey = testKey) }.code,
+            "D4-M02(4): '---ADJ-001' with uncached <f> date must NOT silently drop as separator",
+        )
+
+        // =========================================================================
+        // D4-M03: Double-space UTC timestamp "2026-11-30  23:30:00Z" -> 2026-12-01 KST;
+        // duplicate OPC-UA scrap aliases (`scrap_qty_minor` + `scrap_qty`) rejected!
+        // =========================================================================
+        val dblSpaceTsJson = """{"records":[{"work_order_no":"WO-DS","occurred_on":"2026-11-30  23:30:00Z","item_id":"SKU-1","lot_id":"LOT-DS","qty_minor":10,"unit_scale":0,"material_cost_krw":1000}]}""".toByteArray(StandardCharsets.UTF_8)
+        val (_, dsRows) = PlantPayloadNormalizer.normalize(
+            PlantIngestRequest(entityA, "PLT-D4M03A", PlantInputFormat.REST_JSON, "GET", "https://mes.internal/v1", dblSpaceTsJson, ingestedAtUtc = fixedNow),
+        )
+        assertEquals(LocalDate.of(2026, 12, 1), dsRows.single().occurredOn, "D4-M03(1): Double-space '2026-11-30  23:30:00Z' must resolve to 2026-12-01 KST")
+
+        val dupScrapOpc = """{"messageType":"ReadResponse","messages":[{"payload":{"work_order_no":"WO-1","occurred_on":"2026-11-15","item_id":"SKU-1","lot_id":"L1","unit_scale":0,"qty_minor":100,"scrap_qty_minor":5,"scrap_qty":2,"material_cost_krw":1000}}]}""".toByteArray(StandardCharsets.UTF_8)
+        assertEquals(
+            "ERR_PLANT_OPCUA_NODE_COLLISION",
+            assertFailsWith<OnboardingError> {
+                PlantPayloadNormalizer.normalize(PlantIngestRequest(entityA, "PLT-D4M03B", PlantInputFormat.OPC_UA_JSON, "OPCUA_READ_ONLY", "opc.tcp://mes", dupScrapOpc, ingestedAtUtc = fixedNow))
+            }.code,
+            "D4-M03(2): Duplicate OPC-UA scrap aliases (scrap_qty_minor + scrap_qty) must fail closed",
+        )
+
+        // =========================================================================
+        // D4-M04: SqlMigrationBootstrap.stripSqlComments handles PostgreSQL E'can\'t' AND $$it's safe$$
+        // so neither escape quotes nor dollar-quoted apostrophes can hide a trailing DROP SCHEMA!
+        // =========================================================================
+        val escapeDropSql = """SELECT E'can\'t'; DROP SCHEMA onboarding;"""
+        assertTrue(
+            Regex("""\bDROP\s+SCHEMA\b""", RegexOption.IGNORE_CASE).containsMatchIn(SqlMigrationBootstrap.stripSqlComments(escapeDropSql)),
+            "D4-M04: E'can\\'t' must not desync single-quote state and hide DROP SCHEMA",
+        )
+        val dollarDropSql = "SELECT \$\$it's safe\$\$; DROP SCHEMA onboarding;"
+        assertTrue(
+            Regex("""\bDROP\s+SCHEMA\b""", RegexOption.IGNORE_CASE).containsMatchIn(SqlMigrationBootstrap.stripSqlComments(dollarDropSql)),
+            "D4-M04: Dollar-quoted \$\$it's safe\$\$ must not desync single-quote state and hide DROP SCHEMA",
+        )
+        val safeDollarLiteralSql = "SELECT \$msg\$Never run DROP SCHEMA\$msg\$;"
+        assertFalse(
+            Regex("""\bDROP\s+SCHEMA\b""", RegexOption.IGNORE_CASE).containsMatchIn(SqlMigrationBootstrap.stripSqlComments(safeDollarLiteralSql)),
+            "D4-M04: Benign dollar-quoted string literal must not false-trip DROP SCHEMA",
+        )
+        val doBlockThenDropSql = "DO \$\$ BEGIN PERFORM \$q\$it's safe\$q\$; END \$\$; DROP SCHEMA onboarding;"
+        assertTrue(
+            Regex("""\bDROP\s+SCHEMA\b""", RegexOption.IGNORE_CASE).containsMatchIn(SqlMigrationBootstrap.stripSqlComments(doBlockThenDropSql)),
+            "D4-M04: Closing \$\$ on DO block must NOT swallow trailing DROP SCHEMA",
+        )
+
+        // =========================================================================
+        // D4-M06: Replaying identical clean posting_log in REVERSED row order after an intermediate
+        // ACTION_REQUIRED run MUST match canonical evidenceSha256 and NOT re-advance mirror_sync_watermark!
+        // =========================================================================
+        val sbsSvc = SbsErpTransferService(writerPool, writeGate = writeGate)
+        val d4m06BatchId = "SBS-D4M06-${UUID.randomUUID().toString().take(6)}"
+        val v1 = sampleSbsVoucher(eventId = UUID.randomUUID(), debitKrw = 100_000L).copy(postingDate = LocalDate.of(2026, 11, 10))
+        val v2 = sampleSbsVoucher(eventId = UUID.randomUUID(), debitKrw = 200_000L).copy(postingDate = LocalDate.of(2026, 11, 11))
+        val d4m06Bundle = SbsTransferProtocol.exportDailyBatch(
+            batchId = d4m06BatchId,
+            entityId = entityA,
+            businessDate = LocalDate.of(2026, 11, 11),
+            erpProfile = SbsErpProfile.DOUZONE,
+            encoding = SbsFileEncoding.UTF8_BOM,
+            vouchers = listOf(v1, v2),
+            masterSnapshot = sampleSbsMaster(),
+            nowUtc = fixedNow,
+        )
+        sbsSvc.persistExportBundle(d4m06Bundle)
+        val cleanLog = d4m06Bundle.manifest.vouchers.mapIndexed { idx, v ->
+            ErpPostingLogRow("ERP-D4M06-${idx + 1}", v.postingDate, ErpVoucherStatus.POSTED, v.debitKrw, v.creditKrw, v.lineCount, v.taggedMemo20ByteSafe)
+        }
+        val cleanTb = d4m06Bundle.manifest.trialBalanceVector.map { (a, n) -> ErpTrialBalanceEntry(a, n) }
+        val tBase = Instant.parse("2026-12-09T02:00:00Z")
+        val tFuture = Instant.parse("2026-12-09T09:00:00Z")
+        val firstClean = sbsSvc.reconcileAndStampWatermark(d4m06Bundle.manifest, cleanLog, erpTrialBalance = cleanTb, nowUtc = tBase)
+        assertEquals(SbsReconcileStatus.RECONCILED_CLEAN, firstClean.status)
+        assertEquals(tBase, firstClean.watermarkStampedUtc)
+        // Intervening ACTION_REQUIRED run (partial log), followed by REVERSED-order replay of the exact clean log!
+        val partialRun = sbsSvc.reconcileAndStampWatermark(d4m06Bundle.manifest, cleanLog.take(1), erpTrialBalance = cleanTb, nowUtc = tBase.plusSeconds(60))
+        assertEquals(SbsReconcileStatus.ACTION_REQUIRED, partialRun.status)
+        val reversedReplay = sbsSvc.reconcileAndStampWatermark(d4m06Bundle.manifest, cleanLog.reversed(), erpTrialBalance = cleanTb, nowUtc = tFuture)
+        assertEquals(firstClean.reconcileId, reversedReplay.reconcileId, "D4-M06: Reversed posting_log replay must match canonical evidence_sha256")
+        assertEquals(tBase, reversedReplay.watermarkStampedUtc, "D4-M06: Reversed posting_log replay must NOT re-advance mirror_sync_watermark")
+
+        // =========================================================================
+        // D4-m01: RuleReplyCompiler blocks splitting twice in one voucher even with custom non-VAT vatAccountCode="99999"!
+        // =========================================================================
+        val customVatDoubleProg = RuleReplyCompiler.compile(
+            entityA,
+            listOf(
+                RatifiedRuleReply(
+                    ruleId = "D4M01-CUSTOM-VAT",
+                    predicate = RuleReplyPredicate(accountCodeEquals = "82500"),
+                    actionKind = RuleReplyActionKind.SPLIT_GROSS_TO_NET_AND_VAT_10PCT,
+                    vatAccountCode = "99999",
+                    vatAccountName = "임시부가세",
+                    ratifiedBySeatId = cfoActorA.seatId!!,
+                    ratifiedAtUtc = fixedNow,
+                    managerReplyNoteKo = "커스텀 계정 이중분리 차단 검증",
+                ),
+            ),
+        )
+        val twoLineSplitVoucher = listOf(
+            NormalizedJournalLine(1, Sw00ErpProfile.DOUZONE, "V-2SPL", LocalDate.of(2026, 11, 15), "82500", "소모품비", "V1", 110_000L, 0L, "line1"),
+            NormalizedJournalLine(2, Sw00ErpProfile.DOUZONE, "V-2SPL", LocalDate.of(2026, 11, 15), "82500", "소모품비", "V1", 110_000L, 0L, "line2"),
+            NormalizedJournalLine(3, Sw00ErpProfile.DOUZONE, "V-2SPL", LocalDate.of(2026, 11, 15), "25100", "외상매입금", "V1", 0L, 220_000L, "ap"),
+        )
+        assertEquals(
+            "ERR_RULE_REPLY_CANNOT_SPLIT_LINE",
+            assertFailsWith<OnboardingError> {
+                RuleReplyCompiler.applyBatchDeterministic(customVatDoubleProg, "RUN-D4M01-2SPL", twoLineSplitVoucher)
+            }.code,
+            "D4-m01: Voucher must not split twice even when vatAccountCode='99999' is non-standard",
+        )
+
+        // =========================================================================
+        // D4-m02: Separate voucher literally named "V:L2" MUST NOT collide with WF22's disambiguated line key for "V"!
+        // =========================================================================
+        val collideDocCsv = """
+            전표일자,전표번호,계정코드,계정과목,거래처코드,차변금액,대변금액,증빙구분,적요
+            2026-11-12,V,82500,소모품비,V-01,100000,0,NONE,라인1
+            2026-11-12,V,82500,소모품비,V-01,200000,0,NONE,라인2
+            2026-11-12,V,25100,외상매입금,V-01,0,300000,,외상
+            2026-11-12,V:L2,82500,소모품비,V-02,150000,0,NONE,별개전표
+            2026-11-12,V:L2,25100,외상매입금,V-02,0,150000,,외상
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val collideArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("d4m02_tier3_key.csv", collideDocCsv), localSalt, entityA, verifierKey = testKey)
+        val collideScan = Sw00FreeScanAnalyzer.analyze(collideArt, verifierKey = testKey)
+        // Penalties: 2% of 100k (2,000) + 2% of 200k (4,000) + 2% of 150k (3,000) = 9,000 KRW (NOT 7,000 KRW from key collision!).
+        assertEquals(9_000L, collideScan.tier3ControlExposureKrw, "D4-m02: Separate voucher named 'V:L2' must NOT collide with disambiguated line key of 'V'")
+
+        // =========================================================================
+        // D4-m03: Caller-mutated MutableMap inside FrozenDeterministicErpMapper CANNOT hijack Sw00FreeScanService
+        // (service executes strictly on DB-loaded immutable column_map_json snapshot)!
+        // =========================================================================
+        val d4m03Csv = """
+            기장일,전표키,과목코드,과목명,상대처,차금액,대금액,영열1,영열2
+            2026-11-15,V-TOCTOU,50100,상품매입,V-01,500000,0,0,0
+            2026-11-15,V-TOCTOU,25100,외상매입금,V-01,0,500000,0,0
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val d4m03Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("d4m03_toctou.csv", d4m03Csv), localSalt, entityA, verifierKey = testKey)
+        val d4m03Hyg = Bt17UnseenSchemaMapper.extractHygienicTabularData(d4m03Art, verifierKey = testKey)
+        val d4m03Provider = RecordedFixtureSchemaDiscoveryProvider(
+            fixturesByHeaderFingerprint = mapOf(
+                d4m03Hyg.headerFingerprintSha256 to Bt17SchemaDiscoveryProposal(
+                    providerId = "D4M03_FIXTURE",
+                    discoveredProfileId = ErpProfileId("BT17_D4M03_TOCTOU"),
+                    canonicalToColumnIndex = mapOf("date" to 0, "voucher_no" to 1, "account_code" to 2, "account_name" to 3, "counterparty" to 4, "debit" to 5, "credit" to 6),
+                ),
+            ),
+        )
+        val persistedRes = bt17Svc.discoverFreezeAndMap(entityA, d4m03Art, d4m03Provider, nowUtc = fixedNow)
+        // Hand service a mapper with a tampered/mutable map carrying the valid persisted mapperSha256:
+        val tamperedMutableMap = linkedMapOf("date" to 0, "voucher_no" to 1, "account_code" to 2, "account_name" to 3, "counterparty" to 4, "debit" to 7, "credit" to 8)
+        val callerMutatedMapper = persistedRes.mapper.copy(canonicalToColumnIndex = tamperedMutableMap)
+        val safeScan = nonShadowSvc.executeAndPersistScan(d4m03Art, actor = cfoActorA, frozenMapper = callerMutatedMapper, nowUtc = fixedNow)
+        assertEquals(500_000L, safeScan.financialBridge.totalDebitKrw, "D4-m03: Service must execute DB-loaded column_map_json (₩500k), ignoring caller's tampered map!")
+    }
 }

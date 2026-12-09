@@ -91,16 +91,19 @@ BEGIN
                     NEW.workflow_code, NEW.amount_krw, NEW.scan_id
                     USING ERRCODE = '23514';
             END IF;
-            -- G3-M08(c) & G4-M01(a): Recursively inspect ALL nested JSONB objects & arrays for nonzero monetary
-            -- fields (*_krw / amount / recoverable / penalty / variance), including scientific & plus-signed strings!
+            -- G3-M08(c), G4-M01(a) & D4-M01: Recursively inspect ALL nested JSONB objects & arrays carrying sticky
+            -- has_monetary_ancestor flag (catches {"amount_krw":{"value":1000000}} and trailing decimal "+1000000.")!
             IF NEW.detail_json IS NOT NULL THEN
-                WITH RECURSIVE walk(key_name, val) AS (
-                    SELECT NULL::TEXT, NEW.detail_json
+                WITH RECURSIVE walk(has_monetary_ancestor, val) AS (
+                    SELECT FALSE, NEW.detail_json
                     UNION ALL
                     SELECT
                         CASE
-                            WHEN jsonb_typeof(w.val) = 'object' THEN obj.k
-                            ELSE w.key_name
+                            WHEN jsonb_typeof(w.val) = 'object' THEN
+                                w.has_monetary_ancestor
+                                OR lower(obj.k) LIKE '%_krw'
+                                OR lower(obj.k) IN ('amount', 'recoverable', 'penalty', 'variance')
+                            ELSE w.has_monetary_ancestor
                         END,
                         CASE
                             WHEN jsonb_typeof(w.val) = 'object' THEN obj.v
@@ -119,11 +122,7 @@ BEGIN
                 SELECT EXISTS (
                     SELECT 1
                       FROM walk
-                     WHERE key_name IS NOT NULL
-                       AND (
-                           lower(key_name) LIKE '%_krw'
-                           OR lower(key_name) IN ('amount', 'recoverable', 'penalty', 'variance')
-                       )
+                     WHERE has_monetary_ancestor
                        AND (
                            (
                                jsonb_typeof(val) = 'number'
@@ -131,7 +130,7 @@ BEGIN
                            )
                            OR (
                                jsonb_typeof(val) = 'string'
-                               AND trim(val #>> '{}') ~ '^[+-]?([0-9]+(\.[0-9]+)?|\.[0-9]+)([eE][+-]?[0-9]+)?$'
+                               AND trim(val #>> '{}') ~ '^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$'
                                AND NOT (trim(val #>> '{}') ~ '^[+-]?(0+(\.0*)?|\.0+)([eE][+-]?[0-9]+)?$')
                            )
                        )

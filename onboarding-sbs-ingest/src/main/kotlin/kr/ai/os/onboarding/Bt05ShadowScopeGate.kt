@@ -141,8 +141,12 @@ object Bt05ShadowScopeGate {
     private val TIFF_LE_MAGIC = byteArrayOf(0x49, 0x49, 0x2A, 0x00)
     private val TIFF_BE_MAGIC = byteArrayOf(0x4D, 0x4D, 0x00, 0x2A)
 
-    private val WHITESPACE_COLLAPSE_REGEX = Regex("""[\s\u00A0]+""")
-    private val SAFE_EXT_REGEX = Regex("""^[a-z0-9]{1,12}$""")
+    // D4-B05: Collapse ALL Unicode separators (\p{Z}, e.g. U+2028 line separator) & format chars (\p{Cf})!
+    private val WHITESPACE_COLLAPSE_REGEX = Regex("""[\s\p{Z}\p{Cf}]+""")
+    // D4-M05: Strict static allowlist of known file extensions for refusal messages (blocks `.01012345678` phone echo!).
+    private val ALLOWED_DISPLAY_EXTS = setOf(
+        "csv", "tsv", "xlsx", "xls", "xml", "pdf", "png", "jpg", "jpeg", "tif", "tiff", "txt", "json",
+    )
 
     private val FIXED_ASSET_KEYWORDS = listOf(
         "고정자산", "유형자산", "감가상각", "취득원가", "기계장치", "차량운반구", "비품", "FIXED_ASSET", "DEPRECIATION",
@@ -230,8 +234,8 @@ object Bt05ShadowScopeGate {
         assertEntityAndWorkflowInScope(scope, listOf(entityId), workflowCode)
         val cleanName = CanonicalJson.normalizeNfc(fileName.trim())
         val ext = cleanName.substringAfterLast('.', "").lowercase()
-        // G4-m02: Never echo raw unverified fileName (which may contain Class-0 PII before air-lock) into refusal messages.
-        val safeExtLabel = if (SAFE_EXT_REGEX.matches(ext)) ".$ext" else "<redacted>"
+        // G4-m02 & D4-M05: Never echo raw unverified fileName or non-allowlisted extensions (e.g. `.01012345678`) into refusal messages.
+        val safeExtLabel = if (ext in ALLOWED_DISPLAY_EXTS) ".$ext" else "<redacted>"
         val safeFileRef = "ext=$safeExtLabel,name_sha=${CanonicalJson.sha256Tagged(cleanName).removePrefix("sha256:").take(12)},len=${cleanName.length}"
         if (ext in IMAGE_OR_PDF_EXTS || hasImageOrPdfMagic(contentBytes)) {
             assertBranchNotDisabled(

@@ -481,10 +481,18 @@ object Sw00LocalPiiScrubber {
         "invoice", "slip", "serial", "voucher", "order_no", "orderno", "issue_id", "issueid",
         "doc_no", "docno", "tx_id", "txid", "tax_invoice", "ref_no", "refno",
     )
-    // G4-B03: Card/PAN column classification takes precedence over MONEY_COLUMN_KEYWORDS so "Credit Card Number" is NEVER treated as a money column!
+    // G4-B03 & D4-B01: Card/PAN column classification takes precedence over MONEY & SERIAL keywords,
+    // matching "pan" strictly on word boundaries so "Company Debit Amount" stays a money column while
+    // "Credit Card Number" and "Credit Card Invoice Number" scrub PANs cleanly!
     private val CARD_PAN_COLUMN_KEYWORDS = listOf(
-        "card", "카드", "pan", "신용카드", "법인카드번호", "카드번호", "card_no", "cardno", "card_number", "cardnumber",
+        "card", "카드", "신용카드", "법인카드번호", "카드번호", "card_no", "cardno", "card_number", "cardnumber",
     )
+    private val CARD_PAN_WORD_REGEX = Regex("""(?<![a-z0-9])pan(?![a-z0-9])""")
+    private val EXPLICIT_AMOUNT_ONLY_KEYWORDS = listOf(
+        "차변", "대변", "금액", "공급가액", "부가세", "세액", "잔액", "단가", "수량",
+        "debit", "amount", "supply", "vat", "balance", "qty", "cost", "price", "total",
+    )
+    private val EXPLICIT_CARD_ID_CUES = listOf("번호", "no", "num", "number", "pan", "invoice")
     private val MONEY_COLUMN_KEYWORDS = listOf(
         "차변", "대변", "금액", "공급가액", "부가세", "세액", "잔액", "단가", "수량",
         "debit", "credit", "amount", "supply", "vat", "balance", "qty", "cost", "price", "total",
@@ -522,8 +530,9 @@ object Sw00LocalPiiScrubber {
     )
     private const val ROLE_INLINE_HONORIFICS = "님|씨|과장|대리|부장|팀장|이사|대표|주임|사원|차장|상무|전무"
     private const val ROLE_INLINE_PARTICLES = "의|을|를|은|는|이|가|과|와|에|께|에게"
+    // D4-B02: Allow optional particle AFTER honorific (e.g. "담당자: 김하늘빛님께 전달") while preserving zero false positives on corporate titles.
     private val ROLE_INLINE_NAME_REGEX = Regex(
-        """(?<![가-힣])(대표이사|대표자|담당자|작성자|승인자|결재자|기안자|지급자|수령인|수취인|입금자|출금자|신청자|요청자|사용자|예금주|성명|개인사업자|대표)(\s*[:：(\s]?\s*)(?:([가-힣]{2,4}?)(?=(?:$ROLE_INLINE_HONORIFICS)(?:[^가-힣]|$))|([가-힣]{2,4})(?=(?:$ROLE_INLINE_PARTICLES)?(?:[^가-힣]|$)))""",
+        """(?<![가-힣])(대표이사|대표자|담당자|작성자|승인자|결재자|기안자|지급자|수령인|수취인|입금자|출금자|신청자|요청자|사용자|예금주|성명|개인사업자|대표)(\s*[:：(\s]?\s*)(?:([가-힣]{2,4}?)(?=(?:$ROLE_INLINE_HONORIFICS)(?:$ROLE_INLINE_PARTICLES)?(?:[^가-힣]|$))|([가-힣]{2,4})(?=(?:$ROLE_INLINE_PARTICLES)?(?:[^가-힣]|$)))""",
     )
     private fun extractRoleInlineNameCandidate(m: MatchResult): String? {
         val cand = m.groupValues[3].ifEmpty { m.groupValues[4] }
@@ -2108,19 +2117,25 @@ object Sw00LocalPiiScrubber {
 
     private fun isCardColumnName(name: String): Boolean {
         val lower = foldFullWidthAscii(name).trim().lowercase()
-        return CARD_PAN_COLUMN_KEYWORDS.any { lower.contains(it) }
+        val hasCardCue = CARD_PAN_COLUMN_KEYWORDS.any { lower.contains(it) } || CARD_PAN_WORD_REGEX.containsMatchIn(lower)
+        if (!hasCardCue) return false
+        val hasAmountOnlyCue = EXPLICIT_AMOUNT_ONLY_KEYWORDS.any { lower.contains(it) }
+        if (hasAmountOnlyCue && EXPLICIT_CARD_ID_CUES.none { lower.contains(it) }) return false
+        return true
     }
 
     private fun isMoneyColumnName(name: String): Boolean {
-        // G4-B03 & G4-M02(b): Fold full-width headers first AND classify card/PAN columns BEFORE money columns
-        // so "Credit Card Number" is NEVER treated as a money column!
+        // G4-B03, G4-M02(b) & D4-B01: Fold full-width headers first AND classify card/PAN columns BEFORE money columns
+        // while keeping "Company Debit Amount" a money column (word-boundary PAN check).
         val lower = foldFullWidthAscii(name).trim().lowercase()
-        if (CARD_PAN_COLUMN_KEYWORDS.any { lower.contains(it) }) return false
+        if (isCardColumnName(lower)) return false
         return MONEY_COLUMN_KEYWORDS.any { lower.contains(it) }
     }
 
     private fun isSerialColumnName(name: String): Boolean {
         val lower = foldFullWidthAscii(name).trim().lowercase()
+        // D4-B01: Exclude card/PAN columns so "Credit Card Invoice Number" scrubs compact PANs instead of suppressing them as serials!
+        if (isCardColumnName(lower)) return false
         return SERIAL_COLUMN_KEYWORDS.any { lower.contains(it) }
     }
 
@@ -3167,10 +3182,10 @@ object Sw00LocalPiiScrubber {
         }
     }
 
-    // G3-B05(b) & G4-M02(a): Support full Unicode letters (\p{L}, e.g. Élodie), commas ("Doe, John"), and apostrophes.
+    // G3-B05(b), G4-M02(a) & D4-B03: Support full Unicode letters (\p{L}), commas ("Doe, John" AND "Doe,John"), and apostrophes.
     private val PERSON_NAME_ONLY_CHARS_REGEX = Regex("""^[\p{L}\s\u00A0.,'-]+$""")
     private val NON_HANGUL_LETTER_WORD_REGEX = Regex("""[\p{L}&&[^가-힣]][\p{L}.'\-&&[^가-힣]]{0,30}""")
-    private val COMMA_SPACE_GAP_REGEX = Regex("""^[\s\u00A0]*,[\s\u00A0]+$""")
+    private val COMMA_SPACE_GAP_REGEX = Regex("""^[\s\u00A0]*,[\s\u00A0]*$""")
 
     private fun isPersonXmlTag(tag: String): Boolean {
         val lower = tag.lowercase()
@@ -3212,22 +3227,16 @@ object Sw00LocalPiiScrubber {
             .sortedByDescending { it.length }
         if (latinNames.isEmpty()) return null
         val alternation = latinNames.mapNotNull { name ->
-            val parts = name.trim().split(WHITESPACE_SPLIT_REGEX).filter { it.isNotEmpty() }
-            if (parts.isEmpty()) {
+            // D4-B03: Split on commas first so "Doe,John", "Doe, John", and "Doe , John" all match symmetrically!
+            val commaSegments = name.trim().split(',').map { seg ->
+                seg.trim().split(WHITESPACE_SPLIT_REGEX).filter { it.isNotEmpty() }
+            }.filter { it.isNotEmpty() }
+            if (commaSegments.isEmpty()) {
                 null
             } else {
-                val sb = StringBuilder()
-                for (idx in parts.indices) {
-                    val part = parts[idx]
-                    if (idx > 0) sb.append("""[\s\u00A0]+""")
-                    if (part.endsWith(",") && part.length > 1) {
-                        sb.append(Regex.escape(part.dropLast(1)))
-                        sb.append("""[\s\u00A0]*,""")
-                    } else {
-                        sb.append(Regex.escape(part))
-                    }
+                commaSegments.joinToString(separator = """[\s\u00A0]*,[\s\u00A0]*""") { segWords ->
+                    segWords.joinToString(separator = """[\s\u00A0]+""") { Regex.escape(it) }
                 }
-                sb.toString()
             }
         }.joinToString("|")
         if (alternation.isEmpty()) return null
@@ -4422,7 +4431,15 @@ object Sw00LocalPiiScrubber {
                         harvestedSolePropBizNos, harvestedRrnCompact, isMoneyCol, isSerialCol, allowBareName, isHeaderRow, harvestedLatinRegex, isBankTxRefCol,
                     )
                     if (fScrubbed != fRaw) {
-                        c.removeChild(fEl)
+                        // D4-M02(3): When no non-blank cached <v>/<is> exists (including blank `<v/>`), preserve empty
+                        // <f/> marker (zero PII) so Sw00ErpNormalizer still detects uncached formula instead of 0 KRW!
+                        val hasCachedValue = (vEl != null && !vEl.textContent.isNullOrBlank()) ||
+                            (isEl != null && !isEl.textContent.isNullOrBlank())
+                        if (!hasCachedValue) {
+                            fEl.textContent = ""
+                        } else {
+                            c.removeChild(fEl)
+                        }
                     } else if (hasChildElementNode(fEl)) {
                         fEl.textContent = fRaw
                     }

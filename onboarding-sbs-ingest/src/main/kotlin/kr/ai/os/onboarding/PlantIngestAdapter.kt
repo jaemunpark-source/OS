@@ -754,7 +754,8 @@ object PlantPayloadNormalizer {
     }
 
     private val KST_ZONE: ZoneId = ZoneId.of("Asia/Seoul")
-    private val DATETIME_WITH_SEP_REGEX = Regex("""^\d{4}-\d{2}-\d{2}[\sTt]\d{2}:\d{2}.*$""")
+    // D4-M03(1): Allow multiple spaces/tabs between date and time (e.g. "2026-11-30  23:30:00Z" -> 2026-12-01 KST).
+    private val DATETIME_WITH_SEP_REGEX = Regex("""^\d{4}-\d{2}-\d{2}[\sTt]+\d{2}:\d{2}.*$""")
     private val COMPACT_TZ_OFFSET_REGEX = Regex("""([+-]\d{2})(\d{2})$""")
 
     private fun parsePlantOccurredDateKst(raw: String, context: String): LocalDate {
@@ -835,6 +836,7 @@ object PlantPayloadNormalizer {
         var qtyEmbeddedScaleRaw: String? = null
         var scrapEmbeddedScaleRaw: String? = null
         val qtyAliasesSeen = mutableListOf<String>()
+        val scrapAliasesSeen = mutableListOf<String>()
         val qtyAliasKeys = setOf("qty_minor", "good_qty_minor", "qty")
         val scrapAliasKeys = setOf("scrap_qty_minor", "scrap_qty")
         val krwCostKeys = setOf("material_cost_krw", "labor_cost_krw", "overhead_cost_krw", "total_cogs_krw")
@@ -857,6 +859,16 @@ object PlantPayloadNormalizer {
                     throw OnboardingError(
                         "ERR_PLANT_OPCUA_NODE_COLLISION",
                         "Conflicting OPC-UA quantity aliases in single message: $qtyAliasesSeen",
+                    )
+                }
+            }
+            // D4-M03(2): Reject duplicate scrap aliases (`scrap_qty_minor` + `scrap_qty`) identically to qtyAliasKeys!
+            if (normKey in scrapAliasKeys) {
+                scrapAliasesSeen.add(normKey)
+                if (scrapAliasesSeen.size > 1) {
+                    throw OnboardingError(
+                        "ERR_PLANT_OPCUA_NODE_COLLISION",
+                        "Conflicting OPC-UA scrap aliases in single message: $scrapAliasesSeen",
                     )
                 }
             }

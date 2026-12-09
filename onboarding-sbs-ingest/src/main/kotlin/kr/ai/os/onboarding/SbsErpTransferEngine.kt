@@ -2131,7 +2131,8 @@ class SbsErpTransferService(
                 }
             }
 
-            // G4-M07(c): Deterministic evidence digest for stale clean-reconcile replay detection on unbound batches.
+            // G4-M07(c) & D4-M06: Order-independent canonical evidence digest for stale clean-reconcile replay detection
+            // on unbound batches (prevents reversed posting_log row ordering from forging a fresh evidence_sha256).
             val evidenceSha256 = CanonicalJson.sha256Tagged(
                 CanonicalJson.serialize(
                     linkedMapOf(
@@ -2141,17 +2142,30 @@ class SbsErpTransferService(
                         "resolved_duplicate_count" to rawReport.resolvedDuplicateCount,
                         "tb_verified" to rawReport.tbVerified,
                         "reversal_batch_ids" to reversalManifests.map { it.batchId }.sorted(),
-                        "posting_log" to erpPostingLog.map { r ->
-                            linkedMapOf(
-                                "erp_no" to r.erpVoucherNo,
-                                "date" to r.postingDate.toString(),
-                                "status" to r.status.name,
-                                "dr" to r.debitKrw,
-                                "cr" to r.creditKrw,
-                                "lines" to r.lineCount,
-                                "ref" to r.externalRef,
+                        "posting_log" to erpPostingLog
+                            .sortedWith(
+                                compareBy<ErpPostingLogRow>(
+                                    { it.postingDate.toString() },
+                                    { CanonicalJson.normalizeNfc(it.erpVoucherNo).trim() },
+                                    { it.externalRef },
+                                    { it.status.name },
+                                    { it.debitKrw },
+                                    { it.creditKrw },
+                                    { it.lineCount },
+                                    { it.memo },
+                                ),
                             )
-                        },
+                            .map { r ->
+                                linkedMapOf(
+                                    "erp_no" to CanonicalJson.normalizeNfc(r.erpVoucherNo).trim(),
+                                    "date" to r.postingDate.toString(),
+                                    "status" to r.status.name,
+                                    "dr" to r.debitKrw,
+                                    "cr" to r.creditKrw,
+                                    "lines" to r.lineCount,
+                                    "ref" to r.externalRef,
+                                )
+                            },
                     ),
                 ),
             )

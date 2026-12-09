@@ -243,23 +243,31 @@ object Bt17UnseenSchemaMapper {
     )
 
     private val SAFE_ENGLISH_ACCOUNTING_HEADER_WORDS: Set<String> = setOf(
-        "date", "posting", "entry", "doc", "document", "voucher", "journal", "ledger", "trans", "transaction",
+        "date", "posting", "posted", "entry", "doc", "document", "voucher", "journal", "ledger", "trans", "transaction",
         "ref", "reference", "key", "id", "no", "num", "number", "seq", "line", "row",
         "account", "acct", "code", "name", "title", "label", "desc", "description", "memo", "note", "notes",
         "remark", "remarks", "narrative", "comment", "text", "debit", "credit", "dr", "cr", "amount", "amt",
         "value", "val", "sum", "total", "net", "gross", "balance", "bal", "krw", "won", "currency", "ccy",
-        "fx", "rate", "dc", "flag", "side", "dir", "direction", "type", "kind", "class", "category", "group",
+        "fx", "rate", "dc", "flag", "indicator", "side", "dir", "direction", "type", "kind", "class", "category", "group",
         "status", "state", "counterparty", "vendor", "supplier", "customer", "client", "partner", "bp", "party",
         "merchant", "company", "entity", "branch", "plant", "dept", "department", "cost", "center", "centre",
         "profit", "project", "unit", "item", "sku", "lot", "qty", "quantity", "price", "tax", "vat", "supply",
-        "invoice", "etax", "evidence", "proof", "receipt", "bank", "cash", "card", "pan", "time", "due", "paid",
-        "payment", "pay", "settle", "settlement", "subcontract", "deemed", "related", "board", "approved",
-        "approval", "amend", "reason", "period", "month", "year", "fiscal", "book", "erp", "profile", "source",
-        "target", "external", "internal", "short", "long", "custom", "col", "column", "field", "header",
-        "work", "order", "material", "labor", "overhead", "cogs", "scrap", "movement", "open", "close",
-        "closing", "opening", "audit", "batch", "file", "sheet", "page", "summary", "detail", "misc", "other",
+        "invoice", "etax", "evidence", "proof", "receipt", "bank", "cash", "card", "pan", "time", "timestamp",
+        "due", "paid", "payment", "pay", "settle", "settlement", "clearing", "accrual", "prepaid", "deferred",
+        "subcontract", "deemed", "related", "board", "approved", "approval", "amend", "reason", "period", "month",
+        "year", "fiscal", "book", "erp", "profile", "source", "target", "origin", "destination", "external", "internal",
+        "short", "long", "custom", "col", "column", "field", "header", "work", "order", "material", "labor",
+        "overhead", "cogs", "scrap", "yield", "movement", "open", "close", "closing", "opening", "created", "updated",
+        "audit", "log", "info", "data", "batch", "file", "sheet", "page", "summary", "detail", "misc", "other",
         "extra", "unknown", "unmapped", "owner", "manager", "staff", "user", "employee", "person", "contact",
         "full", "first", "last", "biz", "business", "corp", "corporate", "reg", "registration", "vatgroup",
+        "warehouse", "location", "site", "store", "bin", "storage", "facility", "factory", "depot", "hub",
+        "office", "channel", "market", "segment", "region", "country", "city", "zone", "area", "division",
+        "freight", "shipping", "delivery", "customs", "duty", "discount", "fee", "charge", "interest",
+        "commission", "rent", "lease", "service", "sales", "sale", "purchase", "procurement", "production",
+        "shift", "machine", "equipment", "part", "component", "raw", "finished", "goods", "merchandise", "stock",
+        "revenue", "expense", "inventory", "asset", "fixed", "payroll", "salary", "withholding", "product", "serial",
+        "count", "percent", "ratio", "index", "exchange", "uom", "weight", "volume",
         "transid", "refdate", "bpcode", "linememo", "profitcode", "shortname", "baseref", "recordkey",
     )
     private val LATIN_HEADER_PERSON_NAME_REGEX = Regex("""^[\p{L}&&[^가-힣]][\p{L}'’.\-&&[^가-힣]]*(?:[\s\u00A0]*,[\s\u00A0]+|[\s\u00A0]+)[\p{L}&&[^가-힣]][\p{L}'’.\-&&[^가-힣]]*(?:[\s\u00A0]+[\p{L}&&[^가-힣]][\p{L}'’.\-&&[^가-힣]]*){0,3}$""")
@@ -272,7 +280,12 @@ object Bt17UnseenSchemaMapper {
             .map { it.trim('.', '\'', '-').lowercase() }
             .filter { it.isNotEmpty() }
         if (tokens.size < 2) return false
-        return tokens.none { it in SAFE_ENGLISH_ACCOUNTING_HEADER_WORDS }
+        // D4-B04: Require ALL tokens of a multi-word Latin header to belong to the ERP/accounting vocabulary
+        // so "Warehouse Location" passes cleanly while "Mark Price" ("mark" not in vocab) & "John Doe" fail closed!
+        return !tokens.all { tok ->
+            tok in SAFE_ENGLISH_ACCOUNTING_HEADER_WORDS ||
+                (tok.length > 3 && tok.endsWith("s") && tok.dropLast(1) in SAFE_ENGLISH_ACCOUNTING_HEADER_WORDS)
+        }
     }
 
     fun buildZeroPiiStructuralProbe(
@@ -424,13 +437,15 @@ object Bt17UnseenSchemaMapper {
                 "Frozen mapper '${mapper.discoveredProfileId.value}' header fingerprint mismatch",
             )
         }
+        // D4-m03: Snapshot canonicalToColumnIndex ONCE into an immutable Map before SHA-256 verification and execution!
+        val colMap = mapper.canonicalToColumnIndex.toMap()
         val expectedMapperSha = computeMapperSha256(
             entityId = mapper.entityId,
             discoveredProfileId = mapper.discoveredProfileId,
             inputFormat = mapper.inputFormat,
             headerFingerprintSha256 = mapper.headerFingerprintSha256,
             discoveryProviderId = mapper.discoveryProviderId,
-            canonicalToColumnIndex = mapper.canonicalToColumnIndex,
+            canonicalToColumnIndex = colMap,
         )
         if (expectedMapperSha != mapper.mapperSha256) {
             throw OnboardingError(
@@ -438,7 +453,7 @@ object Bt17UnseenSchemaMapper {
                 "Frozen mapper '${mapper.discoveredProfileId.value}' SHA-256 verification failed",
             )
         }
-        val mapIssues = validateColumnMapStructure(mapper.canonicalToColumnIndex, hygienic.headers.size - 1)
+        val mapIssues = validateColumnMapStructure(colMap, hygienic.headers.size - 1)
         if (mapIssues.isNotEmpty()) {
             throw OnboardingError(
                 "ERR_BT17_CORRUPT_CACHED_MAPPER",
@@ -446,7 +461,6 @@ object Bt17UnseenSchemaMapper {
             )
         }
 
-        val colMap = mapper.canonicalToColumnIndex
         val lines = mutableListOf<NormalizedJournalLine>()
         var skippedSubtotals = 0
 
