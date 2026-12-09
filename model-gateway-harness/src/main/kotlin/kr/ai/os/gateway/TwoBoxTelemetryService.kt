@@ -871,7 +871,8 @@ class TwoBoxTelemetryService(
         if (isEnclaveFrozen(entityId)) {
             throw Layer0Error("ERR_ENCLAVE_FROZEN", "Entity '${entityId.value}' is halted by Application/Auto Freeze")
         }
-        val uri = validateStore3Destination(entityId, destinationUrl, nowUtc)
+        val canonicalUri = validateStore3Destination(entityId, destinationUrl, nowUtc)
+        val pinnedTargetUrl = canonicalUri.toASCIIString()
         val policy = loadEntityPolicy(entityId)
         validateBox2Envelope(
             payload = envelope,
@@ -888,7 +889,7 @@ class TwoBoxTelemetryService(
             ProxyHttpRequest(
                 entityId = entityId,
                 method = "POST",
-                targetUrl = destinationUrl,
+                targetUrl = pinnedTargetUrl,
                 bodyJson = canonicalBody,
                 gatewayControlHeaders = mapOf(
                     "X-OS-Telemetry-Boundary" to "BOX2_NUMBERS_ONLY",
@@ -919,7 +920,7 @@ class TwoBoxTelemetryService(
                     ps.setObject(1, exportId)
                     ps.setString(2, entityId.value)
                     ps.setString(3, tenantOpaqueHash)
-                    ps.setString(4, uri.host.lowercase().trimEnd('.'))
+                    ps.setString(4, canonicalUri.host)
                     ps.setString(5, schemaVersion)
                     ps.setString(6, eventKind)
                     ps.setString(7, canonicalBody)
@@ -937,7 +938,7 @@ class TwoBoxTelemetryService(
 
         return Box2ExportReceipt(
             exportId = exportId,
-            destinationHost = uri.host.lowercase().trimEnd('.'),
+            destinationHost = canonicalUri.host,
             schemaVersion = schemaVersion,
             eventKind = eventKind,
             payloadSha256 = payloadSha,
@@ -951,8 +952,14 @@ class TwoBoxTelemetryService(
         } catch (ex: Exception) {
             throw Layer0Error("ERR_INVALID_ENDPOINT_URL", "Malformed Store 3 URL: ${ex.message}")
         }
-        val host = uri.host?.lowercase()?.trimEnd('.')
+        if (uri.isOpaque) {
+            throw Layer0Error("ERR_INVALID_ENDPOINT_URL", "Store 3 URL must be hierarchical")
+        }
+        val host = uri.host?.lowercase()?.trimEnd('.')?.takeIf { it.isNotEmpty() }
             ?: throw Layer0Error("ERR_INVALID_ENDPOINT_URL", "Store 3 URL missing host: '$destinationUrl'")
+        if (uri.port == 0 || uri.port > 65535 || uri.rawAuthority?.endsWith(":") == true) {
+            throw Layer0Error("ERR_INVALID_ENDPOINT_URL", "Store 3 URL has invalid port")
+        }
         val fullLower = destinationUrl.lowercase()
 
         if (BANNED_US_LOGGING_SAAS_TOKENS.any { host.contains(it) || fullLower.contains(it) }) {
@@ -1000,7 +1007,34 @@ class TwoBoxTelemetryService(
                 "Store 3 destination '$host:$effectivePort' is not on the approved Seoul Store 3 allow-list",
             )
         }
-        return uri
+
+        if (uri.rawUserInfo != null || uri.rawAuthority?.contains('@') == true) {
+            throw Layer0Error(
+                "ERR_STORE3_ENDPOINT_PATH_FORBIDDEN",
+                "Store 3 destination URL must not contain embedded userinfo",
+            )
+        }
+        if (uri.rawQuery != null) {
+            throw Layer0Error(
+                "ERR_STORE3_ENDPOINT_PATH_FORBIDDEN",
+                "Store 3 destination URL must not contain query parameters",
+            )
+        }
+        if (uri.rawFragment != null) {
+            throw Layer0Error(
+                "ERR_STORE3_ENDPOINT_PATH_FORBIDDEN",
+                "Store 3 destination URL must not contain a URL fragment",
+            )
+        }
+        if (uri.rawPath != STORE3_INGEST_PATH || uri.path != STORE3_INGEST_PATH) {
+            throw Layer0Error(
+                "ERR_STORE3_ENDPOINT_PATH_FORBIDDEN",
+                "Store 3 destination path must be exact '$STORE3_INGEST_PATH'",
+            )
+        }
+
+        val canonicalPort = if (uri.port > 0) uri.port else -1
+        return URI(scheme, null, host, canonicalPort, STORE3_INGEST_PATH, null, null)
     }
 
     // =========================================================================
@@ -1206,6 +1240,7 @@ class TwoBoxTelemetryService(
     }
 
     companion object {
+        const val STORE3_INGEST_PATH: String = "/store3/ingest"
         private val UTC_HOUR_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH")
         private val WINDOW_UTC_HOUR_RE = Regex("""^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:00:00Z$""")
         private val TENANT_HASH_RE = Regex("""^tnt_[a-f0-9]{16,32}$""")
