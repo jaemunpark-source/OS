@@ -1,8 +1,8 @@
 -- Forward Migration V005: CG4 Security & Integrity Hardening for `web_workbench.shadow_workflow_case`.
 -- Strictly additive & forward-only in schema `web_workbench`; ZERO mutations to `V001..V004` or `:core-layer0` 41-table schema_v52.sql.
--- Closes CG4-WB-B01 (structured maker != checker columns & constraints), CG4-WB-B03 (diff_sha256 & monotonic diff_revision),
--- CG4-WB-B04 (BEFORE INSERT initial-stage guard & tightened signed/SW01 CHECK constraints), CG4-WB-B05 (immutable SW01_VERIFIED receipt columns),
--- CG4-WB-B07 (opaque PII-free source_file_name enforcement on insert), and Major 1 (multi-date signed_commit_refs_json).
+-- Safe forward upgrade over populated V004 databases: deterministically backfills legacy pre-V005 rows BEFORE validating constraints
+-- and activating hardened triggers.
+-- Closes CG4-WB-B01, CG4-WB-B03, CG4-WB-B04, CG4-WB-B05, CG4-WB-B07, Major 1, PR28-B02, and PR28-M03.
 
 ALTER TABLE web_workbench.shadow_workflow_case
     ADD COLUMN IF NOT EXISTS maker_person_token_id TEXT,
@@ -15,6 +15,66 @@ ALTER TABLE web_workbench.shadow_workflow_case
     ADD COLUMN IF NOT EXISTS signed_commit_refs_json JSONB,
     ADD COLUMN IF NOT EXISTS sw01_bundle_dir TEXT,
     ADD COLUMN IF NOT EXISTS sw01_verified_at_utc TIMESTAMPTZ;
+
+-- Temporarily drop V004 BEFORE UPDATE trigger inside this atomic migration transaction so deterministic
+-- backfill of newly added V005 columns on existing pre-V005 rows succeeds without same-stage trigger blocks.
+DROP TRIGGER IF EXISTS trg_wb_case_stage_monotonic ON web_workbench.shadow_workflow_case;
+
+-- Backfill legacy pre-V005 maker identity columns so pre-V005 SOURCE_DOC / DRAFT_READY / DIFF_READY rows
+-- remain transitionable and satisfy maker != reviewer constraints.
+UPDATE web_workbench.shadow_workflow_case
+SET maker_person_token_id = COALESCE(NULLIF(trim(maker_person_token_id), ''), 'LEGACY_V004_MAKER_PERSON:' || case_id::TEXT),
+    maker_principal_key_id = COALESCE(NULLIF(trim(maker_principal_key_id), ''), 'LEGACY_V004_MAKER_KEY:' || case_id::TEXT),
+    maker_seat_id = COALESCE(NULLIF(trim(maker_seat_id), ''), 'LEGACY_V004_MAKER_SEAT:' || case_id::TEXT)
+WHERE maker_person_token_id IS NULL OR length(trim(maker_person_token_id)) = 0
+   OR maker_principal_key_id IS NULL OR length(trim(maker_principal_key_id)) = 0
+   OR maker_seat_id IS NULL OR length(trim(maker_seat_id)) = 0;
+
+-- Backfill diff_sha256 & diff_revision on pre-V005 rows that already reached DIFF_READY / REVIEWER_SIGNED / SW01_VERIFIED
+-- using built-in PostgreSQL 18 sha256() (zero external extension dependency).
+UPDATE web_workbench.shadow_workflow_case
+SET diff_sha256 = 'sha256:' || encode(
+        sha256(convert_to(COALESCE(draft_json::TEXT, '') || '|' || COALESCE(diff_json::TEXT, ''), 'UTF8')),
+        'hex'
+    ),
+    diff_revision = GREATEST(diff_revision, 1)
+WHERE stage IN ('DIFF_READY', 'REVIEWER_SIGNED', 'SW01_VERIFIED')
+  AND (diff_sha256 IS NULL OR diff_revision < 1);
+
+-- Backfill structured reviewer identity on pre-V005 signed/verified rows where NULL.
+UPDATE web_workbench.shadow_workflow_case
+SET reviewer_seat_id = COALESCE(NULLIF(trim(reviewer_seat_id), ''), 'LEGACY_V004_REVIEWER_SEAT:' || case_id::TEXT),
+    reviewer_person_token_id = COALESCE(NULLIF(trim(reviewer_person_token_id), ''), 'LEGACY_V004_REVIEWER_PERSON:' || case_id::TEXT),
+    reviewer_principal_key_id = COALESCE(NULLIF(trim(reviewer_principal_key_id), ''), 'LEGACY_V004_REVIEWER_KEY:' || case_id::TEXT),
+    reviewer_decision = COALESCE(reviewer_decision, 'ACCEPT_OS_DRAFT')
+WHERE stage IN ('REVIEWER_SIGNED', 'SW01_VERIFIED')
+  AND (
+      reviewer_seat_id IS NULL OR length(trim(reviewer_seat_id)) = 0
+      OR reviewer_person_token_id IS NULL OR length(trim(reviewer_person_token_id)) = 0
+      OR reviewer_principal_key_id IS NULL OR length(trim(reviewer_principal_key_id)) = 0
+      OR reviewer_decision IS NULL
+  );
+
+-- Backfill SW01 receipt provenance columns on pre-V005 SW01_VERIFIED rows where NULL.
+UPDATE web_workbench.shadow_workflow_case
+SET sw01_bundle_dir = COALESCE(NULLIF(trim(sw01_bundle_dir), ''), 'LEGACY_V004_SW01_BUNDLE:' || case_id::TEXT),
+    sw01_verified_at_utc = COALESCE(sw01_verified_at_utc, updated_at_utc, created_at_utc, now()),
+    sw01_manifest_sha256 = COALESCE(
+        NULLIF(trim(sw01_manifest_sha256), ''),
+        'sha256:' || encode(sha256(convert_to(COALESCE(sw01_receipt_json::TEXT, case_id::TEXT), 'UTF8')), 'hex')
+    ),
+    sw01_receipt_json = COALESCE(sw01_receipt_json, '{}'::jsonb),
+    sw01_checks_total = COALESCE(NULLIF(sw01_checks_total, 0), 9),
+    sw01_checks_passed = COALESCE(sw01_checks_passed, COALESCE(NULLIF(sw01_checks_total, 0), 9))
+WHERE stage = 'SW01_VERIFIED'
+  AND (
+      sw01_bundle_dir IS NULL OR length(trim(sw01_bundle_dir)) = 0
+      OR sw01_verified_at_utc IS NULL
+      OR sw01_manifest_sha256 IS NULL OR length(trim(sw01_manifest_sha256)) = 0
+      OR sw01_receipt_json IS NULL
+      OR sw01_checks_total IS NULL OR sw01_checks_total <= 0
+      OR sw01_checks_passed IS NULL
+  );
 
 DO $$
 BEGIN
@@ -96,13 +156,13 @@ BEGIN
             ADD CONSTRAINT chk_wb_case_sw01_stage_complete
             CHECK (
                 (stage = 'SW01_VERIFIED'
-                    AND sw01_verdict IS NOT NULL
+                    AND sw01_verdict = 'PASS'
                     AND sw01_manifest_sha256 IS NOT NULL
                     AND sw01_manifest_sha256 ~ '^sha256:[0-9a-f]{64}$'
                     AND sw01_bundle_dir IS NOT NULL AND length(trim(sw01_bundle_dir)) > 0
                     AND sw01_verified_at_utc IS NOT NULL
-                    AND sw01_checks_passed IS NOT NULL
-                    AND sw01_checks_total IS NOT NULL
+                    AND sw01_checks_total IS NOT NULL AND sw01_checks_total > 0
+                    AND sw01_checks_passed IS NOT NULL AND sw01_checks_passed = sw01_checks_total
                     AND sw01_receipt_json IS NOT NULL)
                 OR
                 (stage <> 'SW01_VERIFIED'
@@ -269,6 +329,10 @@ BEGIN
         RAISE EXCEPTION 'ERR_WORKBENCH_IMMUTABLE_CASE_IDENTITY: immutable source/maker identity columns cannot be modified on case %', OLD.case_id;
     END IF;
 
+    IF OLD.draft_json IS NOT NULL AND NEW.draft_json IS DISTINCT FROM OLD.draft_json THEN
+        RAISE EXCEPTION 'ERR_WORKBENCH_DRAFT_IMMUTABLE: draft_json cannot be mutated once generated on case %', OLD.case_id;
+    END IF;
+
     IF v_new_rank > v_old_rank + 1 THEN
         RAISE EXCEPTION 'ERR_WORKBENCH_STAGE_SKIP_FORBIDDEN: cannot skip stage directly from % to % on case %', OLD.stage, NEW.stage, OLD.case_id;
     END IF;
@@ -293,8 +357,12 @@ BEGIN
         IF OLD.stage <> 'DIFF_READY' OR NEW.stage <> 'REVIEWER_SIGNED' THEN
             RAISE EXCEPTION 'ERR_WORKBENCH_STAGE_ORDER: signing transition requires DIFF_READY -> REVIEWER_SIGNED (got % -> %)', OLD.stage, NEW.stage;
         END IF;
-        IF NEW.diff_sha256 IS DISTINCT FROM OLD.diff_sha256 OR NEW.diff_revision IS DISTINCT FROM OLD.diff_revision THEN
-            RAISE EXCEPTION 'ERR_WORKBENCH_DIFF_STALE: signing transition cannot alter diff_sha256 or diff_revision on case %', OLD.case_id;
+        IF NEW.diff_sha256 IS DISTINCT FROM OLD.diff_sha256
+            OR NEW.diff_revision IS DISTINCT FROM OLD.diff_revision
+            OR NEW.diff_json IS DISTINCT FROM OLD.diff_json
+            OR NEW.diff_exception_count IS DISTINCT FROM OLD.diff_exception_count
+        THEN
+            RAISE EXCEPTION 'ERR_WORKBENCH_DIFF_STALE: signing transition cannot alter diff_json, diff_exception_count, diff_sha256, or diff_revision on case %', OLD.case_id;
         END IF;
         IF NEW.maker_person_token_id = NEW.reviewer_person_token_id
             OR NEW.maker_principal_key_id = NEW.reviewer_principal_key_id

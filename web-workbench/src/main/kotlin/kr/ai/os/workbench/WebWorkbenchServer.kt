@@ -90,8 +90,24 @@ class WorkbenchSessionRegistry(
 }
 
 /**
- * Short-lived, single-use, cryptographically bound step-up 2FA challenge token issued by `POST /cases/{id}/step-up`
- * (`CG4-WB-B02`). Never reusable across cases, diff revisions, decisions, sessions, or actors.
+ * Short-lived, single-use server step-up 2FA challenge issued before `POST /cases/{id}/step-up`
+ * (`PR28-B03`, `PR28-M06`). Cryptographically binds `(challengeNonce, expiresAtUtc)` into the signed
+ * hardware assertion so captured assertions can never be replayed.
+ */
+data class StepUpChallenge(
+    val challengeNonce: String,
+    val sessionId: String,
+    val caseId: UUID,
+    val diffSha256: String,
+    val diffRevision: Int,
+    val decision: ReviewerDecisionKind?,
+    val canonicalMessagePreview: String,
+    val expiresAtUtc: Instant,
+)
+
+/**
+ * Short-lived, single-use, cryptographically bound step-up 2FA grant token issued by `POST /cases/{id}/step-up`
+ * (`CG4-WB-B02`, `PR28-B03`). Never reusable across cases, diff revisions, decisions, sessions, or actors.
  */
 data class StepUpChallengeToken(
     val token: String,
@@ -121,9 +137,10 @@ class WorkbenchStepUpProof internal constructor(
 )
 
 /**
- * Server-side registry for fresh single-use step-up 2FA tokens (`CG4-WB-B02`).
- * Binds each token with HMAC-SHA256 to `(tokenId, sessionId, actor, entityId, caseId, diffSha256, diffRevision, decision, expiresAtUtc)`
- * and consumes it atomically once.
+ * Server-side registry for fresh single-use challenge-response hardware 2FA step-up tokens (`CG4-WB-B02`, `PR28-B03`).
+ * Every step-up MUST verify an ECDSA P-256 or Ed25519 signature from a registered principal hardware key over
+ * a fresh single-use server `(challenge_nonce, challenge_expires_at_epoch_ms)` bound to
+ * `(session, actor, entity, case, diff_sha256, diff_revision, decision)` — zero silent static-flag self-minting.
  */
 class WorkbenchStepUpRegistry(
     private val clock: () -> Instant = { Instant.now() },
@@ -131,12 +148,17 @@ class WorkbenchStepUpRegistry(
 ) {
     private val rng = SecureRandom()
     private val hmacKeyBytes = ByteArray(32).also { rng.nextBytes(it) }
+    private val challengesByNonce = ConcurrentHashMap<String, StoredChallenge>()
     private val grantsByTokenId = ConcurrentHashMap<String, StepUpGrant>()
     private val registeredPublicKeys = ConcurrentHashMap<String, PublicKey>()
 
     fun registerPrincipalPublicKey(principalKeyId: String, publicKey: PublicKey) {
+        require(principalKeyId.isNotBlank()) { "principalKeyId must not be blank" }
         registeredPublicKeys[principalKeyId] = publicKey
     }
+
+    fun hasRegisteredPublicKey(principalKeyId: String): Boolean =
+        registeredPublicKeys.containsKey(principalKeyId)
 
     fun canonicalAssertionMessage(
         session: WorkbenchSession,
@@ -144,9 +166,13 @@ class WorkbenchStepUpRegistry(
         diffSha256: String,
         diffRevision: Int,
         decision: ReviewerDecisionKind,
+        challengeNonce: String,
+        challengeExpiresAtUtc: Instant,
     ): ByteArray = CanonicalJson.serialize(
         linkedMapOf(
             "purpose" to "WORKBENCH_STEPUP_2FA_V1",
+            "challenge_nonce" to challengeNonce,
+            "challenge_expires_at_epoch_ms" to challengeExpiresAtUtc.toEpochMilli(),
             "session_id" to session.sessionId,
             "actor_id" to session.actor.actorId,
             "seat_id" to session.actor.seatId,
@@ -159,6 +185,19 @@ class WorkbenchStepUpRegistry(
             "decision" to decision.name,
         ),
     ).toByteArray(StandardCharsets.UTF_8)
+
+    private data class StoredChallenge(
+        val challengeNonce: String,
+        val sessionId: String,
+        val actor: ActorRef,
+        val entityId: EntityId,
+        val caseId: UUID,
+        val diffSha256: String,
+        val diffRevision: Int,
+        val decision: ReviewerDecisionKind?,
+        val expiresAtUtc: Instant,
+        val consumed: AtomicBoolean = AtomicBoolean(false),
+    )
 
     private data class StepUpGrant(
         val tokenId: String,
@@ -174,14 +213,94 @@ class WorkbenchStepUpRegistry(
         val consumed: AtomicBoolean = AtomicBoolean(false),
     )
 
+    fun issueChallenge(
+        session: WorkbenchSession,
+        caseId: UUID,
+        diffSha256: String,
+        diffRevision: Int,
+        decision: ReviewerDecisionKind? = null,
+        ttlSeconds: Long = defaultTtlSeconds,
+    ): StepUpChallenge {
+        validateReviewerIdentity(session.actor)
+        if (!session.actor.hw2faVerified) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_REVIEWER_2FA_REQUIRED",
+                "Hardware 2FA verification required before issuing step-up challenge",
+                httpStatus = 403,
+            )
+        }
+        if (!SHA256_TAGGED_REGEX.matches(diffSha256) || diffRevision < 1) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
+                "Step-up challenge requires valid diff_sha256 and diff_revision >= 1",
+                httpStatus = 403,
+            )
+        }
+        if (ttlSeconds !in 1L..MAX_TTL_SECONDS) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
+                "Step-up challenge TTL must be bounded within 1..${MAX_TTL_SECONDS}s",
+                httpStatus = 403,
+            )
+        }
+        if (!registeredPublicKeys.containsKey(session.actor.principalKeyId!!)) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
+                "Registered hardware public key required before issuing step-up 2FA challenge",
+                httpStatus = 403,
+            )
+        }
+
+        val now = clock()
+        pruneExpired(now)
+        val expiresAt = now.plusSeconds(ttlSeconds)
+        val challengeNonce = randomHex(32)
+        val stored = StoredChallenge(
+            challengeNonce = challengeNonce,
+            sessionId = session.sessionId,
+            actor = session.actor,
+            entityId = session.entityId,
+            caseId = caseId,
+            diffSha256 = diffSha256,
+            diffRevision = diffRevision,
+            decision = decision,
+            expiresAtUtc = expiresAt,
+        )
+        challengesByNonce[challengeNonce] = stored
+        val previewDecision = decision ?: ReviewerDecisionKind.ACCEPT_OS_DRAFT
+        val preview = String(
+            canonicalAssertionMessage(
+                session = session,
+                caseId = caseId,
+                diffSha256 = diffSha256,
+                diffRevision = diffRevision,
+                decision = previewDecision,
+                challengeNonce = challengeNonce,
+                challengeExpiresAtUtc = expiresAt,
+            ),
+            StandardCharsets.UTF_8,
+        )
+        return StepUpChallenge(
+            challengeNonce = challengeNonce,
+            sessionId = session.sessionId,
+            caseId = caseId,
+            diffSha256 = diffSha256,
+            diffRevision = diffRevision,
+            decision = decision,
+            canonicalMessagePreview = preview,
+            expiresAtUtc = expiresAt,
+        )
+    }
+
     fun issueStepUp(
         session: WorkbenchSession,
         caseId: UUID,
         diffSha256: String,
         diffRevision: Int,
         decision: ReviewerDecisionKind,
+        challengeNonce: String?,
+        assertionSignatureBase64: String?,
         ttlSeconds: Long = defaultTtlSeconds,
-        assertionSignatureBase64: String? = null,
     ): StepUpChallengeToken {
         validateReviewerIdentity(session.actor)
         if (!session.actor.hw2faVerified) {
@@ -201,25 +320,75 @@ class WorkbenchStepUpRegistry(
         if (ttlSeconds !in 1L..MAX_TTL_SECONDS) {
             throw WebWorkbenchError(
                 "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
-                "Step-up TTL must be bounded within 1..${MAX_TTL_SECONDS}s (got $ttlSeconds)",
+                "Step-up TTL must be bounded within 1..${MAX_TTL_SECONDS}s",
                 httpStatus = 403,
             )
         }
         val registeredPubKey = registeredPublicKeys[session.actor.principalKeyId!!]
-        if (registeredPubKey != null) {
-            verifyHardwareAssertion(
-                publicKey = registeredPubKey,
-                session = session,
-                caseId = caseId,
-                diffSha256 = diffSha256,
-                diffRevision = diffRevision,
-                decision = decision,
-                assertionSignatureBase64 = assertionSignatureBase64,
+            ?: throw WebWorkbenchError(
+                "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
+                "Registered hardware public key required for fresh cryptographic step-up verification",
+                httpStatus = 403,
             )
-        }
-
+        val cleanNonce = challengeNonce?.trim()?.ifBlank { null }
+            ?: throw WebWorkbenchError(
+                "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
+                "Fresh single-use server challenge_nonce required for step-up verification",
+                httpStatus = 403,
+            )
         val now = clock()
         pruneExpired(now)
+        val storedChallenge = challengesByNonce[cleanNonce]
+            ?: throw WebWorkbenchError(
+                "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
+                "Unknown, expired, or already consumed step-up challenge_nonce",
+                httpStatus = 403,
+            )
+        if (!storedChallenge.expiresAtUtc.isAfter(now)) {
+            challengesByNonce.remove(cleanNonce, storedChallenge)
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
+                "Step-up challenge expired",
+                httpStatus = 403,
+            )
+        }
+        val challengeMatches = storedChallenge.sessionId == session.sessionId &&
+            storedChallenge.actor == session.actor &&
+            storedChallenge.entityId == session.entityId &&
+            storedChallenge.caseId == caseId &&
+            storedChallenge.diffSha256 == diffSha256 &&
+            storedChallenge.diffRevision == diffRevision &&
+            (storedChallenge.decision == null || storedChallenge.decision == decision)
+        if (!challengeMatches) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
+                "Step-up challenge binding mismatch against (session, actor, entity, case, diff, decision)",
+                httpStatus = 403,
+            )
+        }
+        // PR28-B03 / PR28-m01: Atomically gate single-use challenge consumption BEFORE removing from map
+        // so concurrent replay of a captured assertion yields strictly 1 winner and 1 403.
+        if (!storedChallenge.consumed.compareAndSet(false, true)) {
+            throw WebWorkbenchError(
+                "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
+                "Single-use step-up challenge replay rejected",
+                httpStatus = 403,
+            )
+        }
+        challengesByNonce.remove(cleanNonce, storedChallenge)
+
+        verifyHardwareAssertion(
+            publicKey = registeredPubKey,
+            session = session,
+            caseId = caseId,
+            diffSha256 = diffSha256,
+            diffRevision = diffRevision,
+            decision = decision,
+            challengeNonce = storedChallenge.challengeNonce,
+            challengeExpiresAtUtc = storedChallenge.expiresAtUtc,
+            assertionSignatureBase64 = assertionSignatureBase64,
+        )
+
         val expiresAt = now.plusSeconds(ttlSeconds)
         val tokenId = randomHex(16)
         val macHex = computeBindingMacHex(
@@ -295,7 +464,7 @@ class WorkbenchStepUpRegistry(
             grantsByTokenId.remove(tokenId, grant)
             throw WebWorkbenchError(
                 "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
-                "Single-use step-up 2FA token expired at ${grant.expiresAtUtc}",
+                "Single-use step-up 2FA token expired",
                 httpStatus = 403,
             )
         }
@@ -335,15 +504,16 @@ class WorkbenchStepUpRegistry(
             )
         }
 
-        val removed = grantsByTokenId.remove(tokenId, grant)
-        val firstConsume = grant.consumed.compareAndSet(false, true)
-        if (!removed || !firstConsume) {
+        // PR28-m01: Atomically gate on compareAndSet BEFORE map removal so concurrent submission of the
+        // same valid token yields strictly 1 winner and 1 403.
+        if (!grant.consumed.compareAndSet(false, true)) {
             throw WebWorkbenchError(
                 "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
                 "Single-use step-up 2FA token replay rejected",
                 httpStatus = 403,
             )
         }
+        grantsByTokenId.remove(tokenId, grant)
 
         return WorkbenchStepUpProof(
             tokenId = tokenId,
@@ -361,10 +531,12 @@ class WorkbenchStepUpRegistry(
 
     fun revokeForSession(sessionId: String) {
         grantsByTokenId.entries.removeIf { it.value.sessionId == sessionId }
+        challengesByNonce.entries.removeIf { it.value.sessionId == sessionId }
     }
 
     private fun pruneExpired(now: Instant) {
         grantsByTokenId.entries.removeIf { !it.value.expiresAtUtc.isAfter(now) }
+        challengesByNonce.entries.removeIf { !it.value.expiresAtUtc.isAfter(now) }
     }
 
     private fun verifyHardwareAssertion(
@@ -374,12 +546,14 @@ class WorkbenchStepUpRegistry(
         diffSha256: String,
         diffRevision: Int,
         decision: ReviewerDecisionKind,
+        challengeNonce: String,
+        challengeExpiresAtUtc: Instant,
         assertionSignatureBase64: String?,
     ) {
         if (assertionSignatureBase64.isNullOrBlank()) {
             throw WebWorkbenchError(
                 "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
-                "Registered hardware key '${session.actor.principalKeyId}' requires cryptographic step_up_assertion signature",
+                "Registered hardware key requires cryptographic step_up_assertion signature",
                 httpStatus = 403,
             )
         }
@@ -395,11 +569,19 @@ class WorkbenchStepUpRegistry(
             "EDDSA", "ED25519" -> "Ed25519"
             else -> throw WebWorkbenchError(
                 "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
-                "Unsupported hardware key algorithm '${publicKey.algorithm}'",
+                "Unsupported hardware key algorithm",
                 httpStatus = 403,
             )
         }
-        val msg = canonicalAssertionMessage(session, caseId, diffSha256, diffRevision, decision)
+        val msg = canonicalAssertionMessage(
+            session = session,
+            caseId = caseId,
+            diffSha256 = diffSha256,
+            diffRevision = diffRevision,
+            decision = decision,
+            challengeNonce = challengeNonce,
+            challengeExpiresAtUtc = challengeExpiresAtUtc,
+        )
         val verified = runCatching {
             val sig = Signature.getInstance(alg)
             sig.initVerify(publicKey)
@@ -495,7 +677,10 @@ class WebWorkbenchServer(
     val stepUpRegistry: WorkbenchStepUpRegistry = WorkbenchStepUpRegistry(),
     private val bodyReadTimeoutMs: Long = DEFAULT_BODY_READ_TIMEOUT_MS,
 ) : Closeable {
-    private val server: HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", port), 0)
+    private val server: HttpServer = run {
+        configureTransportTimeouts()
+        HttpServer.create(InetSocketAddress("127.0.0.1", port), 0)
+    }
     private val workerIdx = AtomicInteger(0)
     private val executor = Executors.newFixedThreadPool(8) { r ->
         Thread(r, "wb-http-worker-${workerIdx.incrementAndGet()}").apply { isDaemon = true }
@@ -554,7 +739,7 @@ class WebWorkbenchServer(
                 "/api/disabled/staff-ai" -> DisabledBranchId.M4_STAFF_AI_PRE_CUTOVER
                 "/api/disabled/lane5a-live-autopost" -> DisabledBranchId.BT01_LANE5A_LIVE_AUTOPOST
                 "/api/disabled/daily-double-approval" -> DisabledBranchId.BT03_DAILY_DOUBLE_APPROVAL
-                else -> throw WebWorkbenchError("ERR_WORKBENCH_NOT_FOUND", "Unknown disabled route '$path'", 404)
+                else -> throw WebWorkbenchError("ERR_WORKBENCH_NOT_FOUND", "Unknown disabled workbench route", 404)
             }
             service.refuseDisabledBranch(branch, "route=$path")
         }
@@ -620,6 +805,7 @@ class WebWorkbenchServer(
             when {
                 method == "GET" && caseSegments.size == 2 -> {
                     val view = service.loadCaseOrThrow(caseId)
+                    val activeChallenge = maybeIssuePageStepUpChallenge(session, view)
                     sendHtml(
                         ex,
                         200,
@@ -627,6 +813,7 @@ class WebWorkbenchServer(
                             scope = service.scopeConfig,
                             c = view,
                             csrfToken = session.csrfToken,
+                            activeChallenge = activeChallenge,
                         ),
                     )
                     return
@@ -637,8 +824,8 @@ class WebWorkbenchServer(
                     val reqLive = form["lane5a_live_autopost"].equals("true", ignoreCase = true)
                     val updated = service.stage2GenerateDraft(
                         caseId = caseId,
+                        actor = session.actor,
                         requestLane5aLiveAutoPost = reqLive,
-                        actorLabel = "${session.actor.actorId}:${session.actor.seatId ?: "NO_SEAT"}",
                     )
                     if (wantsJson(ex)) {
                         sendJson(ex, 200, mapOf("case_id" to updated.caseId.toString(), "stage" to updated.stage.name, "lane5a_mode" to updated.lane5aMode))
@@ -654,7 +841,7 @@ class WebWorkbenchServer(
                     val updated = service.stage3ComputeIncumbentDiff(
                         caseId = caseId,
                         incumbentErpCsvBytes = incCsv,
-                        actorLabel = "${session.actor.actorId}:${session.actor.seatId ?: "NO_SEAT"}",
+                        actor = session.actor,
                     )
                     if (wantsJson(ex)) {
                         sendJson(
@@ -673,25 +860,29 @@ class WebWorkbenchServer(
                     }
                     return
                 }
-                method == "POST" && caseSegments.size == 3 && caseSegments[2] == "step-up" -> {
+                method == "POST" && caseSegments.size == 4 && caseSegments[2] == "step-up" && caseSegments[3] == "challenge" -> {
                     val form = parseFormUrlEncoded(String(readBoundedBody(ex, maxFormBodyBytes, requestTimedOut), StandardCharsets.UTF_8))
                     verifyCsrfToken(ex, session, form["_csrf"])
                     requireVerifiedHumanReviewer(session.actor)
-                    val decStr = form["decision"]?.ifBlank { null } ?: ReviewerDecisionKind.ACCEPT_OS_DRAFT.name
-                    val decision = ReviewerDecisionKind.entries.firstOrNull { it.name == decStr }
-                        ?: throw WebWorkbenchError("ERR_WORKBENCH_INVALID_DECISION", "Invalid reviewer decision '$decStr'", 400)
+                    val rawDec = form["decision"]?.trim()?.ifBlank { null }
+                    val decision = if (rawDec == null) {
+                        null
+                    } else {
+                        ReviewerDecisionKind.entries.firstOrNull { it.name == rawDec }
+                            ?: throw WebWorkbenchError("ERR_WORKBENCH_INVALID_DECISION", "Invalid reviewer decision", 400)
+                    }
                     val view = service.loadCaseOrThrow(caseId)
                     if (view.stage != WorkbenchStage.DIFF_READY || view.signedB1Ref != null || view.signedT3Ref != null) {
-                        throw WebWorkbenchError("ERR_WORKBENCH_STAGE_ORDER", "Case must be in unsigned DIFF_READY for step-up", 409)
+                        throw WebWorkbenchError("ERR_WORKBENCH_STAGE_ORDER", "Case must be in unsigned DIFF_READY for step-up challenge", 409)
                     }
                     val currentDiffSha = view.diffSha256
-                        ?: throw WebWorkbenchError("ERR_WORKBENCH_DIFF_STALE", "Case '$caseId' is missing diff_sha256", 409)
+                        ?: throw WebWorkbenchError("ERR_WORKBENCH_DIFF_STALE", "Case is missing diff_sha256", 409)
                     val formDiffSha = form["diff_sha256"]?.trim()?.ifBlank { null }
                     val formDiffRev = form["diff_revision"]?.trim()?.ifBlank { null }?.toIntOrNull()
                     if (formDiffSha == null || formDiffRev == null || formDiffSha != currentDiffSha || formDiffRev != view.diffRevision) {
                         throw WebWorkbenchError(
                             "ERR_WORKBENCH_DIFF_STALE",
-                            "Step-up diff binding mismatch (provided rev=$formDiffRev sha=$formDiffSha, current rev=${view.diffRevision} sha=$currentDiffSha)",
+                            "Step-up challenge diff binding mismatch against current case diff",
                             httpStatus = 409,
                         )
                     }
@@ -701,17 +892,16 @@ class WebWorkbenchServer(
                     ) {
                         throw WebWorkbenchError(
                             "ERR_WORKBENCH_MAKER_CHECKER_VIOLATION",
-                            "Case maker cannot issue step-up or sign own shadow case '$caseId'",
+                            "Case maker cannot issue step-up challenge or sign own shadow case",
                             httpStatus = 403,
                         )
                     }
-                    val challenge = stepUpRegistry.issueStepUp(
+                    val challenge = stepUpRegistry.issueChallenge(
                         session = session,
                         caseId = caseId,
                         diffSha256 = currentDiffSha,
                         diffRevision = view.diffRevision,
                         decision = decision,
-                        assertionSignatureBase64 = form["step_up_assertion"]?.trim()?.ifBlank { null },
                     )
                     if (wantsJson(ex)) {
                         sendJson(
@@ -719,11 +909,12 @@ class WebWorkbenchServer(
                             200,
                             linkedMapOf(
                                 "case_id" to caseId.toString(),
-                                "step_up_token" to challenge.token,
+                                "challenge_nonce" to challenge.challengeNonce,
+                                "challenge_expires_at_utc" to challenge.expiresAtUtc.toString(),
+                                "canonical_message" to challenge.canonicalMessagePreview,
                                 "diff_sha256" to challenge.diffSha256,
                                 "diff_revision" to challenge.diffRevision,
-                                "decision" to challenge.decision.name,
-                                "expires_at_utc" to challenge.expiresAtUtc.toString(),
+                                "decision" to challenge.decision?.name,
                             ),
                         )
                     } else {
@@ -734,7 +925,75 @@ class WebWorkbenchServer(
                                 scope = service.scopeConfig,
                                 c = view,
                                 csrfToken = session.csrfToken,
-                                activeStepUp = challenge,
+                                activeChallenge = challenge,
+                            ),
+                        )
+                    }
+                    return
+                }
+                method == "POST" && caseSegments.size == 3 && caseSegments[2] == "step-up" -> {
+                    val form = parseFormUrlEncoded(String(readBoundedBody(ex, maxFormBodyBytes, requestTimedOut), StandardCharsets.UTF_8))
+                    verifyCsrfToken(ex, session, form["_csrf"])
+                    requireVerifiedHumanReviewer(session.actor)
+                    val decStr = form["decision"]?.ifBlank { null } ?: ReviewerDecisionKind.ACCEPT_OS_DRAFT.name
+                    val decision = ReviewerDecisionKind.entries.firstOrNull { it.name == decStr }
+                        ?: throw WebWorkbenchError("ERR_WORKBENCH_INVALID_DECISION", "Invalid reviewer decision", 400)
+                    val view = service.loadCaseOrThrow(caseId)
+                    if (view.stage != WorkbenchStage.DIFF_READY || view.signedB1Ref != null || view.signedT3Ref != null) {
+                        throw WebWorkbenchError("ERR_WORKBENCH_STAGE_ORDER", "Case must be in unsigned DIFF_READY for step-up", 409)
+                    }
+                    val currentDiffSha = view.diffSha256
+                        ?: throw WebWorkbenchError("ERR_WORKBENCH_DIFF_STALE", "Case is missing diff_sha256", 409)
+                    val formDiffSha = form["diff_sha256"]?.trim()?.ifBlank { null }
+                    val formDiffRev = form["diff_revision"]?.trim()?.ifBlank { null }?.toIntOrNull()
+                    if (formDiffSha == null || formDiffRev == null || formDiffSha != currentDiffSha || formDiffRev != view.diffRevision) {
+                        throw WebWorkbenchError(
+                            "ERR_WORKBENCH_DIFF_STALE",
+                            "Step-up diff binding mismatch against current case diff",
+                            httpStatus = 409,
+                        )
+                    }
+                    if (view.makerPersonTokenId == session.actor.personTokenId ||
+                        view.makerPrincipalKeyId == session.actor.principalKeyId ||
+                        view.makerSeatId == session.actor.seatId
+                    ) {
+                        throw WebWorkbenchError(
+                            "ERR_WORKBENCH_MAKER_CHECKER_VIOLATION",
+                            "Case maker cannot issue step-up or sign own shadow case",
+                            httpStatus = 403,
+                        )
+                    }
+                    val stepUpToken = stepUpRegistry.issueStepUp(
+                        session = session,
+                        caseId = caseId,
+                        diffSha256 = currentDiffSha,
+                        diffRevision = view.diffRevision,
+                        decision = decision,
+                        challengeNonce = form["challenge_nonce"]?.trim()?.ifBlank { null },
+                        assertionSignatureBase64 = form["step_up_assertion"]?.trim()?.ifBlank { null },
+                    )
+                    if (wantsJson(ex)) {
+                        sendJson(
+                            ex,
+                            200,
+                            linkedMapOf(
+                                "case_id" to caseId.toString(),
+                                "step_up_token" to stepUpToken.token,
+                                "diff_sha256" to stepUpToken.diffSha256,
+                                "diff_revision" to stepUpToken.diffRevision,
+                                "decision" to stepUpToken.decision.name,
+                                "expires_at_utc" to stepUpToken.expiresAtUtc.toString(),
+                            ),
+                        )
+                    } else {
+                        sendHtml(
+                            ex,
+                            200,
+                            WorkbenchHtmlRenderer.renderCaseDetail(
+                                scope = service.scopeConfig,
+                                c = view,
+                                csrfToken = session.csrfToken,
+                                activeStepUp = stepUpToken,
                             ),
                         )
                     }
@@ -746,7 +1005,7 @@ class WebWorkbenchServer(
                     requireVerifiedHumanReviewer(session.actor)
                     val decStr = form["decision"]?.ifBlank { null } ?: ReviewerDecisionKind.ACCEPT_OS_DRAFT.name
                     val decision = ReviewerDecisionKind.entries.firstOrNull { it.name == decStr }
-                        ?: throw WebWorkbenchError("ERR_WORKBENCH_INVALID_DECISION", "Invalid reviewer decision '$decStr'", 400)
+                        ?: throw WebWorkbenchError("ERR_WORKBENCH_INVALID_DECISION", "Invalid reviewer decision", 400)
                     val rawStepUpToken = form["step_up_token"]?.trim()?.ifBlank { null }
                         ?: throw WebWorkbenchError(
                             "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
@@ -846,7 +1105,42 @@ class WebWorkbenchServer(
             }
         }
 
-        throw WebWorkbenchError("ERR_WORKBENCH_NOT_FOUND", "No route for $method $path", 404)
+        throw WebWorkbenchError("ERR_WORKBENCH_NOT_FOUND", "Requested workbench route not found", 404)
+    }
+
+    private fun maybeIssuePageStepUpChallenge(
+        session: WorkbenchSession,
+        view: ShadowWorkflowCaseView,
+    ): StepUpChallenge? {
+        if (view.stage != WorkbenchStage.DIFF_READY || view.signedB1Ref != null || view.signedT3Ref != null) return null
+        val diffSha = view.diffSha256 ?: return null
+        if (view.diffRevision < 1) return null
+        val actor = session.actor
+        if (actor.actorKind != ActorKind.HUMAN ||
+            !actor.hw2faVerified ||
+            actor.seatId.isNullOrBlank() ||
+            actor.personTokenId.isNullOrBlank() ||
+            actor.principalKeyId.isNullOrBlank() ||
+            actor.seatId!!.uppercase().startsWith("AI_") ||
+            actor.seatId!!.uppercase().startsWith("AGENT_")
+        ) {
+            return null
+        }
+        if (view.makerPersonTokenId == actor.personTokenId ||
+            view.makerPrincipalKeyId == actor.principalKeyId ||
+            view.makerSeatId == actor.seatId
+        ) {
+            return null
+        }
+        if (!stepUpRegistry.hasRegisteredPublicKey(actor.principalKeyId!!)) {
+            return null
+        }
+        return stepUpRegistry.issueChallenge(
+            session = session,
+            caseId = view.caseId,
+            diffSha256 = diffSha,
+            diffRevision = view.diffRevision,
+        )
     }
 
     private data class AuthenticatedRequest(
@@ -897,6 +1191,29 @@ class WebWorkbenchServer(
         return null to false
     }
 
+    private fun resolveExpectedRequestHost(ex: HttpExchange, expectedPort: Int): String {
+        val rawHostHeaders = ex.requestHeaders["Host"].orEmpty()
+        if (rawHostHeaders.size > 1) {
+            throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Duplicate Host headers rejected", 403)
+        }
+        val rawHost = rawHostHeaders.firstOrNull()?.trim() ?: return "127.0.0.1"
+        if (rawHost.isBlank() || rawHost.contains(',') || rawHost.any { it.isWhitespace() } || rawHost.contains('@') || rawHost.contains('/')) {
+            throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Malformed Host header", 403)
+        }
+        val parsed = runCatching { URI.create("http://$rawHost") }.getOrNull()
+            ?: throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Malformed Host header", 403)
+        val parsedHost = parsed.host?.lowercase()
+            ?: throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Missing Host authority", 403)
+        if (parsed.rawUserInfo != null || !parsed.rawPath.isNullOrEmpty() || parsed.rawQuery != null || parsed.rawFragment != null) {
+            throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Invalid Host authority components", 403)
+        }
+        val port = if (parsed.port >= 0) parsed.port else 80
+        if (parsedHost !in ALLOWED_LOOPBACK_HOSTS || port != expectedPort) {
+            throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Host header does not match bound workbench authority", 403)
+        }
+        return parsedHost
+    }
+
     private fun validateSameOriginUri(rawValue: String, headerName: String, expectedHost: String, expectedPort: Int) {
         if (rawValue.isBlank() ||
             rawValue.equals("null", ignoreCase = true) ||
@@ -905,7 +1222,7 @@ class WebWorkbenchServer(
         ) {
             throw WebWorkbenchError(
                 "ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH",
-                "Invalid or smuggled $headerName header '$rawValue'",
+                "Invalid or smuggled $headerName header",
                 httpStatus = 403,
             )
         }
@@ -918,11 +1235,13 @@ class WebWorkbenchServer(
             throw WebWorkbenchError("ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH", "Non-origin components forbidden in Origin header", 403)
         }
         val port = if (parsed.port >= 0) parsed.port else if (parsed.scheme.equals("https", ignoreCase = true)) 443 else 80
-        val hostOk = parsed.host.equals(expectedHost, ignoreCase = true) || parsed.host.equals("localhost", ignoreCase = true)
+        // PR28-m02: Require strict exact host match against the resolved request Host authority
+        // (never accept localhost and 127.0.0.1 interchangeably).
+        val hostOk = parsed.host.equals(expectedHost, ignoreCase = true)
         if (!parsed.scheme.equals("http", ignoreCase = true) || !hostOk || port != expectedPort) {
             throw WebWorkbenchError(
                 "ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH",
-                "Cross-origin $headerName='$rawValue' does not match workbench origin http://$expectedHost:$expectedPort",
+                "Cross-origin $headerName does not match workbench origin",
                 httpStatus = 403,
             )
         }
@@ -949,7 +1268,7 @@ class WebWorkbenchServer(
             if (secFetchSite != "same-origin" && secFetchSite != "none") {
                 throw WebWorkbenchError(
                     "ERR_WORKBENCH_CSRF_CROSS_SITE",
-                    "Cross-site request blocked by Sec-Fetch-Site='$secFetchSite'",
+                    "Cross-site request blocked by Sec-Fetch-Site policy",
                     httpStatus = 403,
                 )
             }
@@ -958,8 +1277,8 @@ class WebWorkbenchServer(
             }
         }
 
-        val expectedHost = "127.0.0.1"
         val expectedPort = boundPort()
+        val expectedHost = resolveExpectedRequestHost(ex, expectedPort)
 
         var hasValidOrigin = false
         if (rawOrigin.isNotEmpty()) {
@@ -1095,8 +1414,46 @@ class WebWorkbenchServer(
                 ),
             )
         } finally {
-            Thread.interrupted()
+            closeExchangeBounded(ex, requestTimedOut.get())
+        }
+    }
+
+    /**
+     * PR28-M01: Guard `ex.close()` against unread-body drain blocking if `ServerConfig` was initialized
+     * with a non-zero `drainAmount` before [WebWorkbenchServer] configured `sun.net.httpserver.drainAmount=0`.
+     */
+    private fun closeExchangeBounded(ex: HttpExchange, alreadyTimedOut: Boolean) {
+        Thread.interrupted()
+        val hasDeclaredBody = (ex.requestHeaders.getFirst("Content-Length")?.trim()?.toLongOrNull() ?: 0L) > 0L ||
+            !ex.requestHeaders.getFirst("Transfer-Encoding").isNullOrBlank()
+        val responseStatus = ex.responseCode
+        val needsCloseGuard = !alreadyTimedOut && hasDeclaredBody && (responseStatus >= 400 || responseStatus < 0)
+        if (!needsCloseGuard) {
             ex.close()
+            return
+        }
+        val workerThread = Thread.currentThread()
+        val closeLock = Any()
+        val closingActive = AtomicBoolean(true)
+        val closeWatchdog = timeoutScheduler.schedule(
+            {
+                synchronized(closeLock) {
+                    if (closingActive.get()) {
+                        workerThread.interrupt()
+                    }
+                }
+            },
+            minOf(bodyReadTimeoutMs, EARLY_ERROR_CLOSE_GUARD_MS),
+            TimeUnit.MILLISECONDS,
+        )
+        try {
+            ex.close()
+        } finally {
+            synchronized(closeLock) {
+                closingActive.set(false)
+                closeWatchdog.cancel(false)
+                Thread.interrupted()
+            }
         }
     }
 
@@ -1197,12 +1554,17 @@ class WebWorkbenchServer(
         ex.responseHeaders.set("X-Content-Type-Options", "nosniff")
         ex.responseHeaders.set("X-Frame-Options", "DENY")
         ex.responseHeaders.set("Cache-Control", "no-store")
-        ex.responseHeaders.set("Referrer-Policy", "no-referrer")
+        // PR28-B01: `same-origin` leaks zero referrer cross-origin while preserving real same-origin `Origin`
+        // on browser `<form method="POST">` navigations (unlike `no-referrer`, which forces `Origin: null`).
+        ex.responseHeaders.set("Referrer-Policy", "same-origin")
     }
 
     private fun sendHtml(ex: HttpExchange, status: Int, html: String) {
         val bytes = html.toByteArray(StandardCharsets.UTF_8)
         addSecurityHeaders(ex)
+        if (status >= 400) {
+            ex.responseHeaders.set("Connection", "close")
+        }
         ex.responseHeaders.set("Content-Type", "text/html; charset=utf-8")
         ex.sendResponseHeaders(status, bytes.size.toLong())
         ex.responseBody.use { it.write(bytes) }
@@ -1211,6 +1573,9 @@ class WebWorkbenchServer(
     private fun sendJson(ex: HttpExchange, status: Int, payload: Map<String, Any?>) {
         val bytes = CanonicalJson.serialize(payload).toByteArray(StandardCharsets.UTF_8)
         addSecurityHeaders(ex)
+        if (status >= 400) {
+            ex.responseHeaders.set("Connection", "close")
+        }
         ex.responseHeaders.set("Content-Type", "application/json; charset=utf-8")
         ex.sendResponseHeaders(status, bytes.size.toLong())
         ex.responseBody.use { it.write(bytes) }
@@ -1227,7 +1592,7 @@ class WebWorkbenchServer(
 
     private fun parseUuidOrThrow(raw: String): UUID =
         runCatching { UUID.fromString(raw) }.getOrElse {
-            throw WebWorkbenchError("ERR_WORKBENCH_INVALID_CASE_ID", "Invalid case UUID '$raw'", 400)
+            throw WebWorkbenchError("ERR_WORKBENCH_INVALID_CASE_ID", "Invalid case UUID format", 400)
         }
 
     private fun parseFormUrlEncoded(body: String): Map<String, String> {
@@ -1251,5 +1616,32 @@ class WebWorkbenchServer(
         const val MAX_UPLOAD_BODY_BYTES: Long = 50L * 1024L * 1024L
         const val MAX_FORM_BODY_BYTES: Long = 1L * 1024L * 1024L
         const val DEFAULT_BODY_READ_TIMEOUT_MS: Long = 10_000L
+        private const val EARLY_ERROR_CLOSE_GUARD_MS: Long = 250L
+        private val ALLOWED_LOOPBACK_HOSTS: Set<String> = setOf("127.0.0.1", "localhost")
+
+        init {
+            configureTransportTimeouts()
+        }
+
+        /**
+         * PR28-M01: Configure OpenJDK `sun.net.httpserver.ServerConfig` transport bounds before `HttpServer.create`
+         * loads `ServerConfig`: zero unread-body drain on error close (`drainAmount=0`), bounded request-header/body
+         * time (`maxReqTime=2s`) and response time (`maxRspTime=30s`) with `250ms` reaper ticks so incomplete-header
+         * slowloris sockets and unauthenticated `Content-Length` floods cannot exhaust worker threads.
+         */
+        internal fun configureTransportTimeouts() {
+            setDefaultSystemProperty("sun.net.httpserver.drainAmount", "0")
+            setDefaultSystemProperty("sun.net.httpserver.maxReqTime", "2")
+            setDefaultSystemProperty("sun.net.httpserver.maxRspTime", "30")
+            setDefaultSystemProperty("sun.net.httpserver.timerMillis", "250")
+            setDefaultSystemProperty("sun.net.httpserver.maxIdleConnections", "64")
+            setDefaultSystemProperty("jdk.httpserver.maxConnections", "128")
+        }
+
+        private fun setDefaultSystemProperty(key: String, value: String) {
+            if (System.getProperty(key) == null) {
+                System.setProperty(key, value)
+            }
+        }
     }
 }

@@ -90,6 +90,7 @@ object WorkbenchHtmlRenderer {
         c: ShadowWorkflowCaseView,
         bannerError: String? = null,
         csrfToken: String = "",
+        activeChallenge: StepUpChallenge? = null,
         activeStepUp: StepUpChallengeToken? = null,
     ): String = renderLayout(
         title = "Case ${c.caseId} — ${c.stage.name}",
@@ -169,23 +170,6 @@ object WorkbenchHtmlRenderer {
             if (c.stage == WorkbenchStage.DIFF_READY) {
                 val diffSha = c.diffSha256.orEmpty()
                 val diffRev = c.diffRevision.toString()
-                append(
-                    """
-                    <form method="POST" action="/cases/${escapeHtml(c.caseId.toString())}/step-up" data-testid="form-stage4-step-up">
-                      <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}" />
-                      <input type="hidden" name="diff_sha256" value="${escapeHtml(diffSha)}" />
-                      <input type="hidden" name="diff_revision" value="${escapeHtml(diffRev)}" />
-                      <label>Step 4a — Select Decision &amp; Verify Fresh Single-Use 2FA Step-Up:
-                        <select name="decision">
-                          <option value="ACCEPT_OS_DRAFT"${if (activeStepUp?.decision == ReviewerDecisionKind.ACCEPT_OS_DRAFT) " selected=\"selected\"" else ""}>ACCEPT_OS_DRAFT</option>
-                          <option value="ACCEPT_INCUMBENT_OVERRIDE"${if (activeStepUp?.decision == ReviewerDecisionKind.ACCEPT_INCUMBENT_OVERRIDE) " selected=\"selected\"" else ""}>ACCEPT_INCUMBENT_OVERRIDE</option>
-                          <option value="FLAG_EXCEPTION"${if (activeStepUp?.decision == ReviewerDecisionKind.FLAG_EXCEPTION) " selected=\"selected\"" else ""}>FLAG_EXCEPTION</option>
-                        </select>
-                      </label>
-                      <button type="submit" data-testid="btn-stage4-step-up">Verify Fresh 2FA Step-Up</button>
-                    </form>
-                    """.trimIndent(),
-                )
                 if (activeStepUp != null && activeStepUp.caseId == c.caseId && activeStepUp.diffSha256 == diffSha && activeStepUp.diffRevision == c.diffRevision) {
                     append(
                         """
@@ -202,13 +186,36 @@ object WorkbenchHtmlRenderer {
                         """.trimIndent(),
                     )
                 } else {
+                    val chNonce = activeChallenge?.challengeNonce.orEmpty()
+                    val chExpires = activeChallenge?.expiresAtUtc?.toString().orEmpty()
+                    val chPayloadPreview = activeChallenge?.canonicalMessagePreview.orEmpty()
                     append(
                         """
+                        <form method="POST" action="/cases/${escapeHtml(c.caseId.toString())}/step-up" data-testid="form-stage4-step-up">
+                          <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}" />
+                          <input type="hidden" name="diff_sha256" value="${escapeHtml(diffSha)}" />
+                          <input type="hidden" name="diff_revision" value="${escapeHtml(diffRev)}" />
+                          <input type="hidden" name="challenge_nonce" value="${escapeHtml(chNonce)}" />
+                          <input type="hidden" name="challenge_expires_at_utc" value="${escapeHtml(chExpires)}" />
+                          <p>Step 4a — Single-Use Hardware 2FA Challenge Nonce: <code data-testid="step-up-challenge-nonce">${escapeHtml(chNonce)}</code> (expires <code>${escapeHtml(chExpires)}</code>)</p>
+                          <pre data-testid="step-up-challenge-payload">${escapeHtml(chPayloadPreview)}</pre>
+                          <label>Select Decision:
+                            <select name="decision">
+                              <option value="ACCEPT_OS_DRAFT">ACCEPT_OS_DRAFT</option>
+                              <option value="ACCEPT_INCUMBENT_OVERRIDE">ACCEPT_INCUMBENT_OVERRIDE</option>
+                              <option value="FLAG_EXCEPTION">FLAG_EXCEPTION</option>
+                            </select>
+                          </label>
+                          <label>Hardware Key Signed Assertion (Base64 ECDSA P-256 / Ed25519 over canonical challenge payload):
+                            <input type="text" name="step_up_assertion" data-testid="input-step-up-assertion" required />
+                          </label>
+                          <button type="submit" data-testid="btn-stage4-step-up">Verify Fresh 2FA Step-Up</button>
+                        </form>
                         <form method="POST" action="/cases/${escapeHtml(c.caseId.toString())}/review" data-testid="form-stage4-review">
                           <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}" />
                           <input type="hidden" name="diff_sha256" value="${escapeHtml(diffSha)}" />
                           <input type="hidden" name="diff_revision" value="${escapeHtml(diffRev)}" />
-                          <p>Complete Step 4a fresh single-use 2FA step-up above before signing.</p>
+                          <p>Complete Step 4a cryptographic hardware 2FA step-up above before signing.</p>
                           <button type="submit" disabled="disabled" data-testid="btn-stage4-review">Sign Shadow Sample via WriteGate</button>
                         </form>
                         """.trimIndent(),

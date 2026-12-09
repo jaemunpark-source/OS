@@ -146,6 +146,13 @@ class WebWorkbenchService(
     private val periodFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM")
     private val registeredIsolatedScreens = linkedMapOf<String, IsolatedCustomerScreenSpec>()
 
+    private data class ExportedLegTuple(
+        val account: String,
+        val party: String,
+        val functionalAmount: Long,
+        val occurredOn: String,
+    )
+
     private data class DiffKey(
         val postingDate: String,
         val voucherNo: String,
@@ -378,16 +385,18 @@ class WebWorkbenchService(
 
     /**
      * Stage 2: Deterministic P2P Draft generation (`Lane 5A = SIMULATED_ONLY` per `BT-01`).
+     * Requires an authenticated active human [actor] (zero hardcoded fallback actor label).
      */
     fun stage2GenerateDraft(
         caseId: UUID,
+        actor: ActorRef,
         requestLane5aLiveAutoPost: Boolean = false,
-        actorLabel: String = "operator:acct_mgr",
         nowUtc: Instant = Instant.now(),
     ): ShadowWorkflowCaseView {
         guardScope {
             Bt05ShadowScopeGate.assertLane5aSimulatedOnly(scopeConfig, requestLane5aLiveAutoPost)
         }
+        validateOperatorActorShape(actor, "Stage 2 draft generation")
         val existing = loadCaseOrThrow(caseId)
         if (existing.stage != WorkbenchStage.SOURCE_DOC || existing.signedB1Ref != null || existing.signedT3Ref != null) {
             throw WebWorkbenchError(
@@ -403,15 +412,17 @@ class WebWorkbenchService(
         }
         val draftJson = serializeLegDtos(draftLegs)
 
-        writerPool.connection.use { conn ->
+        val updatedView = writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
                 OnboardingDatabaseBootstrap.setLocalEntityContext(conn, existing.entityId)
-                val updated = conn.prepareStatement(
+                val verifiedActor = verifyActiveOperatorSeat(conn, EntityId(existing.entityId), actor, nowUtc, "Stage 2 draft generation")
+                val row = conn.prepareStatement(
                     """
                     UPDATE web_workbench.shadow_workflow_case
                     SET stage = ?, draft_json = ?::jsonb, updated_at_utc = ?
                     WHERE case_id = ? AND entity_id = ? AND stage = 'SOURCE_DOC' AND signed_b1_ref IS NULL AND signed_t3_ref IS NULL
+                    RETURNING $CASE_SELECT_COLUMNS
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setString(1, WorkbenchStage.DRAFT_READY.name)
@@ -419,45 +430,45 @@ class WebWorkbenchService(
                     ps.setTimestamp(3, Timestamp.from(nowUtc))
                     ps.setObject(4, caseId)
                     ps.setString(5, existing.entityId)
-                    ps.executeUpdate()
-                }
-                if (updated != 1) {
-                    throw WebWorkbenchError(
-                        "ERR_WORKBENCH_STAGE_ORDER",
-                        "Case '$caseId' is no longer in unsigned SOURCE_DOC stage",
-                        409,
-                    )
-                }
+                    ps.executeQuery().use { rs -> if (rs.next()) readCaseRow(rs) else null }
+                } ?: throw WebWorkbenchError(
+                    "ERR_WORKBENCH_STAGE_ORDER",
+                    "Case '$caseId' is no longer in unsigned SOURCE_DOC stage",
+                    409,
+                )
                 insertStageAudit(
                     conn = conn,
                     caseId = caseId,
                     entityId = existing.entityId,
                     stage = WorkbenchStage.DRAFT_READY,
-                    actorLabel = actorLabel,
+                    actorLabel = "${actor.actorId}:${verifiedActor.seatId}",
                     detail = mapOf("lane5a_mode" to Firm1ShadowScopeConfig.LANE5A_SIMULATED_ONLY, "leg_count" to draftLegs.size),
                     nowUtc = nowUtc,
                 )
                 conn.commit()
+                row
             } catch (e: Throwable) {
                 runCatching { conn.rollback() }
                 throw e
             }
         }
-        return loadCaseOrThrow(caseId)
+        return updatedView
     }
 
     /**
      * Stage 3: Incumbent ERP Diff (`BT-03` primary shadow label source; surfaces diffs/exceptions only).
-     * Keys comparison rows on `(postingDate, voucherNo, accountCode, counterpartyCode)` and persists immutable
-     * `diff_sha256` with monotonically incrementing `diff_revision`.
+     * Keys comparison rows on `(postingDate, voucherNo, accountCode, counterpartyCode)`, binds BOTH `draft_json`
+     * and `diff_json` into `diff_sha256`, atomically increments `diff_revision`, and returns the updated row
+     * from the same `UPDATE ... RETURNING` transaction (`PR28-M03`, `PR28-M05`, `PR28-m03`).
      */
     fun stage3ComputeIncumbentDiff(
         caseId: UUID,
         incumbentErpCsvBytes: ByteArray,
+        actor: ActorRef,
         incumbentFileName: String = "incumbent_erp_posting.csv",
-        actorLabel: String = "operator:acct_mgr",
         nowUtc: Instant = Instant.now(),
     ): ShadowWorkflowCaseView {
+        validateOperatorActorShape(actor, "Stage 3 incumbent diff")
         val existing = loadCaseOrThrow(caseId)
         if (existing.draftLegs.isEmpty() ||
             existing.stage !in setOf(WorkbenchStage.DRAFT_READY, WorkbenchStage.DIFF_READY) ||
@@ -536,20 +547,22 @@ class WebWorkbenchService(
             )
         }
 
+        val draftCanonicalJson = serializeLegDtos(existing.draftLegs)
         val diffJson = serializeDiffDtos(diffs)
-        val diffSha256 = CanonicalJson.sha256Tagged(diffJson)
-        writerPool.connection.use { conn ->
+        val diffSha256 = computeBoundDiffSha256(draftCanonicalJson, diffJson, exceptionCount)
+        val updatedView = writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
                 OnboardingDatabaseBootstrap.setLocalEntityContext(conn, existing.entityId)
-                val newRevision = conn.prepareStatement(
+                val verifiedActor = verifyActiveOperatorSeat(conn, EntityId(existing.entityId), actor, nowUtc, "Stage 3 incumbent diff")
+                val row = conn.prepareStatement(
                     """
                     UPDATE web_workbench.shadow_workflow_case
                     SET stage = ?, diff_json = ?::jsonb, diff_exception_count = ?,
                         diff_sha256 = ?, diff_revision = diff_revision + 1, updated_at_utc = ?
                     WHERE case_id = ? AND entity_id = ? AND stage IN ('DRAFT_READY', 'DIFF_READY')
                       AND signed_b1_ref IS NULL AND signed_t3_ref IS NULL
-                    RETURNING diff_revision
+                    RETURNING $CASE_SELECT_COLUMNS
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setString(1, WorkbenchStage.DIFF_READY.name)
@@ -559,36 +572,34 @@ class WebWorkbenchService(
                     ps.setTimestamp(5, Timestamp.from(nowUtc))
                     ps.setObject(6, caseId)
                     ps.setString(7, existing.entityId)
-                    ps.executeQuery().use { rs -> if (rs.next()) rs.getInt(1) else null }
-                }
-                if (newRevision == null) {
-                    throw WebWorkbenchError(
-                        "ERR_WORKBENCH_STAGE_ORDER",
-                        "Case '$caseId' is no longer in unsigned DRAFT_READY/DIFF_READY stage",
-                        409,
-                    )
-                }
+                    ps.executeQuery().use { rs -> if (rs.next()) readCaseRow(rs) else null }
+                } ?: throw WebWorkbenchError(
+                    "ERR_WORKBENCH_STAGE_ORDER",
+                    "Case '$caseId' is no longer in unsigned DRAFT_READY/DIFF_READY stage",
+                    409,
+                )
                 insertStageAudit(
                     conn = conn,
                     caseId = caseId,
                     entityId = existing.entityId,
                     stage = WorkbenchStage.DIFF_READY,
-                    actorLabel = actorLabel,
+                    actorLabel = "${actor.actorId}:${verifiedActor.seatId}",
                     detail = mapOf(
                         "diff_row_count" to diffs.size,
                         "exception_count" to exceptionCount,
                         "diff_sha256" to diffSha256,
-                        "diff_revision" to newRevision,
+                        "diff_revision" to row.diffRevision,
                     ),
                     nowUtc = nowUtc,
                 )
                 conn.commit()
+                row
             } catch (e: Throwable) {
                 runCatching { conn.rollback() }
                 throw e
             }
         }
-        return loadCaseOrThrow(caseId)
+        return updatedView
     }
 
     /**
@@ -1020,6 +1031,7 @@ class WebWorkbenchService(
         fiscalYear: Int? = null,
         nowUtc: Instant = Instant.now(),
         preCommitTestHook: (() -> Unit)? = null,
+        postCommitTestHook: (() -> Unit)? = null,
     ): Pair<ShadowWorkflowCaseView, Sw01VerificationReport> {
         val existing = loadCaseOrThrow(caseId)
         if (existing.signedT3Ref == null ||
@@ -1053,6 +1065,8 @@ class WebWorkbenchService(
         Files.createDirectories(stagingDir)
 
         var movedToFinal = false
+        var dbCommitted = false
+        val finalReport: Sw01VerificationReport
         try {
             CpaAuditSchemaBootstrap.createAuditorReadOnlyPool(cpaCfg, poolName = "wb-sw01-auditor", maxPoolSize = 2).use { audPool ->
                 audPool.connection.use { aConn ->
@@ -1078,7 +1092,7 @@ class WebWorkbenchService(
                 caseView = existing,
                 expectedFiscalYear = derivedFiscalYear,
             )
-            val finalReport = rawReport.copy(bundleDir = finalBundleDir.toString())
+            finalReport = rawReport.copy(bundleDir = finalBundleDir.toString())
             val receiptJson = CanonicalJson.serialize(finalReport.toCanonicalMap())
             val expectedRefs = collectExpectedCommitRefs(existing)
 
@@ -1168,7 +1182,6 @@ class WebWorkbenchService(
                             )
                         }
                         WorkbenchStage.SW01_VERIFIED -> {
-                            // CG4-WB-B05: Never overwrite original sealed SW01_VERIFIED receipt columns; append audit only.
                             insertStageAudit(
                                 conn = conn,
                                 caseId = caseId,
@@ -1205,19 +1218,25 @@ class WebWorkbenchService(
                     moveStagingToFinal(stagingDir, finalBundleDir)
                     movedToFinal = true
                     conn.commit()
+                    dbCommitted = true
+                    postCommitTestHook?.invoke()
                 } catch (e: Throwable) {
-                    runCatching { conn.rollback() }
+                    if (!dbCommitted) {
+                        runCatching { conn.rollback() }
+                    }
                     throw e
                 }
             }
-            return loadCaseOrThrow(caseId) to finalReport
         } catch (e: Throwable) {
-            if (movedToFinal) {
+            if (movedToFinal && !dbCommitted) {
                 runCatching { deleteDirectoryRecursively(finalBundleDir) }.onFailure { e.addSuppressed(it) }
             }
-            runCatching { deleteDirectoryRecursively(stagingDir) }.onFailure { e.addSuppressed(it) }
+            if (!dbCommitted) {
+                runCatching { deleteDirectoryRecursively(stagingDir) }.onFailure { e.addSuppressed(it) }
+            }
             throw e
         }
+        return loadCaseOrThrow(caseId) to finalReport
     }
 
     fun listCases(): List<ShadowWorkflowCaseView> {
@@ -1300,6 +1319,14 @@ class WebWorkbenchService(
     }
 
     private fun validateMakerActorShape(actor: ActorRef) {
+        validateOperatorActorShape(actor, "Stage 1 upload", errorCode = "ERR_WORKBENCH_MAKER_IDENTITY_REQUIRED")
+    }
+
+    private fun validateOperatorActorShape(
+        actor: ActorRef,
+        stageLabel: String,
+        errorCode: String = "ERR_WORKBENCH_OPERATOR_IDENTITY_REQUIRED",
+    ) {
         if (actor.actorKind != ActorKind.HUMAN ||
             actor.seatId.isNullOrBlank() ||
             actor.personTokenId.isNullOrBlank() ||
@@ -1308,12 +1335,39 @@ class WebWorkbenchService(
             actor.seatId!!.uppercase().startsWith("AGENT_")
         ) {
             throw WebWorkbenchError(
-                "ERR_WORKBENCH_MAKER_IDENTITY_REQUIRED",
-                "Stage 1 upload requires an authenticated human actor with seatId, personTokenId, and principalKeyId",
+                errorCode,
+                "$stageLabel requires an authenticated human actor with seatId, personTokenId, and principalKeyId",
                 httpStatus = 403,
             )
         }
     }
+
+    private fun verifyActiveOperatorSeat(
+        conn: java.sql.Connection,
+        entityId: EntityId,
+        actor: ActorRef,
+        nowUtc: Instant,
+        stageLabel: String,
+    ): VerifiedSeatInfo = try {
+        WriteGate.verifyActiveHumanSeatInfo(conn, entityId, actor, nowUtc)
+    } catch (ex: Layer0Error) {
+        throw WebWorkbenchError(
+            "ERR_WORKBENCH_OPERATOR_IDENTITY_REQUIRED",
+            "$stageLabel operator identity verification failed: ${ex.code}: ${ex.message}",
+            httpStatus = 403,
+        )
+    }
+
+    internal fun computeBoundDiffSha256(draftCanonicalJson: String, diffJson: String, diffExceptionCount: Int): String =
+        CanonicalJson.sha256Tagged(
+            CanonicalJson.serialize(
+                linkedMapOf(
+                    "draft_sha256" to CanonicalJson.sha256Tagged(draftCanonicalJson),
+                    "diff_json_sha256" to CanonicalJson.sha256Tagged(diffJson),
+                    "diff_exception_count" to diffExceptionCount,
+                ),
+            ),
+        )
 
     private fun verifyShadowModuleEntitlementInTx(tx: WriteGate.WriteGateTx, entityId: EntityId) {
         val ok = tx.queryReadOnly(
@@ -1397,11 +1451,23 @@ class WebWorkbenchService(
         caseView: ShadowWorkflowCaseView,
         expectedFiscalYear: Int,
     ) {
+        val primaryB1 = caseView.signedB1Ref
+            ?: throw WebWorkbenchError(
+                "ERR_WORKBENCH_SW01_CASE_ATTESTATION_MISSING",
+                "Case '${caseView.caseId}' has no primary signed_b1_ref to attest",
+                httpStatus = 422,
+            )
+        val primaryT3 = caseView.signedT3Ref
+            ?: throw WebWorkbenchError(
+                "ERR_WORKBENCH_SW01_CASE_ATTESTATION_MISSING",
+                "Case '${caseView.caseId}' has no primary signed_t3_ref to attest",
+                httpStatus = 422,
+            )
         val expectedRefs = collectExpectedCommitRefs(caseView)
-        if (expectedRefs.isEmpty()) {
+        if (expectedRefs.isEmpty() || expectedRefs.none { it.eventId == primaryB1 && it.actId == primaryT3 }) {
             throw WebWorkbenchError(
                 "ERR_WORKBENCH_SW01_CASE_ATTESTATION_MISSING",
-                "Case '${caseView.caseId}' has no signed B1/T3 references to attest",
+                "Primary (signed_b1_ref=$primaryB1, signed_t3_ref=$primaryT3) missing from expected commit refs on case '${caseView.caseId}'",
                 httpStatus = 422,
             )
         }
@@ -1465,6 +1531,13 @@ class WebWorkbenchService(
                     httpStatus = 422,
                 )
             }
+            if (ref.occurredOn.isNotBlank() && evNode.path("occurred_on").asText() != ref.occurredOn) {
+                throw WebWorkbenchError(
+                    "ERR_WORKBENCH_SW01_CASE_ATTESTATION_MISSING",
+                    "SW01 event '$evIdStr' occurred_on '${evNode.path("occurred_on").asText()}' does not match expected '${ref.occurredOn}'",
+                    httpStatus = 422,
+                )
+            }
             val payloadNode = evNode.path("payload_json")
             if (payloadNode.path("case_id").asText() != caseView.caseId.toString()) {
                 throw WebWorkbenchError(
@@ -1477,6 +1550,22 @@ class WebWorkbenchService(
                 throw WebWorkbenchError(
                     "ERR_WORKBENCH_SW01_CASE_ATTESTATION_MISSING",
                     "SW01 event '$evIdStr' payload_json.diff_sha256_hex does not match case diff_sha256",
+                    httpStatus = 422,
+                )
+            }
+            val diffRevNode = payloadNode.path("diff_revision")
+            if (!diffRevNode.isIntegralNumber || diffRevNode.intValue() != caseView.diffRevision) {
+                throw WebWorkbenchError(
+                    "ERR_WORKBENCH_SW01_CASE_ATTESTATION_MISSING",
+                    "SW01 event '$evIdStr' payload_json.diff_revision does not match case diff_revision=${caseView.diffRevision}",
+                    httpStatus = 422,
+                )
+            }
+            val expectedDecision = caseView.reviewerDecision?.name
+            if (expectedDecision != null && payloadNode.path("reviewer_decision").asText() != expectedDecision) {
+                throw WebWorkbenchError(
+                    "ERR_WORKBENCH_SW01_CASE_ATTESTATION_MISSING",
+                    "SW01 event '$evIdStr' payload_json.reviewer_decision does not match '$expectedDecision'",
                     httpStatus = 422,
                 )
             }
@@ -1514,30 +1603,85 @@ class WebWorkbenchService(
             }
         }
 
-        if (caseView.reviewerDecision == ReviewerDecisionKind.ACCEPT_OS_DRAFT) {
-            val expectedEventToAct = expectedRefs.associate { it.eventId.toString() to it.actId.toString() }
-            val legsPath = bundleDir.resolve("b1_ledger_legs.jsonl")
-            var matchedLegs = 0
-            if (Files.isRegularFile(legsPath)) {
-                for (line in Files.readAllLines(legsPath, StandardCharsets.UTF_8)) {
-                    if (line.isBlank()) continue
-                    val n = CanonicalJson.mapper.readTree(line)
-                    val evId = n.path("event_id").asText()
-                    val expectedAct = expectedEventToAct[evId] ?: continue
-                    if (n.path("authority_act_id").asText() != expectedAct) {
-                        throw WebWorkbenchError(
-                            "ERR_WORKBENCH_SW01_CASE_ATTESTATION_MISSING",
-                            "SW01 ledger leg for event '$evId' has mismatched authority_act_id",
-                            httpStatus = 422,
-                        )
-                    }
-                    matchedLegs++
+        val expectedEventToAct = expectedRefs.associate { it.eventId.toString() to it.actId.toString() }
+        val actualLegsByEvent = linkedMapOf<String, MutableMap<ExportedLegTuple, Int>>()
+        var matchedLegs = 0
+        val legsPath = bundleDir.resolve("b1_ledger_legs.jsonl")
+        if (Files.isRegularFile(legsPath)) {
+            for (line in Files.readAllLines(legsPath, StandardCharsets.UTF_8)) {
+                if (line.isBlank()) continue
+                val n = CanonicalJson.mapper.readTree(line)
+                val evId = n.path("event_id").asText()
+                val expectedAct = expectedEventToAct[evId] ?: continue
+                if (n.path("authority_act_id").asText() != expectedAct) {
+                    throw WebWorkbenchError(
+                        "ERR_WORKBENCH_SW01_CASE_ATTESTATION_MISSING",
+                        "SW01 ledger leg for event '$evId' has mismatched authority_act_id",
+                        httpStatus = 422,
+                    )
                 }
+                val funcAmtNode = n.get("functional_amount")
+                if (funcAmtNode == null || !funcAmtNode.isIntegralNumber || !funcAmtNode.canConvertToLong()) {
+                    throw WebWorkbenchError(
+                        "ERR_WORKBENCH_SW01_CASE_ATTESTATION_MISSING",
+                        "SW01 ledger leg for event '$evId' has non-int64 functional_amount",
+                        httpStatus = 422,
+                    )
+                }
+                val partyNode = n.get("party_id")
+                val partyStr = if (partyNode != null && partyNode.isTextual) partyNode.asText() else ""
+                val tuple = ExportedLegTuple(
+                    account = n.path("account_or_bin_id").asText(),
+                    party = partyStr,
+                    functionalAmount = funcAmtNode.longValue(),
+                    occurredOn = n.path("occurred_on").asText(),
+                )
+                val bucket = actualLegsByEvent.getOrPut(evId) { linkedMapOf() }
+                bucket[tuple] = (bucket[tuple] ?: 0) + 1
+                matchedLegs++
             }
+        }
+
+        if (caseView.reviewerDecision == ReviewerDecisionKind.ACCEPT_OS_DRAFT) {
             if (matchedLegs != caseView.draftLegs.size) {
                 throw WebWorkbenchError(
                     "ERR_WORKBENCH_SW01_CASE_ATTESTATION_MISSING",
                     "SW01 bundle contains $matchedLegs statutory legs for case '${caseView.caseId}'; expected ${caseView.draftLegs.size}",
+                    httpStatus = 422,
+                )
+            }
+            val expectedByDate = caseView.draftLegs.groupBy { it.postingDate }
+            for (ref in expectedRefs) {
+                val evIdStr = ref.eventId.toString()
+                val draftSlice = if (ref.occurredOn.isNotBlank()) {
+                    expectedByDate[ref.occurredOn].orEmpty()
+                } else {
+                    caseView.draftLegs
+                }
+                val expectedMultiset = linkedMapOf<ExportedLegTuple, Int>()
+                for (l in draftSlice) {
+                    val t = ExportedLegTuple(
+                        account = l.accountCode,
+                        party = l.counterpartyCode,
+                        functionalAmount = l.signedAmountKrw,
+                        occurredOn = l.postingDate,
+                    )
+                    expectedMultiset[t] = (expectedMultiset[t] ?: 0) + 1
+                }
+                val actualMultiset = actualLegsByEvent[evIdStr] ?: emptyMap()
+                if (actualMultiset != expectedMultiset) {
+                    throw WebWorkbenchError(
+                        "ERR_WORKBENCH_SW01_CASE_ATTESTATION_MISSING",
+                        "SW01 bundle ledger leg multiset mismatch for event '$evIdStr' (expected=$expectedMultiset, actual=$actualMultiset)",
+                        httpStatus = 422,
+                    )
+                }
+            }
+        } else {
+            if (matchedLegs != 0) {
+                throw WebWorkbenchError(
+                    "ERR_WORKBENCH_SW01_CASE_ATTESTATION_MISSING",
+                    "SW01 bundle contains $matchedLegs unexpected statutory legs for non-posting decision ${caseView.reviewerDecision}",
                     httpStatus = 422,
                 )
             }
@@ -1914,6 +2058,21 @@ class WebWorkbenchService(
 
     companion object {
         const val MAX_REVIEWER_NOTE_CHARS: Int = 512
+
+        private const val CASE_SELECT_COLUMNS: String = """
+            case_id, entity_id, workflow_code, source_format, source_file_name, source_sha256,
+            stage, lane5a_mode, staff_ai_enabled, daily_double_approval_enabled,
+            total_debit_krw, total_credit_krw, voucher_count,
+            normalized_lines_json, draft_json, diff_json, diff_exception_count,
+            diff_sha256, diff_revision,
+            maker_person_token_id, maker_principal_key_id, maker_seat_id,
+            reviewer_seat_id, reviewer_person_token_id, reviewer_principal_key_id,
+            reviewer_decision, reviewer_note,
+            signed_t3_ref, signed_b1_ref, signed_commit_refs_json,
+            sw01_verdict, sw01_manifest_sha256, sw01_checks_passed, sw01_checks_total,
+            sw01_bundle_dir, sw01_verified_at_utc,
+            created_at_utc, updated_at_utc
+        """
 
         val AUDITOR_EXPORT_ROLE_TAGS: Set<String> = setOf(
             "SW01_AUDITOR",
