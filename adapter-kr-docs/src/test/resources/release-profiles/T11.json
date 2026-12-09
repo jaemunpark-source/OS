@@ -1,0 +1,26 @@
+{
+  "test_id": "T11",
+  "kind": "junit",
+  "checks": [
+    {
+      "target_module": ":adapter-kr-docs",
+      "classname": "kr.ai.os.ingest.T11LegacyHwpXlsDocxAdversarialCorpusTest",
+      "method": "test01 hostile legacy hwp v5 corpus blocks ole2 corruption nested streams zlib bombs malformed records and encrypted flags while extracting hangul deterministically"
+    },
+    {
+      "target_module": ":adapter-kr-docs",
+      "classname": "kr.ai.os.ingest.T11LegacyHwpXlsDocxAdversarialCorpusTest",
+      "method": "test02 hostile legacy xls biff8 corpus blocks truncated oversized records malformed sst and eof neutralizes formula injection and preserves triangle accounting longs"
+    },
+    {
+      "target_module": ":adapter-kr-docs",
+      "classname": "kr.ai.os.ingest.T11LegacyHwpXlsDocxAdversarialCorpusTest",
+      "method": "test03 hostile docx ooxml corpus blocks zip slip xxe billion laughs xml bombs macros and malformed xml while extracting korean paragraphs and tables deterministically"
+    },
+    {
+      "target_module": ":adapter-kr-docs",
+      "classname": "kr.ai.os.ingest.T11LegacyHwpXlsDocxAdversarialCorpusTest",
+      "method": "test04 legacy hwp xls docx corpus enforces zero floats exact integer krw parsing and cross-run determinism"
+    }
+  ]
+}

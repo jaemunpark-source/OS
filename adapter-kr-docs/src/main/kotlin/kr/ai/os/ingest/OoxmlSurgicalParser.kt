@@ -7,13 +7,16 @@ import org.w3c.dom.Element
 import org.w3c.dom.Node
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.TreeMap
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+import org.xml.sax.SAXException
 
 data class OoxmlInspection(
     val docId: String,
@@ -56,10 +59,29 @@ data class OoxmlRoundTripReport(
     val passed: Boolean,
 )
 
+data class DocxInspection(
+    val docId: String,
+    val documentPath: String,
+    val paragraphs: List<String>,
+    val tables: List<List<List<String>>>,
+    val sanitizedTables: List<List<List<String>>>,
+    val formulaInjectionNeutralizedCount: Int,
+    val extractedText: String,
+    val extractedAmountsKrw: List<Long>,
+    val xmlEntriesChecked: Int,
+    val relsTargets: Map<String, List<String>>,
+    val contentSha256: String,
+)
+
 object OoxmlSurgicalParser {
     private const val SPREADSHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    private const val WORDPROCESSING_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
     private const val REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     private val DECIMAL_TEXT_RX = Regex("""^([+-]?)(\d+)(?:\.(\d+))?$""")
+    private val DOCX_KOREAN_AMOUNT_RX = Regex(
+        """(?:[△▲▽▼+\-−－][ \t]*+(?:₩[ \t]*+)?|₩[ \t]*+)?\d{1,3}(?:,\d{3})+(?:[ \t]*+원)?""",
+    )
+    private val DOCX_SKIPPED_SUBTREES = setOf("del", "instrText", "moveFrom", "pPr", "rPr", "tblPr", "tblGrid", "tcPr", "trPr")
 
     /**
      * Pure integer/string numeric canonicalizer (zero floating-point types) aligning raw OOXML
@@ -473,5 +495,399 @@ object OoxmlSurgicalParser {
             quickLookDetail = qlDetail,
             passed = passed,
         )
+    }
+
+    private fun extractWordParagraphText(pEl: Element, maxChars: Int): String {
+        val sb = StringBuilder()
+        fun walk(node: Node) {
+            var ch = node.firstChild
+            while (ch != null) {
+                if (ch.nodeType == Node.ELEMENT_NODE) {
+                    val local = ch.localName
+                    if (local !in DOCX_SKIPPED_SUBTREES) {
+                        when (local) {
+                            "t" -> {
+                                val text = ch.textContent.orEmpty()
+                                if (sb.length + text.length > maxChars) {
+                                    throw Layer0Error(
+                                        "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+                                        "DOCX paragraph length exceeded maxCellChars=$maxChars",
+                                    )
+                                }
+                                sb.append(text)
+                            }
+                            "tab" -> {
+                                if (sb.length + 1 > maxChars) {
+                                    throw Layer0Error(
+                                        "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+                                        "DOCX paragraph length exceeded maxCellChars=$maxChars",
+                                    )
+                                }
+                                sb.append('\t')
+                            }
+                            "br", "cr" -> {
+                                if (sb.length + 1 > maxChars) {
+                                    throw Layer0Error(
+                                        "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+                                        "DOCX paragraph length exceeded maxCellChars=$maxChars",
+                                    )
+                                }
+                                sb.append('\n')
+                            }
+                            else -> walk(ch)
+                        }
+                    }
+                }
+                ch = ch.nextSibling
+            }
+        }
+        walk(pEl)
+        return CanonicalJson.normalizeNfc(sb.toString()).trim()
+    }
+
+    private fun extractWordTable(
+        tblEl: Element,
+        limits: ArchiveSecurityLimits,
+        runningRowCount: IntArray,
+    ): List<List<String>> {
+        val rows = mutableListOf<List<String>>()
+        fun collectRows(parent: Node) {
+            var ch = parent.firstChild
+            while (ch != null) {
+                if (ch.nodeType == Node.ELEMENT_NODE) {
+                    when (ch.localName) {
+                        "tr" -> {
+                            runningRowCount[0]++
+                            if (runningRowCount[0] > limits.maxCsvRows) {
+                                throw Layer0Error(
+                                    "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+                                    "DOCX table row count exceeded maxCsvRows=${limits.maxCsvRows}",
+                                )
+                            }
+                            val rowCells = mutableListOf<String>()
+                            var tcNode = ch.firstChild
+                            while (tcNode != null) {
+                                if (tcNode.nodeType == Node.ELEMENT_NODE && tcNode.localName == "tc") {
+                                    if (rowCells.size >= limits.maxCsvColumns) {
+                                        throw Layer0Error(
+                                            "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+                                            "DOCX table column count exceeded maxCsvColumns=${limits.maxCsvColumns}",
+                                        )
+                                    }
+                                    val cellLines = mutableListOf<String>()
+                                    var tcChild = tcNode.firstChild
+                                    while (tcChild != null) {
+                                        if (tcChild.nodeType == Node.ELEMENT_NODE && tcChild.localName == "p") {
+                                            val line = extractWordParagraphText(tcChild as Element, limits.maxCellChars)
+                                            if (line.isNotEmpty()) cellLines.add(line)
+                                        }
+                                        tcChild = tcChild.nextSibling
+                                    }
+                                    rowCells.add(CanonicalJson.normalizeNfc(cellLines.joinToString("\n")))
+                                }
+                                tcNode = tcNode.nextSibling
+                            }
+                            rows.add(rowCells)
+                        }
+                        "sdt", "sdtContent" -> collectRows(ch)
+                    }
+                }
+                ch = ch.nextSibling
+            }
+        }
+        collectRows(tblEl)
+        return rows
+    }
+
+    private fun sha256Text(text: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(StandardCharsets.UTF_8))
+        return digest.joinToString("") { b -> "%02x".format(b.toInt() and 0xFF) }
+    }
+
+    /**
+     * Deterministic fail-closed OOXML WordprocessingML (`.docx`) parser sharing the
+     * `ArchiveXmlSecurityGuard` firewall (Zip-Slip, symlinks, zip bombs, XXE/DOCTYPE, XML depth,
+     * `.rels` external allowlist, macro refusal) with NFC Korean paragraph/table extraction and zero floats.
+     */
+    fun inspectDocx(
+        file: File,
+        docId: String,
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
+    ): DocxInspection {
+        try {
+            ArchiveXmlSecurityGuard.validateZipArchive(file, limits)
+        } catch (ex: Layer0Error) {
+            throw ex
+        } catch (ex: Exception) {
+            throw Layer0Error("ERR_DOCX_INVALID_CONTAINER", "Invalid ZIP/DOCX container for '$docId': ${ex.message}")
+        }
+
+        val budget = ArchiveBudget(limits)
+        val zf = try {
+            ZipFile(file)
+        } catch (ex: IOException) {
+            throw Layer0Error("ERR_DOCX_INVALID_CONTAINER", "Unable to open DOCX ZIP '$docId': ${ex.message}")
+        }
+
+        zf.use { zip ->
+            var xmlChecked = 0
+            val relsTargets = linkedMapOf<String, List<String>>()
+            var resolvedDocumentPath: String? = null
+
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val e = entries.nextElement()
+                val name = ArchiveXmlSecurityGuard.validateZipEntryPath(e.name)
+                val lower = name.lowercase()
+                if (lower == "word/vbaproject.bin" || lower.endsWith("/vbaproject.bin") ||
+                    lower == "word/vbadata.xml" || lower.endsWith("/vbadata.xml")
+                ) {
+                    throw Layer0Error("ERR_DOCX_MACROS_FORBIDDEN", "Macro-enabled DOCX part rejected fail-closed: '$name'")
+                }
+                if (e.isDirectory) continue
+                val bytes = ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zip, e, budget)
+                val isXml = lower.endsWith(".xml") || lower.endsWith(".rels") ||
+                    lower.endsWith(".vml") || lower.endsWith(".svg") ||
+                    ArchiveXmlSecurityGuard.looksLikeXmlPayload(bytes)
+                if (isXml) {
+                    xmlChecked++
+                    val doc = try {
+                        parseXml(bytes, name, limits)
+                    } catch (ex: Layer0Error) {
+                        throw ex
+                    } catch (ex: SAXException) {
+                        throw Layer0Error("ERR_DOCX_MALFORMED_XML", "Malformed XML in '$name': ${ex.message}")
+                    } catch (ex: Exception) {
+                        throw Layer0Error("ERR_DOCX_MALFORMED_XML", "Failed to parse XML in '$name': ${ex.message}")
+                    }
+                    if (lower.endsWith(".rels")) {
+                        val rNodes = doc.getElementsByTagNameNS("*", "Relationship")
+                        val targets = mutableListOf<String>()
+                        val relBaseDir = name.substringBefore("/_rels/", missingDelimiterValue = "")
+                        for (i in 0 until rNodes.length) {
+                            val el = rNodes.item(i) as Element
+                            val target = el.getAttribute("Target")
+                            val targetMode = el.getAttribute("TargetMode").trim()
+                            val relType = el.getAttribute("Type").trim()
+                            if (targetMode.equals("External", ignoreCase = true)) {
+                                ArchiveXmlSecurityGuard.validateExternalRelationshipTarget(target)
+                            } else if (target.isNotBlank()) {
+                                val resolved = ArchiveXmlSecurityGuard.resolveContainedArchiveRelativeTarget(relBaseDir, target)
+                                if (name == "_rels/.rels" &&
+                                    relType.endsWith("/officeDocument", ignoreCase = true) &&
+                                    resolvedDocumentPath == null
+                                ) {
+                                    resolvedDocumentPath = resolved
+                                }
+                            }
+                            targets.add(target)
+                        }
+                        relsTargets[name] = targets
+                    }
+                }
+            }
+
+            val mainDocPath = resolvedDocumentPath ?: "word/document.xml"
+            val docEntry = zip.getEntry(mainDocPath)
+                ?: throw Layer0Error("ERR_DOCX_MISSING_DOCUMENT", "Missing WordprocessingML main part '$mainDocPath' in '$docId'")
+            val parseBudget = ArchiveBudget(limits)
+            val mainBytes = ArchiveXmlSecurityGuard.readBoundedZipEntryBytes(zip, docEntry, parseBudget)
+            val mainDoc = try {
+                parseXml(mainBytes, mainDocPath, limits)
+            } catch (ex: Layer0Error) {
+                throw ex
+            } catch (ex: Exception) {
+                throw Layer0Error("ERR_DOCX_MALFORMED_XML", "Malformed WordprocessingML document '$mainDocPath': ${ex.message}")
+            }
+
+            val rootEl = mainDoc.documentElement
+            if (rootEl == null || rootEl.localName != "document") {
+                throw Layer0Error("ERR_DOCX_MALFORMED_XML", "Expected <document> root in '$mainDocPath', got '${rootEl?.localName}'")
+            }
+            var bodyEl: Element? = null
+            var rootChild = rootEl.firstChild
+            while (rootChild != null) {
+                if (rootChild.nodeType == Node.ELEMENT_NODE && rootChild.localName == "body") {
+                    bodyEl = rootChild as Element
+                    break
+                }
+                rootChild = rootChild.nextSibling
+            }
+            if (bodyEl == null) {
+                throw Layer0Error("ERR_DOCX_MALFORMED_XML", "Missing <body> element in '$mainDocPath'")
+            }
+
+            val paragraphs = mutableListOf<String>()
+            val tables = mutableListOf<List<List<String>>>()
+            val sanitizedTables = mutableListOf<List<List<String>>>()
+            val orderedLines = mutableListOf<String>()
+            val runningTableRows = intArrayOf(0)
+            var neutralizedCount = 0
+
+            fun walkBody(container: Node) {
+                var ch = container.firstChild
+                while (ch != null) {
+                    if (ch.nodeType == Node.ELEMENT_NODE) {
+                        when (ch.localName) {
+                            "p" -> {
+                                val text = extractWordParagraphText(ch as Element, limits.maxCellChars)
+                                if (text.isNotEmpty()) {
+                                    paragraphs.add(text)
+                                    orderedLines.add(text)
+                                }
+                            }
+                            "tbl" -> {
+                                val tableRows = extractWordTable(ch as Element, limits, runningTableRows)
+                                tables.add(tableRows)
+                                val safeTable = tableRows.map { row ->
+                                    row.map { cellText ->
+                                        val s = CsvSecuritySanitizer.neutralizeCell(cellText, limits.maxCellChars)
+                                        if (s.wasNeutralized) neutralizedCount++
+                                        s.sanitized
+                                    }
+                                }
+                                sanitizedTables.add(safeTable)
+                                for (row in tableRows) {
+                                    val joined = row.filter { it.isNotEmpty() }.joinToString(" | ")
+                                    if (joined.isNotEmpty()) orderedLines.add(joined)
+                                }
+                            }
+                            "sdt", "sdtContent" -> walkBody(ch)
+                        }
+                    }
+                    ch = ch.nextSibling
+                }
+            }
+            walkBody(bodyEl)
+
+            val fullText = CanonicalJson.normalizeNfc(orderedLines.joinToString("\n"))
+            val amounts = DOCX_KOREAN_AMOUNT_RX.findAll(fullText).mapNotNull { m ->
+                runCatching { KoreanAmountParser.parseKoreanAmountMinor(m.value) }.getOrElse { null }
+            }.toList()
+
+            val digestPayload = buildString {
+                append("DOC=").append(mainDocPath).append('\n')
+                for (p in paragraphs) append("P:").append(p).append('\n')
+                for ((tIdx, tbl) in tables.withIndex()) {
+                    for ((rIdx, row) in tbl.withIndex()) {
+                        append("T").append(tIdx).append('R').append(rIdx).append(':')
+                            .append(row.joinToString("\u001F")).append('\n')
+                    }
+                }
+            }
+
+            return DocxInspection(
+                docId = docId,
+                documentPath = mainDocPath,
+                paragraphs = paragraphs,
+                tables = tables,
+                sanitizedTables = sanitizedTables,
+                formulaInjectionNeutralizedCount = neutralizedCount,
+                extractedText = fullText,
+                extractedAmountsKrw = amounts,
+                xmlEntriesChecked = xmlChecked,
+                relsTargets = relsTargets,
+                contentSha256 = sha256Text(digestPayload),
+            )
+        }
+    }
+
+    fun inspectDocxBytes(
+        rawBytes: ByteArray,
+        docId: String,
+        limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
+    ): DocxInspection {
+        if (rawBytes.size.toLong() > limits.maxTotalUncompressedBytes) {
+            throw Layer0Error("ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED", "DOCX input exceeds maxTotalUncompressedBytes")
+        }
+        val tmp = Files.createTempFile("os-docx-", ".docx").toFile()
+        return try {
+            tmp.writeBytes(rawBytes)
+            inspectDocx(tmp, docId, limits)
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    private fun escapeXmlText(raw: String): String =
+        CanonicalJson.normalizeNfc(raw)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+            .replace("'", "&apos;")
+
+    /**
+     * Deterministic builder creating a spec-compliant OOXML `.docx` document with Korean Hangul
+     * paragraphs, tables, and optional extra entries for adversarial corpus probes.
+     */
+    fun buildSyntheticDocx(
+        outFile: File,
+        paragraphs: List<String>,
+        tables: List<List<List<String>>> = emptyList(),
+        extraEntries: List<Pair<String, ByteArray>> = emptyList(),
+    ): File {
+        outFile.parentFile?.mkdirs()
+        val contentTypes = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+              <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+              <Default Extension="xml" ContentType="application/xml"/>
+              <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+            </Types>
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+        val rootRels = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+            </Relationships>
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+        val docRels = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+        val bodyXml = buildString {
+            append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+            append("""<w:document xmlns:w="$WORDPROCESSING_NS"><w:body>""")
+            for (p in paragraphs) {
+                append("""<w:p><w:r><w:t xml:space="preserve">""").append(escapeXmlText(p)).append("</w:t></w:r></w:p>")
+            }
+            for (tbl in tables) {
+                append("<w:tbl>")
+                for (row in tbl) {
+                    append("<w:tr>")
+                    for (cell in row) {
+                        append("""<w:tc><w:p><w:r><w:t xml:space="preserve">""")
+                            .append(escapeXmlText(cell))
+                            .append("</w:t></w:r></w:p></w:tc>")
+                    }
+                    append("</w:tr>")
+                }
+                append("</w:tbl>")
+            }
+            append("<w:sectPr/></w:body></w:document>")
+        }.toByteArray(StandardCharsets.UTF_8)
+
+        val entries = linkedMapOf(
+            "[Content_Types].xml" to contentTypes,
+            "_rels/.rels" to rootRels,
+            "word/_rels/document.xml.rels" to docRels,
+            "word/document.xml" to bodyXml,
+        )
+        for ((k, v) in extraEntries) {
+            entries[k] = v
+        }
+        ZipOutputStream(FileOutputStream(outFile)).use { zout ->
+            for ((name, data) in entries) {
+                val entry = ZipEntry(name).apply { time = 0L }
+                zout.putNextEntry(entry)
+                zout.write(data)
+                zout.closeEntry()
+            }
+        }
+        return outFile
     }
 }

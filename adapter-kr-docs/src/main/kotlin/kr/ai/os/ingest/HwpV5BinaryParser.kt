@@ -232,6 +232,12 @@ object HwpV5BinaryParser {
     }
 
     internal fun decodeParaTextUtf16Le(payload: ByteArray): String {
+        if (payload.size % 2 != 0) {
+            throw Layer0Error(
+                "ERR_HWP_MALFORMED_RECORD",
+                "Truncated odd-byte UTF-16LE HWP PARA_TEXT payload: size=${payload.size}",
+            )
+        }
         val sb = StringBuilder(payload.size / 2)
         val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
         val charCount = payload.size / 2
@@ -272,7 +278,8 @@ object HwpV5BinaryParser {
         docId: String,
         limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
     ): HwpV5Inspection {
-        val rawBytes = ArchiveXmlSecurityGuard.readBoundedFileBytes(file, limits.maxOle2TotalBytes)
+        val effectiveTotalCap = minOf(limits.maxOle2TotalBytes, limits.maxTotalUncompressedBytes)
+        val rawBytes = ArchiveXmlSecurityGuard.readBoundedFileBytes(file, effectiveTotalCap)
         return inspectBytes(rawBytes, docId, limits)
     }
 
@@ -281,7 +288,9 @@ object HwpV5BinaryParser {
         docId: String,
         limits: ArchiveSecurityLimits = ArchiveSecurityLimits.DEFAULT,
     ): HwpV5Inspection {
-        if (rawBytes.size.toLong() > limits.maxOle2TotalBytes) {
+        val effectiveStreamCap = minOf(limits.maxOle2StreamBytes, limits.maxEntryUncompressedBytes)
+        val effectiveTotalCap = minOf(limits.maxOle2TotalBytes, limits.maxTotalUncompressedBytes)
+        if (rawBytes.size.toLong() > effectiveTotalCap) {
             throw Layer0Error("ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED", "HWP input exceeds maxOle2TotalBytes")
         }
         if (!hasOle2Magic(rawBytes)) {
@@ -289,8 +298,10 @@ object HwpV5BinaryParser {
         }
 
         val effectiveLimits = limits.copy(
-            maxEntryUncompressedBytes = limits.maxOle2StreamBytes,
-            maxTotalUncompressedBytes = limits.maxOle2TotalBytes,
+            maxOle2StreamBytes = effectiveStreamCap,
+            maxOle2TotalBytes = effectiveTotalCap,
+            maxEntryUncompressedBytes = effectiveStreamCap,
+            maxTotalUncompressedBytes = effectiveTotalCap,
         )
         val budget = ArchiveBudget(effectiveLimits)
 
@@ -315,7 +326,7 @@ object HwpV5BinaryParser {
             }
             val headerEntry = root.getEntryCaseInsensitive("FileHeader") as? DocumentEntry
                 ?: throw Layer0Error("ERR_HWP_INVALID_HEADER", "FileHeader is not a document stream")
-            val headerBytes = readBoundedOle2Document(headerEntry, "FileHeader", limits, budget)
+            val headerBytes = readBoundedOle2Document(headerEntry, "FileHeader", effectiveLimits, budget)
             val header = parseFileHeader(headerBytes)
 
             if (header.encrypted || header.certEncrypted) {
@@ -330,21 +341,20 @@ object HwpV5BinaryParser {
 
             if (root.hasEntryCaseInsensitive("DocInfo")) {
                 val docInfoEntry = root.getEntryCaseInsensitive("DocInfo") as? DocumentEntry
-                if (docInfoEntry != null) {
-                    val rawDocInfo = readBoundedOle2Document(docInfoEntry, "DocInfo", limits, budget)
-                    val docInfoStream = if (header.compressed) {
-                        ArchiveXmlSecurityGuard.inflateBounded(rawDocInfo, true, "DocInfo", budget.limits, budget)
-                    } else {
-                        rawDocInfo
-                    }
-                    decodeTaggedRecords(docInfoStream, "DocInfo")
+                    ?: throw Layer0Error("ERR_HWP_MALFORMED_RECORD", "DocInfo is not a document stream")
+                val rawDocInfo = readBoundedOle2Document(docInfoEntry, "DocInfo", effectiveLimits, budget)
+                val docInfoStream = if (header.compressed) {
+                    ArchiveXmlSecurityGuard.inflateBounded(rawDocInfo, true, "DocInfo", budget.limits, budget)
+                } else {
+                    rawDocInfo
                 }
+                decodeTaggedRecords(docInfoStream, "DocInfo")
             }
 
             val previewText = if (root.hasEntryCaseInsensitive("PrvText")) {
                 val prvEntry = root.getEntryCaseInsensitive("PrvText") as? DocumentEntry
                 if (prvEntry != null) {
-                    val prvBytes = readBoundedOle2Document(prvEntry, "PrvText", limits, budget)
+                    val prvBytes = readBoundedOle2Document(prvEntry, "PrvText", effectiveLimits, budget)
                     CanonicalJson.normalizeNfc(String(prvBytes, StandardCharsets.UTF_16LE).trimEnd('\u0000'))
                 } else {
                     ""
@@ -361,7 +371,7 @@ object HwpV5BinaryParser {
                     while (bIter.hasNext()) {
                         val bEntry = bIter.next()
                         if (bEntry is DocumentEntry) {
-                            val bBytes = readBoundedOle2Document(bEntry, "BinData/${bEntry.name}", limits, budget)
+                            val bBytes = readBoundedOle2Document(bEntry, "BinData/${bEntry.name}", effectiveLimits, budget)
                             val crc = CRC32().apply { update(bBytes) }.value
                             binDataCrcs["BinData/${bEntry.name}"] = crc
                         }
@@ -376,14 +386,29 @@ object HwpV5BinaryParser {
                 ?: throw Layer0Error("ERR_HWP_MISSING_BODYTEXT", "BodyText is not an OLE2 directory")
 
             val sectionEntries = mutableListOf<Pair<Int, DocumentEntry>>()
+            val seenSectionIndices = HashSet<Int>()
             val sIter = bodyDir.entries
             while (sIter.hasNext()) {
                 val entry = sIter.next()
                 val m = SECTION_NAME_RX.matchEntire(entry.name)
-                if (m != null && entry is DocumentEntry) {
+                if (m != null) {
+                    if (entry !is DocumentEntry) {
+                        throw Layer0Error(
+                            "ERR_HWP_MALFORMED_RECORD",
+                            "HWP BodyText '${entry.name}' must be a document stream, not a directory",
+                        )
+                    }
                     val secNo = m.groupValues[1].toIntOrNull()
                         ?: throw Layer0Error("ERR_HWP_MALFORMED_RECORD", "Invalid HWP section index '${entry.name}'")
+                    if (!seenSectionIndices.add(secNo)) {
+                        throw Layer0Error("ERR_HWP_MALFORMED_RECORD", "Duplicate HWP section index $secNo ('${entry.name}')")
+                    }
                     sectionEntries.add(secNo to entry)
+                } else if (entry is DirectoryEntry) {
+                    throw Layer0Error(
+                        "ERR_HWP_MALFORMED_RECORD",
+                        "Unexpected nested directory '${entry.name}' inside HWP BodyText",
+                    )
                 }
             }
             sectionEntries.sortBy { it.first }
@@ -400,11 +425,14 @@ object HwpV5BinaryParser {
 
             for ((secIdx, docEntry) in sectionEntries) {
                 val streamName = "BodyText/Section$secIdx"
-                val rawSec = readBoundedOle2Document(docEntry, streamName, limits, budget)
+                val rawSec = readBoundedOle2Document(docEntry, streamName, effectiveLimits, budget)
                 val secBytes = if (header.compressed) {
                     ArchiveXmlSecurityGuard.inflateBounded(rawSec, true, streamName, budget.limits, budget)
                 } else {
                     rawSec
+                }
+                if (secBytes.isEmpty()) {
+                    throw Layer0Error("ERR_HWP_MALFORMED_RECORD", "Empty HWP section stream '$streamName'")
                 }
                 val records = decodeTaggedRecords(secBytes, streamName)
                 recordCount += records.size

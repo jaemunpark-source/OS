@@ -482,11 +482,22 @@ object ArchiveXmlSecurityGuard {
                     throw Layer0Error("ERR_ARCHIVE_DUPLICATE_ENTRY", "Duplicate ZIP entry rejected: '${entry.name}'")
                 }
                 if (entry.isDirectory) continue
+                if (entry.compressedSize > file.length()) {
+                    throw Layer0Error(
+                        "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+                        "Forged compressedSize=${entry.compressedSize} exceeds archive length=${file.length()} for '${entry.name}'",
+                    )
+                }
                 if (entry.size > limits.maxEntryUncompressedBytes) {
                     throw Layer0Error(
                         "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
                         "Declared entry size=${entry.size} exceeds maxEntryUncompressedBytes=${limits.maxEntryUncompressedBytes} for '${entry.name}'",
                     )
+                }
+                val compressedHint = when {
+                    entry.compressedSize > 0L -> entry.compressedSize
+                    entry.method == ZipEntry.DEFLATED -> 1L
+                    else -> -1L
                 }
                 val bytes = zf.getInputStream(entry).use { input ->
                     readBoundedStreamBytes(
@@ -494,7 +505,7 @@ object ArchiveXmlSecurityGuard {
                         maxBytes = limits.maxEntryUncompressedBytes,
                         context = entry.name,
                         budget = budget,
-                        compressedSizeHint = entry.compressedSize,
+                        compressedSizeHint = compressedHint,
                         limits = limits,
                     )
                 }
@@ -538,11 +549,22 @@ object ArchiveXmlSecurityGuard {
                     throw Layer0Error("ERR_ARCHIVE_DUPLICATE_ENTRY", "Duplicate ZIP entry rejected: '${entry.name}'")
                 }
                 if (entry.isDirectory) continue
+                if (entry.compressedSize > zipBytes.size.toLong()) {
+                    throw Layer0Error(
+                        "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
+                        "Forged compressedSize=${entry.compressedSize} exceeds archive length=${zipBytes.size} for '${entry.name}'",
+                    )
+                }
                 if (entry.size > limits.maxEntryUncompressedBytes) {
                     throw Layer0Error(
                         "ERR_ARCHIVE_BOMB_LIMIT_EXCEEDED",
                         "Declared entry size=${entry.size} exceeds maxEntryUncompressedBytes=${limits.maxEntryUncompressedBytes} for '${entry.name}'",
                     )
+                }
+                val compressedHint = when {
+                    entry.compressedSize > 0L -> entry.compressedSize
+                    entry.method == ZipEntry.DEFLATED -> 1L
+                    else -> -1L
                 }
                 val data = zf.getInputStream(entry).use { input ->
                     readBoundedStreamBytes(
@@ -550,7 +572,7 @@ object ArchiveXmlSecurityGuard {
                         maxBytes = limits.maxEntryUncompressedBytes,
                         context = entry.name,
                         budget = budget,
-                        compressedSizeHint = entry.compressedSize,
+                        compressedSizeHint = compressedHint,
                         limits = limits,
                     )
                 }
