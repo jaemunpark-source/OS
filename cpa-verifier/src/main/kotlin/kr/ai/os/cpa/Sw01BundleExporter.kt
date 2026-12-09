@@ -30,8 +30,16 @@ object Sw01BundleExporter {
         entityId: EntityId,
         fiscalYear: Int,
         outputDir: Path,
+    ): Sw01ExportSummary = CpaAuditSchemaBootstrap.withAuditorEntityContext(auditorConn, entityId) {
+        exportBundleScoped(auditorConn, entityId, fiscalYear, outputDir)
+    }
+
+    private fun exportBundleScoped(
+        auditorConn: Connection,
+        entityId: EntityId,
+        fiscalYear: Int,
+        outputDir: Path,
     ): Sw01ExportSummary {
-        Tx05aPbcPackager.assertAuditorReadOnlyConnection(auditorConn)
         Files.createDirectories(outputDir)
         Files.createDirectories(outputDir.resolve("pii_governance"))
         Files.createDirectories(outputDir.resolve("raw_voucher_blobs"))

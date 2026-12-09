@@ -73,7 +73,8 @@ SELECT
     e.extracted_facts_json,
     e.authority_act_id
 FROM public.event e
-WHERE lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
+WHERE e.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
   AND e.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND NOT (e.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
   AND NOT (COALESCE(e.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED'])
@@ -146,7 +147,8 @@ JOIN public.event e
   ON e.entity_id = l.entity_id
  AND e.attributed_period = l.attributed_period
  AND e.event_id = l.event_id
-WHERE l.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
+WHERE l.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND l.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
   AND e.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND NOT (e.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
@@ -186,7 +188,8 @@ JOIN public.event e
   ON e.entity_id = g.entity_id
  AND e.attributed_period = g.attributed_period
  AND e.event_id = g.event_id
-WHERE lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
+WHERE g.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
   AND e.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND NOT (e.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
   AND NOT (COALESCE(e.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED'])
@@ -247,7 +250,8 @@ JOIN public.event e
   ON e.entity_id = a.entity_id
  AND e.attributed_period = a.attributed_period
  AND e.event_id = a.event_id
-WHERE lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
+WHERE a.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
   AND e.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND NOT (e.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
   AND NOT (COALESCE(e.derived_wall_set, ARRAY[]::TEXT[]) && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL', 'PII_RESTRICTED'])
@@ -307,7 +311,8 @@ JOIN public.event e
   ON e.entity_id = r.entity_id
  AND e.attributed_period = r.attributed_period
  AND e.event_id = r.event_id
-WHERE r.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
+WHERE r.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND r.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
   AND e.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND NOT (e.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
@@ -343,7 +348,8 @@ FROM public.evidence_object eo
 JOIN t3.sealed_act a
   ON a.act_id = eo.authority_act_id
  AND a.entity_id = eo.entity_id
-WHERE lower(a.chain_id) NOT LIKE 'hr_%' AND lower(a.chain_id) NOT LIKE 'class0_hr%'
+WHERE eo.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND lower(a.chain_id) NOT LIKE 'hr_%' AND lower(a.chain_id) NOT LIKE 'class0_hr%'
   AND eo.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND NOT (eo.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
   AND (
@@ -377,7 +383,8 @@ SELECT
     h.key_state_smt_root_sha256,
     h.fork_halted
 FROM t3.entity_chain_head h
-WHERE lower(h.chain_id) NOT LIKE 'hr_%' AND lower(h.chain_id) NOT LIKE 'class0_hr%';
+WHERE h.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND lower(h.chain_id) NOT LIKE 'hr_%' AND lower(h.chain_id) NOT LIKE 'class0_hr%';
 
 CREATE OR REPLACE VIEW audit_ro.v_t3_sealed_acts
 WITH (security_barrier = true) AS
@@ -418,7 +425,8 @@ SELECT
     a.recorded_at_utc,
     a.shipped_external
 FROM t3.sealed_act a
-WHERE lower(a.chain_id) NOT LIKE 'hr_%' AND lower(a.chain_id) NOT LIKE 'class0_hr%'
+WHERE a.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND lower(a.chain_id) NOT LIKE 'hr_%' AND lower(a.chain_id) NOT LIKE 'class0_hr%'
   AND (
       a.act_kind NOT IN ('SYS:PERSON_PII_ERASURE', 'SIGN:PERSON_PII_ERASURE', 'SYS:ERASE_PERSON_PII')
       OR (
@@ -455,7 +463,8 @@ SELECT
     row_id, entity_id, jurisdiction_code, functional_currency, functional_minor_unit_scale,
     external_reg_ids_json, iana_timezone, fiscal_year_end_mmdd, subledger_modes_json,
     required_packs, attributes_json, valid_from_seq, valid_to_seq
-FROM public.t1_legal_entity;
+FROM public.t1_legal_entity
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
 
 CREATE OR REPLACE VIEW audit_ro.v_t1_counterparty
 WITH (security_barrier = true) AS
@@ -463,21 +472,24 @@ SELECT
     row_id, party_id, entity_id, external_reg_ids_json, canonical_name,
     alias_names, party_roles, bank_master_ref, attributes_json,
     valid_from_seq, valid_to_seq
-FROM public.t1_counterparty;
+FROM public.t1_counterparty
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
 
 CREATE OR REPLACE VIEW audit_ro.v_t1_item
 WITH (security_barrier = true) AS
 SELECT
     row_id, item_id, entity_id, sku_code, alias_skus, unit_of_measure,
     unit_scale, default_fence_tags, attributes_json, valid_from_seq, valid_to_seq
-FROM public.t1_item;
+FROM public.t1_item
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
 
 CREATE OR REPLACE VIEW audit_ro.v_t1_book
 WITH (security_barrier = true) AS
 SELECT
     row_id, entity_id, book_id, book_kind, base_book_id, currency_code,
     valid_from_seq, valid_to_seq
-FROM public.t1_book;
+FROM public.t1_book
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
 
 CREATE OR REPLACE VIEW audit_ro.v_periods
 WITH (security_barrier = true) AS
@@ -486,7 +498,8 @@ SELECT
     correction_window_json, filings_json, legs_merkle_root_sha256,
     acts_merkle_root_sha256, ers_archive_root_sha256, closed_at_seq,
     valid_from_seq, valid_to_seq
-FROM public.period;
+FROM public.period
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
 
 CREATE OR REPLACE VIEW audit_ro.v_t1_org_seats
 WITH (security_barrier = true) AS
@@ -494,14 +507,16 @@ SELECT
     row_id, seat_id, entity_id, seat_code, seat_kind, parent_edges_json,
     compartment_ids, role_tags, quorum_fn_id, external_privilege_tags,
     status, valid_from_seq, valid_to_seq
-FROM public.t1_org_seat;
+FROM public.t1_org_seat
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
 
 CREATE OR REPLACE VIEW audit_ro.v_t1_seat_holdings
 WITH (security_barrier = true) AS
 SELECT
     row_id, holding_id, entity_id, seat_id, person_token_id, principal_key_id,
     holding_type, effective_from_utc, valid_to_utc, valid_from_seq, valid_to_seq
-FROM public.t1_seat_holding;
+FROM public.t1_seat_holding
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
 
 CREATE OR REPLACE VIEW audit_ro.v_t1_entity_pack_pins
 WITH (security_barrier = true) AS
@@ -509,7 +524,8 @@ SELECT
     row_id, entity_id, pack_id, pack_semver, manifest_sha256,
     ir_ast_json, smt_proof_receipt_json, source_artifact_evidence_id,
     status, valid_from_seq, valid_to_seq
-FROM public.t1_entity_pack_pin;
+FROM public.t1_entity_pack_pin
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
 
 CREATE OR REPLACE VIEW audit_ro.v_b3a_policy_rules
 WITH (security_barrier = true) AS
@@ -521,7 +537,8 @@ SELECT
     effective_occurred_to, statutory_citation_ref, overrides_rule_ids,
     predicate_json, effect_json, phase_rank, valid_from_seq, valid_to_seq
 FROM public.b3a_policy_rule
-WHERE NOT (compartment_ids && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL']);
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND NOT (compartment_ids && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL']);
 
 CREATE OR REPLACE VIEW audit_ro.v_b3a_authority_matrix
 WITH (security_barrier = true) AS
@@ -529,7 +546,8 @@ SELECT
     row_id, entity_id, seat_id, org_unit_id, pack_id, record_type, transition_edge,
     max_amount_minor, max_24h_amount_minor, currency_code, minor_unit_scale,
     valid_from_seq, valid_to_seq
-FROM public.b3a_authority_matrix;
+FROM public.b3a_authority_matrix
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
 
 -- ============================================================================
 -- PII GOVERNANCE ZERO-PII / ZERO-DEK-MATERIAL SECURITY-BARRIER VIEWS
@@ -555,7 +573,8 @@ SELECT
     d.vault_state,
     d.created_at_utc
 FROM pii_vault.dek d
-WHERE d.vault_state = 'ACTIVE'
+WHERE d.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND d.vault_state = 'ACTIVE'
   AND d.wrapped_by_epoch_key_b64 IS NOT NULL
   AND (
       (
@@ -653,7 +672,8 @@ FROM pii_vault.deletion_certificate c
 INNER JOIN t3.sealed_act a
   ON a.act_id = c.authority_act_id
  AND a.entity_id = c.entity_id
-WHERE lower(a.chain_id) NOT LIKE 'hr_%'
+WHERE c.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND lower(a.chain_id) NOT LIKE 'hr_%'
   AND lower(a.chain_id) NOT LIKE 'class0_hr%'
   AND (
       c.target_kind <> 'PERSON_PII'
@@ -700,7 +720,8 @@ SELECT
     h.active,
     h.created_at_utc
 FROM pii_vault.legal_hold h
-WHERE NOT EXISTS (
+WHERE h.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND NOT EXISTS (
     SELECT 1
     FROM public.event e
     WHERE h.target_kind = 'EVENT'
@@ -819,7 +840,8 @@ SELECT
     l.sealed_hour_bucket,
     l.accessed_at_utc,
     l.entry_sha256
-FROM pii_vault.read_access_log l;
+FROM pii_vault.read_access_log l
+WHERE l.entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
 
 -- ============================================================================
 -- LEAST-PRIVILEGE ROLE WALLS & DOS HARDENING (m-01 TEMP, m-02 advisory locks)

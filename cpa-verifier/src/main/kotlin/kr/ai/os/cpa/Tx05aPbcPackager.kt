@@ -186,8 +186,16 @@ object Tx05aPbcPackager {
         entityId: EntityId,
         fiscalYear: Int,
         outputDir: Path,
+    ): PbcTieOutReport = CpaAuditSchemaBootstrap.withAuditorEntityContext(auditorConn, entityId) {
+        generatePackageScoped(auditorConn, entityId, fiscalYear, outputDir)
+    }
+
+    private fun generatePackageScoped(
+        auditorConn: Connection,
+        entityId: EntityId,
+        fiscalYear: Int,
+        outputDir: Path,
     ): PbcTieOutReport {
-        assertAuditorReadOnlyConnection(auditorConn)
         Files.createDirectories(outputDir)
         val asOfDate = LocalDate.of(fiscalYear, 12, 31)
         val fyPrefix = "$fiscalYear-"
