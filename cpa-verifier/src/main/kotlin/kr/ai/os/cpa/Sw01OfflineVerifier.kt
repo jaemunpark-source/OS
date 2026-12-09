@@ -1062,14 +1062,27 @@ object Sw01OfflineVerifier {
                         actMeta.containsKey("policy_epoch") ||
                         actMeta.containsKey("policy_epoch_before")
                     if (actPolicyEvs.isNotEmpty()) {
+                        // PR30-B01: Enforce authorized policy_epoch basis, strict +1 transition (except initial genesis=1), and overflow safety.
+                        if (authBasis !in Sw01CanonicalHash.POLICY_EPOCH_AUTHORITY_BASES) {
+                            errs.add(
+                                VerificationDefect(
+                                    "CHK-03",
+                                    "ERR_POLICY_EPOCH_UNAUTHORIZED",
+                                    "Act $aid sys.policy_epoch authority_basis='$authBasis' is not authorized to bump policy_epoch",
+                                    aid,
+                                ),
+                            )
+                        }
                         for (pev in actPolicyEvs) {
                             val evEpoch = optLong(requireMap(pev["payload_json"], "sys.policy_epoch.payload_json")["policy_epoch"])
-                            if (evEpoch == null || evEpoch < expectedPolicyEpoch) {
+                            val isInitialGenesis = (t3Seq == 1L && expectedPolicyEpoch == 1L && evEpoch == 1L)
+                            val nextEpoch = if (expectedPolicyEpoch == Long.MAX_VALUE) null else expectedPolicyEpoch + 1L
+                            if (evEpoch == null || (!isInitialGenesis && (nextEpoch == null || evEpoch != nextEpoch))) {
                                 errs.add(
                                     VerificationDefect(
                                         "CHK-03",
                                         "ERR_POLICY_EPOCH_TRANSITION_INVALID",
-                                        "Act $aid sys.policy_epoch invalid transition $expectedPolicyEpoch -> $evEpoch",
+                                        "Act $aid sys.policy_epoch invalid transition $expectedPolicyEpoch -> $evEpoch (strict +1 required without overflow)",
                                         aid,
                                     ),
                                 )
@@ -1104,12 +1117,13 @@ object Sw01OfflineVerifier {
                             val bumpedFlag = actMeta["policy_epoch_bumped"] as? Boolean
                             val beforeEpoch = optLong(actMeta["policy_epoch_before"])
                             val afterEpoch = optLong(actMeta["policy_epoch"])
-                            if (bumpedFlag != true || beforeEpoch != expectedPolicyEpoch || afterEpoch != expectedPolicyEpoch + 1L) {
+                            val nextEpoch = if (expectedPolicyEpoch == Long.MAX_VALUE) null else expectedPolicyEpoch + 1L
+                            if (bumpedFlag != true || beforeEpoch != expectedPolicyEpoch || nextEpoch == null || afterEpoch != nextEpoch) {
                                 errs.add(
                                     VerificationDefect(
                                         "CHK-03",
                                         "ERR_POLICY_EPOCH_TRANSITION_INVALID",
-                                        "Act $aid invalid sealed policy_epoch transition (flag=$bumpedFlag, before=$beforeEpoch, after=$afterEpoch, expected=$expectedPolicyEpoch->${expectedPolicyEpoch + 1L})",
+                                        "Act $aid invalid sealed policy_epoch transition (flag=$bumpedFlag, before=$beforeEpoch, after=$afterEpoch, expected=$expectedPolicyEpoch->$nextEpoch)",
                                         aid,
                                     ),
                                 )
@@ -1118,7 +1132,19 @@ object Sw01OfflineVerifier {
                             }
                         }
                     } else if (coreSeatEpochEventsByActId[aid].orEmpty().isNotEmpty() && authBasis in setOf("SYS_HANDOVER", "SYS_ABOLISH")) {
-                        expectedPolicyEpoch += coreSeatEpochEventsByActId[aid].orEmpty().size.toLong()
+                        val delta = coreSeatEpochEventsByActId[aid].orEmpty().size.toLong()
+                        if (delta < 0L || expectedPolicyEpoch > Long.MAX_VALUE - delta) {
+                            errs.add(
+                                VerificationDefect(
+                                    "CHK-03",
+                                    "ERR_POLICY_EPOCH_TRANSITION_INVALID",
+                                    "Act $aid policy_epoch overflow on $authBasis (+$delta from $expectedPolicyEpoch)",
+                                    aid,
+                                ),
+                            )
+                        } else {
+                            expectedPolicyEpoch += delta
+                        }
                     }
 
                     val recomputed = Sw01CanonicalHash.computeT3EntrySha256(

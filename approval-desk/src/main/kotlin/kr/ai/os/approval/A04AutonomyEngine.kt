@@ -89,10 +89,18 @@ class A04AutonomyEngine(
         }
         val isMaterial = hadReversal && (reversalWonMinor >= MATERIAL_REVERSAL_FLOOR_KRW || isStatutoryOrSafetyBreach)
         val outcomeId = UUID.randomUUID()
+        val normDiversityKey = CanonicalJson.normalizeNfc(diversityKey).trim()
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
                 ApprovalDeskRls.setEntityContextInTx(conn, entityId)
+                // PR30-M03: Serialize against concurrent entity freeze transitions by locking entity_chain_head!
+                conn.prepareStatement(
+                    "SELECT 1 FROM t3.entity_chain_head WHERE entity_id = ? AND chain_id = 'default' FOR UPDATE",
+                ).use { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.executeQuery().close()
+                }
                 EntityFreezeGuard.assertNotFrozen(conn, entityId)
                 val insertedId = conn.prepareStatement(
                     """
@@ -110,7 +118,7 @@ class A04AutonomyEngine(
                     ps.setString(3, moduleId)
                     ps.setString(4, actionSpec)
                     ps.setObject(5, eventId)
-                    ps.setString(6, CanonicalJson.normalizeNfc(diversityKey).trim())
+                    ps.setString(6, normDiversityKey)
                     ps.setLong(7, exposureMinor)
                     ps.setObject(8, settledOn)
                     ps.setBoolean(9, hadReversal)
@@ -121,7 +129,8 @@ class A04AutonomyEngine(
                 }
                 val resolvedId = insertedId ?: conn.prepareStatement(
                     """
-                    SELECT outcome_id
+                    SELECT outcome_id, exposure_minor, settled_on, had_reversal,
+                           reversal_won_minor, is_statutory_or_safety_breach
                     FROM approval_desk.crutch_settled_outcome
                     WHERE entity_id = ? AND module_id = ? AND action_spec = ? AND event_id = ?
                     """.trimIndent(),
@@ -131,7 +140,25 @@ class A04AutonomyEngine(
                     ps.setString(3, actionSpec)
                     ps.setObject(4, eventId)
                     ps.executeQuery().use { rs ->
-                        if (rs.next()) rs.getObject(1) as UUID else outcomeId
+                        if (!rs.next()) {
+                            throw Layer0Error("ERR_A04_OUTCOME_CONFLICT", "Conflicting settled outcome state for event '$eventId'")
+                        }
+                        // PR30-M03: Reject conflicting retries (e.g., reversal reported for an already-settled non-reversal eventId)
+                        // instead of silently swallowing via ON CONFLICT DO NOTHING!
+                        val exExposure = rs.getLong("exposure_minor")
+                        val exSettledOn = rs.getObject("settled_on", LocalDate::class.java)
+                        val exHadRev = rs.getBoolean("had_reversal")
+                        val exRevWon = rs.getLong("reversal_won_minor")
+                        val exBreach = rs.getBoolean("is_statutory_or_safety_breach")
+                        if (exExposure != exposureMinor || exSettledOn != settledOn ||
+                            exHadRev != hadReversal || exRevWon != reversalWonMinor || exBreach != isStatutoryOrSafetyBreach
+                        ) {
+                            throw Layer0Error(
+                                "ERR_A04_OUTCOME_CONFLICT",
+                                "Settled outcome for event '$eventId' already recorded with conflicting reversal/exposure attributes (existing hadReversal=$exHadRev/revWon=$exRevWon vs incoming hadReversal=$hadReversal/revWon=$reversalWonMinor)",
+                            )
+                        }
+                        rs.getObject("outcome_id") as UUID
                     }
                 }
                 conn.commit()
@@ -161,6 +188,13 @@ class A04AutonomyEngine(
             conn.autoCommit = false
             try {
                 ApprovalDeskRls.setEntityContextInTx(conn, entityId)
+                // PR30-M03: Hold entity chain lock on freeze check so concurrent freeze cannot race blind-check inserts.
+                conn.prepareStatement(
+                    "SELECT 1 FROM t3.entity_chain_head WHERE entity_id = ? AND chain_id = 'default' FOR UPDATE",
+                ).use { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.executeQuery().close()
+                }
                 EntityFreezeGuard.assertNotFrozen(conn, entityId)
                 conn.prepareStatement(
                     """
@@ -218,11 +252,31 @@ class A04AutonomyEngine(
             val exec = tx.moduleExecutor()
             EntityFreezeGuard.assertNotFrozen(exec, entityId)
             val certifierInfo = tx.verifyActiveHumanSeatInfo(certifier)
-            val spec = loadCatalogSpec(exec, moduleId)
-            if (spec.autonomyPolicyClass != "OUTCOME_GATED_CRUTCH" || actionSpec !in spec.eligibleActionSpecs) {
+            val ent = loadCurrentEntitlement(exec, entityId, moduleId)
+            val catalogSpec = exec.queryReadOnly(
+                sql = "SELECT autonomy_policy_class, eligible_action_specs FROM approval_desk.a04_module_catalog WHERE module_id = ?",
+                binder = { ps -> ps.setString(1, moduleId) },
+                mapper = { rs ->
+                    if (!rs.next()) {
+                        null
+                    } else {
+                        @Suppress("UNCHECKED_CAST")
+                        val specs = (rs.getArray("eligible_action_specs").array as Array<String>).toSet()
+                        rs.getString("autonomy_policy_class") to specs
+                    }
+                },
+            )
+            // PR30-B10: Permit TWELVE_MONTH_REPLAY certification for ORACLE_ELIGIBLE modules (e.g., standalone Tier-A 5D plans)
+            // while strictly locking LAW_PHYSICS_PERMANENT modules and validating eligible action specs for OUTCOME_GATED_CRUTCH.
+            if (catalogSpec?.first == "LAW_PHYSICS_PERMANENT" || ent.autonomyPolicyClass == "LAW_PHYSICS_PERMANENT") {
+                throw Layer0Error("ERR_A04_LAW_PHYSICS_PERMANENT_LOCK", "Module '$moduleId' is LAW_PHYSICS_PERMANENT and ineligible for replay certification")
+            }
+            if (catalogSpec?.first == "OUTCOME_GATED_CRUTCH" && actionSpec !in catalogSpec.second) {
                 throw Layer0Error("ERR_A04_LAW_PHYSICS_PERMANENT_LOCK", "ActionSpec '$actionSpec' in '$moduleId' is not eligible for C3 replay certification")
             }
-            val ent = loadCurrentEntitlement(exec, entityId, moduleId)
+            if (ent.autonomyPolicyClass != "OUTCOME_GATED_CRUTCH" && certKind != "TWELVE_MONTH_REPLAY") {
+                throw Layer0Error("ERR_A04_LAW_PHYSICS_PERMANENT_LOCK", "Only TWELVE_MONTH_REPLAY certificates apply to non-crutch module '$moduleId'")
+            }
             val isAuthorized = certifier.seatId == ent.ownerSeatId ||
                 certifier.seatId in setOf("SEAT_CFO", "SEAT_CEO", "SEAT_CISO") ||
                 certifierInfo.seatCode.uppercase() in setOf("CFO", "CEO", "CISO") ||
@@ -373,6 +427,7 @@ class A04AutonomyEngine(
                 "module_id" to req.moduleId,
                 "action_spec" to req.actionSpec,
                 "mandate_id" to req.mandateId,
+                "attributed_period" to req.attributedPeriod.value,
                 "owner_seat_id" to req.ownerActor.seatId,
                 "evidence" to evidenceMap,
             ),
@@ -394,11 +449,13 @@ class A04AutonomyEngine(
         }
         val resolved = linkedMapOf<String, String>()
         for (kind in requiredKinds) {
+            // PR30-M03: Filter mandate_id (IS NULL OR = ?) INSIDE SQL BEFORE ORDER BY ... LIMIT 1!
             val certSha = exec.queryReadOnly(
                 sql = """
                     SELECT certificate_sha256, certified_at_utc, mandate_id
                     FROM approval_desk.a04_replay_certificate
                     WHERE entity_id = ? AND module_id = ? AND action_spec = ? AND cert_kind = ?
+                      AND (mandate_id IS NULL OR mandate_id = ?)
                     ORDER BY certified_at_utc DESC LIMIT 1
                 """.trimIndent(),
                 binder = { ps ->
@@ -406,21 +463,20 @@ class A04AutonomyEngine(
                     ps.setString(2, moduleId)
                     ps.setString(3, actionSpec)
                     ps.setString(4, kind)
+                    ps.setString(5, mandateId)
                 },
                 mapper = { rs ->
                     if (!rs.next()) {
                         null
                     } else {
                         val certAtKst = rs.getTimestamp("certified_at_utc").toInstant().atZone(KST).toLocalDate()
-                        val certMandate = rs.getString("mandate_id")
                         val preFallback = latestFallbackDateKst != null && !certAtKst.isAfter(latestFallbackDateKst)
-                        val mandateOk = certMandate == null || certMandate == mandateId
-                        if (preFallback || !mandateOk) null else rs.getString("certificate_sha256")
+                        if (preFallback) null else rs.getString("certificate_sha256")
                     }
                 },
             ) ?: throw Layer0Error(
                 "ERR_A04_GRADUATION_BAR_UNMET",
-                "Authoritative sealed DB certificate '$kind' required in approval_desk.a04_replay_certificate for ($moduleId, $actionSpec) (CG4-AD-B14)",
+                "Authoritative sealed DB certificate '$kind' required in approval_desk.a04_replay_certificate for ($moduleId, $actionSpec, mandate=$mandateId) (CG4-AD-B14)",
             )
             resolved[kind] = certSha
         }
@@ -934,21 +990,22 @@ class A04AutonomyEngine(
         return perTx
     }
 
+    // PR30-M03: Scope fallback cutoff by (entity_id, module_id) because auto-fallback demotes the ENTIRE module
+    // (graduated_action_specs = emptyList(), eval_rung = RUNG_2_DRAFT), so all sibling action specs must re-qualify post-fallback.
     private fun loadLatestFallbackDateKst(
         exec: ModuleTxExecutor,
         entityId: EntityId,
         moduleId: String,
-        actionSpec: String,
+        @Suppress("UNUSED_PARAMETER") actionSpec: String,
     ): LocalDate? = exec.queryReadOnly(
         sql = """
             SELECT MAX(triggered_at_utc)
             FROM approval_desk.a04_fallback_log
-            WHERE entity_id = ? AND module_id = ? AND action_spec = ?
+            WHERE entity_id = ? AND module_id = ?
         """.trimIndent(),
         binder = { ps ->
             ps.setString(1, entityId.value)
             ps.setString(2, moduleId)
-            ps.setString(3, actionSpec)
         },
         mapper = { rs ->
             if (rs.next()) rs.getTimestamp(1)?.toInstant()?.atZone(KST)?.toLocalDate() else null

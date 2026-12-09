@@ -6,6 +6,7 @@ import kr.ai.os.core.ActorRef
 import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.Layer0Error
+import java.math.BigInteger
 import java.security.SecureRandom
 import java.sql.Connection
 import java.sql.Timestamp
@@ -58,7 +59,7 @@ class M4CfoScoreboardService(
             conn.isReadOnly = false
             try {
                 ApprovalDeskRls.setEntityContextInTx(conn, entityId)
-                try {
+                val cfoCtx = try {
                     if (staffAiSession != null) {
                         StaffAiAndSplittingGuard.assertStaffAiSessionScopeWithDb(
                             conn = conn,
@@ -74,14 +75,13 @@ class M4CfoScoreboardService(
                     if (staffAiSession != null) throw e
                     throw Layer0Error("ERR_M4_CFO_AUTHORITY_REQUIRED", e.message)
                 }
-                // CG4-AD-B09: Mint ephemeral transaction-scoped DB-verified CFO read token (rolled back after read).
+                // CG4-AD-B09 + PR30-B02 + PR30-M02: Mint ephemeral transaction-scoped DB-verified CFO read token
+                // using verified (cfoSeatId, personTokenId, agentId, clampedNow) and transaction_timestamp() expiry.
                 val rawBytes = ByteArray(32)
                 secureRandom.nextBytes(rawBytes)
                 val rawToken = Base64.getUrlEncoder().withoutPadding().encodeToString(rawBytes)
                 val tokenSha256Hex = CanonicalJson.sha256Tagged(rawToken).removePrefix("sha256:")
-                val cfoSeatId = caller.seatId
-                    ?: throw Layer0Error("ERR_M4_CFO_AUTHORITY_REQUIRED", "M4 CFO Scoreboard requires a valid CFO seatId")
-                val dbNow = conn.prepareStatement("SELECT clock_timestamp()").use { ps ->
+                val txNow = conn.prepareStatement("SELECT transaction_timestamp()").use { ps ->
                     ps.executeQuery().use { rs -> rs.next(); rs.getTimestamp(1).toInstant() }
                 }
                 conn.prepareStatement(
@@ -95,11 +95,11 @@ class M4CfoScoreboardService(
                     ps.setObject(1, UUID.randomUUID())
                     ps.setString(2, entityId.value)
                     ps.setString(3, tokenSha256Hex)
-                    ps.setString(4, cfoSeatId)
-                    ps.setString(5, if (caller.actorKind == ActorKind.HUMAN) caller.personTokenId else null)
-                    ps.setString(6, if (caller.actorKind == ActorKind.AGENT) caller.actorId else null)
-                    ps.setTimestamp(7, Timestamp.from(nowUtc))
-                    ps.setTimestamp(8, Timestamp.from(dbNow.plusSeconds(30L)))
+                    ps.setString(4, cfoCtx.cfoSeatId)
+                    ps.setString(5, cfoCtx.personTokenId)
+                    ps.setString(6, cfoCtx.agentId)
+                    ps.setTimestamp(7, Timestamp.from(cfoCtx.clampedNow))
+                    ps.setTimestamp(8, Timestamp.from(txNow.plusSeconds(30L)))
                     ps.executeUpdate()
                 }
                 conn.prepareStatement("SELECT set_config('app.m4_cfo_read_token', ?, TRUE)").use { ps ->
@@ -250,9 +250,9 @@ class M4CfoScoreboardService(
                             pendingCount = rs.getInt("pending_count"),
                             pendingExposureMinor = rs.getLong("pending_exposure_minor"),
                             oldestPendingUtc = rs.getTimestamp("oldest_pending_utc")?.toInstant(),
-                            aggregateIgnoredCards = rs.getInt("aggregate_ignored_cards"),
-                            totalCardsCreated = rs.getInt("total_cards_created"),
-                            totalCardsCleared = rs.getInt("total_cards_cleared"),
+                            aggregateIgnoredCards = rs.getLong("aggregate_ignored_cards").coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                            totalCardsCreated = rs.getLong("total_cards_created").coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                            totalCardsCleared = rs.getLong("total_cards_cleared").coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
                         ),
                     )
                 }
@@ -299,7 +299,9 @@ class M4CfoScoreboardService(
                             spotOverrideCount = rs.getInt("spot_override_count"),
                             editRateBps = rs.getLong("edit_rate_bps"),
                             reversalRateBps = rs.getLong("reversal_rate_bps"),
-                            totalReversedWonMinor = rs.getLong("total_reversed_won_minor"),
+                            totalReversedWonMinor = BigInteger(rs.getString("total_reversed_won_minor").substringBefore('.'))
+                                .min(BigInteger.valueOf(Long.MAX_VALUE))
+                                .toLong(),
                         ),
                     )
                 }

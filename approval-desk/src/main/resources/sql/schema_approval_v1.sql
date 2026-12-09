@@ -580,8 +580,14 @@ CREATE INDEX IF NOT EXISTS idx_a04_replay_cert_lookup
 CREATE OR REPLACE FUNCTION approval_desk.fn_guard_a04_replay_cert() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM approval_desk.a04_module_catalog c WHERE c.module_id = NEW.module_id) THEN
-        RAISE EXCEPTION 'ERR_A04_CERT_UNKNOWN_MODULE: module_id % not in a04_module_catalog', NEW.module_id
+    IF NOT EXISTS (SELECT 1 FROM approval_desk.a04_module_catalog c WHERE c.module_id = NEW.module_id)
+       AND NOT EXISTS (
+           SELECT 1 FROM public.entitlement_module e
+           WHERE e.entity_id = NEW.entity_id
+             AND e.module_id = NEW.module_id
+             AND e.valid_to_seq IS NULL
+       ) THEN
+        RAISE EXCEPTION 'ERR_A04_CERT_UNKNOWN_MODULE: module_id % not in a04_module_catalog or active entitlement_module', NEW.module_id
             USING ERRCODE = '23503';
     END IF;
     IF NOT EXISTS (
@@ -672,6 +678,7 @@ CREATE TABLE IF NOT EXISTS approval_desk.board_398_resolution (
     final_act_id UUID REFERENCES t3.sealed_act(act_id),
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (entity_id, resolution_id),
     -- Interested director can NEVER appear in approving arrays (Commercial Act Art. 398 recusal).
     CONSTRAINT chk_398_disinterested_approvers CHECK (
         NOT (approving_person_tokens && recused_person_tokens)
@@ -689,6 +696,21 @@ CREATE TABLE IF NOT EXISTS approval_desk.board_398_resolution (
 );
 ALTER TABLE approval_desk.board_398_resolution
     ADD COLUMN IF NOT EXISTS proposal_content_sha256 TEXT NOT NULL DEFAULT '';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_board398_res_entity_id
+    ON approval_desk.board_398_resolution (entity_id, resolution_id);
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE contype = 'u'
+          AND conrelid = 'approval_desk.board_398_resolution'::regclass
+          AND pg_get_constraintdef(oid) = 'UNIQUE (entity_id, resolution_id)'
+    ) THEN
+        ALTER TABLE approval_desk.board_398_resolution
+            ADD CONSTRAINT uq_board398_entity_resolution UNIQUE (entity_id, resolution_id);
+    END IF;
+END
+$$;
 CREATE INDEX IF NOT EXISTS idx_board398_entity_status
     ON approval_desk.board_398_resolution (entity_id, status, created_at_utc DESC);
 
@@ -707,6 +729,20 @@ CREATE TABLE IF NOT EXISTS approval_desk.board_398_vote (
     UNIQUE (entity_id, resolution_id, voter_person_token_id),
     UNIQUE (entity_id, resolution_id, voter_principal_key_id)
 );
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'fk_board398_vote_resolution_tenant'
+          AND conrelid = 'approval_desk.board_398_vote'::regclass
+    ) THEN
+        ALTER TABLE approval_desk.board_398_vote
+            ADD CONSTRAINT fk_board398_vote_resolution_tenant
+            FOREIGN KEY (entity_id, resolution_id)
+            REFERENCES approval_desk.board_398_resolution (entity_id, resolution_id);
+    END IF;
+END
+$$;
 CREATE INDEX IF NOT EXISTS idx_board398_vote_res
     ON approval_desk.board_398_vote (entity_id, resolution_id, voted_at_utc ASC);
 
@@ -792,7 +828,8 @@ BEGIN
             RAISE EXCEPTION 'ERR_BOARD_398_TERMINAL_IMMUTABLE: finalized board_398_resolution (%) cannot be modified', OLD.status
                 USING ERRCODE = '22000';
         END IF;
-        IF NEW.entity_id IS DISTINCT FROM OLD.entity_id
+        IF NEW.resolution_id IS DISTINCT FROM OLD.resolution_id
+           OR NEW.entity_id IS DISTINCT FROM OLD.entity_id
            OR NEW.proposal_id IS DISTINCT FROM OLD.proposal_id
            OR NEW.proposal_content_sha256 IS DISTINCT FROM OLD.proposal_content_sha256
            OR NEW.counterparty_id IS DISTINCT FROM OLD.counterparty_id
@@ -859,6 +896,10 @@ CREATE TABLE IF NOT EXISTS approval_desk.t1_webauthn_passkey (
 );
 CREATE INDEX IF NOT EXISTS idx_webauthn_person
     ON approval_desk.t1_webauthn_passkey (entity_id, person_token_id, status);
+-- PR30-B11: Prevent duplicate alias credential_ids sharing the same active public key material (closes sign_count split).
+CREATE UNIQUE INDEX IF NOT EXISTS uq_webauthn_active_pubkey
+    ON approval_desk.t1_webauthn_passkey (entity_id, person_token_id, public_key_spki_b64)
+    WHERE status = 'ACTIVE';
 CREATE OR REPLACE FUNCTION approval_desk.fn_guard_webauthn_passkey() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -996,6 +1037,9 @@ CREATE TABLE IF NOT EXISTS approval_desk.recovery_quorum_request (
     target_freeze_generation BIGINT,
     handover_effective_from_utc TIMESTAMPTZ,
     target_passkey_spki_sha256 TEXT,
+    target_person_token_id TEXT,
+    target_principal_key_id TEXT,
+    passkey_enrolled_at_utc TIMESTAMPTZ,
     executed_act_id UUID REFERENCES t3.sealed_act(act_id),
     cancelled_act_id UUID REFERENCES t3.sealed_act(act_id),
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -1039,6 +1083,12 @@ ALTER TABLE approval_desk.recovery_quorum_request
     ADD COLUMN IF NOT EXISTS handover_effective_from_utc TIMESTAMPTZ;
 ALTER TABLE approval_desk.recovery_quorum_request
     ADD COLUMN IF NOT EXISTS target_passkey_spki_sha256 TEXT;
+ALTER TABLE approval_desk.recovery_quorum_request
+    ADD COLUMN IF NOT EXISTS target_person_token_id TEXT;
+ALTER TABLE approval_desk.recovery_quorum_request
+    ADD COLUMN IF NOT EXISTS target_principal_key_id TEXT;
+ALTER TABLE approval_desk.recovery_quorum_request
+    ADD COLUMN IF NOT EXISTS passkey_enrolled_at_utc TIMESTAMPTZ;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_rec_req_entity_id
     ON approval_desk.recovery_quorum_request (entity_id, request_id);
 DO $$
@@ -1097,11 +1147,46 @@ BEGIN
         END IF;
     END IF;
     IF TG_OP = 'UPDATE' THEN
-        IF OLD.state IN ('EXECUTED', 'CANCELLED') THEN
+        -- PR30-B11: Executed recovery requests permit ONLY a single one-time passkey_enrolled_at_utc NULL->timestamp stamp
+        -- with all other header/state/act columns unchanged; any other mutation on EXECUTED or CANCELLED is forbidden.
+        IF OLD.state = 'EXECUTED' THEN
+            IF OLD.passkey_enrolled_at_utc IS NULL
+               AND NEW.passkey_enrolled_at_utc IS NOT NULL
+               AND NEW.request_id IS NOT DISTINCT FROM OLD.request_id
+               AND NEW.entity_id IS NOT DISTINCT FROM OLD.entity_id
+               AND NEW.quorum_id IS NOT DISTINCT FROM OLD.quorum_id
+               AND NEW.target_seat_id IS NOT DISTINCT FROM OLD.target_seat_id
+               AND NEW.recovery_action IS NOT DISTINCT FROM OLD.recovery_action
+               AND NEW.reason_code IS NOT DISTINCT FROM OLD.reason_code
+               AND NEW.min_approvals IS NOT DISTINCT FROM OLD.min_approvals
+               AND NEW.timelock_hours IS NOT DISTINCT FROM OLD.timelock_hours
+               AND NEW.state IS NOT DISTINCT FROM OLD.state
+               AND NEW.quorum_reached_at_utc IS NOT DISTINCT FROM OLD.quorum_reached_at_utc
+               AND NEW.executable_after_utc IS NOT DISTINCT FROM OLD.executable_after_utc
+               AND NEW.initiated_by_seat_id IS NOT DISTINCT FROM OLD.initiated_by_seat_id
+               AND NEW.new_holder_person_token_id IS NOT DISTINCT FROM OLD.new_holder_person_token_id
+               AND NEW.new_holder_principal_key_id IS NOT DISTINCT FROM OLD.new_holder_principal_key_id
+               AND NEW.quorum_valid_from_seq IS NOT DISTINCT FROM OLD.quorum_valid_from_seq
+               AND NEW.quorum_roster_sha256 IS NOT DISTINCT FROM OLD.quorum_roster_sha256
+               AND NEW.target_freeze_generation IS NOT DISTINCT FROM OLD.target_freeze_generation
+               AND NEW.handover_effective_from_utc IS NOT DISTINCT FROM OLD.handover_effective_from_utc
+               AND NEW.target_passkey_spki_sha256 IS NOT DISTINCT FROM OLD.target_passkey_spki_sha256
+               AND NEW.target_person_token_id IS NOT DISTINCT FROM OLD.target_person_token_id
+               AND NEW.target_principal_key_id IS NOT DISTINCT FROM OLD.target_principal_key_id
+               AND NEW.executed_act_id IS NOT DISTINCT FROM OLD.executed_act_id
+               AND NEW.cancelled_act_id IS NOT DISTINCT FROM OLD.cancelled_act_id
+               AND NEW.created_at_utc IS NOT DISTINCT FROM OLD.created_at_utc THEN
+                RETURN NEW;
+            END IF;
             RAISE EXCEPTION 'ERR_RECOVERY_TERMINAL_IMMUTABLE: recovery request in terminal state % cannot be modified', OLD.state
                 USING ERRCODE = '22000';
         END IF;
-        IF NEW.entity_id IS DISTINCT FROM OLD.entity_id
+        IF OLD.state = 'CANCELLED' THEN
+            RAISE EXCEPTION 'ERR_RECOVERY_TERMINAL_IMMUTABLE: recovery request in terminal state % cannot be modified', OLD.state
+                USING ERRCODE = '22000';
+        END IF;
+        IF NEW.request_id IS DISTINCT FROM OLD.request_id
+           OR NEW.entity_id IS DISTINCT FROM OLD.entity_id
            OR NEW.quorum_id IS DISTINCT FROM OLD.quorum_id
            OR NEW.target_seat_id IS DISTINCT FROM OLD.target_seat_id
            OR NEW.recovery_action IS DISTINCT FROM OLD.recovery_action
@@ -1116,6 +1201,9 @@ BEGIN
            OR NEW.target_freeze_generation IS DISTINCT FROM OLD.target_freeze_generation
            OR NEW.handover_effective_from_utc IS DISTINCT FROM OLD.handover_effective_from_utc
            OR NEW.target_passkey_spki_sha256 IS DISTINCT FROM OLD.target_passkey_spki_sha256
+           OR NEW.target_person_token_id IS DISTINCT FROM OLD.target_person_token_id
+           OR NEW.target_principal_key_id IS DISTINCT FROM OLD.target_principal_key_id
+           OR NEW.passkey_enrolled_at_utc IS DISTINCT FROM OLD.passkey_enrolled_at_utc
            OR NEW.created_at_utc IS DISTINCT FROM OLD.created_at_utc THEN
             RAISE EXCEPTION 'ERR_RECOVERY_TARGET_IMMUTABLE: recovery quorum header/policy fields are immutable once opened'
                 USING ERRCODE = '22000';
@@ -1261,7 +1349,8 @@ CREATE TABLE IF NOT EXISTS approval_desk.r2d_bank_recall_alert (
     root_ref UUID NOT NULL,
     dispatched_refs UUID[] NOT NULL DEFAULT '{}',
     urgency_tier TEXT NOT NULL CHECK (urgency_tier IN ('STATUTORY_DEADLINE', 'CASH_BLOCKING', 'ROUTINE')),
-    alert_status TEXT NOT NULL DEFAULT 'PENDING_TREASURY_ACTION' CHECK (alert_status IN ('PENDING_TREASURY_ACTION', 'ACKNOWLEDGED')),
+    -- PR30-M05: Append-only recall alert record (immutable once raised; acknowledgements belong to separate T3 acts).
+    alert_status TEXT NOT NULL DEFAULT 'PENDING_TREASURY_ACTION' CHECK (alert_status IN ('PENDING_TREASURY_ACTION')),
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_r2d_bank_recall_entity
@@ -1336,7 +1425,7 @@ BEGIN
       FROM approval_desk.m4_cfo_read_grant g
      WHERE g.entity_id = v_ent
        AND g.token_sha256 = v_hash
-       AND g.expires_at_utc >= clock_timestamp()
+       AND g.expires_at_utc >= transaction_timestamp()
      LIMIT 1;
     IF NOT FOUND THEN
         RETURN NULL;
@@ -1363,7 +1452,10 @@ BEGIN
            AND (
                s.seat_id = 'SEAT_CFO'
                OR UPPER(s.seat_code) = 'CFO'
-               OR 'CFO' = ANY(s.role_tags)
+               OR EXISTS (
+                   SELECT 1 FROM unnest(s.role_tags) rt
+                   WHERE UPPER(rt) IN ('CFO', 'CROSS_DEPT_CFO_READ')
+               )
            )
            AND (v_grant.person_token_id IS NULL OR h.person_token_id = v_grant.person_token_id)
            AND (
@@ -1513,9 +1605,9 @@ ignored AS (
         entity_id,
         module_id,
         urgency_tier,
-        COALESCE(SUM(ignored_card_count), 0)::INTEGER AS aggregate_ignored_cards,
-        COALESCE(SUM(cards_created), 0)::INTEGER AS total_cards_created,
-        COALESCE(SUM(cards_cleared), 0)::INTEGER AS total_cards_cleared
+        COALESCE(SUM(ignored_card_count::BIGINT), 0)::BIGINT AS aggregate_ignored_cards,
+        COALESCE(SUM(cards_created::BIGINT), 0)::BIGINT AS total_cards_created,
+        COALESCE(SUM(cards_cleared::BIGINT), 0)::BIGINT AS total_cards_cleared
     FROM approval_desk.aggregate_card_load_daily
     WHERE entity_id = approval_desk.fn_m4_verified_cfo_entity()
     GROUP BY entity_id, module_id, urgency_tier
@@ -1528,9 +1620,9 @@ SELECT
     COALESCE(p.pending_count, 0)::INTEGER AS pending_count,
     COALESCE(p.pending_exposure_minor, 0)::BIGINT AS pending_exposure_minor,
     p.oldest_pending_utc,
-    COALESCE(i.aggregate_ignored_cards, 0)::INTEGER AS aggregate_ignored_cards,
-    COALESCE(i.total_cards_created, 0)::INTEGER AS total_cards_created,
-    COALESCE(i.total_cards_cleared, 0)::INTEGER AS total_cards_cleared
+    COALESCE(i.aggregate_ignored_cards, 0)::BIGINT AS aggregate_ignored_cards,
+    COALESCE(i.total_cards_created, 0)::BIGINT AS total_cards_created,
+    COALESCE(i.total_cards_cleared, 0)::BIGINT AS total_cards_cleared
 FROM pending p
 FULL OUTER JOIN ignored i
   ON p.entity_id = i.entity_id
@@ -1539,27 +1631,28 @@ FULL OUTER JOIN ignored i
 WHERE COALESCE(p.entity_id, i.entity_id) = approval_desk.fn_m4_verified_cfo_entity();
 
 -- View 3: Object-level reversal and edit rates (strictly module/record_type level; 0 person IDs)
+-- PR30-M01 + PR30-M05: COUNT(DISTINCT event_id) denominator & NUMERIC(38,0) sum (zero BIGINT overflow on Long.MIN_VALUE).
 CREATE OR REPLACE VIEW approval_desk.v_m4_object_reversal_edit_rates
 WITH (security_barrier = true) AS
 SELECT
     entity_id,
     module_id,
     record_type,
-    COUNT(*)::INTEGER AS total_objects,
-    COUNT(*) FILTER (WHERE intervention_tag = 'HUMAN_EDITED_DRAFT')::INTEGER AS human_edited_count,
-    COUNT(*) FILTER (WHERE intervention_tag = 'REVERSAL')::INTEGER AS reversal_count,
-    COUNT(*) FILTER (WHERE intervention_tag = 'SPOT_OVERRIDE')::INTEGER AS spot_override_count,
+    COUNT(DISTINCT event_id)::INTEGER AS total_objects,
+    COUNT(DISTINCT event_id) FILTER (WHERE intervention_tag = 'HUMAN_EDITED_DRAFT')::INTEGER AS human_edited_count,
+    COUNT(DISTINCT event_id) FILTER (WHERE intervention_tag = 'REVERSAL')::INTEGER AS reversal_count,
+    COUNT(DISTINCT event_id) FILTER (WHERE intervention_tag = 'SPOT_OVERRIDE')::INTEGER AS spot_override_count,
     CASE
-        WHEN COUNT(*) > 0
-            THEN DIV((COUNT(*) FILTER (WHERE intervention_tag = 'HUMAN_EDITED_DRAFT'))::NUMERIC * 10000, COUNT(*)::NUMERIC)::BIGINT
+        WHEN COUNT(DISTINCT event_id) > 0
+            THEN DIV((COUNT(DISTINCT event_id) FILTER (WHERE intervention_tag = 'HUMAN_EDITED_DRAFT'))::NUMERIC * 10000, COUNT(DISTINCT event_id)::NUMERIC)::BIGINT
         ELSE 0::BIGINT
     END AS edit_rate_bps,
     CASE
-        WHEN COUNT(*) > 0
-            THEN DIV((COUNT(*) FILTER (WHERE intervention_tag = 'REVERSAL'))::NUMERIC * 10000, COUNT(*)::NUMERIC)::BIGINT
+        WHEN COUNT(DISTINCT event_id) > 0
+            THEN DIV((COUNT(DISTINCT event_id) FILTER (WHERE intervention_tag = 'REVERSAL'))::NUMERIC * 10000, COUNT(DISTINCT event_id)::NUMERIC)::BIGINT
         ELSE 0::BIGINT
     END AS reversal_rate_bps,
-    COALESCE(SUM(CASE WHEN intervention_tag = 'REVERSAL' THEN ABS(won_delta_minor::NUMERIC) ELSE 0 END), 0)::BIGINT AS total_reversed_won_minor
+    COALESCE(SUM(CASE WHEN intervention_tag = 'REVERSAL' THEN ABS(won_delta_minor::NUMERIC) ELSE 0 END), 0)::NUMERIC(38, 0) AS total_reversed_won_minor
 FROM approval_desk.object_intervention_log
 WHERE entity_id = approval_desk.fn_m4_verified_cfo_entity()
 GROUP BY entity_id, module_id, record_type;

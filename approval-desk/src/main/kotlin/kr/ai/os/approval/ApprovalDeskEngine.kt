@@ -62,6 +62,7 @@ data class SingleItemSignRequest(
     val tlsVersion: String = "TLSv1.3",
     val extraMetadata: Map<String, Any?> = emptyMap(),
     val nowUtc: Instant = Instant.now(),
+    val functionalKrwAmount: Long? = null,
 )
 
 data class SingleItemSignResult(
@@ -99,6 +100,7 @@ data class OptionsFirstSignRequest(
     val expectedOrigin: String = "https://approval.os.kr",
     val tlsVersion: String = "TLSv1.3",
     val nowUtc: Instant = Instant.now(),
+    val functionalKrwAmount: Long? = null,
 )
 
 data class OptionsFirstSignResult(
@@ -245,14 +247,26 @@ class ApprovalDeskEngine(
             planId: UUID,
             planTier: PlanTier,
             aggregateCapMinor: Long,
+            currencyCode: String = "KRW",
+            minorUnitScale: Short = 0,
+            parentMandateId: String? = null,
+            validFromUtc: Instant? = null,
+            validToUtc: Instant? = null,
+            allowedSteps: List<PlanAllowedStep> = emptyList(),
         ): String = CanonicalJson.serialize(
-            mapOf(
+            linkedMapOf<String, Any?>(
                 "schema" to "SignerSawCanonicalDoc_V1",
                 "kind" to "CARD_3_PLAN_FIRST",
                 "entity_id" to entityId.value,
                 "plan_id" to planId.toString(),
                 "plan_tier" to planTier.name,
+                "parent_mandate_id" to parentMandateId,
                 "aggregate_cap_minor" to aggregateCapMinor,
+                "currency_code" to currencyCode,
+                "minor_unit_scale" to minorUnitScale.toInt(),
+                "valid_from_utc" to validFromUtc?.toString(),
+                "valid_to_utc" to validToUtc?.toString(),
+                "allowed_steps" to allowedSteps.map { it.toCanonicalMap() },
             ),
         )
 
@@ -693,7 +707,12 @@ class ApprovalDeskEngine(
         cfoUnlockActId: UUID?,
         enableLane5b: Boolean,
         nowUtc: Instant = Instant.now(),
+        caller: ActorRef? = null,
     ) {
+        // PR30-M04: Validate rolloutWeek range before Short conversion to prevent narrowing overflow.
+        if (rolloutWeek !in 1..Short.MAX_VALUE.toInt()) {
+            throw Layer0Error("ERR_INVALID_ROLLOUT_WEEK", "C4 rolloutWeek must be in 1..${Short.MAX_VALUE}, got $rolloutWeek")
+        }
         if (enableLane5b && (rolloutWeek < 5 || !exactUndoReplayPassed || replayCertificateSha256.isNullOrBlank() || cfoUnlockActId == null)) {
             throw Layer0Error(
                 "ERR_C4_LANE5B_UNLOCK_FORBIDDEN",
@@ -703,6 +722,7 @@ class ApprovalDeskEngine(
         writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
             val exec = tx.moduleExecutor()
             EntityFreezeGuard.assertNotFrozen(exec, entityId)
+            val actActor: ActorRef
             if (enableLane5b) {
                 val expectedCertSha = CanonicalJson.normalizeNfc(replayCertificateSha256!!).trim()
                 val actOk = exec.queryReadOnly(
@@ -760,14 +780,35 @@ class ApprovalDeskEngine(
                         "C4 unlock act '$cfoUnlockActId' is not a committed 5D SEAT_CFO SIGN act bound to ($entityId/$moduleId, week=$rolloutWeek, replay_certificate_sha256=$expectedCertSha)",
                     )
                 }
+                actActor = ActorRef(ActorKind.SYSTEM_SCHEDULER, "system:c4_rollout_gate")
+            } else {
+                // PR30-M04: Disabling or mutating the rollout gate without a 5D unlock act requires authenticated admin caller!
+                val reqCaller = caller
+                    ?: throw Layer0Error(
+                        "ERR_C4_LANE5B_CALLER_REQUIRED",
+                        "Disabling or updating C4 Lane 5B rollout gate requires authenticated CFO/CEO/CISO caller ActorRef",
+                    )
+                val callerInfo = tx.verifyActiveHumanSeatInfo(reqCaller)
+                val isAdmin = reqCaller.seatId in ADMIN_SEAT_IDS ||
+                    callerInfo.seatCode.uppercase() in ADMIN_SEAT_CODES ||
+                    callerInfo.roleTags.any { it.uppercase() in ADMIN_SEAT_CODES }
+                if (!isAdmin) {
+                    throw Layer0Error(
+                        "ERR_C4_LANE5B_UNAUTHORIZED",
+                        "Only active CFO/CEO/CISO seats may disable/update C4 Lane 5B rollout gate (got '${reqCaller.seatId}')",
+                    )
+                }
+                actActor = reqCaller.copy(principalKeyId = callerInfo.principalKeyId)
             }
 
             val metaSha = CanonicalJson.sha256Tagged(
                 CanonicalJson.serialize(
-                    mapOf(
+                    linkedMapOf<String, Any?>(
                         "module_id" to moduleId,
                         "rollout_week" to rolloutWeek,
                         "replay_passed" to exactUndoReplayPassed,
+                        "replay_certificate_sha256" to replayCertificateSha256,
+                        "cfo_unlock_act_id" to cfoUnlockActId?.toString(),
                         "enabled" to enableLane5b,
                     ),
                 ),
@@ -779,7 +820,7 @@ class ApprovalDeskEngine(
                 uiLaneLabel = if (enableLane5b) "5D" else "DIRECT",
                 committedIds = listOf(moduleId),
                 authorityBasis = "C4_ROLLOUT_GATE",
-                actor = ActorRef(ActorKind.SYSTEM_SCHEDULER, "system:c4_rollout_gate"),
+                actor = actActor,
                 actPayloadSha256 = metaSha,
                 bumpRecordedSeq = true,
             )
@@ -842,6 +883,20 @@ class ApprovalDeskEngine(
         StaffAiAndSplittingGuard.assertNoDirectWorkspaceCommitOrSign(originSurface, "COMMIT")
         CanonicalJson.assertNoFloats(payload)
         AntiSurveillanceAndF12Guard.assertNoSurveillanceOrPhase1HeldTelemetry(payload, "lane5b.payload")
+        // PR30-B03: Reject ALL sys.* governance record types and mixed-currency legs concealing exposure on Lane 5B!
+        if (actionSpec.recordType.trim().lowercase().startsWith("sys.") || actionSpec.packId.trim().equals("sys.core", ignoreCase = true)) {
+            throw Layer0Error(
+                "ERR_LANE5B_SYSTEM_RECORD_FORBIDDEN",
+                "System record type '${actionSpec.packId}/${actionSpec.recordType}' cannot auto-commit via Lane 5B",
+            )
+        }
+        val mismatchedLegCcy = legs.firstOrNull { it.resourceClass == "CURRENCY" && it.amount.unitCode != amount.unitCode }
+        if (mismatchedLegCcy != null) {
+            throw Layer0Error(
+                "ERR_LANE5B_CURRENCY_MISMATCH",
+                "Lane 5B leg currency '${mismatchedLegCcy.amount.unitCode}' mismatches metered amount currency '${amount.unitCode}'",
+            )
+        }
         if (actionSpec.requires2fa) {
             throw Layer0Error("ERR_HW_2FA_REQUIRED", "Action '${actionSpec.actionSpec}' requires hardware 2FA and cannot auto-commit via Lane 5B")
         }
@@ -874,6 +929,11 @@ class ApprovalDeskEngine(
                 Bt05DisabledBranchGuard.assertBranchEnabled(branch, shadowPolicy.disabledBranches)
             }
             Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(exec, entityId, bookId, attributedPeriod)
+            for (legBook in legs.map { it.bookId }.distinct()) {
+                if (legBook != bookId) {
+                    Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(exec, entityId, legBook, attributedPeriod)
+                }
+            }
             tx.assertPeriodProvisioned(attributedPeriod)
             if (!isActorOrSponsorSeatActive(exec, entityId, actor)) {
                 throw Layer0Error("ERR_SEAT_ABOLISHED_OR_INACTIVE", "Actor '${actor.actorId}' seat/sponsor is inactive or abolished")
@@ -1250,9 +1310,16 @@ class ApprovalDeskEngine(
                     }
                 }
 
-                // Related-party Commercial Act Art. 398 check.
+                // Related-party Commercial Act Art. 398 check across ALL resolved counterparties (PR30-M04).
+                val routeCps = resolveAuthoritativeCounterpartiesAndContract(
+                    rootNode = null,
+                    legs = emptyList(),
+                    callerCounterpartyId = req.counterpartyId,
+                    callerContractId = req.contractId,
+                    extraPayload = req.extraMetadata,
+                ).counterparties
                 val rp398 = req.isRelatedParty398 ||
-                    CommercialAct398Guard.lookupRelatedPartyInterest(conn, req.entityId, req.counterpartyId).isRelatedParty
+                    routeCps.any { cp -> CommercialAct398Guard.lookupRelatedPartyInterest(conn, req.entityId, cp).isRelatedParty }
 
                 // Determine mandatory STAGE_5D_CFO_2FA triggers.
                 val overSingleCap = req.singleCapKrwMinor != null && req.functionalKrwAmount > req.singleCapKrwMinor
@@ -1583,6 +1650,12 @@ class ApprovalDeskEngine(
                 Bt05DisabledBranchGuard.assertBranchEnabled(branch, shadowPolicy.disabledBranches)
             }
             WriteGate.assertBalancedLegs(parsedLegs)
+            // PR30-B10: Check closed-period lock for EVERY leg's bookId on Card 1!
+            for (legBook in parsedLegs.map { it.bookId }.distinct()) {
+                if (legBook != effectiveBookId) {
+                    Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(exec, req.entityId, legBook, effectivePeriod)
+                }
+            }
             val compartmentId = rootNode.get("compartment_id")?.asText() ?: "DEFAULT"
             if (compartmentId != "DEFAULT" && compartmentId !in managerCompartments) {
                 throw Layer0Error(
@@ -1642,13 +1715,25 @@ class ApprovalDeskEngine(
 
             val combinedRequiredAcks = LinkedHashSet<HighRiskCheckField>(req.requiredHighRiskChecks)
             for (ackKey in sp.requiredHighRiskAcks) {
-                HighRiskCheckField.entries.firstOrNull { it.ackKey == ackKey || it.name == ackKey }?.let { combinedRequiredAcks.add(it) }
+                val matched = HighRiskCheckField.entries.firstOrNull { it.ackKey == ackKey || it.name == ackKey }
+                    ?: throw Layer0Error(
+                        "ERR_UNKNOWN_HIGH_RISK_ACK_KEY",
+                        "Unknown required high-risk acknowledgement key '$ackKey' on proposal ${req.proposalId} (PR30-B10)",
+                    )
+                combinedRequiredAcks.add(matched)
             }
             AntiSurveillanceAndF12Guard.assertHighRiskChecksSatisfied(combinedRequiredAcks, req.highRiskConfirmations)
 
-            // B-05: Mandatory DB-backed rolling 24h-30d splitting guard across EVERY authoritative counterparty and matched policy scope.
+            // B-05 + PR30-B04: Mandatory DB-backed rolling 24h-30d splitting guard using authoritative functional KRW conversion!
             val effectiveContractId = splitTarget.contractId
-            if (effectiveExposure > 0L) {
+            val effectiveFunctionalKrw = resolveAuthoritativeFunctionalKrwExposure(
+                currencyCode = sp.currencyCode,
+                nativeExposureMinor = effectiveExposure,
+                legs = parsedLegs,
+                explicitFunctionalKrw = req.functionalKrwAmount,
+                requireWhenCounterpartiesPresent = counterparties.isNotEmpty() && effectiveExposure > 0L,
+            )
+            if (effectiveFunctionalKrw > 0L) {
                 for (cp in counterparties) {
                     val rules = resolveMandatorySplittingPolicies(
                         exec = exec,
@@ -1668,7 +1753,7 @@ class ApprovalDeskEngine(
                             entityId = req.entityId,
                             counterpartyId = cp,
                             contractId = rule.contractScope,
-                            functionalKrwMinor = effectiveExposure,
+                            functionalKrwMinor = effectiveFunctionalKrw,
                             rolling24hCapMinor = rule.rolling24hCapMinor,
                             rolling30dCapMinor = rule.rolling30dCapMinor,
                             actor = req.actor,
@@ -1784,7 +1869,7 @@ class ApprovalDeskEngine(
                 signerSawText = signerSawDoc,
                 signerSawSha256 = wysiwysSha,
                 highRiskAcksJson = CanonicalJson.serialize(req.highRiskConfirmations.toCanonicalMap()),
-                actor = req.actor.copy(principalKeyId = verifiedPrincipal, hw2faVerified = needsHardware2fa || req.actor.hw2faVerified),
+                actor = req.actor.copy(principalKeyId = verifiedPrincipal, hw2faVerified = (req.passkeyAssertion != null)),
                 occurredOn = occurredOn,
                 attributedPeriod = effectivePeriod,
                 bookId = effectiveBookId,
@@ -1806,7 +1891,7 @@ class ApprovalDeskEngine(
             tx.rebindStagedFieldKeys(req.proposalId, eventId)
             tx.markProposalApprovedCommitted(req.proposalId)
 
-            if (effectiveExposure > 0L) {
+            if (effectiveFunctionalKrw > 0L) {
                 for (cp in counterparties) {
                     StaffAiAndSplittingGuard.recordSpendInTx(
                         exec = exec,
@@ -1814,7 +1899,7 @@ class ApprovalDeskEngine(
                         counterpartyId = cp,
                         contractId = effectiveContractId,
                         recordType = sp.recordType,
-                        functionalKrwMinor = effectiveExposure,
+                        functionalKrwMinor = effectiveFunctionalKrw,
                         recordedAtUtc = effNow,
                         eventId = eventId,
                         stagedProposalId = req.proposalId,
@@ -2428,6 +2513,50 @@ class ApprovalDeskEngine(
         }
     }
 
+    /**
+     * Previews the exact canonical `SignerSawCanonicalDoc_V1` document and SHA-256 digest for approving
+     * an execution plan (PR30-B10: binds currency, scale, parent mandate, validity window, and all allowed steps).
+     */
+    fun previewPlanFirstWysiwysDoc(entityId: EntityId, planId: UUID): Pair<String, String> {
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            try {
+                ApprovalDeskRls.setEntityContextInTx(conn, entityId)
+                val doc = conn.prepareStatement(
+                    """
+                    SELECT plan_tier, parent_mandate_id, aggregate_cap_minor, currency_code,
+                           minor_unit_scale, valid_from_utc, valid_to_utc, allowed_steps_json::text
+                    FROM approval_desk.execution_plan
+                    WHERE entity_id = ? AND plan_id = ?
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.setObject(2, planId)
+                    ps.executeQuery().use { rs ->
+                        if (!rs.next()) throw Layer0Error("ERR_PLAN_NOT_FOUND", "Unknown execution_plan $planId")
+                        buildPlanFirstWysiwysDoc(
+                            entityId = entityId,
+                            planId = planId,
+                            planTier = PlanTier.valueOf(rs.getString("plan_tier")),
+                            aggregateCapMinor = rs.getLong("aggregate_cap_minor"),
+                            currencyCode = rs.getString("currency_code"),
+                            minorUnitScale = rs.getShort("minor_unit_scale"),
+                            parentMandateId = rs.getString("parent_mandate_id"),
+                            validFromUtc = rs.getTimestamp("valid_from_utc").toInstant(),
+                            validToUtc = rs.getTimestamp("valid_to_utc").toInstant(),
+                            allowedSteps = parsePlanSteps(rs.getString("allowed_steps_json")),
+                        )
+                    }
+                }
+                conn.rollback()
+                return doc to CanonicalJson.sha256Tagged(doc)
+            } catch (e: Throwable) {
+                runCatching { conn.rollback() }.onFailure { e.addSuppressed(it) }
+                throw e
+            }
+        }
+    }
+
     fun approvePlanFirstCard(
         entityId: EntityId,
         planId: UUID,
@@ -2469,6 +2598,7 @@ class ApprovalDeskEngine(
                 "cap" to rs.getLong("aggregate_cap_minor"),
                 "ccy" to rs.getString("currency_code"),
                 "scale" to rs.getShort("minor_unit_scale"),
+                "valid_from" to rs.getTimestamp("valid_from_utc").toInstant(),
                 "valid_to" to rs.getTimestamp("valid_to_utc").toInstant(),
                 "replay_verified" to rs.getBoolean("replay_verified"),
                 "allowed_steps_json" to rs.getString("allowed_steps_json"),
@@ -2477,6 +2607,13 @@ class ApprovalDeskEngine(
         val tier = plan["tier"] as PlanTier
         val proposalId = plan["proposal_id"] as UUID
         val sp = loadProposalForUpdate(exec, entityId, proposalId)
+        // PR30-B06: Strictly enforce PENDING_APPROVAL on staged_proposal so REJECTED / HELD_BY_UNWIND / SUPERSEDED_INVALIDATED proposals can never activate a plan!
+        if (sp.status != "PENDING_APPROVAL") {
+            throw Layer0Error(
+                "ERR_PROPOSAL_NOT_PENDING",
+                "Plan staged_proposal $proposalId status=${sp.status} (expected PENDING_APPROVAL)",
+            )
+        }
         if (sp.proposerPersonTokenId == approver.personTokenId || sp.proposerPrincipalKeyId == verifiedPrincipal) {
             throw Layer0Error("ERR_MAKER_CHECKER_VIOLATION", "Plan approver cannot equal proposer")
         }
@@ -2583,8 +2720,39 @@ class ApprovalDeskEngine(
                 }
             }
         }
-        if (tier == PlanTier.TIER_A_STANDALONE_5D && !(plan["replay_verified"] as Boolean)) {
-            throw Layer0Error("ERR_PLAN_5A_REQUIRES_5D_MANDATE", "TIER_A_STANDALONE_5D requires 12-month shadow replay")
+        if (tier == PlanTier.TIER_A_STANDALONE_5D) {
+            if (!(plan["replay_verified"] as Boolean)) {
+                throw Layer0Error("ERR_PLAN_5A_REQUIRES_5D_MANDATE", "TIER_A_STANDALONE_5D requires 12-month shadow replay")
+            }
+            // PR30-B10: Standalone Tier-A 5D requires an authoritative DB-sealed TWELVE_MONTH_REPLAY certificate (never trust caller boolean alone).
+            val modId = planModuleId
+                ?: throw Layer0Error("ERR_PLAN_5A_REQUIRES_5D_MANDATE", "TIER_A_STANDALONE_5D requires a concrete module_id")
+            val latestFallback = exec.queryReadOnly(
+                "SELECT MAX(triggered_at_utc) FROM approval_desk.a04_fallback_log WHERE entity_id = ? AND module_id = ?",
+                binder = { ps -> ps.setString(1, entityId.value); ps.setString(2, modId) },
+            ) { rs -> if (rs.next()) rs.getTimestamp(1)?.toInstant() else null }
+            val hasReplayCert = exec.queryReadOnly(
+                """
+                SELECT certified_at_utc
+                FROM approval_desk.a04_replay_certificate
+                WHERE entity_id = ? AND module_id = ? AND cert_kind = 'TWELVE_MONTH_REPLAY'
+                ORDER BY certified_at_utc DESC LIMIT 1
+                """.trimIndent(),
+                binder = { ps -> ps.setString(1, entityId.value); ps.setString(2, modId) },
+            ) { rs ->
+                if (!rs.next()) {
+                    false
+                } else {
+                    val certAt = rs.getTimestamp(1).toInstant()
+                    latestFallback == null || certAt.isAfter(latestFallback)
+                }
+            }
+            if (!hasReplayCert) {
+                throw Layer0Error(
+                    "ERR_PLAN_5A_REQUIRES_5D_MANDATE",
+                    "TIER_A_STANDALONE_5D for '$modId' requires an authoritative DB-sealed TWELVE_MONTH_REPLAY certificate in approval_desk.a04_replay_certificate (PR30-B10)",
+                )
+            }
         }
         if (tier == PlanTier.TIER_A_MANDATE_CHILD) {
             verifyParentMandateContainment(
@@ -2599,15 +2767,18 @@ class ApprovalDeskEngine(
             )
         }
 
-        val wysiwysDoc = CanonicalJson.serialize(
-            mapOf(
-                "schema" to "SignerSawCanonicalDoc_V1",
-                "kind" to "CARD_3_PLAN_FIRST",
-                "entity_id" to entityId.value,
-                "plan_id" to planId.toString(),
-                "plan_tier" to tier.name,
-                "aggregate_cap_minor" to cap,
-            ),
+        // PR30-B10: Bind currency, scale, parent mandate, validity window, and all allowed steps into signed WYSIWYS doc!
+        val wysiwysDoc = buildPlanFirstWysiwysDoc(
+            entityId = entityId,
+            planId = planId,
+            planTier = tier,
+            aggregateCapMinor = cap,
+            currencyCode = ccy,
+            minorUnitScale = plan["scale"] as Short,
+            parentMandateId = plan["parent_mandate_id"] as? String,
+            validFromUtc = plan["valid_from"] as Instant,
+            validToUtc = validTo,
+            allowedSteps = steps,
         )
         val wysiwysSha = CanonicalJson.sha256Tagged(wysiwysDoc)
         val is5D = tier != PlanTier.TIER_B_DEPT_FRAMING
@@ -2636,7 +2807,7 @@ class ApprovalDeskEngine(
             authorityBasis = if (is5D) "PLAN_FIRST_TIER_A_5D" else "PLAN_FIRST_TIER_B_5C",
             signerSawText = wysiwysDoc,
             signerSawSha256 = wysiwysSha,
-            actor = approver.copy(principalKeyId = verifiedPrincipal, hw2faVerified = is5D || approver.hw2faVerified),
+            actor = approver.copy(principalKeyId = verifiedPrincipal, hw2faVerified = (passkeyAssertion != null)),
             occurredOn = effNow.atZone(KST).toLocalDate(),
             attributedPeriod = attributedPeriod,
             bookId = "STATUTORY",
@@ -2708,6 +2879,7 @@ class ApprovalDeskEngine(
         stepPayload: Map<String, Any?> = emptyMap(),
         taint: TaintEnvelope = TaintEnvelope(),
         itemId: String? = null,
+        functionalKrwAmount: Long? = null,
     ): LaneRouteDecision {
         StaffAiAndSplittingGuard.assertNoDirectWorkspaceCommitOrSign(originSurface, "COMMIT")
         CanonicalJson.assertNoFloats(stepPayload)
@@ -2890,7 +3062,17 @@ class ApprovalDeskEngine(
                     reasonCode = "PLAN_INTERRUPT_UNLISTED_COUNTERPARTY",
                 )
             }
-            val effectiveAmountMinor = maxOf(amountMinor, sumPositiveCurrencyExposure(legs))
+            val ccy = plan["ccy"] as String
+            val scale = plan["scale"] as Short
+            // PR30-B04: Bind every currency leg denomination to plan currency ccy!
+            val mismatchedLegCcy = legs.firstOrNull { it.resourceClass == "CURRENCY" && it.amount.unitCode != ccy }
+            if (mismatchedLegCcy != null) {
+                throw Layer0Error(
+                    "ERR_PLAN_CURRENCY_MISMATCH",
+                    "Plan child leg currency '${mismatchedLegCcy.amount.unitCode}' mismatches plan currency '$ccy'",
+                )
+            }
+            val effectiveAmountMinor = maxOf(amountMinor, sumPositiveTxnCurrencyExposure(legs, ccy))
             if (abs(unitPriceDriftBps.toLong()) > matchingStep.maxUnitPriceDriftBps.toLong() || effectiveAmountMinor > matchingStep.perStepCapMinor) {
                 exec.executeModuleOwnedWrite(
                     "approval_desk",
@@ -2911,6 +3093,11 @@ class ApprovalDeskEngine(
                 ?: (plan["staged_period"] as? String)?.let { PeriodId(it) }
                 ?: PeriodId(effNow.atZone(KST).toLocalDate().toString().substring(0, 7))
             Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(exec, entityId, bookId, effPeriod)
+            for (legBook in legs.map { it.bookId }.distinct()) {
+                if (legBook != bookId) {
+                    Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(exec, entityId, legBook, effPeriod)
+                }
+            }
             tx.assertPeriodProvisioned(effPeriod)
 
             val newConsumed = Math.addExact(plan["consumed"] as Long, effectiveAmountMinor)
@@ -2919,10 +3106,16 @@ class ApprovalDeskEngine(
                 throw Layer0Error("ERR_PLAN_LIFETIME_CAP_EXCEEDED", "LIFETIME tranche $newConsumed exceeds plan cap $cap")
             }
 
-            val ccy = plan["ccy"] as String
-            val scale = plan["scale"] as Short
-            val effectiveItemId = itemId?.trim()?.takeIf { it.isNotEmpty() }
-                ?: safeStepPayload["item_id"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            // PR30-B10: Reject conflicting itemId parameter vs stepPayload["item_id"]!
+            val argItemId = itemId?.trim()?.takeIf { it.isNotEmpty() }
+            val payloadItemId = safeStepPayload["item_id"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            if (argItemId != null && payloadItemId != null && argItemId != payloadItemId) {
+                throw Layer0Error(
+                    "ERR_PLAN_ITEM_MISMATCH",
+                    "Plan child itemId '$argItemId' contradicts stepPayload['item_id'] '$payloadItemId'",
+                )
+            }
+            val effectiveItemId = argItemId ?: payloadItemId
             if (matchingStep.allowedItemIds.isNotEmpty() && (effectiveItemId == null || effectiveItemId !in matchingStep.allowedItemIds)) {
                 exec.executeModuleOwnedWrite(
                     "approval_desk",
@@ -2939,8 +3132,15 @@ class ApprovalDeskEngine(
                 )
             }
 
-            // B-05: Mandatory DB splitting-cap enforcement across every authoritative counterparty and policy scope on plan child step.
+            // B-05 + PR30-B04: Mandatory DB splitting-cap enforcement using authoritative functional KRW conversion!
             val effectiveStepContractId = stepSplitTarget.contractId ?: matchingStep.masterContractId
+            val effectiveFunctionalKrw = resolveAuthoritativeFunctionalKrwExposure(
+                currencyCode = ccy,
+                nativeExposureMinor = effectiveAmountMinor,
+                legs = legs,
+                explicitFunctionalKrw = functionalKrwAmount,
+                requireWhenCounterpartiesPresent = stepCounterparties.isNotEmpty(),
+            )
             for (cp in stepCounterparties) {
                 val rules = resolveMandatorySplittingPolicies(
                     exec = exec,
@@ -2960,7 +3160,7 @@ class ApprovalDeskEngine(
                         entityId = entityId,
                         counterpartyId = cp,
                         contractId = rule.contractScope,
-                        functionalKrwMinor = effectiveAmountMinor,
+                        functionalKrwMinor = effectiveFunctionalKrw,
                         rolling24hCapMinor = rule.rolling24hCapMinor,
                         rolling30dCapMinor = rule.rolling30dCapMinor,
                         actor = actor,
@@ -3022,7 +3222,8 @@ class ApprovalDeskEngine(
                 compartmentId = compartmentId,
                 parentEventId = plan["committed_event_id"] as? UUID,
                 payloadJson = CanonicalJson.serialize(mergedPayload),
-                taint = if (effectiveLane == ApprovalLane.COMMIT_5A) taint else TaintEnvelope(),
+                // PR30-B10: Preserve caller taint envelope on Tier-B 5C staged child events (never strip to clean TaintEnvelope()).
+                taint = taint,
                 legs = if (effectiveLane == ApprovalLane.COMMIT_5A) legs else emptyList(),
             )
 
@@ -3044,7 +3245,7 @@ class ApprovalDeskEngine(
                     counterpartyId = cp,
                     contractId = effectiveStepContractId,
                     recordType = matchingStep.recordType,
-                    functionalKrwMinor = effectiveAmountMinor,
+                    functionalKrwMinor = effectiveFunctionalKrw,
                     recordedAtUtc = effNow,
                     eventId = committed.eventId,
                     stagedProposalId = null,
@@ -3144,7 +3345,72 @@ class ApprovalDeskEngine(
 
             Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(exec, req.entityId, req.bookId, req.attributedPeriod)
             Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(exec, req.entityId, effectiveBookId, effectivePeriod)
+            // PR30-B10: Check closed-period lock for EVERY distinct leg bookId on Card 4!
+            for (legBook in chosen.legs.map { it.bookId }.distinct()) {
+                if (legBook != effectiveBookId && legBook != req.bookId) {
+                    Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(exec, req.entityId, legBook, effectivePeriod)
+                }
+            }
             tx.assertPeriodProvisioned(effectivePeriod)
+
+            // PR30-B10: When the staged proposal carries an options array, strictly bind chosen option payload & legs against it!
+            val stagedOptionsNode = rootNode.get("payload")?.get("options")?.takeIf { it.isArray }
+                ?: rootNode.get("options")?.takeIf { it.isArray }
+            if (stagedOptionsNode != null) {
+                val matchedStaged = stagedOptionsNode.firstOrNull { optNode ->
+                    optNode.isObject && optNode.get("option_code")?.takeIf { it.isTextual }?.asText() == chosen.optionCode
+                } ?: throw Layer0Error(
+                    "ERR_WYSIWYS_MISMATCH",
+                    "Chosen option '${chosen.optionCode}' does not exist in staged proposal options (PR30-B10)",
+                )
+                val stagedPayloadNode = matchedStaged.get("payload")
+                if (stagedPayloadNode != null && !stagedPayloadNode.isNull) {
+                    val expectedPayloadJson = CanonicalJson.serialize(
+                        CanonicalJson.mapper.convertValue(stagedPayloadNode, Map::class.java),
+                    )
+                    val actualPayloadJson = CanonicalJson.serialize(chosen.payload)
+                    if (expectedPayloadJson != actualPayloadJson) {
+                        throw Layer0Error(
+                            "ERR_WYSIWYS_MISMATCH",
+                            "Chosen option '${chosen.optionCode}' payload diverges from staged proposal option payload (PR30-B10)",
+                        )
+                    }
+                } else if (chosen.payload.isNotEmpty()) {
+                    throw Layer0Error(
+                        "ERR_WYSIWYS_MISMATCH",
+                        "Chosen option '${chosen.optionCode}' supplies unstaged payload not present on staged proposal option (PR30-B10)",
+                    )
+                }
+                val stagedLegsNode = matchedStaged.get("legs")
+                if (stagedLegsNode != null && stagedLegsNode.isArray) {
+                    val stagedOptionLegs = parseStagedLegs(stagedLegsNode)
+                    if (stagedOptionLegs != chosen.legs) {
+                        throw Layer0Error(
+                            "ERR_WYSIWYS_MISMATCH",
+                            "Chosen option '${chosen.optionCode}' legs diverge from staged proposal option legs (PR30-B10)",
+                        )
+                    }
+                } else if (chosen.legs.isNotEmpty()) {
+                    throw Layer0Error(
+                        "ERR_WYSIWYS_MISMATCH",
+                        "Chosen option '${chosen.optionCode}' supplies unstaged legs not present on staged proposal option (PR30-B10)",
+                    )
+                }
+                val stagedPreflight = matchedStaged.get("preflight_bundle_sha256")?.takeIf { it.isTextual }?.asText()
+                if (stagedPreflight != null && stagedPreflight != chosen.preflightBundleSha256) {
+                    throw Layer0Error(
+                        "ERR_WYSIWYS_MISMATCH",
+                        "Chosen option '${chosen.optionCode}' preflightBundleSha256 diverges from staged proposal option (PR30-B10)",
+                    )
+                }
+                val stagedImpact = matchedStaged.get("won_impact_minor")?.takeIf { it.isIntegralNumber }?.asLong()
+                if (stagedImpact != null && stagedImpact != chosen.wonImpactMinor) {
+                    throw Layer0Error(
+                        "ERR_WYSIWYS_MISMATCH",
+                        "Chosen option '${chosen.optionCode}' wonImpactMinor (${chosen.wonImpactMinor}) diverges from staged ($stagedImpact)",
+                    )
+                }
+            }
 
             val stagedCompartment = rootNode.get("compartment_id")?.asText() ?: "DEFAULT"
             if (req.packId != sp.primaryPackId || req.recordType != sp.recordType) {
@@ -3202,7 +3468,12 @@ class ApprovalDeskEngine(
 
             val combinedRequiredAcks = LinkedHashSet<HighRiskCheckField>(req.requiredHighRiskChecks)
             for (ackKey in sp.requiredHighRiskAcks) {
-                HighRiskCheckField.entries.firstOrNull { it.ackKey == ackKey || it.name == ackKey }?.let { combinedRequiredAcks.add(it) }
+                val matched = HighRiskCheckField.entries.firstOrNull { it.ackKey == ackKey || it.name == ackKey }
+                    ?: throw Layer0Error(
+                        "ERR_UNKNOWN_HIGH_RISK_ACK_KEY",
+                        "Unknown required high-risk acknowledgement key '$ackKey' on Options-First proposal ${req.proposalId} (PR30-B10)",
+                    )
+                combinedRequiredAcks.add(matched)
             }
             AntiSurveillanceAndF12Guard.assertHighRiskChecksSatisfied(combinedRequiredAcks, req.highRiskConfirmations)
 
@@ -3231,8 +3502,16 @@ class ApprovalDeskEngine(
                     )
                 }
             }
+            // PR30-B04: Enforce authoritative functional KRW conversion on Card 4 Options-First splitting guard!
             val effectiveContractId = splitTarget.contractId
-            if (effectiveExposure > 0L) {
+            val effectiveFunctionalKrw = resolveAuthoritativeFunctionalKrwExposure(
+                currencyCode = sp.currencyCode,
+                nativeExposureMinor = effectiveExposure,
+                legs = chosen.legs,
+                explicitFunctionalKrw = req.functionalKrwAmount,
+                requireWhenCounterpartiesPresent = counterparties.isNotEmpty() && effectiveExposure > 0L,
+            )
+            if (effectiveFunctionalKrw > 0L) {
                 for (cp in counterparties) {
                     val rules = resolveMandatorySplittingPolicies(
                         exec = exec,
@@ -3252,7 +3531,7 @@ class ApprovalDeskEngine(
                             entityId = req.entityId,
                             counterpartyId = cp,
                             contractId = rule.contractScope,
-                            functionalKrwMinor = effectiveExposure,
+                            functionalKrwMinor = effectiveFunctionalKrw,
                             rolling24hCapMinor = rule.rolling24hCapMinor,
                             rolling30dCapMinor = rule.rolling30dCapMinor,
                             actor = req.actor,
@@ -3318,7 +3597,7 @@ class ApprovalDeskEngine(
                 signerSawText = wysiwysDoc,
                 signerSawSha256 = wysiwysSha,
                 highRiskAcksJson = CanonicalJson.serialize(req.highRiskConfirmations.toCanonicalMap()),
-                actor = req.actor.copy(principalKeyId = verifiedPrincipal, hw2faVerified = needs2fa || req.actor.hw2faVerified),
+                actor = req.actor.copy(principalKeyId = verifiedPrincipal, hw2faVerified = (req.passkeyAssertion != null)),
                 occurredOn = effNow.atZone(KST).toLocalDate(),
                 attributedPeriod = effectivePeriod,
                 bookId = effectiveBookId,
@@ -3340,7 +3619,7 @@ class ApprovalDeskEngine(
             tx.rebindStagedFieldKeys(req.proposalId, eventId)
             tx.markProposalApprovedCommitted(req.proposalId)
 
-            if (effectiveExposure > 0L) {
+            if (effectiveFunctionalKrw > 0L) {
                 for (cp in counterparties) {
                     StaffAiAndSplittingGuard.recordSpendInTx(
                         exec = exec,
@@ -3348,7 +3627,7 @@ class ApprovalDeskEngine(
                         counterpartyId = cp,
                         contractId = effectiveContractId,
                         recordType = sp.recordType,
-                        functionalKrwMinor = effectiveExposure,
+                        functionalKrwMinor = effectiveFunctionalKrw,
                         recordedAtUtc = effNow,
                         eventId = eventId,
                         stagedProposalId = req.proposalId,
@@ -3555,6 +3834,31 @@ class ApprovalDeskEngine(
             conn.autoCommit = false
             try {
                 ApprovalDeskRls.setEntityContextInTx(conn, req.entityId)
+                // PR30-M04: Enforce active human seat verification & compartment authorization on Card 5U WYSIWYS preview!
+                val dbNow = conn.prepareStatement("SELECT clock_timestamp()").use { ps ->
+                    ps.executeQuery().use { rs -> rs.next(); rs.getTimestamp(1).toInstant() }
+                }
+                val previewNow = if (req.nowUtc.isAfter(dbNow)) req.nowUtc else dbNow
+                val (_, seatCompartments) = WriteGate.verifyActiveHumanSeat(conn, req.entityId, req.actor, previewNow)
+                val isCfo = conn.prepareStatement(
+                    """
+                    SELECT seat_code, role_tags FROM public.t1_org_seat
+                    WHERE entity_id = ? AND seat_id = ? AND valid_to_seq IS NULL
+                    ORDER BY valid_from_seq DESC LIMIT 1
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, req.entityId.value)
+                    ps.setString(2, req.actor.seatId!!)
+                    ps.executeQuery().use { rs ->
+                        if (!rs.next()) {
+                            false
+                        } else {
+                            @Suppress("UNCHECKED_CAST")
+                            val tags = (rs.getArray("role_tags")?.array as? Array<String>)?.map { it.uppercase() }?.toSet() ?: emptySet()
+                            req.actor.seatId == "SEAT_CFO" || rs.getString("seat_code").equals("CFO", ignoreCase = true) || "CFO" in tags
+                        }
+                    }
+                }
                 val exec = object : ModuleTxExecutor {
                     override val entityId: EntityId = req.entityId
                     override val effNow: Instant = req.nowUtc
@@ -3623,6 +3927,20 @@ class ApprovalDeskEngine(
                     throw Layer0Error("ERR_R2D_TRAVERSAL_BOUND_EXCEEDED", "Provenance cascade exceeded max 5 rounds with remaining frontier")
                 }
                 val allImpacted = (affectedEvents + secondOrderEvents).toList()
+                val previewCompartments = linkedSetOf<String>()
+                exec.queryReadOnly(
+                    "SELECT DISTINCT compartment_id FROM public.event WHERE entity_id = ? AND event_id = ANY(?)",
+                    binder = { ps -> ps.setString(1, req.entityId.value); ps.setArray(2, exec.createArrayOf("uuid", allImpacted.toTypedArray())) },
+                ) { rs -> while (rs.next()) previewCompartments.add(rs.getString(1)) }
+                val previewLegs = loadEventLegsWithPeriod(exec, req.entityId, allImpacted)
+                previewLegs.forEach { previewCompartments.add(it.leg.compartmentId) }
+                val missingPreviewComps = previewCompartments.filter { it != "DEFAULT" && it !in seatCompartments }
+                if (missingPreviewComps.isNotEmpty() && !isCfo) {
+                    throw Layer0Error(
+                        "ERR_COMPARTMENT_ACCESS_DENIED",
+                        "Actor seat '${req.actor.seatId}' lacks unwind preview compartment authority over $missingPreviewComps",
+                    )
+                }
                 val dispatchedCount = exec.queryReadOnly(
                     "SELECT COUNT(*) FROM public.outbound_dispatch_outbox WHERE entity_id = ? AND linked_event_id = ANY(?) AND status IN ('DISPATCHED', 'SENT')",
                     binder = { ps -> ps.setString(1, req.entityId.value); ps.setArray(2, exec.createArrayOf("uuid", allImpacted.toTypedArray())) },
@@ -3642,7 +3960,7 @@ class ApprovalDeskEngine(
                         ps.setArray(3, exec.createArrayOf("uuid", allImpacted.toTypedArray()))
                     },
                 ) { rs -> rs.next(); rs.getInt(1) }
-                val directCash = loadEventLegsWithPeriod(exec, req.entityId, allImpacted).any { it.leg.isCashLeg }
+                val directCash = previewLegs.any { it.leg.isCashLeg }
                 val cardMode = if (dispatchedCount > 0 || cashSettledCount > 0 || directCash) "POST_CMS_RECOVERY_5D" else "STANDARD_REVERSAL"
                 val doc = buildR2dUnwindWysiwysDoc(req.entityId, req.rootEventId, targetPeriod, cardMode, req.reasonCode, req.vatAmendmentGround, allImpacted)
                 conn.rollback()
@@ -3877,14 +4195,48 @@ class ApprovalDeskEngine(
             val directCashLegPresent = allImpactedLegs.any { it.leg.isCashLeg }
             val preCashCrossed = preDispatchedCount > 0 || cashSettledCount > 0 || directCashLegPresent
 
-            // CG4-AD-B12: Derive VAT/filing status authoritatively from ledger accounts/record types + public.period even if vatAmendmentGround is null!
-            val tenthOfNextMonth = dbOccurredOn.plusMonths(1).withDayOfMonth(10)
+            // CG4-AD-B12 + PR30-B05: Derive VAT/filing status authoritatively across ALL impacted events/legs + public.period:
+            // - Compute earliestOccurredOn across ALL impacted VAT-bearing events (not just root dbOccurredOn) for 10th-of-next-month deadline!
+            // - Require CFO 5D WebAuthn UNCONDITIONALLY when authoritativeVatBearing && anyAffectedPeriodFiledLocked regardless of vatAmendmentGround!
+            val impactedEventMeta = linkedMapOf<UUID, Pair<LocalDate, String>>()
+            exec.queryReadOnly(
+                "SELECT event_id, occurred_on, record_type FROM public.event WHERE entity_id = ? AND event_id = ANY(?)",
+                binder = { ps ->
+                    ps.setString(1, req.entityId.value)
+                    ps.setArray(2, exec.createArrayOf("uuid", allImpactedEvents.toTypedArray()))
+                },
+            ) { rs ->
+                while (rs.next()) {
+                    impactedEventMeta[rs.getObject(1) as UUID] =
+                        rs.getObject(2, LocalDate::class.java) to rs.getString(3)
+                }
+            }
+            val vatLegEventIds = linkedSetOf<UUID>()
+            exec.queryReadOnly(
+                "SELECT DISTINCT event_id, account_or_bin_id FROM public.ledger_leg WHERE entity_id = ? AND event_id = ANY(?)",
+                binder = { ps ->
+                    ps.setString(1, req.entityId.value)
+                    ps.setArray(2, exec.createArrayOf("uuid", allImpactedEvents.toTypedArray()))
+                },
+            ) { rs ->
+                while (rs.next()) {
+                    if (isVatAccountCode(rs.getString(2))) {
+                        vatLegEventIds.add(rs.getObject(1) as UUID)
+                    }
+                }
+            }
+            val vatBearingDates = impactedEventMeta.entries
+                .filter { (evId, pair) -> isVatRecordType(pair.second) || evId in vatLegEventIds }
+                .map { it.value.first }
+            val earliestVatOccurredOn = vatBearingDates.minOrNull() ?: dbOccurredOn
+            val tenthOfNextMonth = earliestVatOccurredOn.plusMonths(1).withDayOfMonth(10)
             val authoritativeVatBearing = impactedRecordTypes.any { isVatRecordType(it) } ||
                 allImpactedLegs.any { isVatAccountCode(it.leg.accountOrBinId) }
             val anyAffectedPeriodFiledLocked = origState == "FILED_LOCKED" ||
                 impactedBookPeriods.any { (bk, per) -> Wr01ClosedPeriodGuard.queryPeriodState(exec, req.entityId, bk, per) == "FILED_LOCKED" }
             val isPost10thOrFiledLocked = todayKst.isAfter(tenthOfNextMonth) || req.vatQuarterFiledLocked || anyAffectedPeriodFiledLocked
             val etaxBackdateBlocked = when {
+                authoritativeVatBearing && anyAffectedPeriodFiledLocked -> true
                 req.vatAmendmentGround != null -> req.vatAmendmentGround.isOriginalDateError && isPost10thOrFiledLocked
                 else -> authoritativeVatBearing && isPost10thOrFiledLocked
             }
@@ -4088,7 +4440,7 @@ class ApprovalDeskEngine(
                         authorityBasis = "R2D_CASCADE_UNWIND",
                         signerSawText = wysiwysDoc,
                         signerSawSha256 = wysiwysSha,
-                        actor = req.actor.copy(principalKeyId = verifiedPrincipal, hw2faVerified = requires5dCfo || req.actor.hw2faVerified),
+                        actor = req.actor.copy(principalKeyId = verifiedPrincipal, hw2faVerified = (req.passkeyAssertion != null)),
                         occurredOn = todayKst,
                         attributedPeriod = targetPeriod,
                         bookId = dbBookId,
@@ -4171,7 +4523,7 @@ class ApprovalDeskEngine(
                             authorityBasis = "R2D_CASCADE_UNWIND",
                             signerSawText = wysiwysDoc,
                             signerSawSha256 = wysiwysSha,
-                            actor = req.actor.copy(principalKeyId = verifiedPrincipal, hw2faVerified = requires5dCfo || req.actor.hw2faVerified),
+                            actor = req.actor.copy(principalKeyId = verifiedPrincipal, hw2faVerified = (req.passkeyAssertion != null)),
                             occurredOn = todayKst,
                             attributedPeriod = grpTargetPeriod,
                             bookId = grpBookId,
@@ -4264,13 +4616,19 @@ class ApprovalDeskEngine(
                 )
             }
 
-            var purgedMemoryDocs = req.memoryPurgeHook?.invoke(exec, req.entityId, allImpactedEvents, taintedCardIds.toList()) ?: 0
-            purgedMemoryDocs += port.purgeUnwoundMemoryDocs(
+            val hookPurged = req.memoryPurgeHook?.invoke(exec, req.entityId, allImpactedEvents, taintedCardIds.toList()) ?: 0
+            val spiPurged = port.purgeUnwoundMemoryDocs(
                 exec = exec,
                 entityId = req.entityId,
                 eventIds = allImpactedEvents,
                 cardIds = taintedCardIds.toList(),
             )
+            // PR30-m01: Overflow-safe purge counter summation.
+            val purgedMemoryDocs = try {
+                Math.addExact(hookPurged, spiPurged)
+            } catch (_: ArithmeticException) {
+                throw Layer0Error("ERR_AMOUNT_OVERFLOW", "Purged memory doc count overflow ($hookPurged + $spiPurged)")
+            }
 
             exec.executeModuleOwnedWrite(
                 "approval_desk",
@@ -4392,6 +4750,12 @@ class ApprovalDeskEngine(
     ): UUID {
         StaffAiAndSplittingGuard.assertNoDirectWorkspaceCommitOrSign(originSurface, "SIGN")
         SourceChannel.parseStrict(claimChannel, originTaint)
+        // PR30-B07: Reject blank contractId / partyId immediately (never allow empty scope matching).
+        val normContract = CanonicalJson.normalizeNfc(contractId).trim()
+        val normParty = CanonicalJson.normalizeNfc(partyId).trim()
+        if (normContract.isEmpty() || normParty.isEmpty()) {
+            throw Layer0Error("ERR_5T_INVALID_SCOPE", "Card 5T requires non-blank contractId and partyId")
+        }
         if (originTaint == OriginTaint.EXTERNAL_UNTRUSTED && disposition == TruthConflictDisposition.HONOR_AS_SIGNED_AMENDMENT) {
             throw Layer0Error("ERR_5T_UNTRUSTED_CANNOT_HONOR_DIRECTLY", "Untrusted external claim cannot directly honor amendment without signed 5D act")
         }
@@ -4415,10 +4779,8 @@ class ApprovalDeskEngine(
                 )
             }
 
-            // CG4-AD-B13: Validate 5D human amendment act scope, contract_id, and party_id before honoring.
+            // CG4-AD-B13 + PR30-B07: Validate 5D human amendment act via exact structured JSON fields (never substring contains!).
             if (signedAmendmentActId != null) {
-                val normContract = CanonicalJson.normalizeNfc(contractId).trim()
-                val normParty = CanonicalJson.normalizeNfc(partyId).trim()
                 val validSignAct = exec.queryReadOnly(
                     """
                     SELECT sa.entity_id, sa.act_kind, sa.outcome, sa.ui_lane_label,
@@ -4447,19 +4809,43 @@ class ApprovalDeskEngine(
                         if (!headerOk) {
                             false
                         } else {
-                            val combinedDocs = listOfNotNull(
-                                rs.getString("signer_saw_text"),
-                                rs.getString("proposal_json"),
-                                rs.getString("event_payload_json"),
-                            ).joinToString("\n")
-                            combinedDocs.contains(normContract) && combinedDocs.contains(normParty)
+                            val exactContracts = linkedSetOf<String>()
+                            val exactParties = linkedSetOf<String>()
+                            val exactAmounts = linkedSetOf<Long>()
+                            fun collectStructuredFields(node: com.fasterxml.jackson.databind.JsonNode?) {
+                                if (node == null || node.isNull) return
+                                if (node.isObject) {
+                                    val it = node.fields()
+                                    while (it.hasNext()) {
+                                        val (k, v) = it.next()
+                                        if (v != null && !v.isNull && v.isTextual) {
+                                            val tv = CanonicalJson.normalizeNfc(v.asText()).trim()
+                                            if (tv.isNotEmpty()) {
+                                                if (k in setOf("contract_id", "master_contract_id")) exactContracts.add(tv)
+                                                if (k in setOf("party_id", "counterparty_id", "vendor_code", "buyer")) exactParties.add(tv)
+                                            }
+                                        } else if (v != null && v.isIntegralNumber && k in setOf("amended_amount_minor", "claimed_amount_minor", "amount_minor")) {
+                                            exactAmounts.add(v.asLong())
+                                        } else if (v != null && (v.isObject || v.isArray)) {
+                                            collectStructuredFields(v)
+                                        }
+                                    }
+                                } else if (node.isArray) {
+                                    node.forEach { elem -> collectStructuredFields(elem) }
+                                }
+                            }
+                            for (rawDoc in listOfNotNull(rs.getString("proposal_json"), rs.getString("event_payload_json"), rs.getString("signer_saw_text"))) {
+                                runCatching { CanonicalJson.mapper.readTree(rawDoc) }.getOrNull()?.let { collectStructuredFields(it) }
+                            }
+                            val amountOk = exactAmounts.isEmpty() || claimedAmountMinor in exactAmounts
+                            normContract in exactContracts && normParty in exactParties && amountOk
                         }
                     }
                 }
                 if (!validSignAct) {
                     throw Layer0Error(
                         "ERR_5T_SIGNED_AMENDMENT_INVALID",
-                        "signedAmendmentActId '$signedAmendmentActId' is not a 5D human SIGN act bound to contract='$contractId' and party='$partyId' for entity '${entityId.value}'",
+                        "signedAmendmentActId '$signedAmendmentActId' is not a 5D human SIGN act exactly bound to contract='$normContract' and party='$normParty' for entity '${entityId.value}'",
                     )
                 }
             }
@@ -4532,17 +4918,32 @@ class ApprovalDeskEngine(
         interestedPersonTokenId: String,
         interestedPrincipalKeyId: String,
         relationshipKind: String,
+        caller: ActorRef,
         nowUtc: Instant = Instant.now(),
     ) {
         val normCp = CanonicalJson.normalizeNfc(counterpartyId).trim()
         writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
             val exec = tx.moduleExecutor()
             EntityFreezeGuard.assertNotFrozen(exec, entityId)
+            // PR30-M04: Require authenticated active admin/board caller and bind person/principal IDs into metaSha!
+            val callerInfo = tx.verifyActiveHumanSeatInfo(caller)
+            val isAuthorized = caller.seatId in ADMIN_SEAT_IDS ||
+                caller.seatId == "SEAT_DIR_IND" ||
+                callerInfo.seatCode.uppercase() in (ADMIN_SEAT_CODES + setOf("DIR_IND", "DIRECTOR")) ||
+                callerInfo.roleTags.any { it.uppercase() in (ADMIN_SEAT_CODES + setOf("BOARD_DIRECTOR")) }
+            if (!isAuthorized) {
+                throw Layer0Error(
+                    "ERR_COMM398_REGISTER_UNAUTHORIZED",
+                    "Seat '${caller.seatId}' is not authorized to register Art. 398 related parties",
+                )
+            }
             val metaSha = CanonicalJson.sha256Tagged(
                 CanonicalJson.serialize(
-                    mapOf(
+                    linkedMapOf(
                         "counterparty_id" to normCp,
                         "interested_seat_id" to interestedSeatId,
+                        "interested_person_token_id" to interestedPersonTokenId,
+                        "interested_principal_key_id" to interestedPrincipalKeyId,
                         "relationship_kind" to relationshipKind,
                     ),
                 ),
@@ -4554,7 +4955,7 @@ class ApprovalDeskEngine(
                 uiLaneLabel = "5D",
                 committedIds = listOf(normCp),
                 authorityBasis = "COMM_ACT_398_REGISTRY",
-                actor = ActorRef(ActorKind.SYSTEM_SCHEDULER, "system:comm398_registry"),
+                actor = caller.copy(principalKeyId = callerInfo.principalKeyId),
                 actPayloadSha256 = metaSha,
                 bumpRecordedSeq = true,
             ).recordedSeq!!
@@ -4580,6 +4981,22 @@ class ApprovalDeskEngine(
         }
     }
 
+    @Deprecated("Unauthenticated registerRelatedParty is retired (PR30-M04); pass authenticated CFO/CEO/CISO/Board caller ActorRef")
+    fun registerRelatedParty(
+        entityId: EntityId,
+        counterpartyId: String,
+        interestedSeatId: String,
+        interestedPersonTokenId: String,
+        interestedPrincipalKeyId: String,
+        relationshipKind: String,
+        nowUtc: Instant = Instant.now(),
+    ) {
+        throw Layer0Error(
+            "ERR_COMM398_CALLER_REQUIRED",
+            "Unauthenticated registerRelatedParty overload is retired (PR30-M04); authenticated CFO/CEO/CISO/Board caller required for '${entityId.value}'/$counterpartyId",
+        )
+    }
+
     fun openComm398BoardResolution(
         entityId: EntityId,
         proposalId: UUID,
@@ -4595,13 +5012,14 @@ class ApprovalDeskEngine(
         if (exposureMinor <= 0L) {
             throw Layer0Error("ERR_INVALID_AMOUNT", "Art. 398 resolution exposureMinor must be > 0")
         }
+        val normCp = CanonicalJson.normalizeNfc(counterpartyId).trim()
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
                 ApprovalDeskRls.setEntityContextInTx(conn, entityId)
                 EntityFreezeGuard.assertNotFrozen(conn, entityId)
 
-                // Derive authoritative active board roster count; caller cannot shrink denominator below active board roster!
+                // PR30-B08: Case-insensitive active board roster check!
                 val activeBoardCount = conn.prepareStatement(
                     """
                     SELECT COUNT(DISTINCT seat_id)::INTEGER
@@ -4610,7 +5028,7 @@ class ApprovalDeskEngine(
                       AND (
                           seat_id IN ('SEAT_CFO', 'SEAT_CEO', 'SEAT_DIR_IND')
                           OR UPPER(seat_code) IN ('CFO', 'CEO', 'DIR_IND', 'DIRECTOR')
-                          OR 'BOARD_DIRECTOR' = ANY(role_tags)
+                          OR EXISTS (SELECT 1 FROM unnest(role_tags) rt WHERE UPPER(rt) = 'BOARD_DIRECTOR')
                       )
                     """.trimIndent(),
                 ).use { ps ->
@@ -4624,7 +5042,7 @@ class ApprovalDeskEngine(
                     )
                 }
 
-                // Major #7: Load authoritative proposal_content_sha256, exposure_minor, and currency_code from staged_proposal!
+                // Major #7 + PR30-B08: Load authoritative proposal_content_sha256, exposure_minor, currency_code, AND verify counterparty belongs to staged proposal!
                 val propInfo = conn.prepareStatement(
                     """
                     SELECT proposal_content_sha256, exposure_minor, currency_code, bundle_payload_json::text
@@ -4638,7 +5056,20 @@ class ApprovalDeskEngine(
                         if (!rs.next()) {
                             throw Layer0Error("ERR_PROPOSAL_NOT_FOUND", "Proposal $proposalId does not belong to entity '${entityId.value}'")
                         }
-                        val legs = parseStagedLegs(CanonicalJson.mapper.readTree(rs.getString(4)).get("legs"))
+                        val rootNode = CanonicalJson.mapper.readTree(rs.getString(4))
+                        val legs = parseStagedLegs(rootNode.get("legs"))
+                        val stagedTarget = resolveAuthoritativeCounterpartiesAndContract(
+                            rootNode = rootNode,
+                            legs = legs,
+                            callerCounterpartyId = null,
+                            callerContractId = null,
+                        )
+                        if (stagedTarget.counterparties.isNotEmpty() && normCp !in stagedTarget.counterparties) {
+                            throw Layer0Error(
+                                "ERR_COMM398_COUNTERPARTY_MISMATCH",
+                                "Art. 398 counterparty '$normCp' is absent from staged proposal counterparties ${stagedTarget.counterparties}",
+                            )
+                        }
                         val authExposure = maxOf(rs.getLong(2), sumPositiveCurrencyExposure(legs))
                         Triple(rs.getString(1), authExposure, rs.getString(3))
                     }
@@ -4650,9 +5081,9 @@ class ApprovalDeskEngine(
                         "Art. 398 resolution ($exposureMinor $currencyCode) mismatches staged proposal ($authExposure $authCcy)",
                     )
                 }
-                val interest = CommercialAct398Guard.lookupRelatedPartyInterest(conn, entityId, counterpartyId)
+                val interest = CommercialAct398Guard.lookupRelatedPartyInterest(conn, entityId, normCp)
                 if (!interest.isRelatedParty) {
-                    throw Layer0Error("ERR_COMM398_NOT_RELATED_PARTY", "Counterparty '$counterpartyId' is not registered as related party")
+                    throw Layer0Error("ERR_COMM398_NOT_RELATED_PARTY", "Counterparty '$normCp' is not registered as related party")
                 }
                 val resId = UUID.randomUUID()
                 conn.prepareStatement(
@@ -4668,7 +5099,7 @@ class ApprovalDeskEngine(
                     ps.setString(2, entityId.value)
                     ps.setObject(3, proposalId)
                     ps.setString(4, proposalSha)
-                    ps.setString(5, CanonicalJson.normalizeNfc(counterpartyId).trim())
+                    ps.setString(5, normCp)
                     ps.setLong(6, authExposure)
                     ps.setString(7, authCcy)
                     ps.setShort(8, totalBoardDirectors.toShort())
@@ -4844,7 +5275,22 @@ class ApprovalDeskEngine(
             }
         val appPersons = survivingVotes.map { it.second }.distinct()
         val appPrincipals = survivingVotes.map { it.third }.distinct()
-        val quorumMet = CommercialAct398Guard.isTwoThirdsQuorumMet(minOf(appPersons.size, appPrincipals.size), total)
+        // PR30-B08: Re-check live active board roster count (case-insensitive) at vote time!
+        val liveBoardCount = exec.queryReadOnly(
+            """
+            SELECT COUNT(DISTINCT seat_id)::INTEGER
+            FROM public.t1_org_seat
+            WHERE entity_id = ? AND valid_to_seq IS NULL AND status = 'ACTIVE'
+              AND (
+                  seat_id IN ('SEAT_CFO', 'SEAT_CEO', 'SEAT_DIR_IND')
+                  OR UPPER(seat_code) IN ('CFO', 'CEO', 'DIR_IND', 'DIRECTOR')
+                  OR EXISTS (SELECT 1 FROM unnest(role_tags) rt WHERE UPPER(rt) = 'BOARD_DIRECTOR')
+              )
+            """.trimIndent(),
+            binder = { ps -> ps.setString(1, entityId.value) },
+        ) { rs -> rs.next(); rs.getInt(1) }
+        val effectiveBoardDenominator = maxOf(total, liveBoardCount)
+        val quorumMet = CommercialAct398Guard.isTwoThirdsQuorumMet(minOf(appPersons.size, appPrincipals.size), effectiveBoardDenominator)
         val newStatus = if (quorumMet) "APPROVED_QUORUM_MET" else "PENDING_BOARD_QUORUM"
 
         exec.executeModuleOwnedWrite(
@@ -4870,7 +5316,7 @@ class ApprovalDeskEngine(
         Comm398VoteResult(
             resolutionId = resolutionId,
             validDisinterestedApprovals = minOf(appPersons.size, appPrincipals.size),
-            totalBoardDirectors = total,
+            totalBoardDirectors = effectiveBoardDenominator,
             quorumMet = quorumMet,
             status = newStatus,
             voteActId = voteActId,
@@ -6260,9 +6706,10 @@ class ApprovalDeskEngine(
             if (step.allowedPartyIds.isEmpty() || !parentParties.containsAll(step.allowedPartyIds)) {
                 throw Layer0Error("ERR_CHILD_TRANCHE_EXCEEDS_PARENT", "Plan parties ${step.allowedPartyIds} not subset of parent $parentParties")
             }
-            // Major #7: Enforce parent mandate approved_item_ids containment on child execution plans!
-            if (!parentItems.isNullOrEmpty()) {
-                if (step.allowedItemIds.isEmpty() || !parentItems.containsAll(step.allowedItemIds)) {
+            // Major #7 + PR30-B09: Enforce parent mandate approved_item_ids containment on child execution plans!
+            // NULL approved_item_ids = unrestricted; non-null EMPTY ARRAY[]::TEXT[] = deny-all (fail closed!).
+            if (parentItems != null) {
+                if (parentItems.isEmpty() || step.allowedItemIds.isEmpty() || !parentItems.containsAll(step.allowedItemIds)) {
                     throw Layer0Error(
                         "ERR_CHILD_TRANCHE_EXCEEDS_PARENT",
                         "Plan items ${step.allowedItemIds} not subset of parent approved_item_ids $parentItems",
@@ -6569,6 +7016,31 @@ class ApprovalDeskEngine(
         return sum
     }
 
+    private fun resolveAuthoritativeFunctionalKrwExposure(
+        currencyCode: String,
+        nativeExposureMinor: Long,
+        legs: List<LedgerLegInput>,
+        explicitFunctionalKrw: Long? = null,
+        requireWhenCounterpartiesPresent: Boolean = true,
+    ): Long {
+        if (explicitFunctionalKrw != null && explicitFunctionalKrw <= 0L) {
+            throw Layer0Error("ERR_INVALID_AMOUNT", "explicitFunctionalKrw must be > 0 when provided")
+        }
+        val legFunctionalKrw = sumPositiveFunctionalKrwExposure(legs)
+        return if (currencyCode == "KRW") {
+            maxOf(nativeExposureMinor, legFunctionalKrw, explicitFunctionalKrw ?: 0L)
+        } else {
+            val convertedKrw = maxOf(legFunctionalKrw, explicitFunctionalKrw ?: 0L)
+            if (requireWhenCounterpartiesPresent && convertedKrw <= 0L) {
+                throw Layer0Error(
+                    "ERR_FUNCTIONAL_KRW_REQUIRED",
+                    "Non-KRW $currencyCode operation requires authoritative KRW functional ledger legs or explicit functionalKrwAmount (PR30-B04)",
+                )
+            }
+            convertedKrw
+        }
+    }
+
     private fun resolveAuthoritativeCounterpartiesAndContract(
         rootNode: com.fasterxml.jackson.databind.JsonNode?,
         legs: List<LedgerLegInput>,
@@ -6581,23 +7053,49 @@ class ApprovalDeskEngine(
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
 
+        // PR30-B09: Strictly ignore JSON null/non-textual nodes so {"contract_id": null} NEVER turns into literal "null"!
+        fun textOrNull(node: com.fasterxml.jackson.databind.JsonNode?): String? =
+            if (node != null && !node.isNull && node.isTextual) cleanOrNull(node.asText()) else null
+
         val stagedCounterparties = LinkedHashSet<String>()
         val cpKeys = listOf("counterparty_id", "vendor_code", "cp", "party_id", "buyer", "related_party_id")
+        val cpListKeys = listOf("counterparty_ids", "party_ids", "related_party_ids", "vendor_codes")
+        fun collectJsonArrayCps(node: com.fasterxml.jackson.databind.JsonNode?) {
+            if (node != null && node.isArray) {
+                for (el in node) {
+                    textOrNull(el)?.let { stagedCounterparties.add(it) }
+                }
+            }
+        }
         if (rootNode != null && rootNode.isObject) {
             val payloadNode = rootNode.get("payload")
             for (k in cpKeys) {
                 if (payloadNode != null && payloadNode.isObject) {
-                    val v = payloadNode.get(k)
-                    if (v != null && v.isTextual) cleanOrNull(v.asText())?.let { stagedCounterparties.add(it) }
+                    textOrNull(payloadNode.get(k))?.let { stagedCounterparties.add(it) }
                 }
-                val topV = rootNode.get(k)
-                if (topV != null && topV.isTextual) cleanOrNull(topV.asText())?.let { stagedCounterparties.add(it) }
+                textOrNull(rootNode.get(k))?.let { stagedCounterparties.add(it) }
+            }
+            for (lk in cpListKeys) {
+                if (payloadNode != null && payloadNode.isObject) {
+                    collectJsonArrayCps(payloadNode.get(lk))
+                }
+                collectJsonArrayCps(rootNode.get(lk))
             }
         }
         if (extraPayload != null) {
             for (k in cpKeys) {
                 val v = extraPayload[k]
                 if (v is String) cleanOrNull(v)?.let { stagedCounterparties.add(it) }
+            }
+            for (lk in cpListKeys) {
+                when (val v = extraPayload[lk]) {
+                    is Collection<*> -> for (el in v) {
+                        if (el is String) cleanOrNull(el)?.let { stagedCounterparties.add(it) }
+                    }
+                    is Array<*> -> for (el in v) {
+                        if (el is String) cleanOrNull(el)?.let { stagedCounterparties.add(it) }
+                    }
+                }
             }
         }
         for (leg in legs) {
@@ -6634,9 +7132,9 @@ class ApprovalDeskEngine(
             )
         }
 
-        val rootPayloadContract = cleanOrNull(rootNode?.get("payload")?.get("contract_id")?.asText())
-            ?: cleanOrNull(rootNode?.get("contract_id")?.asText())
-        val extraPayloadContract = cleanOrNull(extraPayload?.get("contract_id")?.toString())
+        val rootPayloadContract = textOrNull(rootNode?.get("payload")?.get("contract_id"))
+            ?: textOrNull(rootNode?.get("contract_id"))
+        val extraPayloadContract = (extraPayload?.get("contract_id") as? String)?.let { cleanOrNull(it) }
         if (rootPayloadContract != null && extraPayloadContract != null && rootPayloadContract != extraPayloadContract) {
             throw Layer0Error(
                 "ERR_CONTRACT_ID_MISMATCH",
@@ -6753,7 +7251,20 @@ class ApprovalDeskEngine(
                 }
                 minOf(persons.size, principals.size)
             }
-            if (CommercialAct398Guard.isTwoThirdsQuorumMet(validDistinctVotes, total)) {
+            val liveBoardCountAtSign = exec.queryReadOnly(
+                """
+                SELECT COUNT(DISTINCT seat_id)::INTEGER
+                FROM public.t1_org_seat
+                WHERE entity_id = ? AND valid_to_seq IS NULL AND status = 'ACTIVE'
+                  AND (
+                      seat_id IN ('SEAT_CFO', 'SEAT_CEO', 'SEAT_DIR_IND')
+                      OR UPPER(seat_code) IN ('CFO', 'CEO', 'DIR_IND', 'DIRECTOR')
+                      OR EXISTS (SELECT 1 FROM unnest(role_tags) rt WHERE UPPER(rt) = 'BOARD_DIRECTOR')
+                  )
+                """.trimIndent(),
+                binder = { ps -> ps.setString(1, entityId.value) },
+            ) { rs -> rs.next(); rs.getInt(1) }
+            if (CommercialAct398Guard.isTwoThirdsQuorumMet(validDistinctVotes, maxOf(total, liveBoardCountAtSign))) {
                 validFound = true
                 break
             }

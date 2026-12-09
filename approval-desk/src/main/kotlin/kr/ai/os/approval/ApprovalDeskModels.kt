@@ -426,6 +426,7 @@ data class SamlBridgeValidationRequest(
     val tlsVersion: String,
     val authHeaderBytes: Int = 2048,
     val nowUtc: Instant = Instant.now(),
+    val expectedRecipient: String? = null,
 )
 
 enum class RecoveryQuorumState {
@@ -455,6 +456,8 @@ data class RecoveryQuorumRequestView(
     val targetFreezeGeneration: Long? = null,
     val handoverEffectiveFromUtc: Instant? = null,
     val targetPasskeySpkiSha256: String? = null,
+    val targetPersonTokenId: String? = null,
+    val targetPrincipalKeyId: String? = null,
 )
 
 data class DigestBatchPlan(

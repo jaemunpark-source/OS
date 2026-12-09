@@ -205,14 +205,14 @@ class ApprovalDeskStage1SecurityTests {
     private fun buildPlanAssertion(
         entityId: EntityId,
         planId: UUID,
-        planTier: PlanTier,
-        aggregateCapMinor: Long,
+        @Suppress("UNUSED_PARAMETER") planTier: PlanTier,
+        @Suppress("UNUSED_PARAMETER") aggregateCapMinor: Long,
         credId: String,
         kp: KeyPair,
         nextSignCount: Long,
     ): WebAuthnAssertion {
-        val doc = ApprovalDeskEngine.buildPlanFirstWysiwysDoc(entityId, planId, planTier, aggregateCapMinor)
-        return buildAssertion(credId, kp, CanonicalJson.sha256Tagged(doc), nextSignCount)
+        val (_, docSha) = deskEngine.previewPlanFirstWysiwysDoc(entityId, planId)
+        return buildAssertion(credId, kp, docSha, nextSignCount)
     }
 
     @AfterClass(alwaysRun = true)
@@ -1741,7 +1741,8 @@ class ApprovalDeskStage1SecurityTests {
         }
 
         // 2. Seed CASH_BLOCKING Art. 398 pending proposal on entB, then run exact division-by-zero predicate-pushdown query as l0_pack_reader on entA!
-        deskEngine.registerRelatedParty(entB, "CP_RP_SIDECHAN", "SEAT_CEO", "pers_ceo_b4b", "pkey_ceo_b4b", "CONTROLLED_CORP", now)
+        val cfoB = ActorRef(ActorKind.HUMAN, "human:cfo_b4b", "SEAT_CFO", "pers_cfo_b4b", "pkey_cfo_b4b", hw2faVerified = true)
+        deskEngine.registerRelatedParty(entB, "CP_RP_SIDECHAN", "SEAT_CEO", "pers_ceo_b4b", "pkey_ceo_b4b", "CONTROLLED_CORP", caller = cfoB, nowUtc = now)
         val propB = writeGate.submit(
             SubmitBundle(
                 entityId = entB, actor = staffB, packId = "vendor.finance.v1", moduleId = "FN-01",
@@ -1877,7 +1878,7 @@ class ApprovalDeskStage1SecurityTests {
             passkeyAssertion = buildPlanAssertion(ent, rpPlanId, PlanTier.TIER_A_MANDATE_CHILD, 5_000_000L, "cred_m12_cfo", kpCfoM12, ++m12SignCnt),
             nowUtc = tPlan2.plusSeconds(5),
         )
-        deskEngine.registerRelatedParty(ent, "CP_MRO_S1", "SEAT_CEO", "pers_ceo_m12", "pkey_ceo_m12", "CONTROLLED_CORP", tPlan2.plusSeconds(10))
+        deskEngine.registerRelatedParty(ent, "CP_MRO_S1", "SEAT_CEO", "pers_ceo_m12", "pkey_ceo_m12", "CONTROLLED_CORP", caller = cfo, nowUtc = tPlan2.plusSeconds(10))
         assertEquals(
             "ERR_COMM398_RELATED_PARTY_REQUIRES_5D_BOARD",
             assertFailsWith<Layer0Error> {
@@ -1950,7 +1951,7 @@ class ApprovalDeskStage1SecurityTests {
         val a04 = A04AutonomyEngine(writerPool, authService, writeGate)
 
         // Seed a staged proposal + related party + board resolution BEFORE freezing
-        deskEngine.registerRelatedParty(ent, "CP_RP_M3", "SEAT_CEO", "pers_ceo_m3", "pkey_ceo_m3", "CONTROLLED_CORP", now)
+        deskEngine.registerRelatedParty(ent, "CP_RP_M3", "SEAT_CEO", "pers_ceo_m3", "pkey_ceo_m3", "CONTROLLED_CORP", caller = cfo, nowUtc = now)
         val prop = writeGate.submit(
             SubmitBundle(
                 entityId = ent, actor = staff, packId = "vendor.finance.v1", moduleId = "FN-01",
@@ -2605,7 +2606,7 @@ class ApprovalDeskStage1SecurityTests {
             ).use { ps -> ps.setObject(1, UUID.randomUUID()); ps.setString(2, ent.value); ps.executeUpdate() }
             conn.commit()
         }
-        deskEngine.registerRelatedParty(ent, "CP_RP_5B_P2", "SEAT_CEO", "pers_ceo_p2b23", "pkey_ceo_p2b23", "CONTROLLED_CORP", t0.plusSeconds(16))
+        deskEngine.registerRelatedParty(ent, "CP_RP_5B_P2", "SEAT_CEO", "pers_ceo_p2b23", "pkey_ceo_p2b23", "CONTROLLED_CORP", caller = cfo, nowUtc = t0.plusSeconds(16))
         val revSpec = ActionSpecMeta(
             packId = "commercial.v1", moduleId = "OPS-01", actionSpec = "ops.internal_tag",
             recordType = "ops.internal_tag", workflowCategory = WorkflowCategory.NON_STATUTORY_TEAM_OPS,

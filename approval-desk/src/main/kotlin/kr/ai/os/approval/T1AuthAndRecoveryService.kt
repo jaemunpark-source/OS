@@ -463,8 +463,9 @@ class T1AuthAndRecoveryService(
                 }
                 authorityBasis = "T1_PASSKEY_SELF_REGISTER"
             } else {
-                // CG4-AD-B02: Third-party passkey enrollment is NEVER permitted by a single admin without
-                // an EXECUTED 2-of-3 recovery quorum act cryptographically bound to the new key's SPKI fingerprint.
+                // CG4-AD-B02 + PR30-B11: Third-party passkey enrollment is NEVER permitted while frozen or without
+                // an unconsumed EXECUTED 2-of-3 recovery quorum act cryptographically bound to the target principal & SPKI fingerprint.
+                EntityFreezeGuard.assertNotFrozen(exec, entityId)
                 if (!isAdmin) {
                     throw Layer0Error(
                         "ERR_WEBAUTHN_REGISTER_UNAUTHORIZED",
@@ -476,12 +477,16 @@ class T1AuthAndRecoveryService(
                         "ERR_WEBAUTHN_RECOVERY_QUORUM_REQUIRED",
                         "Third-party passkey enrollment for '$personTokenId' requires an EXECUTED 2-of-3 recovery quorum request bound to key fingerprint $spkiSha256",
                     )
-                val recBound = exec.queryReadOnly(
+                val recBound = exec.queryModuleOwnedForUpdate(
+                    "approval_desk",
                     """
                     SELECT state, recovery_action, target_seat_id, new_holder_person_token_id,
-                           new_holder_principal_key_id, target_passkey_spki_sha256, executed_act_id
+                           new_holder_principal_key_id, target_passkey_spki_sha256,
+                           target_person_token_id, target_principal_key_id,
+                           passkey_enrolled_at_utc, executed_act_id
                     FROM approval_desk.recovery_quorum_request
                     WHERE entity_id = ? AND request_id = ?
+                    FOR UPDATE
                     """.trimIndent(),
                     binder = { ps ->
                         ps.setString(1, entityId.value)
@@ -497,9 +502,18 @@ class T1AuthAndRecoveryService(
                     val newPerson = rs.getString("new_holder_person_token_id")
                     val newPrincipal = rs.getString("new_holder_principal_key_id")
                     val boundSpkiSha = rs.getString("target_passkey_spki_sha256")
+                    val resetPerson = rs.getString("target_person_token_id")
+                    val resetPrincipal = rs.getString("target_principal_key_id")
+                    val alreadyConsumedAt = rs.getTimestamp("passkey_enrolled_at_utc")
                     val execActId = rs.getObject("executed_act_id") as? UUID
                     if (state != "EXECUTED" || execActId == null) {
                         throw Layer0Error("ERR_WEBAUTHN_RECOVERY_QUORUM_REQUIRED", "Recovery request '$reqId' must be EXECUTED (state=$state)")
+                    }
+                    if (alreadyConsumedAt != null) {
+                        throw Layer0Error(
+                            "ERR_WEBAUTHN_RECOVERY_ALREADY_CONSUMED",
+                            "Recovery request '$reqId' was already consumed for passkey enrollment at ${alreadyConsumedAt.toInstant()}",
+                        )
                     }
                     if (action !in setOf("CREDENTIAL_RESET", "EMERGENCY_SEAT_HANDOVER")) {
                         throw Layer0Error("ERR_WEBAUTHN_RECOVERY_QUORUM_REQUIRED", "Recovery action '$action' cannot authorize passkey enrollment")
@@ -509,6 +523,14 @@ class T1AuthAndRecoveryService(
                     }
                     if (action == "EMERGENCY_SEAT_HANDOVER" && (newPerson != personTokenId || newPrincipal != principalKeyId)) {
                         throw Layer0Error("ERR_WEBAUTHN_RECOVERY_QUORUM_REQUIRED", "Recovery handover target mismatch for passkey enrollment")
+                    }
+                    if (action == "CREDENTIAL_RESET" && resetPerson != null &&
+                        (resetPerson != personTokenId || (resetPrincipal != null && resetPrincipal != principalKeyId))
+                    ) {
+                        throw Layer0Error(
+                            "ERR_WEBAUTHN_RECOVERY_QUORUM_REQUIRED",
+                            "CREDENTIAL_RESET recovery '$reqId' is bound strictly to original reset principal ($resetPerson/$resetPrincipal), got ($personTokenId/$principalKeyId)",
+                        )
                     }
                     if (boundSpkiSha.isNullOrBlank() || boundSpkiSha != spkiSha256) {
                         throw Layer0Error(
@@ -521,7 +543,44 @@ class T1AuthAndRecoveryService(
                 if (recBound == UUID(0L, 0L)) {
                     throw Layer0Error("ERR_WEBAUTHN_RECOVERY_QUORUM_REQUIRED", "Invalid executed recovery act")
                 }
+                val consumedRows = exec.executeModuleOwnedWrite(
+                    "approval_desk",
+                    """
+                    UPDATE approval_desk.recovery_quorum_request
+                    SET passkey_enrolled_at_utc = ?, updated_at_utc = ?
+                    WHERE entity_id = ? AND request_id = ? AND passkey_enrolled_at_utc IS NULL
+                    """.trimIndent(),
+                ) { ps ->
+                    ps.setTimestamp(1, Timestamp.from(tx.effNow))
+                    ps.setTimestamp(2, Timestamp.from(tx.effNow))
+                    ps.setString(3, entityId.value)
+                    ps.setObject(4, reqId)
+                }
+                if (consumedRows != 1) {
+                    throw Layer0Error("ERR_WEBAUTHN_RECOVERY_ALREADY_CONSUMED", "Recovery request '$reqId' already consumed concurrently")
+                }
                 authorityBasis = "T1_PASSKEY_RECOVERY_REGISTER"
+            }
+
+            // PR30-B11: Reject duplicate active public key material under an alias credential_id (closes sign_count split).
+            val dupActiveKey = exec.queryReadOnly(
+                """
+                SELECT credential_id
+                FROM approval_desk.t1_webauthn_passkey
+                WHERE entity_id = ? AND person_token_id = ? AND public_key_spki_b64 = ? AND status = 'ACTIVE'
+                LIMIT 1
+                """.trimIndent(),
+                binder = { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.setString(2, personTokenId)
+                    ps.setString(3, normSpki)
+                },
+            ) { rs -> if (rs.next()) rs.getString(1) else null }
+            if (dupActiveKey != null) {
+                throw Layer0Error(
+                    "ERR_WEBAUTHN_DUPLICATE_ACTIVE_KEY",
+                    "Public key SPKI is already actively registered for '$personTokenId' under credential '$dupActiveKey'; revoke first before re-enrolling",
+                )
             }
 
             val inserted = exec.executeModuleOwnedWrite(
@@ -986,8 +1045,11 @@ class T1AuthAndRecoveryService(
                         "oidc_issuer" to oidcIssuer,
                         "oidc_audience" to oidcAudience,
                         "oidc_jwks_spki_sha256" to CanonicalJson.sha256Tagged(oidcJwksPubkeySpkiB64.trim()),
+                        "max_auth_header_bytes" to maxAuthHeaderBytes,
                         "saml_bridge_opt_in" to samlBridgeOptIn,
                         "saml_idp_entity_id" to samlIdpEntityId,
+                        "saml_sp_audience" to samlSpAudience,
+                        "saml_idp_pubkey_spki_sha256" to samlIdpPubkeySpkiB64?.trim()?.takeIf { it.isNotEmpty() }?.let { CanonicalJson.sha256Tagged(it) },
                     ),
                 ),
             )
@@ -1087,7 +1149,15 @@ class T1AuthAndRecoveryService(
                 if (claims.get("iss")?.asText() != expectedIss) {
                     throw Layer0Error("ERR_OIDC_ISSUER_MISMATCH", "OIDC issuer mismatch")
                 }
-                if (claims.get("aud")?.asText() != expectedAud) {
+                // PR30-M07: Support both OIDC string aud and singleton-array aud (reject multi-audience or mismatch).
+                val audNode = claims.get("aud")
+                val audOk = when {
+                    audNode == null || audNode.isNull -> false
+                    audNode.isTextual -> audNode.asText() == expectedAud
+                    audNode.isArray -> audNode.size() == 1 && audNode[0].isTextual && audNode[0].asText() == expectedAud
+                    else -> false
+                }
+                if (!audOk) {
                     throw Layer0Error("ERR_OIDC_AUDIENCE_MISMATCH", "OIDC audience mismatch")
                 }
                 val dbNow = conn.prepareStatement("SELECT clock_timestamp()").use { ps ->
@@ -1241,6 +1311,29 @@ class T1AuthAndRecoveryService(
                     .getOrElse { throw Layer0Error("ERR_SAML_XML_INVALID", "Malformed SAML NotOnOrAfter timestamp") }
                 if (dbNow.isBefore(notBefore) || !dbNow.isBefore(notOnOrAfter)) {
                     throw Layer0Error("ERR_SAML_EXPIRED", "SAML Assertion outside authoritative server clock NotBefore..NotOnOrAfter window (dbNow=$dbNow)")
+                }
+                // PR30-M07: Validate SAML SubjectConfirmationData (NotOnOrAfter / Recipient) whenever present!
+                val scDataNodes = doc.getElementsByTagNameNS(saml2Ns, "SubjectConfirmationData")
+                if (scDataNodes.length > 1) {
+                    throw Layer0Error("ERR_SAML_XML_INVALID", "Ambiguous multiple SAML SubjectConfirmationData elements (${scDataNodes.length})")
+                }
+                if (scDataNodes.length == 1) {
+                    val scEl = scDataNodes.item(0) as org.w3c.dom.Element
+                    val scNotOnOrAfterStr = scEl.getAttribute("NotOnOrAfter").trim()
+                    if (scNotOnOrAfterStr.isNotEmpty()) {
+                        val scNotOnOrAfter = runCatching { Instant.parse(scNotOnOrAfterStr) }
+                            .getOrElse { throw Layer0Error("ERR_SAML_XML_INVALID", "Malformed SubjectConfirmationData NotOnOrAfter") }
+                        if (!dbNow.isBefore(scNotOnOrAfter)) {
+                            throw Layer0Error("ERR_SAML_EXPIRED", "SAML SubjectConfirmationData expired at $scNotOnOrAfter (dbNow=$dbNow)")
+                        }
+                    }
+                    val scRecipient = scEl.getAttribute("Recipient").trim()
+                    if (scRecipient.isNotEmpty() || !req.expectedRecipient.isNullOrBlank()) {
+                        val expectedRecip = req.expectedRecipient?.trim()?.takeIf { it.isNotEmpty() } ?: expectedAudience
+                        if (scRecipient != expectedRecip) {
+                            throw Layer0Error("ERR_SAML_RECIPIENT_MISMATCH", "SAML SubjectConfirmationData Recipient '$scRecipient' != '$expectedRecip'")
+                        }
+                    }
                 }
 
                 val nameId = requireSingleElement("NameID", "ERR_SAML_SUBJECT_MISSING").textContent.trim()
@@ -1548,6 +1641,28 @@ class T1AuthAndRecoveryService(
                     }
                     targetFreezeGen = freezeState
                 }
+                // PR30-B11: Pin the original reset target principal on CREDENTIAL_RESET so passkey enrollment cannot be hijacked to another holder.
+                var resetTargetPerson: String? = null
+                var resetTargetPrincipal: String? = null
+                if (recoveryAction == "CREDENTIAL_RESET") {
+                    conn.prepareStatement(
+                        """
+                        SELECT person_token_id, principal_key_id
+                        FROM public.t1_seat_holding
+                        WHERE entity_id = ? AND seat_id = ? AND valid_to_seq IS NULL
+                        ORDER BY valid_from_seq DESC LIMIT 1
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setString(1, entityId.value)
+                        ps.setString(2, targetSeatId)
+                        ps.executeQuery().use { rs ->
+                            if (rs.next()) {
+                                resetTargetPerson = rs.getString("person_token_id")
+                                resetTargetPrincipal = rs.getString("principal_key_id")
+                            }
+                        }
+                    }
+                }
                 val reqId = UUID.randomUUID()
                 conn.prepareStatement(
                     """
@@ -1557,8 +1672,9 @@ class T1AuthAndRecoveryService(
                          new_holder_person_token_id, new_holder_principal_key_id,
                          quorum_valid_from_seq, quorum_roster_sha256, target_freeze_generation,
                          handover_effective_from_utc, target_passkey_spki_sha256,
+                         target_person_token_id, target_principal_key_id,
                          created_at_utc, updated_at_utc)
-                    VALUES (?,?,?,?,?,?,?,?,'PENDING_VOTES',?,?,?,?,?,?,?,?,?,?)
+                    VALUES (?,?,?,?,?,?,?,?,'PENDING_VOTES',?,?,?,?,?,?,?,?,?,?,?,?)
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setObject(1, reqId)
@@ -1581,8 +1697,10 @@ class T1AuthAndRecoveryService(
                         ps.setNull(15, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
                     }
                     if (normPasskeySha != null) ps.setString(16, normPasskeySha) else ps.setNull(16, java.sql.Types.VARCHAR)
-                    ps.setTimestamp(17, Timestamp.from(clampedSeatNow))
-                    ps.setTimestamp(18, Timestamp.from(clampedSeatNow))
+                    if (resetTargetPerson != null) ps.setString(17, resetTargetPerson) else ps.setNull(17, java.sql.Types.VARCHAR)
+                    if (resetTargetPrincipal != null) ps.setString(18, resetTargetPrincipal) else ps.setNull(18, java.sql.Types.VARCHAR)
+                    ps.setTimestamp(19, Timestamp.from(clampedSeatNow))
+                    ps.setTimestamp(20, Timestamp.from(clampedSeatNow))
                     ps.executeUpdate()
                 }
                 conn.commit()
@@ -1606,6 +1724,8 @@ class T1AuthAndRecoveryService(
                     targetFreezeGeneration = targetFreezeGen,
                     handoverEffectiveFromUtc = handoverEffectiveFromUtc,
                     targetPasskeySpkiSha256 = normPasskeySha,
+                    targetPersonTokenId = resetTargetPerson,
+                    targetPrincipalKeyId = resetTargetPrincipal,
                 )
             } catch (e: Throwable) {
                 runCatching { conn.rollback() }.onFailure { e.addSuppressed(it) }
@@ -2216,6 +2336,8 @@ class T1AuthAndRecoveryService(
                 targetFreezeGeneration = (rs.getObject("target_freeze_generation") as? Number)?.toLong(),
                 handoverEffectiveFromUtc = rs.getTimestamp("handover_effective_from_utc")?.toInstant(),
                 targetPasskeySpkiSha256 = rs.getString("target_passkey_spki_sha256"),
+                targetPersonTokenId = rs.getString("target_person_token_id"),
+                targetPrincipalKeyId = rs.getString("target_principal_key_id"),
             )
         }
         val votes = exec.queryReadOnly(

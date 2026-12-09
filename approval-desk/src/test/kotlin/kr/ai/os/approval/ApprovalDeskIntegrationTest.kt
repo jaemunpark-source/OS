@@ -155,14 +155,14 @@ class ApprovalDeskIntegrationTest {
     private fun buildPlanAssertion(
         entityId: EntityId,
         planId: UUID,
-        planTier: PlanTier,
-        aggregateCapMinor: Long,
+        @Suppress("UNUSED_PARAMETER") planTier: PlanTier,
+        @Suppress("UNUSED_PARAMETER") aggregateCapMinor: Long,
         credId: String,
         kp: KeyPair,
         nextSignCount: Long,
     ): WebAuthnAssertion {
-        val doc = ApprovalDeskEngine.buildPlanFirstWysiwysDoc(entityId, planId, planTier, aggregateCapMinor)
-        return buildValidWebAuthnAssertion(credId, kp, CanonicalJson.sha256Tagged(doc), nextSignCount)
+        val (_, docSha) = deskEngine.previewPlanFirstWysiwysDoc(entityId, planId)
+        return buildValidWebAuthnAssertion(credId, kp, docSha, nextSignCount)
     }
 
     private fun buildOptionsAssertion(
@@ -658,7 +658,7 @@ class ApprovalDeskIntegrationTest {
         assertNull(rollingCapExceeded.matchedMandateId)
 
         // 2. C4 Lane 5B Rollout Gate: Week 3/4 unlock blocked; forged/non-CFO/non-SIGN/wrong-entity act IDs MUST be rejected!
-        deskEngine.configureLane5bRolloutGate(mainEntity, "FN-01", rolloutWeek = 3, exactUndoReplayPassed = false, replayCertificateSha256 = null, cfoUnlockActId = null, enableLane5b = false, nowUtc = now.plusSeconds(4))
+        deskEngine.configureLane5bRolloutGate(mainEntity, "FN-01", rolloutWeek = 3, exactUndoReplayPassed = false, replayCertificateSha256 = null, cfoUnlockActId = null, enableLane5b = false, nowUtc = now.plusSeconds(4), caller = cfo)
         assertEquals(
             "ERR_C4_LANE5B_UNLOCK_FORBIDDEN",
             assertFailsWith<Layer0Error> {
@@ -2306,7 +2306,7 @@ class ApprovalDeskIntegrationTest {
         val now = Instant.parse("2026-11-16T01:00:00Z")
 
         // 1. Commercial Act Art. 398 Related-Party Recusal, Mandatory 2/3 Board Quorum before Sign, and sign_batch DB Block.
-        deskEngine.registerRelatedParty(mainEntity, "CP_CEO_AFFILIATE", "SEAT_CEO", ceo.personTokenId!!, ceo.principalKeyId!!, "CONTROLLED_CORP")
+        deskEngine.registerRelatedParty(mainEntity, "CP_CEO_AFFILIATE", "SEAT_CEO", ceo.personTokenId!!, ceo.principalKeyId!!, "CONTROLLED_CORP", caller = cfo)
 
         val rpRoute = deskEngine.routeAction(
             LaneRouteRequest(
@@ -3425,6 +3425,16 @@ class ApprovalDeskIntegrationTest {
                     ),
                 )
             }.code,
+        )
+        a04Engine.recordReplayCertificate(
+            entityId = mainEntity,
+            moduleId = "OPS-01",
+            actionSpec = "ops.freight_dispatch",
+            certKind = "TWELVE_MONTH_REPLAY",
+            certificateSha256 = CanonicalJson.sha256Tagged("ops01-standalone-12m-replay"),
+            mandateId = null,
+            certifier = cfo,
+            nowUtc = now.plusSeconds(24),
         )
         val (standalonePlanId, _) = deskEngine.stagePlanFirstCard(
             PlanFirstRequest(
