@@ -1443,6 +1443,26 @@ class WebWorkbenchServer(
      * PR28-M01: Guard `ex.close()` against unread-body drain blocking if `ServerConfig` was initialized
      * with a non-zero `drainAmount` before [WebWorkbenchServer] configured `sun.net.httpserver.drainAmount=0`.
      */
+    private fun drainBufferedRequestBytesNonBlocking(ex: HttpExchange) {
+        // Non-blocking drain of small already-buffered bodies (<=64 KiB) before closing early 4xx exchanges
+        // avoids kernel TCP RST with sun.net.httpserver.drainAmount=0 while staying 0ms slowloris-safe.
+        try {
+            val stream = ex.requestBody
+            var remaining = EARLY_ERROR_NONBLOCKING_DRAIN_BYTES
+            val scratch = ByteArray(4096)
+            while (remaining > 0) {
+                val avail = stream.available()
+                if (avail <= 0) break
+                val toRead = minOf(avail, remaining, scratch.size)
+                val n = stream.read(scratch, 0, toRead)
+                if (n <= 0) break
+                remaining -= n
+            }
+        } catch (_: IOException) {
+            // Peer already closed or reset before non-blocking drain; ex.close() cleans up the exchange.
+        }
+    }
+
     private fun closeExchangeBounded(ex: HttpExchange, alreadyTimedOut: Boolean) {
         Thread.interrupted()
         val hasDeclaredBody = (ex.requestHeaders.getFirst("Content-Length")?.trim()?.toLongOrNull() ?: 0L) > 0L ||
@@ -1452,6 +1472,9 @@ class WebWorkbenchServer(
         if (!needsCloseGuard) {
             ex.close()
             return
+        }
+        if (responseStatus in 400..499) {
+            drainBufferedRequestBytesNonBlocking(ex)
         }
         val workerThread = Thread.currentThread()
         val closeLock = Any()
@@ -1638,6 +1661,7 @@ class WebWorkbenchServer(
         const val MAX_FORM_BODY_BYTES: Long = 1L * 1024L * 1024L
         const val DEFAULT_BODY_READ_TIMEOUT_MS: Long = 10_000L
         private const val EARLY_ERROR_CLOSE_GUARD_MS: Long = 250L
+        private const val EARLY_ERROR_NONBLOCKING_DRAIN_BYTES: Int = 64 * 1024
         private val ALLOWED_LOOPBACK_HOSTS: Set<String> = setOf("127.0.0.1", "localhost")
 
         init {

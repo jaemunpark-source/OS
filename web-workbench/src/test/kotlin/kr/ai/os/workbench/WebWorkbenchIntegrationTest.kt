@@ -1781,6 +1781,46 @@ class WebWorkbenchIntegrationTest {
         ).joinToString("&")
         val bodyBytes = formBody.toByteArray(StandardCharsets.UTF_8)
 
+        fun readExactHttpResponse(input: java.io.InputStream): Triple<Int, String, String> {
+            val headerBuf = java.io.ByteArrayOutputStream()
+            var matchState = 0
+            while (true) {
+                val b = input.read()
+                if (b < 0) break
+                headerBuf.write(b)
+                matchState = when {
+                    matchState == 0 && b == '\r'.code -> 1
+                    matchState == 1 && b == '\n'.code -> 2
+                    matchState == 2 && b == '\r'.code -> 3
+                    matchState == 3 && b == '\n'.code -> 4
+                    b == '\r'.code -> 1
+                    else -> 0
+                }
+                if (matchState == 4) break
+            }
+            val headersBlock = headerBuf.toString(StandardCharsets.UTF_8).removeSuffix("\r\n\r\n")
+            val statusCode = headersBlock.lineSequence().first().split(" ")[1].toInt()
+            val contentLength = headersBlock.lineSequence()
+                .drop(1)
+                .firstOrNull { it.lowercase().startsWith("content-length:") }
+                ?.substringAfter(':')
+                ?.trim()
+                ?.toIntOrNull()
+            val bodyBytesRead = if (contentLength != null && contentLength >= 0) {
+                val buf = ByteArray(contentLength)
+                var offset = 0
+                while (offset < contentLength) {
+                    val n = input.read(buf, offset, contentLength - offset)
+                    if (n < 0) break
+                    offset += n
+                }
+                buf.copyOf(offset)
+            } else {
+                input.readBytes()
+            }
+            return Triple(statusCode, headersBlock, bodyBytesRead.toString(StandardCharsets.UTF_8))
+        }
+
         fun sendRawPost(extraHeaders: List<String>): Pair<Int, String> {
             val port = server.boundPort()
             java.net.Socket("127.0.0.1", port).use { sock ->
@@ -1795,13 +1835,14 @@ class WebWorkbenchIntegrationTest {
                     for (h in extraHeaders) append("$h\r\n")
                     append("\r\n")
                 }
+                val headBytes = rawReq.toByteArray(StandardCharsets.UTF_8)
+                val fullPacket = ByteArray(headBytes.size + bodyBytes.size)
+                System.arraycopy(headBytes, 0, fullPacket, 0, headBytes.size)
+                System.arraycopy(bodyBytes, 0, fullPacket, headBytes.size, bodyBytes.size)
                 val out = sock.getOutputStream()
-                out.write(rawReq.toByteArray(StandardCharsets.UTF_8))
-                out.write(bodyBytes)
+                out.write(fullPacket)
                 out.flush()
-                val respText = sock.getInputStream().readBytes().toString(StandardCharsets.UTF_8)
-                val statusCode = respText.lineSequence().first().split(" ")[1].toInt()
-                val respBody = respText.substringAfter("\r\n\r\n", "")
+                val (statusCode, _, respBody) = readExactHttpResponse(sock.getInputStream())
                 return statusCode to respBody
             }
         }
@@ -1936,7 +1977,7 @@ class WebWorkbenchIntegrationTest {
         ).joinToString("&").toByteArray(StandardCharsets.UTF_8)
 
         val port = server.boundPort()
-        val rawResponse = java.net.Socket("127.0.0.1", port).use { sock ->
+        val (statusCode, headersBlock, bodyBlock) = java.net.Socket("127.0.0.1", port).use { sock ->
             sock.soTimeout = 5_000
             val req = buildString {
                 append("POST /cases/upload HTTP/1.1\r\n")
@@ -1949,14 +1990,51 @@ class WebWorkbenchIntegrationTest {
                 append("Sec-Fetch-Site: cross-site\r\n")
                 append("Connection: close\r\n\r\n")
             }
-            sock.getOutputStream().write(req.toByteArray(StandardCharsets.UTF_8))
-            sock.getOutputStream().write(formBody)
+            val headBytes = req.toByteArray(StandardCharsets.UTF_8)
+            val fullPacket = ByteArray(headBytes.size + formBody.size)
+            System.arraycopy(headBytes, 0, fullPacket, 0, headBytes.size)
+            System.arraycopy(formBody, 0, fullPacket, headBytes.size, formBody.size)
+            sock.getOutputStream().write(fullPacket)
             sock.getOutputStream().flush()
-            sock.getInputStream().readBytes().toString(StandardCharsets.UTF_8)
+            val input = sock.getInputStream()
+            val headerBuf = java.io.ByteArrayOutputStream()
+            var matchState = 0
+            while (true) {
+                val b = input.read()
+                if (b < 0) break
+                headerBuf.write(b)
+                matchState = when {
+                    matchState == 0 && b == '\r'.code -> 1
+                    matchState == 1 && b == '\n'.code -> 2
+                    matchState == 2 && b == '\r'.code -> 3
+                    matchState == 3 && b == '\n'.code -> 4
+                    b == '\r'.code -> 1
+                    else -> 0
+                }
+                if (matchState == 4) break
+            }
+            val hdrs = headerBuf.toString(StandardCharsets.UTF_8).removeSuffix("\r\n\r\n")
+            val code = hdrs.lineSequence().first().split(" ")[1].toInt()
+            val contentLen = hdrs.lineSequence()
+                .drop(1)
+                .firstOrNull { it.lowercase().startsWith("content-length:") }
+                ?.substringAfter(':')
+                ?.trim()
+                ?.toIntOrNull()
+            val bodyRead = if (contentLen != null && contentLen >= 0) {
+                val buf = ByteArray(contentLen)
+                var off = 0
+                while (off < contentLen) {
+                    val n = input.read(buf, off, contentLen - off)
+                    if (n < 0) break
+                    off += n
+                }
+                buf.copyOf(off)
+            } else {
+                input.readBytes()
+            }
+            Triple(code, hdrs, bodyRead.toString(StandardCharsets.UTF_8))
         }
-        val headersBlock = rawResponse.substringBefore("\r\n\r\n")
-        val bodyBlock = rawResponse.substringAfter("\r\n\r\n", "")
-        val statusCode = headersBlock.lineSequence().first().split(" ")[1].toInt()
         assertEquals(403, statusCode, "R3 MINOR-1: Cross-origin cookie POST must return 403")
         assertTrue(
             headersBlock.lowercase().contains("content-type: application/json"),

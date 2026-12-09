@@ -22,6 +22,7 @@ from typing import Iterable
 
 RED_PATH_PREFIXES: tuple[str, ...] = (
     "core-layer0/",
+    "cpa-verifier/",
     "docs/specs/",
     ".github/",
     "contracts/",
@@ -77,7 +78,6 @@ ARENA_PATH_GLOBS: tuple[str, ...] = (
 GREEN_MODULE_PREFIXES: tuple[str, ...] = (
     "adapter-kr-docs/",
     "approval-desk/",
-    "cpa-verifier/",
     "layer1-accounting/",
     "memory-engine/",
     "model-gateway-harness/",
@@ -266,13 +266,17 @@ def classify_changes(changes: Iterable[FileChange]) -> ZoneDecision:
             labels.add("allow-spec-edit")
             explicit_red = True
 
+        if path.startswith("cpa-verifier/"):
+            red_reasons.append(f"AUDITOR_SURFACE:{path}")
+            explicit_red = True
+
         if (
             path in RED_EXACT_FILES
             or path.endswith("/build.gradle.kts")
             or any(
                 path.startswith(p)
                 for p in RED_PATH_PREFIXES
-                if p not in ("core-layer0/", "docs/specs/")
+                if p not in ("core-layer0/", "cpa-verifier/", "docs/specs/")
             )
         ):
             red_reasons.append(f"GOVERNANCE_OR_FACTORY:{path}")

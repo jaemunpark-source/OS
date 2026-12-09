@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -33,21 +34,28 @@ from overnight_orchestrator import (  # noqa: E402
     combine_zones,
     ensure_pushed_and_pr,
     extract_acceptance_rows,
+    extract_kotlin_fqcn,
     has_executable_test_assertion,
     load_and_validate_queue,
     load_state,
+    parse_junit_xml_counts,
     render_morning_briefing,
     snapshot_locked_acceptance_tests,
     validate_branch_name,
     validate_test_writer_outputs,
+    verify_acceptance_test_fails_red_before_green,
     verify_locked_blobs_at_commit,
     verify_locked_tests_untouched,
 )
 from second_model_review import (  # noqa: E402
+    PriorReviewContext,
     ReviewVerdict,
     attempt_green_pr_autopatch,
+    build_review_prompt,
     format_pr_comment,
     merge_chunk_verdicts,
+    parse_accepted_tradeoffs,
+    parse_prior_review_comment,
     parse_verdict_json,
     pick_reviewer,
     split_diff_into_chunks,
@@ -1235,6 +1243,145 @@ class ArenaAndFactoryV2Tests(unittest.TestCase):
             self.assertEqual(by_id94["c3-winner"].status, "PASS")
             full_invoked = full_calls_log.read_text(encoding="utf-8").splitlines()
             self.assertEqual(full_invoked, ["c2-full-fail:35.00", "c3-winner:35.00"])
+
+
+class Sync104ReviewerCiAndRedFirstTests(unittest.TestCase):
+    def test_cpa_verifier_is_red_and_ci_splits_owner_label_guard(self) -> None:
+        d_main = classify_changes([FileChange("cpa-verifier/src/main/kotlin/kr/ai/os/cpa/CpaAuditSchemaBootstrap.kt", "M")])
+        self.assertEqual(d_main.zone, "RED")
+        self.assertFalse(d_main.auto_merge_allowed)
+        self.assertTrue(any(r.startswith("AUDITOR_SURFACE:") for r in d_main.reasons))
+
+        d_new_test = classify_changes([FileChange("cpa-verifier/src/test/kotlin/kr/ai/os/cpa/NewAuditorTest.kt", "A")])
+        self.assertEqual(d_new_test.zone, "RED")
+        self.assertFalse(d_new_test.auto_merge_allowed)
+
+        repo_root = FACTORY_DIR.parents[1]
+        ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        co_text = (repo_root / ".github" / "CODEOWNERS").read_text(encoding="utf-8")
+        self.assertIn("owner-label-guard:", ci_text)
+        self.assertIn("cpa-verifier/*", ci_text)
+        self.assertIn("/cpa-verifier/", co_text)
+        # Ensure cpa-verifier is not in the GREEN allowlist line
+        for line in ci_text.splitlines():
+            if "adapter-kr-docs/*|approval-desk/*" in line:
+                self.assertNotIn("cpa-verifier/*", line)
+
+    def test_prompt_scopes_red_line_2_to_src_main_includes_4_veto_and_delta_ledger(self) -> None:
+        pr_stub = {
+            "number": 31,
+            "title": "Pin Store 3 URL",
+            "head_ref": "feat/green-store3-url-pin",
+            "base_ref": "main",
+            "base_sha": "d78a5b9113000000",
+            "head_sha": "619e7bd999000000",
+            "changes": [FileChange("model-gateway-harness/src/main/kotlin/TwoBoxTelemetryService.kt", "M")],
+        }
+        zone = classify_changes(pr_stub["changes"])
+        prompt = build_review_prompt(
+            pr_stub,
+            zone,
+            "+val x = 1\n",
+            1,
+            1,
+            review_mode="delta",
+            review_round=2,
+            prior_findings=("PRIOR MAJOR: TwoBoxTelemetryService.kt:120 redact raw URL in error",),
+            accepted_tradeoffs=("Test teardown uses dedicated ephemeral DB name",),
+            sandbox_enabled=True,
+        )
+        self.assertIn("production (`src/main/`)** code must never directly", prompt)
+        self.assertIn("*/src/test/**", prompt)
+        for veto in ("AUTH_LESS_WRITE", "CROSS_TENANT_READ", "UNKEYED_PII_OR_SECRET_LEAK", "CORE_WRITE_BYPASS_IN_MAIN"):
+            self.assertIn(veto, prompt)
+        self.assertIn("Incremental Delta Review Rules (Round 2)", prompt)
+        self.assertIn("Accepted Tradeoffs Ledger", prompt)
+        self.assertIn("DO NOT re-audit or newly flag untouched code", prompt)
+        self.assertIn("READ-ONLY checkout", prompt)
+
+    def test_prior_comment_roundtrip_accepted_tradeoffs_and_escalation(self) -> None:
+        pr_stub = {
+            "number": 31,
+            "base_sha": "d78a5b9113fd6c3239d4b76d7ca577b512f6cd6b",
+            "head_sha": "5e7d19f111111111111111111111111111111111",
+        }
+        zone = classify_changes([FileChange("model-gateway-harness/src/main/kotlin/A.kt", "M")])
+        verdict = ReviewVerdict(
+            verdict="FAIL",
+            blockers=("A.kt:10 — concrete bug",),
+            majors=("A.kt:20 — concrete major",),
+            minors=("A.kt:30 — optional polish",),
+            plain_english_summary="Found one blocker and one major.",
+            behavior_changes=("Updated URL validation.",),
+            reviewer_engine="codex",
+            chunks_reviewed=1,
+            review_mode="delta",
+            review_round=2,
+        )
+        body = format_pr_comment(pr_stub, zone, verdict, escalation_note="2/2 cap reached; split PR.")
+        self.assertIn("ESCALATE_AND_SPLIT", body)
+        parsed = parse_prior_review_comment(body)
+        assert parsed is not None
+        self.assertEqual(parsed.reviewed_base, pr_stub["base_sha"])
+        self.assertEqual(parsed.reviewed_head, pr_stub["head_sha"])
+        self.assertEqual(parsed.review_round, 2)
+        self.assertEqual(parsed.prior_blockers, ("A.kt:10 — concrete bug",))
+        self.assertEqual(parsed.prior_majors, ("A.kt:20 — concrete major",))
+
+        tradeoffs = parse_accepted_tradeoffs(
+            "Notes\n<!-- accepted-tradeoffs:\n- Allow .00 amounts in Flow 1\n- Ignore legacy HWP\n-->"
+        )
+        self.assertEqual(tradeoffs, ("Allow .00 amounts in Flow 1", "Ignore legacy HWP"))
+
+    def test_red_before_green_verification_rejects_vacuous_pass_and_compile_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp)
+            test_rel = "web-workbench/src/test/kotlin/kr/ai/os/workbench/SampleAcceptanceLockedTest.kt"
+            test_abs = wt / test_rel
+            test_abs.parent.mkdir(parents=True, exist_ok=True)
+            test_abs.write_text(
+                "package kr.ai.os.workbench\nclass SampleAcceptanceLockedTest { }\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(extract_kotlin_fqcn(test_abs), "kr.ai.os.workbench.SampleAcceptanceLockedTest")
+
+            xml_dir = wt / "web-workbench" / "build" / "test-results" / "test"
+            xml_dir.mkdir(parents=True, exist_ok=True)
+            xml_file = xml_dir / "TEST-kr.ai.os.workbench.SampleAcceptanceLockedTest.xml"
+
+            # Fake ./gradlew writing controllable JUnit XML
+            gradlew = wt / "gradlew"
+            gradlew.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib, sys\n"
+                "mode = os.environ.get('FAKE_MODE', 'fail')\n"
+                "xml = pathlib.Path('web-workbench/build/test-results/test/TEST-kr.ai.os.workbench.SampleAcceptanceLockedTest.xml')\n"
+                "if mode == 'compile_err':\n"
+                "    sys.exit(1)\n"
+                "if mode == 'vacuous_pass':\n"
+                "    xml.write_text('<testsuite tests=\"2\" failures=\"0\" errors=\"0\" skipped=\"0\"/>')\n"
+                "    sys.exit(0)\n"
+                "xml.write_text('<testsuite tests=\"2\" failures=\"1\" errors=\"0\" skipped=\"0\"/>')\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            gradlew.chmod(0o755)
+
+            # 1. Missing XML / compile failure rejected
+            with self.assertRaisesRegex(RuntimeError, "RED_BEFORE_GREEN_COMPILE_OR_MISSING_XML"):
+                verify_acceptance_test_fails_red_before_green(
+                    wt, [test_rel], worker_env={**dict(os.environ), "FAKE_MODE": "compile_err"}
+                )
+            # 2. Vacuous pass on unpatched code rejected
+            with self.assertRaisesRegex(RuntimeError, "RED_BEFORE_GREEN_VACUOUS_PASS"):
+                verify_acceptance_test_fails_red_before_green(
+                    wt, [test_rel], worker_env={**dict(os.environ), "FAKE_MODE": "vacuous_pass"}
+                )
+            # 3. Genuine red JUnit failure accepted
+            res = verify_acceptance_test_fails_red_before_green(
+                wt, [test_rel], worker_env={**dict(os.environ), "FAKE_MODE": "fail"}
+            )
+            self.assertEqual(res[test_rel]["failures"], 1)
 
 
 if __name__ == "__main__":

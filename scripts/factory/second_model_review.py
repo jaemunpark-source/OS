@@ -2,13 +2,16 @@
 """Independent $0-API second-model PR reviewer & daytime Remote-Agent watcher.
 
 Uses local flat-rate subscription CLIs (`codex exec --sandbox read-only
---ephemeral --ignore-user-config --ignore-rules --disable shell_tool
---output-schema` or `claude -p --tools ""`) with metered API keys stripped
-from the subprocess environment. Derives changed files and patch atomically
-from one pinned `{base_sha}...{head_sha}` compare snapshot, reviews 100% of
-bytes via context-preserving chunks, disarms auto-merge BEFORE posting status
-on any RED head, verifies both GitHub Actions `check` and `second-model-review`
-before enabling auto-merge, and tracks stale pending reviews cleanly.
+--ephemeral --ignore-user-config --ignore-rules --output-schema` in a
+read-only worktree checkout, or `claude -p --allowedTools Read,Glob,Grep,Bash`)
+with metered API keys and controller secrets stripped from the subprocess
+environment. Derives changed files and patch atomically from one pinned
+`{base_sha}...{head_sha}` compare snapshot, supports incremental Round-2+
+delta review with an Accepted Tradeoffs ledger, enforces `src/main/`-scoped
+Red Line #2 and a narrow 4-class static security veto, disarms auto-merge
+BEFORE posting status on any non-GREEN head, verifies GitHub Actions `check`,
+`owner-label-guard`, and `second-model-review` before enabling auto-merge,
+and escalates cleanly (`ESCALATE_AND_SPLIT`) when the 2-round cap is reached.
 """
 
 from __future__ import annotations
@@ -52,6 +55,10 @@ ALLOWED_PATCH_BRANCH_PREFIXES = ("feat/", "fix/", "chore/", "docs/")
 SAFE_PATCH_BRANCH_RX = re.compile(r"^[A-Za-z0-9._/-]+$")
 REVIEW_COMMENT_MARKER = "<!-- os-second-model-review -->"
 BUILDER_FAMILY_MARKER_RX = re.compile(r"<!--\s*builder-family:\s*(google|openai|anthropic)\s*-->", re.IGNORECASE)
+REVIEWED_BASE_RX = re.compile(r"<!--\s*reviewed-base:\s*([0-9a-f]{7,40})\s*-->", re.IGNORECASE)
+REVIEWED_HEAD_RX = re.compile(r"<!--\s*reviewed-head:\s*([0-9a-f]{7,40})\s*-->", re.IGNORECASE)
+REVIEW_ROUND_RX = re.compile(r"<!--\s*review-round:\s*(\d+)\s*-->", re.IGNORECASE)
+ACCEPTED_TRADEOFFS_RX = re.compile(r"<!--\s*accepted-tradeoffs:(.*?)-->", re.IGNORECASE | re.DOTALL)
 
 VERDICT_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -76,6 +83,15 @@ VERDICT_JSON_SCHEMA: dict[str, Any] = {
 
 
 @dataclass(frozen=True)
+class PriorReviewContext:
+    reviewed_base: str
+    reviewed_head: str
+    review_round: int
+    prior_blockers: tuple[str, ...]
+    prior_majors: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class ReviewVerdict:
     verdict: str  # "PASS" | "FAIL"
     blockers: tuple[str, ...]
@@ -86,6 +102,8 @@ class ReviewVerdict:
     reviewer_engine: str
     chunks_reviewed: int = 1
     raw_excerpt: str = ""
+    review_mode: str = "full"  # "full" | "delta"
+    review_round: int = 1
 
 
 def run_cmd(
@@ -317,27 +335,163 @@ def fetch_pr_context(repo: str, pr_number: int) -> dict[str, Any]:
     }
 
 
+def parse_accepted_tradeoffs(text: str) -> tuple[str, ...]:
+    """Extract founder-approved Accepted Tradeoffs ledger entries from PR body or comments."""
+    items: list[str] = []
+    for match in ACCEPTED_TRADEOFFS_RX.finditer(text or ""):
+        raw = match.group(1)
+        for line in raw.splitlines():
+            cleaned = line.strip().lstrip("-*•").strip()
+            if cleaned:
+                items.append(cleaned)
+    return tuple(dict.fromkeys(items))
+
+
+def parse_prior_review_comment(comment_body: str) -> PriorReviewContext | None:
+    """Parse structured state (base/head SHAs, round, unresolved blockers/majors) from prior review comment."""
+    if not comment_body or REVIEW_COMMENT_MARKER not in comment_body:
+        return None
+    base_m = REVIEWED_BASE_RX.search(comment_body)
+    head_m = REVIEWED_HEAD_RX.search(comment_body)
+    if not base_m or not head_m:
+        return None
+    round_m = REVIEW_ROUND_RX.search(comment_body)
+    review_round = int(round_m.group(1)) if round_m else 1
+    blockers: list[str] = []
+    majors: list[str] = []
+    for line in comment_body.splitlines():
+        s = line.strip()
+        if s.startswith("- **BLOCKER:**"):
+            blockers.append(s.removeprefix("- **BLOCKER:**").strip())
+        elif s.startswith("- **MAJOR:**"):
+            majors.append(s.removeprefix("- **MAJOR:**").strip())
+    return PriorReviewContext(
+        reviewed_base=base_m.group(1).lower(),
+        reviewed_head=head_m.group(1).lower(),
+        review_round=review_round,
+        prior_blockers=tuple(blockers),
+        prior_majors=tuple(majors),
+    )
+
+
+def fetch_prior_review_context(repo: str, pr_number: int) -> tuple[PriorReviewContext | None, tuple[str, ...]]:
+    """Fetch latest reviewer comment state + any Accepted Tradeoffs from PR comments."""
+    list_proc = run_cmd(
+        [
+            "gh",
+            "api",
+            "--paginate",
+            "--slurp",
+            f"repos/{repo}/issues/{pr_number}/comments?per_page=100",
+        ],
+        timeout=30,
+    )
+    if list_proc.returncode != 0 or not list_proc.stdout.strip():
+        return None, ()
+    pages = json.loads(list_proc.stdout)
+    comments = [c for page in pages for c in (page if isinstance(page, list) else [page])]
+    prior_ctx: PriorReviewContext | None = None
+    tradeoffs: list[str] = []
+    for c in comments:
+        body = str(c.get("body") or "")
+        tradeoffs.extend(parse_accepted_tradeoffs(body))
+    for c in reversed(comments):
+        body = str(c.get("body") or "")
+        parsed = parse_prior_review_comment(body)
+        if parsed is not None:
+            prior_ctx = parsed
+            break
+    return prior_ctx, tuple(dict.fromkeys(tradeoffs))
+
+
+def fetch_incremental_delta_diff(repo: str, prior_head: str, head_sha: str) -> str | None:
+    """Return incremental diff `prior_head...head_sha` ONLY when prior_head is a direct ancestor (status=='ahead')."""
+    if not prior_head or not head_sha or prior_head.startswith(head_sha) or head_sha.startswith(prior_head):
+        return None
+    cmp_proc = run_cmd(["gh", "api", f"repos/{repo}/compare/{prior_head}...{head_sha}"], timeout=30)
+    if cmp_proc.returncode != 0 or not cmp_proc.stdout.strip():
+        return None
+    cmp_meta = json.loads(cmp_proc.stdout)
+    if str(cmp_meta.get("status") or "").lower() != "ahead":
+        return None
+    diff_proc = run_cmd(
+        [
+            "gh",
+            "api",
+            f"repos/{repo}/compare/{prior_head}...{head_sha}",
+            "-H",
+            "Accept: application/vnd.github.v3.diff",
+        ],
+        timeout=45,
+    )
+    if diff_proc.returncode != 0 or not diff_proc.stdout.strip():
+        return None
+    return diff_proc.stdout
+
+
 def build_review_prompt(
     pr: dict[str, Any],
     zone: ZoneDecision,
     diff_chunk: str,
     chunk_index: int,
     total_chunks: int,
+    *,
+    review_mode: str = "full",
+    review_round: int = 1,
+    prior_findings: tuple[str, ...] = (),
+    accepted_tradeoffs: tuple[str, ...] = (),
+    sandbox_enabled: bool = False,
 ) -> str:
     file_lines = "\n".join(f"- [{c.status}] {c.path}" for c in pr["changes"])
     chunk_hdr = f"Chunk {chunk_index}/{total_chunks}"
+    sandbox_note = (
+        "You are running inside a READ-ONLY checkout of the PR head commit. Before filing a BLOCKER or MAJOR, "
+        "verify the exact surrounding file context (and read-only checks/tests when feasible) rather than guessing."
+        if sandbox_enabled
+        else "Inspect ONLY the PR metadata, changed-file list, and unified git diff chunk below."
+    )
+    delta_block = ""
+    if review_mode == "delta":
+        prior_lines = "\n".join(f"- {f}" for f in prior_findings) if prior_findings else "- (none)"
+        delta_block = f"""
+### Incremental Delta Review Rules (Round {review_round})
+This diff shows **ONLY the incremental commits pushed since the previous review round**.
+1. Check whether each unresolved finding from the prior round below is actually closed cleanly in this delta:
+{prior_lines}
+2. Flag ONLY: (a) prior findings that remain unfixed, (b) new defects/regressions introduced by this delta, or (c) one of the 4 Narrow Static Security Veto classes below.
+3. **DO NOT re-audit or newly flag untouched code from earlier commits** that is not modified in this delta (unless it is a verified 4-class static security veto).
+"""
+    tradeoffs_block = ""
+    if accepted_tradeoffs:
+        tr_lines = "\n".join(f"- {t}" for t in accepted_tradeoffs)
+        tradeoffs_block = f"""
+### Accepted Tradeoffs Ledger (Do NOT Re-Litigate)
+{tr_lines}
+"""
     return f"""You are a clean-room, adversarial, independent second-model code reviewer for a Korean Enterprise AI OS monorepo (Kotlin/JVM + PostgreSQL 18 + Gradle). You have ZERO prior history with the builder.
 
-Inspect ONLY the PR metadata, changed-file list, and unified git diff chunk below ({chunk_hdr}). Do NOT invent defects to sound tough, and do NOT flag GitHub's own CI/PR API URL (`api.github.com`) as a customer-data residency breach (customer data lives in Seoul RDS/S3, whereas GitHub hosts open-source CI metadata). Grade fail-closed on genuine security, correctness, test-weakening, and contract defects.
+{sandbox_note} ({chunk_hdr}; mode={review_mode}, round={review_round}). Do NOT invent defects to sound tough, and do NOT flag GitHub's own CI/PR API URL (`api.github.com`) as a customer-data residency breach (customer data lives in Seoul RDS/S3, whereas GitHub hosts open-source CI metadata). Grade fail-closed on genuine security, correctness, test-weakening, wrong-refusal, and contract defects.
 
 ### Hard Non-Negotiable Red Lines (Any violation = BLOCKER -> FAIL)
 1. **No floats on money, tax, rates, qty, or caps** (`Float`/`Double`/`BigDecimal` in money logic or `FLOAT`/`NUMERIC`/`DECIMAL` SQL columns; must use exact integer minor units).
-2. **Single-writer core ledger & authority wall:** Non-`:core-layer0` modules must never directly `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE` core ledger/seal/`pii_vault` tables or bypass `WriteGate`.
-3. **No weakened tests or silent error swallowing:** No deleted assertions, no `@Disabled`/`@Ignore`, no `|| true` or `continue-on-error: true` in CI/shell, no empty `catch` or unhandled `runCatching`.
+2. **Single-writer core ledger & authority wall (`src/main/` ONLY):** Non-`:core-layer0` **production (`src/main/`)** code must never directly `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE` core ledger/seal/`pii_vault` tables or bypass `WriteGate`. **Path scope:** Test fixtures under `*/src/test/**` seeding synthetic database setup rows (e.g., `t3.entity_chain_head`, `public.period`, `t1_*`) are **NOT** Red Line #2 violations unless they weaken assertions or modify locked tests.
+3. **No weakened or vacuous tests / silent error swallowing:** No deleted assertions, no `@Disabled`/`@Ignore`, no tautological self-checking test oracles, no `|| true` or `continue-on-error: true` in CI/shell, no empty `catch` or unhandled `runCatching`.
 4. **Security, custody & residency:** No payment initiation or cert/OTP custody; no Chinese/Upstage models; no US logging SaaS (`LangSmith`); no hardcoded non-Seoul live LLM/customer endpoints; no static cloud deploy keys (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) in workflows; no local user paths, emails, or real customer data.
 5. **Off-switches & Red-Zone boundaries:** Features marked `DISABLED_VERIFIED` must refuse at runtime (`0` DB writes, `0` LLM calls); `Store 3` telemetry admits ONLY fixed enums, durations, and `5` token buckets.
-6. **Correctness & concurrency:** Catch real logic bugs, SQL injection, path traversal, missing entity/tenant isolation (`entity_id` / RLS), TOCTOU races, or broken contracts.
+6. **Correctness, concurrency & wrong refusals:** Catch real logic bugs, SQL injection, path traversal, missing entity/tenant isolation (`entity_id` / RLS), TOCTOU races, broken contracts, and **wrong-refusal regressions** (overly broad filters rejecting valid clean inputs such as `.00` amounts, month-crossing files, or substring collisions like `예비품`/`지급여부`).
 
+### Four-Class Static Security Veto (Always BLOCKER With Exact `file:line`)
+Even without a standalone failing unit test, always file a BLOCKER with exact `file:line` for any verified instance of:
+- **`AUTH_LESS_WRITE`**: a write/mutation endpoint or service call reachable without authentication/authorization.
+- **`CROSS_TENANT_READ`**: a query, view, or endpoint that can return another entity/tenant's rows.
+- **`UNKEYED_PII_OR_SECRET_LEAK`**: personal data or a secret stored, exported, or hashed without a secret key.
+- **`CORE_WRITE_BYPASS_IN_MAIN`**: a ledger, seal, or `pii_vault` write in `src/main/` bypassing `WriteGate`.
+
+### Severity Discipline (Defect vs. Polish)
+- **`blockers`**: Verifiable security, safety, red-line, or 4-class static veto defects with exact `file:line` and concrete failure mechanism.
+- **`majors`**: Real functional, statutory, test-oracle, or wrong-refusal bugs that break behavior (never put style, naming, or optional refactoring here).
+- **`minors`**: Non-defect style, refactoring, or optional hardening suggestions. **`minors` NEVER fail a `0B / 0M` PR.**
+{delta_block}{tradeoffs_block}
 ### PR Context
 - **PR #{pr['number']}:** {pr['title']} ({chunk_hdr})
 - **Branch:** `{pr['head_ref']}` -> `{pr['base_ref']}` (`{pr['base_sha'][:10]}..{pr['head_sha'][:10]}`)
@@ -345,7 +499,7 @@ Inspect ONLY the PR metadata, changed-file list, and unified git diff chunk belo
 - **Changed Files ({len(pr['changes'])}):**
 {file_lines}
 
-### Unified Diff ({chunk_hdr})
+### Unified Diff ({chunk_hdr}, mode={review_mode})
 ```diff
 {diff_chunk}
 ```
@@ -355,13 +509,13 @@ Respond with **ONLY** one valid JSON object matching the schema (no markdown fen
 {{
   "verdict": "PASS" or "FAIL",
   "blockers": ["exact file:line — concrete failure mechanism and required fix"],
-  "majors": ["exact file:line — concrete omission/bug and required fix"],
-  "minors": ["exact file:line — optional polish"],
+  "majors": ["exact file:line — concrete functional/oracle/wrong-refusal bug and required fix"],
+  "minors": ["exact file:line — optional non-blocking polish"],
   "plain_english_summary": "2-3 plain-English sentences for a non-engineer founder explaining what this change does and why it passed or failed.",
   "behavior_changes": ["1-line plain-English bullet of observable user/system behavior changed"]
 }}
 
-Rule: Set `"verdict": "FAIL"` if `blockers` OR `majors` is non-empty. Set `"verdict": "PASS"` ONLY when `blockers == []` AND `majors == []`.
+Rule: Set `"verdict": "FAIL"` if `blockers` OR `majors` is non-empty. Set `"verdict": "PASS"` ONLY when `blockers == []` AND `majors == []` (non-empty `minors` still gets `"PASS"`).
 """
 
 
@@ -468,7 +622,13 @@ def parse_verdict_json(raw_output: str, reviewer_engine: str) -> ReviewVerdict:
     )
 
 
-def merge_chunk_verdicts(verdicts: list[ReviewVerdict], reviewer_engine: str) -> ReviewVerdict:
+def merge_chunk_verdicts(
+    verdicts: list[ReviewVerdict],
+    reviewer_engine: str,
+    *,
+    review_mode: str = "full",
+    review_round: int = 1,
+) -> ReviewVerdict:
     if not verdicts:
         return ReviewVerdict(
             verdict="FAIL",
@@ -479,9 +639,24 @@ def merge_chunk_verdicts(verdicts: list[ReviewVerdict], reviewer_engine: str) ->
             behavior_changes=(),
             reviewer_engine=reviewer_engine,
             chunks_reviewed=0,
+            review_mode=review_mode,
+            review_round=review_round,
         )
     if len(verdicts) == 1:
-        return verdicts[0]
+        v = verdicts[0]
+        return ReviewVerdict(
+            verdict=v.verdict,
+            blockers=v.blockers,
+            majors=v.majors,
+            minors=v.minors,
+            plain_english_summary=v.plain_english_summary,
+            behavior_changes=v.behavior_changes,
+            reviewer_engine=v.reviewer_engine,
+            chunks_reviewed=1,
+            raw_excerpt=v.raw_excerpt,
+            review_mode=review_mode,
+            review_round=review_round,
+        )
 
     blockers = tuple(dict.fromkeys(b for v in verdicts for b in v.blockers))
     majors = tuple(dict.fromkeys(m for v in verdicts for m in v.majors))
@@ -502,14 +677,24 @@ def merge_chunk_verdicts(verdicts: list[ReviewVerdict], reviewer_engine: str) ->
         behavior_changes=behaviors,
         reviewer_engine=reviewer_engine,
         chunks_reviewed=len(verdicts),
+        review_mode=review_mode,
+        review_round=review_round,
     )
 
 
-def invoke_reviewer_cli(reviewer: str, prompt: str, timeout: int = 300) -> tuple[ReviewVerdict, str]:
-    """Run clean-room subscription CLI with tools disabled and metered API keys stripped."""
-    clean_env = strip_metered_api_keys(os.environ.copy())
+def invoke_reviewer_cli(
+    reviewer: str,
+    prompt: str,
+    timeout: int = 300,
+    *,
+    workdir: Path | None = None,
+) -> tuple[ReviewVerdict, str]:
+    """Run clean-room subscription CLI in a read-only repo checkout (or toolless temp dir) with secrets stripped."""
+    clean_env = strip_controller_secrets(os.environ.copy())
     with tempfile.TemporaryDirectory(prefix="os_cleanroom_review_") as tmpdir:
         tmp_path = Path(tmpdir)
+        run_cwd = workdir if (workdir is not None and workdir.is_dir()) else tmp_path
+        sandbox_enabled = workdir is not None and workdir.is_dir()
         if reviewer == "codex":
             out_file = tmp_path / "review_out.json"
             schema_file = tmp_path / "verdict_schema.json"
@@ -523,17 +708,21 @@ def invoke_reviewer_cli(reviewer: str, prompt: str, timeout: int = 300) -> tuple
                 "--ignore-user-config",
                 "--ignore-rules",
                 "--skip-git-repo-check",
-                "--disable",
-                "shell_tool",
-                "-c",
-                'model_reasoning_effort="high"',
-                "--output-schema",
-                str(schema_file),
-                "-o",
-                str(out_file),
-                "-",
             ]
-            proc = run_cmd(cmd, cwd=tmp_path, timeout=timeout, stdin_text=prompt, env=clean_env)
+            if not sandbox_enabled:
+                cmd.extend(["--disable", "shell_tool"])
+            cmd.extend(
+                [
+                    "-c",
+                    'model_reasoning_effort="high"',
+                    "--output-schema",
+                    str(schema_file),
+                    "-o",
+                    str(out_file),
+                    "-",
+                ]
+            )
+            proc = run_cmd(cmd, cwd=run_cwd, timeout=timeout, stdin_text=prompt, env=clean_env)
             combined = f"{proc.stdout}\n{proc.stderr}"
             if proc.returncode != 0:
                 if detect_rate_limit(combined):
@@ -545,8 +734,12 @@ def invoke_reviewer_cli(reviewer: str, prompt: str, timeout: int = 300) -> tuple
             return parse_verdict_json(raw_answer, "codex"), combined
 
         if reviewer == "claude":
-            cmd = ["claude", "-p", "--output-format", "text", "--tools", ""]
-            proc = run_cmd(cmd, cwd=tmp_path, timeout=timeout, stdin_text=prompt, env=clean_env)
+            cmd = ["claude", "-p", "--output-format", "text"]
+            if sandbox_enabled:
+                cmd.extend(["--allowedTools", "Read,Glob,Grep,Bash"])
+            else:
+                cmd.extend(["--tools", ""])
+            proc = run_cmd(cmd, cwd=run_cwd, timeout=timeout, stdin_text=prompt, env=clean_env)
             combined = f"{proc.stdout}\n{proc.stderr}"
             if proc.returncode != 0:
                 if detect_rate_limit(combined):
@@ -594,25 +787,30 @@ def post_commit_status(
 
 
 def verify_required_checks_passed_for_sha(repo: str, sha: str) -> bool:
-    """Verify BOTH GitHub Actions `check` AND `second-model-review` succeeded for exact `sha`."""
-    ci_proc = run_cmd(
-        [
-            "gh",
-            "api",
-            f"repos/{repo}/commits/{sha}/check-runs?check_name=check&per_page=100",
-            "--jq",
-            '[.check_runs[] | select(.app.slug == "github-actions") | {id, status, conclusion}]',
-        ],
-        timeout=20,
-    )
-    if ci_proc.returncode != 0 or not ci_proc.stdout.strip():
-        return False
-    ci_runs = json.loads(ci_proc.stdout)
-    if not ci_runs:
-        return False
-    latest_ci = max(ci_runs, key=lambda r: int(r["id"]))
-    if latest_ci.get("status") != "completed" or latest_ci.get("conclusion") != "success":
-        return False
+    """Verify GitHub Actions `check`, `owner-label-guard` (if present), AND `second-model-review` succeeded for `sha`."""
+    for check_name, required_present in (("check", True), ("owner-label-guard", False)):
+        ci_proc = run_cmd(
+            [
+                "gh",
+                "api",
+                f"repos/{repo}/commits/{sha}/check-runs?check_name={check_name}&per_page=100",
+                "--jq",
+                '[.check_runs[] | select(.app.slug == "github-actions") | {id, status, conclusion}]',
+            ],
+            timeout=20,
+        )
+        if ci_proc.returncode != 0 or not ci_proc.stdout.strip():
+            if required_present:
+                return False
+            continue
+        ci_runs = json.loads(ci_proc.stdout)
+        if not ci_runs:
+            if required_present:
+                return False
+            continue
+        latest_ci = max(ci_runs, key=lambda r: int(r["id"]))
+        if latest_ci.get("status") != "completed" or latest_ci.get("conclusion") != "success":
+            return False
 
     st_proc = run_cmd(
         [
@@ -627,15 +825,27 @@ def verify_required_checks_passed_for_sha(repo: str, sha: str) -> bool:
     return st_proc.returncode == 0 and st_proc.stdout.strip() == "success"
 
 
-def format_pr_comment(pr: dict[str, Any], zone: ZoneDecision, verdict: ReviewVerdict) -> str:
+def format_pr_comment(
+    pr: dict[str, Any],
+    zone: ZoneDecision,
+    verdict: ReviewVerdict,
+    *,
+    escalation_note: str = "",
+) -> str:
     pair_tag = f"{pr['base_sha'][:10]}..{pr['head_sha'][:10]}"
     lines = [
         REVIEW_COMMENT_MARKER,
         f"<!-- reviewed-pair: {pair_tag} -->",
+        f"<!-- reviewed-base: {pr['base_sha']} -->",
+        f"<!-- reviewed-head: {pr['head_sha']} -->",
+        f"<!-- review-round: {verdict.review_round} -->",
+        f"<!-- review-mode: {verdict.review_mode} -->",
         f"## Second-Model Clean-Room Review: **`{verdict.verdict}`** (`{len(verdict.blockers)}B / {len(verdict.majors)}M / {len(verdict.minors)}m`)",
-        f"- **Pinned Range:** `{pair_tag}` · **Reviewer:** `{verdict.reviewer_engine}` (`{verdict.chunks_reviewed}` diff chunk(s), zero truncation) · **Zone:** `{zone.zone}`",
+        f"- **Pinned Range:** `{pair_tag}` · **Reviewer:** `{verdict.reviewer_engine}` (`{verdict.chunks_reviewed}` diff chunk(s), mode=`{verdict.review_mode}`, round=`{verdict.review_round}`) · **Zone:** `{zone.zone}`",
         f"- **Plain-English Summary:** {verdict.plain_english_summary}",
     ]
+    if escalation_note:
+        lines.append(f"- **ESCALATE_AND_SPLIT:** {escalation_note}")
     if zone.zone == "RED":
         lines.append(
             f"- **Red-Zone Gate:** Manual founder review/merge required (`{', '.join(zone.reasons[:6])}`)."
@@ -658,7 +868,7 @@ def format_pr_comment(pr: dict[str, Any], zone: ZoneDecision, verdict: ReviewVer
         for m in verdict.majors:
             lines.append(f"- **MAJOR:** {m}")
     if verdict.minors:
-        lines.append("\n### Minors (Optional)")
+        lines.append("\n### Minors (Optional — Non-Blocking Polish)")
         for mi in verdict.minors:
             lines.append(f"- {mi}")
     return "\n".join(lines)
@@ -760,6 +970,45 @@ def update_behind_pr_if_needed(repo: str, pr_number: int, head_sha: str, base_re
     return upd.returncode == 0
 
 
+def _checkout_readonly_review_worktree(
+    repo_root: Path | None,
+    head_sha: str,
+    head_ref: str = "",
+) -> tuple[tempfile.TemporaryDirectory[str] | None, Path | None]:
+    """Create a temporary detached git worktree at exact `head_sha` for read-only sandbox verification."""
+    if repo_root is None or not (repo_root / ".git").exists():
+        return None, None
+    has_commit = run_cmd(["git", "cat-file", "-e", f"{head_sha}^{{commit}}"], cwd=repo_root, timeout=15)
+    if has_commit.returncode != 0:
+        fetch_target = head_ref if head_ref else head_sha
+        run_cmd(["git", "fetch", "origin", fetch_target, "--quiet"], cwd=repo_root, timeout=60)
+        has_commit = run_cmd(["git", "cat-file", "-e", f"{head_sha}^{{commit}}"], cwd=repo_root, timeout=15)
+        if has_commit.returncode != 0:
+            return None, None
+    tmp_parent = tempfile.TemporaryDirectory(prefix="os_ro_review_wt_")
+    wt_path = Path(tmp_parent.name) / "checkout"
+    add = run_cmd(
+        ["git", "worktree", "add", "--detach", str(wt_path), head_sha],
+        cwd=repo_root,
+        timeout=60,
+    )
+    if add.returncode != 0:
+        tmp_parent.cleanup()
+        return None, None
+    return tmp_parent, wt_path
+
+
+def _cleanup_readonly_review_worktree(
+    repo_root: Path | None,
+    tmp_parent: tempfile.TemporaryDirectory[str] | None,
+    wt_path: Path | None,
+) -> None:
+    if repo_root is not None and wt_path is not None and wt_path.exists():
+        run_cmd(["git", "worktree", "remove", "--force", str(wt_path)], cwd=repo_root, timeout=30)
+    if tmp_parent is not None:
+        tmp_parent.cleanup()
+
+
 def review_pr(
     *,
     repo: str,
@@ -770,6 +1019,8 @@ def review_pr(
     post_comment: bool,
     auto_merge_green: bool,
     timeout: int,
+    repo_root: Path | None = None,
+    use_sandbox: bool = True,
 ) -> tuple[ReviewVerdict, ZoneDecision, dict[str, Any]]:
     pr = fetch_pr_context(repo, pr_number)
     declared = pr.get("declared_builder_family")
@@ -846,20 +1097,57 @@ def review_pr(
                 )
             return verdict, zone, pr
 
+    prior_ctx, comment_tradeoffs = fetch_prior_review_context(repo, pr_number)
+    accepted_tradeoffs = tuple(dict.fromkeys(parse_accepted_tradeoffs(pr["body"]) + comment_tradeoffs))
+    review_mode = "full"
+    review_round = 1
+    prior_findings: tuple[str, ...] = ()
+    effective_diff = pr["diff"]
+    if (
+        prior_ctx is not None
+        and pr["base_sha"].lower().startswith(prior_ctx.reviewed_base)
+        and not pr["head_sha"].lower().startswith(prior_ctx.reviewed_head)
+    ):
+        delta_diff = fetch_incremental_delta_diff(repo, prior_ctx.reviewed_head, pr["head_sha"])
+        if delta_diff:
+            review_mode = "delta"
+            review_round = prior_ctx.review_round + 1
+            prior_findings = tuple(
+                [f"PRIOR BLOCKER: {b}" for b in prior_ctx.prior_blockers]
+                + [f"PRIOR MAJOR: {m}" for m in prior_ctx.prior_majors]
+            )
+            effective_diff = delta_diff
+
     if post_status:
         post_commit_status(
             repo,
             pr["head_sha"],
             "pending",
-            f"Clean-room {chosen_cli} review running ({zone.zone}) [{pair_tag}]",
+            f"Clean-room {chosen_cli} review running ({zone.zone}, {review_mode} R{review_round}) [{pair_tag}]",
         )
 
-    chunks = split_diff_into_chunks(pr["diff"])
+    tmp_parent: tempfile.TemporaryDirectory[str] | None = None
+    wt_path: Path | None = None
+    if use_sandbox:
+        tmp_parent, wt_path = _checkout_readonly_review_worktree(repo_root, pr["head_sha"], pr["head_ref"])
+
+    chunks = split_diff_into_chunks(effective_diff)
     chunk_verdicts: list[ReviewVerdict] = []
     try:
         for idx, chunk in enumerate(chunks, 1):
-            prompt = build_review_prompt(pr, zone, chunk, idx, len(chunks))
-            v, _ = invoke_reviewer_cli(chosen_cli, prompt, timeout=timeout)
+            prompt = build_review_prompt(
+                pr,
+                zone,
+                chunk,
+                idx,
+                len(chunks),
+                review_mode=review_mode,
+                review_round=review_round,
+                prior_findings=prior_findings,
+                accepted_tradeoffs=accepted_tradeoffs,
+                sandbox_enabled=(wt_path is not None),
+            )
+            v, _ = invoke_reviewer_cli(chosen_cli, prompt, timeout=timeout, workdir=wt_path)
             chunk_verdicts.append(v)
     except (RuntimeError, subprocess.TimeoutExpired) as exc:
         if post_status:
@@ -870,8 +1158,15 @@ def review_pr(
                 f"Review interrupted ({type(exc).__name__}); retryable [{pair_tag}]",
             )
         raise
+    finally:
+        _cleanup_readonly_review_worktree(repo_root, tmp_parent, wt_path)
 
-    verdict = merge_chunk_verdicts(chunk_verdicts, chosen_cli)
+    verdict = merge_chunk_verdicts(
+        chunk_verdicts,
+        chosen_cli,
+        review_mode=review_mode,
+        review_round=review_round,
+    )
 
     # Re-verify PR head & base stayed identical before publishing status or comment
     live_check = run_cmd(
@@ -1256,11 +1551,13 @@ def run_watch_loop(args: argparse.Namespace, repo: str, repo_root: Path) -> int:
                         post_comment=True,
                         auto_merge_green=args.auto_merge_green,
                         timeout=args.timeout,
+                        repo_root=repo_root,
+                        use_sandbox=not args.no_sandbox,
                     )
                     print(
                         f"[watch] PR #{num} -> {verdict.verdict} "
-                        f"({len(verdict.blockers)}B/{len(verdict.majors)}M, {verdict.chunks_reviewed} chunks) "
-                        f"zone={zone.zone}"
+                        f"({len(verdict.blockers)}B/{len(verdict.majors)}M, {verdict.chunks_reviewed} chunks, "
+                        f"mode={verdict.review_mode} R{verdict.review_round}) zone={zone.zone}"
                     )
                     if args.auto_patch_green and verdict.verdict == "FAIL" and zone.auto_merge_allowed:
                         patched, patch_detail = attempt_green_pr_autopatch(
@@ -1275,6 +1572,23 @@ def run_watch_loop(args: argparse.Namespace, repo: str, repo_root: Path) -> int:
                             timeout=args.timeout,
                         )
                         print(f"[watch] PR #{num} daytime green auto-patch -> ok={patched} ({patch_detail})")
+                        if not patched and patch_detail.startswith("PATCH_ROUND_CAP_REACHED:"):
+                            esc_note = (
+                                f"2-round patch cap reached ({patch_detail}); halting auto-patch without merging. "
+                                "Split this PR into smaller single-behavior changes or triage manually."
+                            )
+                            post_pr_comment(
+                                repo,
+                                num,
+                                format_pr_comment(pr_ctx, zone, verdict, escalation_note=esc_note),
+                            )
+                            pair_tag = f"{pr_ctx['base_sha'][:10]}..{pr_ctx['head_sha'][:10]}"
+                            post_commit_status(
+                                repo,
+                                pr_ctx["head_sha"],
+                                "failure",
+                                f"ESCALATE_AND_SPLIT ({len(verdict.blockers)}B/{len(verdict.majors)}M) [{zone.zone}] [{pair_tag}]",
+                            )
                 except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
                     print(f"[watch] PR #{num} deferred: {exc}", file=sys.stderr)
                     if "RATE_LIMIT" in str(exc):
@@ -1283,6 +1597,103 @@ def run_watch_loop(args: argparse.Namespace, repo: str, repo_root: Path) -> int:
         if args.once:
             return 0
         time.sleep(args.interval)
+
+
+def review_local_diff(
+    *,
+    repo_root: Path,
+    base_ref: str,
+    head_ref: str,
+    reviewer: str,
+    builder_family: str,
+    title: str = "Local Replay Guard Review",
+    pr_number: int = 0,
+    prior_head_ref: str | None = None,
+    prior_findings: tuple[str, ...] = (),
+    accepted_tradeoffs: tuple[str, ...] = (),
+    timeout: int = 300,
+    use_sandbox: bool = True,
+) -> tuple[ReviewVerdict, ZoneDecision]:
+    """Run the exact reviewer pipeline offline against local git refs (for replay guard & local audits)."""
+    base_sha = run_cmd(["git", "rev-parse", base_ref], cwd=repo_root, timeout=15).stdout.strip()
+    head_sha = run_cmd(["git", "rev-parse", head_ref], cwd=repo_root, timeout=15).stdout.strip()
+    if not base_sha or not head_sha:
+        raise RuntimeError(f"Could not resolve git refs {base_ref!r}..{head_ref!r} in {repo_root}")
+
+    ns_proc = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "diff", "-z", "--no-renames", "--name-status", f"{base_sha}...{head_sha}"],
+        cwd=str(repo_root),
+        capture_output=True,
+        timeout=30,
+    )
+    if ns_proc.returncode != 0:
+        raise RuntimeError(f"git diff --name-status failed: {ns_proc.stderr.decode(errors='replace')}")
+    changes = parse_name_status_z(ns_proc.stdout)
+    zone = classify_changes(changes)
+
+    review_mode = "full"
+    review_round = 1
+    diff_range = f"{base_sha}...{head_sha}"
+    if prior_head_ref:
+        prior_sha = run_cmd(["git", "rev-parse", prior_head_ref], cwd=repo_root, timeout=15).stdout.strip()
+        anc = run_cmd(["git", "merge-base", "--is-ancestor", prior_sha, head_sha], cwd=repo_root, timeout=15)
+        if prior_sha and anc.returncode == 0:
+            review_mode = "delta"
+            review_round = 2
+            diff_range = f"{prior_sha}..{head_sha}"
+
+    diff_proc = run_cmd(
+        ["git", "-c", "core.quotepath=false", "diff", "--no-renames", diff_range],
+        cwd=repo_root,
+        timeout=45,
+    )
+    if diff_proc.returncode != 0:
+        raise RuntimeError(f"git diff failed for {diff_range}: {diff_proc.stderr.strip()}")
+
+    chosen_cli = pick_reviewer(reviewer, builder_family)
+    pr_stub: dict[str, Any] = {
+        "number": pr_number,
+        "title": title,
+        "body": "",
+        "head_ref": head_ref,
+        "base_ref": base_ref,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "changes": changes,
+        "diff": diff_proc.stdout,
+    }
+    tmp_parent: tempfile.TemporaryDirectory[str] | None = None
+    wt_path: Path | None = None
+    if use_sandbox:
+        tmp_parent, wt_path = _checkout_readonly_review_worktree(repo_root, head_sha)
+    try:
+        chunks = split_diff_into_chunks(diff_proc.stdout)
+        chunk_verdicts: list[ReviewVerdict] = []
+        for idx, chunk in enumerate(chunks, 1):
+            prompt = build_review_prompt(
+                pr_stub,
+                zone,
+                chunk,
+                idx,
+                len(chunks),
+                review_mode=review_mode,
+                review_round=review_round,
+                prior_findings=prior_findings,
+                accepted_tradeoffs=accepted_tradeoffs,
+                sandbox_enabled=(wt_path is not None),
+            )
+            v, _ = invoke_reviewer_cli(chosen_cli, prompt, timeout=timeout, workdir=wt_path)
+            chunk_verdicts.append(v)
+    finally:
+        _cleanup_readonly_review_worktree(repo_root, tmp_parent, wt_path)
+
+    verdict = merge_chunk_verdicts(
+        chunk_verdicts,
+        chosen_cli,
+        review_mode=review_mode,
+        review_round=review_round,
+    )
+    return verdict, zone
 
 
 def run_doctor(repo_root: Path) -> int:
@@ -1325,6 +1736,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     rev.add_argument("--post-status", action="store_true")
     rev.add_argument("--comment", action="store_true")
     rev.add_argument("--auto-merge-green", action="store_true")
+    rev.add_argument("--no-sandbox", action="store_true", help="Disable read-only repo checkout sandbox")
     rev.add_argument("--timeout", type=int, default=300)
     rev.add_argument("--json-out", default=None, help="Optional file path to write structured JSON verdict")
 
@@ -1336,9 +1748,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     watch.add_argument("--auto-merge-green", action="store_true")
     watch.add_argument("--auto-patch-green", action="store_true", help="Run bounded local agy auto-patch (max 2 rounds) on failed Green-Zone PRs")
     watch.add_argument("--max-patch-rounds", type=int, default=2, help="Hard cap 0..2 patch rounds per failed Green-Zone PR")
+    watch.add_argument("--no-sandbox", action="store_true", help="Disable read-only repo checkout sandbox")
     watch.add_argument("--patch-state-dir", default=None)
     watch.add_argument("--patch-worktrees-dir", default=None)
     watch.add_argument("--once", action="store_true")
+
+    rep = sub.add_parser("replay", help="Run offline clean-room review against local git refs (Replay Guard)")
+    rep.add_argument("--base", required=True)
+    rep.add_argument("--head", required=True)
+    rep.add_argument("--prior-head", default=None, help="Optional prior reviewed head ref to run incremental delta mode")
+    rep.add_argument("--prior-finding", action="append", default=[], help="Repeatable unresolved finding from prior round")
+    rep.add_argument("--accepted-tradeoff", action="append", default=[], help="Repeatable Accepted Tradeoffs entry")
+    rep.add_argument("--title", default="Local Replay Guard Review")
+    rep.add_argument("--pr-number", type=int, default=0)
+    rep.add_argument("--reviewer", choices=("auto", "codex", "claude"), default="auto")
+    rep.add_argument("--builder-family", choices=("google", "openai", "anthropic"), default="google")
+    rep.add_argument("--no-sandbox", action="store_true")
+    rep.add_argument("--timeout", type=int, default=300)
+    rep.add_argument("--json-out", default=None)
 
     sub.add_parser("doctor", help="Check local gh/agy/codex/claude availability")
     return parser
@@ -1351,6 +1778,43 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "doctor":
         return run_doctor(repo_root)
+
+    if args.command == "replay":
+        verdict, zone = review_local_diff(
+            repo_root=repo_root,
+            base_ref=args.base,
+            head_ref=args.head,
+            reviewer=args.reviewer,
+            builder_family=args.builder_family,
+            title=args.title,
+            pr_number=args.pr_number,
+            prior_head_ref=args.prior_head,
+            prior_findings=tuple(args.prior_finding),
+            accepted_tradeoffs=tuple(args.accepted_tradeoff),
+            timeout=args.timeout,
+            use_sandbox=not args.no_sandbox,
+        )
+        payload = {
+            "base": args.base,
+            "head": args.head,
+            "prior_head": args.prior_head,
+            "zone": zone.zone,
+            "zone_reasons": list(zone.reasons),
+            "verdict": verdict.verdict,
+            "review_mode": verdict.review_mode,
+            "review_round": verdict.review_round,
+            "chunks_reviewed": verdict.chunks_reviewed,
+            "blockers": list(verdict.blockers),
+            "majors": list(verdict.majors),
+            "minors": list(verdict.minors),
+            "plain_english_summary": verdict.plain_english_summary,
+            "behavior_changes": list(verdict.behavior_changes),
+            "reviewer_engine": verdict.reviewer_engine,
+        }
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0 if verdict.verdict == "PASS" else 1
 
     repo = resolve_repo_slug(args.repo, repo_root)
     if args.command == "watch":
@@ -1365,6 +1829,8 @@ def main(argv: list[str] | None = None) -> int:
         post_comment=args.comment,
         auto_merge_green=args.auto_merge_green,
         timeout=args.timeout,
+        repo_root=repo_root,
+        use_sandbox=not args.no_sandbox,
     )
     payload = {
         "pr": pr["number"],

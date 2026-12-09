@@ -1773,15 +1773,51 @@ class Cg4WebWorkbenchHardeningTest {
                     for (h in extraHeaders) append("$h\r\n")
                     append("\r\n")
                 }
+                val headBytes = rawReq.toByteArray(StandardCharsets.UTF_8)
+                val fullPacket = ByteArray(headBytes.size + formBody.size)
+                System.arraycopy(headBytes, 0, fullPacket, 0, headBytes.size)
+                System.arraycopy(formBody, 0, fullPacket, headBytes.size, formBody.size)
                 val out = sock.getOutputStream()
-                out.write(rawReq.toByteArray(StandardCharsets.UTF_8))
-                out.write(formBody)
+                out.write(fullPacket)
                 out.flush()
-                val text = sock.getInputStream().readBytes().toString(StandardCharsets.UTF_8)
-                val headers = text.substringBefore("\r\n\r\n")
-                val body = text.substringAfter("\r\n\r\n", "")
+                val input = sock.getInputStream()
+                val headerBuf = java.io.ByteArrayOutputStream()
+                var matchState = 0
+                while (true) {
+                    val b = input.read()
+                    if (b < 0) break
+                    headerBuf.write(b)
+                    matchState = when {
+                        matchState == 0 && b == '\r'.code -> 1
+                        matchState == 1 && b == '\n'.code -> 2
+                        matchState == 2 && b == '\r'.code -> 3
+                        matchState == 3 && b == '\n'.code -> 4
+                        b == '\r'.code -> 1
+                        else -> 0
+                    }
+                    if (matchState == 4) break
+                }
+                val headers = headerBuf.toString(StandardCharsets.UTF_8).removeSuffix("\r\n\r\n")
                 val status = headers.lineSequence().first().split(" ")[1].toInt()
-                return Triple(status, headers, body)
+                val contentLen = headers.lineSequence()
+                    .drop(1)
+                    .firstOrNull { it.lowercase().startsWith("content-length:") }
+                    ?.substringAfter(':')
+                    ?.trim()
+                    ?.toIntOrNull()
+                val bodyRead = if (contentLen != null && contentLen >= 0) {
+                    val buf = ByteArray(contentLen)
+                    var off = 0
+                    while (off < contentLen) {
+                        val n = input.read(buf, off, contentLen - off)
+                        if (n < 0) break
+                        off += n
+                    }
+                    buf.copyOf(off)
+                } else {
+                    input.readBytes()
+                }
+                return Triple(status, headers, bodyRead.toString(StandardCharsets.UTF_8))
             }
         }
 

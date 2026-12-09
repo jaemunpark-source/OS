@@ -551,6 +551,76 @@ def has_executable_test_assertion(kotlin_source: str) -> bool:
     return False
 
 
+def extract_kotlin_fqcn(kotlin_path: Path) -> str:
+    """Resolve package + test class name from a Kotlin test source file."""
+    src = strip_kotlin_comments(kotlin_path.read_text(encoding="utf-8"))
+    pkg_m = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)", src, re.MULTILINE)
+    cls_m = re.search(r"\bclass\s+([A-Za-z0-9_]+)\b", src)
+    if not cls_m:
+        raise RuntimeError(f"Could not locate Kotlin test class declaration in {kotlin_path}")
+    cls_name = cls_m.group(1)
+    return f"{pkg_m.group(1)}.{cls_name}" if pkg_m else cls_name
+
+
+def parse_junit_xml_counts(xml_path: Path) -> tuple[int, int, int, int]:
+    """Return `(tests, failures, errors, skipped)` from a Gradle JUnit XML file."""
+    import xml.etree.ElementTree as ET
+
+    root = ET.parse(xml_path).getroot()
+    return (
+        int(root.attrib.get("tests", "0")),
+        int(root.attrib.get("failures", "0")),
+        int(root.attrib.get("errors", "0")),
+        int(root.attrib.get("skipped", "0")),
+    )
+
+
+def verify_acceptance_test_fails_red_before_green(
+    worktree_dir: Path,
+    new_test_paths: Iterable[str],
+    *,
+    worker_env: dict[str, str],
+    timeout: int = 300,
+) -> dict[str, dict[str, int]]:
+    """Fail-closed Red-Before-Green mutant check: new locked acceptance tests MUST compile and FAIL on unpatched code."""
+    results: dict[str, dict[str, int]] = {}
+    for rel in sorted(new_test_paths):
+        module_name = rel.split("/", 1)[0]
+        abs_path = worktree_dir / rel
+        fqcn = extract_kotlin_fqcn(abs_path)
+        xml_path = worktree_dir / module_name / "build" / "test-results" / "test" / f"TEST-{fqcn}.xml"
+        if xml_path.exists():
+            xml_path.unlink()
+        proc = run_cmd(
+            [
+                "./gradlew",
+                f":{module_name}:test",
+                "--tests",
+                fqcn,
+                "--rerun-tasks",
+                "--no-daemon",
+                "--console=plain",
+            ],
+            cwd=worktree_dir,
+            timeout=timeout,
+            env=worker_env,
+        )
+        if not xml_path.is_file():
+            raise RuntimeError(
+                f"RED_BEFORE_GREEN_COMPILE_OR_MISSING_XML:{rel} (exit={proc.returncode}; "
+                f"expected JUnit XML at {xml_path.relative_to(worktree_dir)})"
+            )
+        tests, failures, errors, skipped = parse_junit_xml_counts(xml_path)
+        results[rel] = {"tests": tests, "failures": failures, "errors": errors, "skipped": skipped}
+        if tests <= 0 or (failures + errors) <= 0:
+            raise RuntimeError(
+                f"RED_BEFORE_GREEN_VACUOUS_PASS:{rel} passed on unpatched code "
+                f"(tests={tests}, failures={failures}, errors={errors}, skipped={skipped}); "
+                "refusing to lock a non-failing acceptance exam."
+            )
+    return results
+
+
 def validate_test_writer_outputs(
     worktree_dir: Path,
     pre_hashes: dict[str, str],
@@ -1034,6 +1104,26 @@ def execute_task(
                 pre_hashes,
                 allowed_paths=task.allowed_paths,
             )
+            new_locked_paths = [p for p in locked_test_hashes if p not in pre_hashes]
+            if new_locked_paths:
+                update_task_state(summary="Verifying new acceptance exams fail red before green")
+                start_pg = run_cmd(
+                    ["bash", "scripts/pg18_local.sh", "start"],
+                    cwd=worktree_dir,
+                    timeout=90,
+                    env=worker_env,
+                )
+                if start_pg.returncode != 0:
+                    raise RuntimeError(f"PG18 start failed before red-before-green check: {start_pg.stderr.strip()}")
+                try:
+                    verify_acceptance_test_fails_red_before_green(
+                        worktree_dir,
+                        new_locked_paths,
+                        worker_env=worker_env,
+                        timeout=min(timeout_sec, 300),
+                    )
+                finally:
+                    stop_worktree_pg18(worktree_dir, pg_port)
             tw_status = run_cmd(["git", "status", "--porcelain"], cwd=worktree_dir, timeout=20)
             if tw_status.returncode != 0:
                 raise RuntimeError(f"git status failed before committing locked tests: {tw_status.stderr.strip()}")

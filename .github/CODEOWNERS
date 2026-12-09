@@ -15,6 +15,7 @@
 /gradlew                            @jaemunpark-source
 /gradlew.bat                        @jaemunpark-source
 /core-layer0/                       @jaemunpark-source
+/cpa-verifier/                      @jaemunpark-source
 /docs/specs/                        @jaemunpark-source
 /docker/                            @jaemunpark-source
 /scripts/factory/                   @jaemunpark-source

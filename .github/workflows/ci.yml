@@ -15,7 +15,8 @@ permissions:
   pull-requests: read
 
 jobs:
-  check:
+  owner-label-guard:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
 
     steps:
@@ -24,9 +25,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: PR Diff Guards (Default-RED allowlist, NUL paths, owner-verified overrides)
-        id: diff_guards
-        if: github.event_name == 'pull_request'
+      - name: Verify repo-owner labels on protected paths and existing tests
         env:
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -112,16 +111,39 @@ jobs:
               exit 1
             fi
           fi
+          echo "OWNER_LABEL_GUARD=PASS"
 
-          # 4. Default-RED 3-zone classification (RED > ARENA > GREEN) using NUL-delimited unquoted paths
+  check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: PR Zone Classification (Default-RED allowlist, NUL paths; never blocks build execution)
+        id: diff_guards
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          BASE_REF="${{ github.event.pull_request.base.sha }}"
+          if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            BASE_REF="origin/main"
+          fi
+
+          EXISTING_TEST_DIFF="$(git -c core.quotepath=false diff --no-renames --diff-filter=MDT --name-only "$BASE_REF"...HEAD -- ':(glob)**/src/test/**' ':(glob)src/test/**')"
+          GOLDEN_DIFF="$(git -c core.quotepath=false diff --no-renames --diff-filter=MDT --name-only "$BASE_REF"...HEAD -- ':(glob)**/*IntegrationTest.kt' ':(glob)**/*AdversarialSuiteTest.kt' ':(glob)**/CoreLayer0Test.kt' ':(glob)**/AdapterKrDocsTest.kt' ':(glob)**/*Golden*' ':(glob)**/Wave1Pr12CoreRedTests.kt' ':(glob)**/*RedTest.kt' ':(glob)**/*RedTests.kt' ':(glob)**/*CoreRedTests.kt' ':(glob)**/*AcceptanceLockedTest.kt')"
+
+          # Default-RED 3-zone classification (RED > ARENA > GREEN) using NUL-delimited unquoted paths
           ZONE="GREEN"
           FAST_SCOPE="true"
           FILE_COUNT=0
           while IFS= read -r -d '' f; do
             FILE_COUNT=$((FILE_COUNT + 1))
-            # Check explicit RED overrides first (including any module build.gradle.kts, gradlew, specs, bakeoffs, acceptance_specs)
+            # Check explicit RED overrides first (including core, auditor surface, build files, specs, bakeoffs, acceptance_specs)
             case "$f" in
-              core-layer0/*|docs/specs/*|.github/*|contracts/*|build.gradle.kts|*/build.gradle.kts|settings.gradle.kts|gradle.properties|gradle/*|gradlew|gradlew.bat|AGENTS.md|docker/*|scripts/factory/*|bakeoffs/*|tasks/acceptance_specs.md)
+              core-layer0/*|cpa-verifier/*|docs/specs/*|.github/*|contracts/*|build.gradle.kts|*/build.gradle.kts|settings.gradle.kts|gradle.properties|gradle/*|gradlew|gradlew.bat|AGENTS.md|docker/*|scripts/factory/*|bakeoffs/*|tasks/acceptance_specs.md)
                 ZONE="RED"
                 FAST_SCOPE="false"
                 continue
@@ -141,7 +163,7 @@ jobs:
             case "$f" in
               tasks/cards/*.md|tasks/queue*.json|docs/*.md|docs/*/*.md|docs/*/*/*.md)
                 ;;
-              adapter-kr-docs/*|approval-desk/*|cpa-verifier/*|layer1-accounting/*|memory-engine/*|model-gateway-harness/*|onboarding-sbs-ingest/*|vertical-slice/*|web-workbench/*|dark-packs/*|tasks/cards/*|docs/*)
+              adapter-kr-docs/*|approval-desk/*|layer1-accounting/*|memory-engine/*|model-gateway-harness/*|onboarding-sbs-ingest/*|vertical-slice/*|web-workbench/*|dark-packs/*|tasks/cards/*|docs/*)
                 FAST_SCOPE="false"
                 ;;
               *)
