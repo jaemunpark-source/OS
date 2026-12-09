@@ -61,11 +61,32 @@ class OnboardingSbsIngestIntegrationTest {
         writerPool = DatabasePool.createPool(cfg, cfg.writerRole, cfg.writerPassword, "onb-writer-test", maxPoolSize = 8)
         readerPool = DatabasePool.createPool(cfg, cfg.readerRole, cfg.readerPassword, "onb-reader-test", maxPoolSize = 2, autoCommit = true)
         writeGate = WriteGate(writerPool)
-        sw00Service = Sw00FreeScanService(writerPool)
+        sw00Service = Sw00FreeScanService(writerPool, executionMode = Sw00ExecutionMode.NON_SHADOW_FREE_SCAN)
         sbsService = SbsErpTransferService(writerPool, writeGate)
         plantService = PlantIngestService(writerPool)
 
         seedTenant(entitySbs)
+        seedTenant(entitySw00)
+        seedOpenPeriod(entityPlant, "2026-11")
+        seedOpenPeriod(EntityId("ENT_PLANT_QA_REG"), "2026-11")
+    }
+
+    private fun seedOpenPeriod(entityId: EntityId, periodYm: String) {
+        val ym = java.time.YearMonth.parse(periodYm)
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                "INSERT INTO public.period (row_id, entity_id, book_id, period_id, start_on, end_on, state, valid_from_seq) VALUES (?, ?, 'STATUTORY', ?, ?, ?, 'OPEN', 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, entityId.value)
+                ps.setString(3, periodYm)
+                ps.setDate(4, java.sql.Date.valueOf(ym.atDay(1)))
+                ps.setDate(5, java.sql.Date.valueOf(ym.atEndOfMonth()))
+                ps.executeUpdate()
+            }
+            conn.commit()
+        }
     }
 
     @AfterClass(alwaysRun = true)
@@ -382,17 +403,22 @@ class OnboardingSbsIngestIntegrationTest {
             issuedAtUtc = csvScrubbed.certificate.issuedAtUtc,
             leakFingerprintsSealSha256 = csvScrubbed.certificate.leakFingerprintsSealSha256,
         )
-        val forgedArtifact = csvScrubbed.copy(
-            scrubbedBytes = tamperedBytes,
-            certificate = csvScrubbed.certificate.copy(
-                scrubbedOutputSha256 = CanonicalJson.sha256Tagged(tamperedBytes),
-                certificateSha256 = forgedCertSha,
+        val forgedArtifact = Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(
+            csvScrubbed.copy(
+                scrubbedBytes = tamperedBytes,
+                certificate = csvScrubbed.certificate.copy(
+                    scrubbedOutputSha256 = CanonicalJson.sha256Tagged(tamperedBytes),
+                    certificateSha256 = forgedCertSha,
+                ),
             ),
         )
         assertEquals(
             "ERR_SW00_UNREDACTED_PII_LEAK",
             assertFailsWith<OnboardingError> {
-                Sw00LocalPiiScrubber.assertAirLockZeroPii(forgedArtifact)
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    forgedArtifact,
+                    verifierKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY,
+                )
             }.code,
         )
 
@@ -533,7 +559,7 @@ class OnboardingSbsIngestIntegrationTest {
             localSalt,
             entitySw00,
         )
-        val yellowRes = sw00Service.executeAndPersistScan(yellowArt)
+        val yellowRes = sw00Service.executeAndPersistScan(yellowArt, actor = cfoActor)
         assertEquals(BouncerTier.YELLOW, yellowRes.bouncer.tier)
         assertFalse(yellowRes.bouncer.abstainedForLumpedBooks)
         assertEquals(9000, yellowRes.bouncer.joinableRateBps)
@@ -544,7 +570,7 @@ class OnboardingSbsIngestIntegrationTest {
             localSalt,
             entitySw00,
         )
-        val redLumpedRes = sw00Service.executeAndPersistScan(redLumpedArt)
+        val redLumpedRes = sw00Service.executeAndPersistScan(redLumpedArt, actor = cfoActor)
         assertEquals(BouncerTier.RED, redLumpedRes.bouncer.tier)
         assertTrue(redLumpedRes.bouncer.abstainedForLumpedBooks)
         assertEquals(3000, redLumpedRes.bouncer.lumpedSummaryRateBps)
@@ -554,7 +580,7 @@ class OnboardingSbsIngestIntegrationTest {
             localSalt,
             entitySw00,
         )
-        val redTbRes = sw00Service.executeAndPersistScan(redTbBreakArt)
+        val redTbRes = sw00Service.executeAndPersistScan(redTbBreakArt, actor = cfoActor)
         assertEquals(BouncerTier.RED, redTbRes.bouncer.tier)
         assertEquals(3_500_000L, redTbRes.financialBridge.trialBalanceDriftKrw)
         assertTrue(redTbRes.tier4StatementBridgeKrw >= 3_500_000L)
@@ -659,6 +685,7 @@ class OnboardingSbsIngestIntegrationTest {
         )
         val result = sw00Service.executeAndPersistScan(
             artifact = artifact,
+            actor = cfoActor,
             bankStatements = bankRows,
             asOfDate = LocalDate.of(2026, 12, 5),
         )
@@ -695,10 +722,11 @@ class OnboardingSbsIngestIntegrationTest {
         assertEquals(12, result.brakeBClusters[0].collapsedCount)
         assertTrue(result.findings.filter { it.workflowCode == "WF32_CORP_CARD_POLICY_ANOMALY" }.all { !it.collapsedByBrakeB })
 
-        // Verify exact unblended integer KRW sums across all 4 reporting tiers (zero cross-tier double-counting).
-        assertEquals(4_200_000L, result.tier1SettledHardWonKrw, "Tier 1 = WF04(3M) + WF05(50k) + WF32(450k+600k) + WF36_deemed(100k)")
+        // Verify exact unblended integer KRW sums across all 4 reporting tiers (zero cross-tier double-counting;
+        // CG4 Major #8(d) reports statutory deemed-VAT gap WF36_deemed(100k) strictly in Tier 3, never Tier 1 settled cash).
+        assertEquals(4_100_000L, result.tier1SettledHardWonKrw, "Tier 1 = WF04(3M) + WF05(50k) + WF32(450k+600k)")
         assertEquals(24_000_000L, result.tier2WorkingCapitalKrw, "Tier 2 = WF14(20M) + WF15(4M)")
-        assertEquals(13_029_000L, result.tier3ControlExposureKrw, "Tier 3 = WF06(20k) + WF13(5k) + WF22(4k) + WF29(5M) + WF36_398(8M)")
+        assertEquals(13_129_000L, result.tier3ControlExposureKrw, "Tier 3 = WF06(20k) + WF13(5k) + WF22(4k) + WF29(5M) + WF36_398(8M) + WF36_deemed(100k)")
         assertEquals(600_000L, result.financialBridge.bankReconVarianceKrw)
         assertEquals(600_000L, result.tier4StatementBridgeKrw, "Tier 4 = WF16 orphan bank outflow (600k)")
 
@@ -937,7 +965,7 @@ class OnboardingSbsIngestIntegrationTest {
             erpProfile = SbsErpProfile.ECOUNT,
             encoding = SbsFileEncoding.UTF8_BOM,
             vouchers = vouchers,
-            masterSnapshot = master,
+            masterSnapshot = master.copy(erpProfile = SbsErpProfile.ECOUNT),
             maxLinesPerChunk = 6,
             nowUtc = Instant.parse("2026-12-05T07:30:00Z"),
         )
@@ -952,7 +980,7 @@ class OnboardingSbsIngestIntegrationTest {
             erpProfile = SbsErpProfile.SAP_B1_DTW,
             encoding = SbsFileEncoding.UTF8_BOM,
             vouchers = vouchers,
-            masterSnapshot = master,
+            masterSnapshot = master.copy(erpProfile = SbsErpProfile.SAP_B1_DTW),
         )
         assertEquals(2, sapBundle.files.size)
         assertTrue(sapBundle.files.any { it.fileName.startsWith("OJDT_") })
@@ -966,22 +994,6 @@ class OnboardingSbsIngestIntegrationTest {
         )
 
         // 3. DOUZONE CP949_STRICT export + outbox claim + ₩1 tamper detection + 20-byte 적요 truncation clean reconcile + UTC watermark!
-        val submitRes = writeGate.submit(
-            SubmitBundle(
-                entityId = entitySbs,
-                actor = cfoActor,
-                packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
-                moduleId = "SBS_TRANSFER",
-                recordType = "sbs.daily_batch",
-                occurredOn = businessDate,
-                attributedPeriod = PeriodId("2026-12"),
-                compartmentId = "FINANCE",
-                payload = mapOf("batch_ref" to "SBS-20261205-CLEAN"),
-                queueOutboxExportKey = "SBS-20261205-CLEAN-KEY",
-                queueOutboxChannel = "SBS_ERP_FILE",
-            ),
-        )
-        val outboxClaim = assertNotNull(writeGate.outboxClaim(entitySbs, "r15-worker-1"))
         val cleanBundle = SbsTransferProtocol.exportDailyBatch(
             batchId = "SBS-20261205-CLEAN",
             entityId = entitySbs,
@@ -992,6 +1004,25 @@ class OnboardingSbsIngestIntegrationTest {
             masterSnapshot = master,
             nowUtc = Instant.parse("2026-12-05T07:30:00Z"),
         )
+        val submitRes = writeGate.submit(
+            SubmitBundle(
+                entityId = entitySbs,
+                actor = cfoActor,
+                packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
+                moduleId = "SBS_TRANSFER",
+                recordType = "sbs.daily_batch",
+                occurredOn = businessDate,
+                attributedPeriod = PeriodId("2026-12"),
+                compartmentId = "FINANCE",
+                payload = mapOf(
+                    "batch_ref" to "SBS-20261205-CLEAN",
+                    "manifest_sha256" to cleanBundle.manifest.manifestSha256.removePrefix("sha256:"),
+                ),
+                queueOutboxExportKey = "SBS-20261205-CLEAN-KEY",
+                queueOutboxChannel = "SBS_ERP_FILE",
+            ),
+        )
+        val outboxClaim = assertNotNull(writeGate.outboxClaim(entitySbs, "r15-worker-1"))
         sbsService.persistExportBundle(cleanBundle, outboxId = submitRes.outboxId)
 
         // Verify 15-byte tag survives 20-byte CP949 truncation on EVERY voucher!
@@ -1071,7 +1102,7 @@ class OnboardingSbsIngestIntegrationTest {
     @Test
     fun test08SbsPartialFailureDeltaRetryAndHostileDoubleUploadContraReversalWithTbParity() {
         val businessDate = LocalDate.of(2026, 12, 6)
-        val master = buildSampleMasterSnapshot()
+        val master = buildSampleMasterSnapshot().copy(erpProfile = SbsErpProfile.YOUNGLIMWON)
         val vouchers = buildBalancedDailyVouchers(businessDate, 5)
         val origBundle = SbsTransferProtocol.exportDailyBatch(
             batchId = "SBS-20261206-INIT",
@@ -1631,18 +1662,21 @@ class OnboardingSbsIngestIntegrationTest {
             "ERR_SW00_UNREDACTED_PII_LEAK",
             assertFailsWith<OnboardingError> {
                 Sw00LocalPiiScrubber.assertAirLockZeroPii(
-                    Sw00ScrubbedArtifact(
-                        fileName = "forged.xml",
-                        inputFormat = Sw00InputFormat.XML,
-                        detectedEncoding = "UTF-8",
-                        nulBytesStripped = 0,
-                        scrubbedBytes = entityEncodedXml,
-                        certificate = Sw00ZeroPiiCertificate(
-                            forgedXmlCertId, entitySw00, forgedXmlScanId, Sw00InputFormat.XML, Sw00ErpProfile.DOUZONE,
-                            CanonicalJson.sha256Tagged(entityEncodedXml), CanonicalJson.sha256Tagged(entityEncodedXml),
-                            emptyMap(), 0, 0, "PIPA_58_2_LOCAL_ZERO_PII", forgedXmlSha, now,
+                    Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(
+                        Sw00ScrubbedArtifact(
+                            fileName = "forged.xml",
+                            inputFormat = Sw00InputFormat.XML,
+                            detectedEncoding = "UTF-8",
+                            nulBytesStripped = 0,
+                            scrubbedBytes = entityEncodedXml,
+                            certificate = Sw00ZeroPiiCertificate(
+                                forgedXmlCertId, entitySw00, forgedXmlScanId, Sw00InputFormat.XML, Sw00ErpProfile.DOUZONE,
+                                CanonicalJson.sha256Tagged(entityEncodedXml), CanonicalJson.sha256Tagged(entityEncodedXml),
+                                emptyMap(), 0, 0, "PIPA_58_2_LOCAL_ZERO_PII", forgedXmlSha, now,
+                            ),
                         ),
                     ),
+                    verifierKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY,
                 )
             }.code,
         )
@@ -1824,7 +1858,8 @@ class OnboardingSbsIngestIntegrationTest {
             lines = vouchers[0].lines.map { it.copy(lineMemo = "라인\t탭\n개행") },
         )
         val sapSanitized = SbsTransferProtocol.exportDailyBatch(
-            "SBS-SAP-SANITIZE", entitySbs, businessDate, SbsErpProfile.SAP_B1_DTW, SbsFileEncoding.UTF8_BOM, listOf(tsvControlVoucher), master,
+            "SBS-SAP-SANITIZE", entitySbs, businessDate, SbsErpProfile.SAP_B1_DTW, SbsFileEncoding.UTF8_BOM,
+            listOf(tsvControlVoucher), master.copy(erpProfile = SbsErpProfile.SAP_B1_DTW),
         )
         val ojdtRows = String(sapSanitized.files[0].bytes, StandardCharsets.UTF_8).removePrefix("\uFEFF").trim().split("\r\n")
         val jdt1Rows = String(sapSanitized.files[1].bytes, StandardCharsets.UTF_8).removePrefix("\uFEFF").trim().split("\r\n")
@@ -1833,16 +1868,17 @@ class OnboardingSbsIngestIntegrationTest {
         assertEquals(4, jdt1Rows.size)
         assertTrue(jdt1Rows.all { it.split("\t").size == 9 }, "JDT1 TSV must preserve strictly 9 tab-delimited columns")
 
+        val genericMaster = master.copy(erpProfile = SbsErpProfile.GENERIC_KR_ERP)
         val genericBundle = SbsTransferProtocol.exportDailyBatch(
-            "SBS-GENERIC-01", entitySbs, businessDate, SbsErpProfile.GENERIC_KR_ERP, SbsFileEncoding.UTF8_BOM, vouchers, master,
+            "SBS-GENERIC-01", entitySbs, businessDate, SbsErpProfile.GENERIC_KR_ERP, SbsFileEncoding.UTF8_BOM, vouchers, genericMaster,
         )
         SbsTransferProtocol.verifyBatchSeal(genericBundle.manifest, genericBundle.files)
         assertTrue(genericBundle.files[0].fileName.endsWith("_generic_kr_erp.csv"))
 
         // M-4: Multi-round same-day reversals for SAME tag have distinct idempotency keys & tampered existing reversal manifest fails seal check.
         val dupForFirst = listOf(SbsDuplicateDetail(genericBundle.manifest.vouchers[0].shortRefTag, 3, 2, 0, 1, listOf("E2"), genericBundle.manifest.vouchers[0].debitKrw))
-        val revRound1 = SbsTransferProtocol.generateContraReversalBatch("SBS-M4-REV1", genericBundle, dupForFirst, master)
-        val revRound2 = SbsTransferProtocol.generateContraReversalBatch("SBS-M4-REV2", genericBundle, dupForFirst, master, existingReversalManifests = listOf(revRound1.manifest))
+        val revRound1 = SbsTransferProtocol.generateContraReversalBatch("SBS-M4-REV1", genericBundle, dupForFirst, genericMaster)
+        val revRound2 = SbsTransferProtocol.generateContraReversalBatch("SBS-M4-REV2", genericBundle, dupForFirst, genericMaster, existingReversalManifests = listOf(revRound1.manifest))
         assertTrue(
             revRound1.manifest.vouchers[0].voucherIdempotencyKey != revRound2.manifest.vouchers[0].voucherIdempotencyKey,
             "Multi-round same-day reversals for same original tag must have distinct idempotency keys",
@@ -1851,7 +1887,7 @@ class OnboardingSbsIngestIntegrationTest {
             "ERR_BATCH_TAMPER_DETECTED",
             assertFailsWith<OnboardingError> {
                 SbsTransferProtocol.generateContraReversalBatch(
-                    "SBS-M4-REV-TAMPER", genericBundle, dupForFirst, master,
+                    "SBS-M4-REV-TAMPER", genericBundle, dupForFirst, genericMaster,
                     existingReversalManifests = listOf(revRound1.manifest.copy(totalDebitKrw = revRound1.manifest.totalDebitKrw + 1L)),
                 )
             }.code,
@@ -1918,8 +1954,11 @@ class OnboardingSbsIngestIntegrationTest {
                 occurredOn = businessDate,
                 attributedPeriod = PeriodId("2026-12"),
                 compartmentId = "FINANCE",
-                payload = mapOf("batch_ref" to "SBS-M6-HOLD"),
-                queueOutboxExportKey = "SBS-M6-HOLD-KEY",
+                payload = mapOf(
+                    "batch_ref" to "SBS-M6-HOLD",
+                    "manifest_sha256" to genericBundle.manifest.manifestSha256.removePrefix("sha256:"),
+                ),
+                queueOutboxExportKey = "SBS-GENERIC-01-KEY",
                 queueOutboxChannel = "SBS_ERP_FILE",
             ),
         )
@@ -1935,8 +1974,8 @@ class OnboardingSbsIngestIntegrationTest {
                 )
             }.code,
         )
-        // Persist genericBundle, freeze claimedOutbox via HOLD_UNWIND, verify reconcile aborts and watermark does NOT advance to 2026-12-07T23:00:00Z.
-        sbsService.persistExportBundle(genericBundle)
+        // Persist genericBundle bound to claimedOutbox, freeze claimedOutbox via HOLD_UNWIND, verify reconcile aborts and watermark does NOT advance to 2026-12-07T23:00:00Z.
+        sbsService.persistExportBundle(genericBundle, outboxId = submitRes.outboxId)
         assertTrue(writeGate.outboxHoldUnwind(claimedOutbox.outboxId))
         val futureTs = Instant.parse("2026-12-07T23:00:00Z")
         assertEquals(

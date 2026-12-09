@@ -110,6 +110,13 @@ data class Firm1ShadowScopeConfig(
                 "BT-03 prohibits daily double approval in shadow mode (use ERP diffs + exception review only)",
             )
         }
+        val missingMandatory = DisabledBranchId.entries.toSet() - disabledBranches
+        if (missingMandatory.isNotEmpty()) {
+            throw OnboardingError(
+                "ERR_BT05_MANDATORY_DISABLED_BRANCH_OVERRIDE_FORBIDDEN",
+                "Mandatory Firm #1 DISABLED_VERIFIED branches cannot be overridden or omitted: ${missingMandatory.map { it.code }}",
+            )
+        }
     }
 
     fun disabledCapabilityMatrix(): List<DisabledCapabilityStatus> =
@@ -134,11 +141,21 @@ object Bt05ShadowScopeGate {
     private val TIFF_LE_MAGIC = byteArrayOf(0x49, 0x49, 0x2A, 0x00)
     private val TIFF_BE_MAGIC = byteArrayOf(0x4D, 0x4D, 0x00, 0x2A)
 
+    // D4-B05: Collapse ALL Unicode separators (\p{Z}, e.g. U+2028 line separator) & format chars (\p{Cf})!
+    private val WHITESPACE_COLLAPSE_REGEX = Regex("""[\s\p{Z}\p{Cf}]+""")
+    // D4-M05: Strict static allowlist of known file extensions for refusal messages (blocks `.01012345678` phone echo!).
+    private val ALLOWED_DISPLAY_EXTS = setOf(
+        "csv", "tsv", "xlsx", "xls", "xml", "pdf", "png", "jpg", "jpeg", "tif", "tiff", "txt", "json",
+    )
+
     private val FIXED_ASSET_KEYWORDS = listOf(
         "고정자산", "유형자산", "감가상각", "취득원가", "기계장치", "차량운반구", "비품", "FIXED_ASSET", "DEPRECIATION",
     )
+    // G3-M02: Include canonical Korean payroll roots (`급여`, `임금`, `상여`, `퇴직금`, `노무비`, `제수당`)
+    // so non-standard payroll account codes (e.g. `89990 / 급여`) cannot bypass BT-05 HR-03 shadow scope refusal.
     private val PAYROLL_KEYWORDS = listOf(
-        "임직원급여", "월급여", "상여금", "퇴직급여", "원천징수이행상황", "4대보험", "PAYROLL", "HR-03", "HR03", "WAGE_PAYROLL",
+        "임직원급여", "월급여", "상여금", "퇴직급여", "급여", "임금", "상여", "퇴직금", "노무비", "제수당",
+        "원천징수이행상황", "4대보험", "PAYROLL", "HR-03", "HR03", "WAGE_PAYROLL",
     )
     private val CONSOLIDATION_KEYWORDS = listOf(
         "연결분개", "연결조정", "내부거래제거", "MULTI_ENTITY", "CONSOLIDATION", "INTERCOMPANY_ELIM",
@@ -148,7 +165,8 @@ object Bt05ShadowScopeGate {
     )
 
     fun assertBranchNotDisabled(scope: Firm1ShadowScopeConfig, branch: DisabledBranchId, context: String = "") {
-        if (branch in scope.disabledBranches) {
+        val effectiveDisabled = scope.disabledBranches + DisabledBranchId.entries
+        if (branch in effectiveDisabled) {
             val detail = if (context.isBlank()) "" else " ($context)"
             throw OnboardingError(
                 branch.errorCode,
@@ -196,11 +214,13 @@ object Bt05ShadowScopeGate {
                 assertBranchNotDisabled(scope, DisabledBranchId.BT01_LANE5A_LIVE_AUTOPOST, "workflow=$workflowCode")
             wfNorm.contains("DOUBLE_APPROVAL") ->
                 assertBranchNotDisabled(scope, DisabledBranchId.BT03_DAILY_DOUBLE_APPROVAL, "workflow=$workflowCode")
-            wfNorm != scope.allowedWorkflowCode ->
-                throw OnboardingError(
-                    "ERR_BT05_WORKFLOW_NOT_IN_SHADOW_SCOPE",
-                    "Firm #1 shadow scope allows strictly '${scope.allowedWorkflowCode}'; rejected '$workflowCode'",
-                )
+        }
+        // Always enforce exact P2P shadow allowlist unconditionally after disabled-branch classification.
+        if (wfNorm != scope.allowedWorkflowCode) {
+            throw OnboardingError(
+                "ERR_BT05_WORKFLOW_NOT_IN_SHADOW_SCOPE",
+                "Firm #1 shadow scope allows strictly '${scope.allowedWorkflowCode}'; rejected '$workflowCode'",
+            )
         }
     }
 
@@ -214,11 +234,14 @@ object Bt05ShadowScopeGate {
         assertEntityAndWorkflowInScope(scope, listOf(entityId), workflowCode)
         val cleanName = CanonicalJson.normalizeNfc(fileName.trim())
         val ext = cleanName.substringAfterLast('.', "").lowercase()
+        // G4-m02 & D4-M05: Never echo raw unverified fileName or non-allowlisted extensions (e.g. `.01012345678`) into refusal messages.
+        val safeExtLabel = if (ext in ALLOWED_DISPLAY_EXTS) ".$ext" else "<redacted>"
+        val safeFileRef = "ext=$safeExtLabel,name_sha=${CanonicalJson.sha256Tagged(cleanName).removePrefix("sha256:").take(12)},len=${cleanName.length}"
         if (ext in IMAGE_OR_PDF_EXTS || hasImageOrPdfMagic(contentBytes)) {
             assertBranchNotDisabled(
                 scope,
                 DisabledBranchId.BT02_OCR_IMAGE_PDF_INTAKE,
-                "file='$cleanName'",
+                safeFileRef,
             )
         }
         val detectedFormat = when (ext) {
@@ -228,13 +251,13 @@ object Bt05ShadowScopeGate {
             "xml" -> Sw00InputFormat.XML
             else -> throw OnboardingError(
                 "ERR_BT05_SCOPE_FORMAT_MISMATCH",
-                "Unsupported file extension '.$ext' for Firm #1 flat export scope (pinned to ${scope.allowedFormat})",
+                "Unsupported file extension '$safeExtLabel' for Firm #1 flat export scope (pinned to ${scope.allowedFormat}, $safeFileRef)",
             )
         }
         if (detectedFormat != scope.allowedFormat) {
             throw OnboardingError(
                 "ERR_BT05_SCOPE_FORMAT_MISMATCH",
-                "Firm #1 shadow scope is pinned to 1 format (${scope.allowedFormat}); rejected $detectedFormat ('$cleanName')",
+                "Firm #1 shadow scope is pinned to 1 format (${scope.allowedFormat}); rejected $detectedFormat ($safeFileRef)",
             )
         }
         return detectedFormat
@@ -250,37 +273,65 @@ object Bt05ShadowScopeGate {
         for (line in lines) {
             val code = CanonicalJson.normalizeNfc(line.accountCode).trim()
             val text = CanonicalJson.normalizeNfc("${line.accountName} ${line.memo} ${line.evidenceType}").uppercase()
+            // G4-B06: Also match whitespace-collapsed accountName & evidenceType so spaced Korean labels
+            // (e.g. `89990 / 급 여`, `89991 / 감가 상각비`) cannot bypass BT-05 disabled-branch refusal.
+            val compactAccount = CanonicalJson.normalizeNfc(line.accountName).replace(WHITESPACE_COLLAPSE_REGEX, "").uppercase()
+            val compactEvidence = CanonicalJson.normalizeNfc(line.evidenceType).replace(WHITESPACE_COLLAPSE_REGEX, "").uppercase()
+            fun matchesDisabledKeywords(keywords: List<String>): Boolean = keywords.any { kw ->
+                val kwUp = kw.uppercase()
+                val kwCompact = kwUp.replace(WHITESPACE_COLLAPSE_REGEX, "")
+                text.contains(kwUp) || compactAccount.contains(kwCompact) || compactEvidence.contains(kwCompact)
+            }
 
-            if (isFixedAssetAccountCode(code) || FIXED_ASSET_KEYWORDS.any { text.contains(it.uppercase()) }) {
+            if (isFixedAssetAccountCode(code) || matchesDisabledKeywords(FIXED_ASSET_KEYWORDS)) {
                 assertBranchNotDisabled(
                     scope,
                     DisabledBranchId.BT05_FIXED_ASSETS_20XX_8180,
                     "voucher=${line.voucherNo} account=$code",
                 )
             }
-            if (isHr03PayrollAccountCode(code) || PAYROLL_KEYWORDS.any { text.contains(it.uppercase()) }) {
+            if (isHr03PayrollAccountCode(code) || matchesDisabledKeywords(PAYROLL_KEYWORDS)) {
                 assertBranchNotDisabled(
                     scope,
                     DisabledBranchId.BT05_HR03_PAYROLL,
                     "voucher=${line.voucherNo} account=$code",
                 )
             }
-            if (CONSOLIDATION_KEYWORDS.any { text.contains(it.uppercase()) }) {
+            if (matchesDisabledKeywords(CONSOLIDATION_KEYWORDS)) {
                 assertBranchNotDisabled(
                     scope,
                     DisabledBranchId.BT05_MULTI_ENTITY_CONSOLIDATION,
                     "voucher=${line.voucherNo}",
                 )
             }
-            if (TX03B_KEYWORDS.any { text.contains(it.uppercase()) }) {
+            if (matchesDisabledKeywords(TX03B_KEYWORDS)) {
                 assertBranchNotDisabled(
                     scope,
                     DisabledBranchId.BT05_TX03B_PLANT_STANDARD_COSTING,
                     "voucher=${line.voucherNo}",
                 )
             }
+            // CG4-OB-B01: Enforce positive P2P AP allowlist unconditionally AFTER disabled-branch classification.
+            val acctClass = KoreanAccountClassifier.classify(code, line.accountName)
+            if (acctClass !in ALLOWED_P2P_SHADOW_ACCOUNT_CLASSES) {
+                throw OnboardingError(
+                    "ERR_BT05_NON_P2P_LEDGER_OUT_OF_SHADOW_SCOPE",
+                    "Account '$code' (${line.accountName}, class=$acctClass) on voucher '${line.voucherNo}' " +
+                        "is outside Firm #1 narrowed P2P AP shadow allowlist",
+                )
+            }
         }
     }
+
+    private val ALLOWED_P2P_SHADOW_ACCOUNT_CLASSES = setOf(
+        CanonicalKoreanAccountClass.COGS,
+        CanonicalKoreanAccountClass.INVENTORY,
+        CanonicalKoreanAccountClass.SGA_EXPENSE,
+        CanonicalKoreanAccountClass.VAT_INPUT,
+        CanonicalKoreanAccountClass.ACCOUNTS_PAYABLE,
+        CanonicalKoreanAccountClass.OTHER_PAYABLE,
+        CanonicalKoreanAccountClass.CASH_AND_BANK,
+    )
 
     fun assertLane5aSimulatedOnly(scope: Firm1ShadowScopeConfig, requestedLiveAutoPost: Boolean) {
         if (requestedLiveAutoPost) {

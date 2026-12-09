@@ -19,6 +19,13 @@ data class SqlMigrationSpec(
         if (!MIGRATION_ID_REGEX.matches(migrationId)) {
             throw OnboardingError("ERR_MIGRATION_INVALID_ID", "Invalid migrationId '$migrationId'")
         }
+        val expectedPrefix = "V%03d__".format(version)
+        if (!migrationId.startsWith(expectedPrefix)) {
+            throw OnboardingError(
+                "ERR_MIGRATION_INVALID_ID",
+                "Migration version $version does not match migrationId prefix '$migrationId' (expected '$expectedPrefix*')",
+            )
+        }
         if (description.isBlank()) {
             throw OnboardingError("ERR_MIGRATION_INVALID_DESCRIPTION", "Blank description for migration $migrationId")
         }
@@ -58,6 +65,132 @@ object SqlMigrationBootstrap {
     private val SCHEMA_NAME_REGEX = Regex("""^[a-z][a-z0-9_]{1,47}$""")
     private val FORBIDDEN_PROD_MIGRATION_SQL = Regex("""\bDROP\s+SCHEMA\b""", RegexOption.IGNORE_CASE)
 
+    private val DOLLAR_TAG_REGEX = Regex("""^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$""")
+    // R41-M01(b): Recognize DO/AS/LANGUAGE executable dollar-quote headers regardless of quoted ('plpgsql' -> '') or unquoted language name!
+    private val EXEC_DOLLAR_HEADER_REGEX = Regex(
+        """(?i)(?:\bDO\s+(?:LANGUAGE\s+(?:''|"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)\s+)?|\bAS\s+|\bLANGUAGE\s+(?:''|"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)\s+)$""",
+    )
+
+    /**
+     * G3-m01, G4-m01 & D4-M04: Strips SQL line (`-- ...`) and block (`/* ... */`, including nested) comments and masks
+     * standard `'...'`, PostgreSQL escape `E'...'` (properly honoring `\'` & `\\`), and non-executable dollar-quoted
+     * `$$...$$` / `$tag$...$tag$` string literals (while preserving `DO $$ ... $$` / `AS $$ ... $$` PL/pgSQL DDL bodies
+     * bounded cleanly by their closing tag so an apostrophe inside dollar-quoted strings can never desync quoting!).
+     */
+    internal fun stripSqlComments(sql: String): String {
+        val sb = StringBuilder(sql.length)
+        var i = 0
+        val n = sql.length
+        var inSingleQuote = false
+        var inEscapeString = false
+        var maskedDollarTag: String? = null
+        var execDollarTag: String? = null
+        var blockDepth = 0
+        while (i < n) {
+            val c = sql[i]
+            val next = if (i + 1 < n) sql[i + 1] else '\u0000'
+            when {
+                blockDepth > 0 -> {
+                    if (c == '/' && next == '*') {
+                        blockDepth++
+                        i += 2
+                    } else if (c == '*' && next == '/') {
+                        blockDepth--
+                        i += 2
+                        if (blockDepth == 0) sb.append(' ')
+                    } else {
+                        i++
+                    }
+                }
+                maskedDollarTag != null -> {
+                    val tag = maskedDollarTag
+                    if (sql.startsWith(tag, i)) {
+                        sb.append(tag)
+                        i += tag.length
+                        maskedDollarTag = null
+                    } else {
+                        i++
+                    }
+                }
+                inSingleQuote -> {
+                    if (inEscapeString && c == '\\' && i + 1 < n) {
+                        i += 2
+                    } else if (c == '\'' && next == '\'') {
+                        i += 2
+                    } else if (c == '\'') {
+                        inSingleQuote = false
+                        inEscapeString = false
+                        sb.append('\'')
+                        i++
+                    } else {
+                        i++
+                    }
+                }
+                (c == 'E' || c == 'e') && next == '\'' && (i == 0 || (!sql[i - 1].isLetterOrDigit() && sql[i - 1] != '_' && sql[i - 1] != '$')) -> {
+                    inSingleQuote = true
+                    inEscapeString = true
+                    sb.append(c).append('\'')
+                    i += 2
+                }
+                c == '\'' -> {
+                    inSingleQuote = true
+                    inEscapeString = false
+                    sb.append('\'')
+                    i++
+                }
+                c == '$' -> {
+                    // R41-M01(a): Require identifier boundary before opening $tag$ so `SELECT 1 AS x$$;` never starts a dollar-quoted literal!
+                    val hasDollarBoundary = i == 0 || (!sql[i - 1].isLetterOrDigit() && sql[i - 1] != '_' && sql[i - 1] != '$')
+                    val tagMatch = if (hasDollarBoundary) DOLLAR_TAG_REGEX.find(sql.substring(i)) else null
+                    if (tagMatch != null) {
+                        val tag = tagMatch.value
+                        if (execDollarTag != null) {
+                            if (tag == execDollarTag) {
+                                // Closing tag of an executable DO/AS PL/pgSQL block — resume normal top-level scanning!
+                                sb.append(tag)
+                                i += tag.length
+                                execDollarTag = null
+                            } else {
+                                // Nested dollar-quoted string literal ($q$...$q$) inside an executable block.
+                                sb.append(tag)
+                                i += tag.length
+                                maskedDollarTag = tag
+                            }
+                        } else {
+                            // R41-M01(b): Preserve DO/AS/LANGUAGE executable bodies for DDL scanning; mask plain string literals ($tag$...$tag$).
+                            if (EXEC_DOLLAR_HEADER_REGEX.containsMatchIn(sb.toString())) {
+                                sb.append(tag)
+                                i += tag.length
+                                execDollarTag = tag
+                            } else {
+                                sb.append(tag)
+                                i += tag.length
+                                maskedDollarTag = tag
+                            }
+                        }
+                    } else {
+                        sb.append(c)
+                        i++
+                    }
+                }
+                c == '-' && next == '-' -> {
+                    i += 2
+                    while (i < n && sql[i] != '\n') i++
+                    sb.append('\n')
+                }
+                c == '/' && next == '*' -> {
+                    blockDepth = 1
+                    i += 2
+                }
+                else -> {
+                    sb.append(c)
+                    i++
+                }
+            }
+        }
+        return sb.toString()
+    }
+
     fun applyForwardMigrations(
         cfg: PgConfig,
         schemaName: String,
@@ -75,6 +208,11 @@ object SqlMigrationBootstrap {
         DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { adminConn ->
             adminConn.autoCommit = false
             try {
+                // m-02: Bound lock_timeout & statement_timeout BEFORE ensureMigrationLedgerTable DDL as well.
+                adminConn.createStatement().use { st ->
+                    st.execute("SET LOCAL lock_timeout = '2s'")
+                    st.execute("SET LOCAL statement_timeout = '30s'")
+                }
                 ensureMigrationLedgerTable(adminConn, schemaName)
                 val existing = loadAppliedMigrations(adminConn, schemaName)
 
@@ -86,10 +224,18 @@ object SqlMigrationBootstrap {
                         "Target max version $maxTargetVersion is lower than applied DB version $maxExistingVersion in schema '$schemaName'",
                     )
                 }
+                val suppliedVersions = migrations.map { it.version }.toSet()
+                val missingApplied = existing.keys.filter { it !in suppliedVersions }.sorted()
+                if (missingApplied.isNotEmpty()) {
+                    throw OnboardingError(
+                        "ERR_MIGRATION_MISSING_APPLIED_HISTORY",
+                        "Previously applied migration version(s) $missingApplied in '$schemaName' are missing from supplied migration manifest",
+                    )
+                }
 
                 for (spec in migrations) {
                     val sqlText = loadMigrationSql(resourceLoader, spec.resourcePath)
-                    if (FORBIDDEN_PROD_MIGRATION_SQL.containsMatchIn(sqlText)) {
+                    if (FORBIDDEN_PROD_MIGRATION_SQL.containsMatchIn(stripSqlComments(sqlText))) {
                         throw OnboardingError(
                             "ERR_MIGRATION_DESTRUCTIVE_DROP_FORBIDDEN",
                             "Forward migration ${spec.migrationId} in '$schemaName' must never contain DROP SCHEMA",
@@ -195,7 +341,7 @@ object SqlMigrationBootstrap {
     private fun loadMigrationSql(loader: Class<*>, resourcePath: String): String =
         requireNotNull(loader.getResourceAsStream(resourcePath)) {
             "Missing SQL migration resource '$resourcePath'"
-        }.bufferedReader().readText()
+        }.bufferedReader(java.nio.charset.StandardCharsets.UTF_8).use { it.readText() }
 
     private fun ensureMigrationLedgerTable(conn: Connection, schemaName: String) {
         conn.createStatement().use { st ->

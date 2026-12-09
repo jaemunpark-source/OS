@@ -49,6 +49,17 @@ class UnicodeEdgeCasePolishTest {
         DatabasePool.bootstrapSchemaAndRoles(testCfg, resetSchemas = false)
         DatabasePool.preProvisionPeriods(testCfg, listOf(PeriodId("2026-11"), PeriodId("2026-12")))
         OnboardingDatabaseBootstrap.applyForwardMigrations(testCfg)
+        DriverManager.getConnection(testCfg.jdbcUrl(), testCfg.superUser, testCfg.superPassword).use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                "INSERT INTO public.period (row_id, entity_id, book_id, period_id, start_on, end_on, state, valid_from_seq) VALUES (?, ?, 'STATUTORY', '2026-11', DATE '2026-11-01', DATE '2026-11-30', 'OPEN', 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, plantEntity.value)
+                ps.executeUpdate()
+            }
+            conn.commit()
+        }
         writerPool = DatabasePool.createPool(testCfg, testCfg.writerRole, testCfg.writerPassword, "g4-mn-r3-writer", maxPoolSize = 4)
         writeGate = WriteGate(writerPool)
         plantService = PlantIngestService(writerPool, writeGate = writeGate)
@@ -134,13 +145,16 @@ class UnicodeEdgeCasePolishTest {
             )
             val err = assertFailsWith<OnboardingError>("MN-R3-01 air-lock must catch raw payload '$raw'") {
                 Sw00LocalPiiScrubber.assertAirLockZeroPii(
-                    cleanArt.copy(
-                        scrubbedBytes = injectedBytes,
-                        certificate = cleanArt.certificate.copy(
-                            scrubbedOutputSha256 = injSha,
-                            certificateSha256 = forgedCertSha,
+                    Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(
+                        cleanArt.copy(
+                            scrubbedBytes = injectedBytes,
+                            certificate = cleanArt.certificate.copy(
+                                scrubbedOutputSha256 = injSha,
+                                certificateSha256 = forgedCertSha,
+                            ),
                         ),
                     ),
+                    verifierKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY,
                 )
             }
             assertEquals("ERR_SW00_UNREDACTED_PII_LEAK", err.code)
