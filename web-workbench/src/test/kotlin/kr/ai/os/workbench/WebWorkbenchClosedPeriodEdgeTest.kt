@@ -8,7 +8,6 @@ import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.PgConfig
-import kr.ai.os.core.PiiVault
 import kr.ai.os.core.WriteGate
 import kr.ai.os.cpa.CpaAuditSchemaBootstrap
 import kr.ai.os.cpa.CpaAuditorPgConfig
@@ -90,8 +89,29 @@ class WebWorkbenchClosedPeriodEdgeTest {
         val events: List<String>,
         val ledgerLegs: List<String>,
         val sealedActs: List<String>,
+        val chainHeads: List<String>,
         val workbenchCases: List<String>,
         val workbenchAudits: List<String>,
+    )
+
+    private data class ChainHeadRow(
+        val entityId: String,
+        val chainId: String,
+        val timelineEpoch: Long,
+        val policyEpoch: Long,
+        val lastRecordedSeq: Long,
+        val lastT3Seq: Long,
+        val lastRecordedAt: Instant,
+        val lastEntrySha256: String,
+        val keyStateSmtRootSha256: String,
+        val forkHalted: Boolean,
+    )
+
+    private data class ExpectedPostCloseState(
+        val events: List<String>,
+        val ledgerLegs: List<String>,
+        val sealedActs: List<String>,
+        val chainHead: ChainHeadRow,
     )
 
     @BeforeClass
@@ -251,14 +271,6 @@ class WebWorkbenchClosedPeriodEdgeTest {
                     ps.executeUpdate()
                 }
             }
-            PiiVault.upsertPersonPii(
-                conn = conn,
-                entityId = entityId,
-                subjectKind = "CONTACT",
-                fullName = "합성엣지담당자",
-                govIdNumber = "SYNTH-RRN-EDGE-01",
-                piiTokenId = "pii_edge_$eid",
-            )
             conn.prepareStatement(
                 """
                 INSERT INTO entitlement_module (
@@ -390,6 +402,10 @@ class WebWorkbenchClosedPeriodEdgeTest {
                     conn,
                     "SELECT row_to_json(t)::text FROM t3.sealed_act t WHERE entity_id = ? ORDER BY t3_seq ASC, act_id ASC",
                 ),
+                chainHeads = queryRows(
+                    conn,
+                    "SELECT row_to_json(t)::text FROM t3.entity_chain_head t WHERE entity_id = ? ORDER BY chain_id ASC",
+                ),
                 workbenchCases = queryRows(
                     conn,
                     "SELECT row_to_json(t)::text FROM web_workbench.shadow_workflow_case t WHERE entity_id = ? ORDER BY case_id ASC",
@@ -399,6 +415,38 @@ class WebWorkbenchClosedPeriodEdgeTest {
                     "SELECT row_to_json(t)::text FROM web_workbench.shadow_stage_audit t WHERE entity_id = ? ORDER BY recorded_at_utc ASC, audit_id ASC",
                 ),
             )
+        }
+    }
+
+    private fun readChainHeadRow(entityId: EntityId): ChainHeadRow {
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement(
+                """
+                SELECT entity_id, chain_id, timeline_epoch, policy_epoch,
+                       last_recorded_seq, last_t3_seq, last_recorded_at,
+                       last_entry_sha256, key_state_smt_root_sha256, fork_halted
+                FROM t3.entity_chain_head
+                WHERE entity_id = ? AND chain_id = 'default'
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next(), "Missing t3.entity_chain_head row for ${entityId.value}")
+                    return ChainHeadRow(
+                        entityId = rs.getString("entity_id"),
+                        chainId = rs.getString("chain_id"),
+                        timelineEpoch = rs.getLong("timeline_epoch"),
+                        policyEpoch = rs.getLong("policy_epoch"),
+                        lastRecordedSeq = rs.getLong("last_recorded_seq"),
+                        lastT3Seq = rs.getLong("last_t3_seq"),
+                        lastRecordedAt = rs.getTimestamp("last_recorded_at").toInstant(),
+                        lastEntrySha256 = rs.getString("last_entry_sha256"),
+                        keyStateSmtRootSha256 = rs.getString("key_state_smt_root_sha256"),
+                        forkHalted = rs.getBoolean("fork_halted"),
+                    )
+                }
+            }
         }
     }
 
@@ -548,16 +596,31 @@ class WebWorkbenchClosedPeriodEdgeTest {
             entityCode = "FIRM1_WB_COORD_CLOSE",
             seedPeriods = listOf(Triple("2026-01", "2026-01-01", "2026-01-31")),
         )
+        // Post a legitimate 2026-01 baseline voucher while OPEN so events, legs, and sealed acts are non-empty pre-close.
+        val baseline = stageToDiff(ctx, "2026-01-10", "P2P-COORD-BASE", Instant.parse("2026-01-10T09:00:00Z"))
+        val signedBaseline = ctx.service.stage4SubmitReviewerDecision(
+            caseId = baseline.caseId,
+            reviewerActor = reviewerActor,
+            decision = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
+            rationaleNote = "Baseline open-period posting before coordinated close test",
+            expectedDiffSha256 = baseline.diffSha256!!,
+            expectedDiffRevision = baseline.diffRevision,
+            stepUpProof = issueStepUpProof(ctx, baseline, ReviewerDecisionKind.ACCEPT_OS_DRAFT),
+            nowUtc = Instant.parse("2026-01-10T09:05:00Z"),
+        )
+        assertEquals(WorkbenchStage.REVIEWER_SIGNED, signedBaseline.stage)
+
         val staged = stageToDiff(ctx, "2026-01-20", "P2P-COORD-1", Instant.parse("2026-01-20T09:00:00Z"))
         val proof = issueStepUpProof(ctx, staged, ReviewerDecisionKind.ACCEPT_OS_DRAFT)
         val beforeOverlap = snapshotAllRows(ctx.entityId)
+        val headBeforeClose = readChainHeadRow(ctx.entityId)
 
         val closeHoldingLock = CountDownLatch(1)
         val releaseCloseCommit = CountDownLatch(1)
         val pool = Executors.newFixedThreadPool(2)
         try {
             val closeFuture = pool.submit(
-                Callable {
+                Callable<ExpectedPostCloseState> {
                     writeGate.withEntityChainTx(
                         entityId = ctx.entityId,
                         requestedNowUtc = Instant.parse("2026-02-01T00:00:00Z"),
@@ -572,11 +635,59 @@ class WebWorkbenchClosedPeriodEdgeTest {
                             packId = "vendor.onboarding.v1",
                             compartmentId = "FINANCE",
                         )
+
+                        fun queryInTx(sql: String): List<String> = tx.queryReadOnly(
+                            sql = sql,
+                            binder = { ps -> ps.setString(1, ctx.entityId.value) },
+                            mapper = { rs ->
+                                val out = mutableListOf<String>()
+                                while (rs.next()) out.add(rs.getString(1))
+                                out
+                            },
+                        )
+
+                        val postCloseEvents = queryInTx(
+                            "SELECT row_to_json(t)::text FROM public.event t WHERE entity_id = ? ORDER BY recorded_seq ASC, event_id ASC",
+                        )
+                        val postCloseLegs = queryInTx(
+                            "SELECT row_to_json(t)::text FROM public.ledger_leg t WHERE entity_id = ? ORDER BY recorded_seq ASC, leg_id ASC",
+                        )
+                        val postCloseSealedActs = queryInTx(
+                            "SELECT row_to_json(t)::text FROM t3.sealed_act t WHERE entity_id = ? ORDER BY t3_seq ASC, act_id ASC",
+                        )
+                        val (lastT3Seq, lastEntrySha256) = tx.queryReadOnly(
+                            sql = """
+                                SELECT t3_seq, entry_sha256
+                                FROM t3.sealed_act
+                                WHERE entity_id = ?
+                                ORDER BY t3_seq DESC
+                                LIMIT 1
+                            """.trimIndent(),
+                            binder = { ps -> ps.setString(1, ctx.entityId.value) },
+                            mapper = { rs ->
+                                assertTrue(rs.next(), "Expected post-close sealed_act row inside close tx")
+                                rs.getLong("t3_seq") to rs.getString("entry_sha256")
+                            },
+                        )
+                        val expectedHead = headBeforeClose.copy(
+                            lastRecordedSeq = tx.currentRecordedSeq(),
+                            lastT3Seq = lastT3Seq,
+                            lastRecordedAt = tx.effNow,
+                            lastEntrySha256 = lastEntrySha256,
+                        )
+                        val expectedState = ExpectedPostCloseState(
+                            events = postCloseEvents,
+                            ledgerLegs = postCloseLegs,
+                            sealedActs = postCloseSealedActs,
+                            chainHead = expectedHead,
+                        )
+
                         closeHoldingLock.countDown()
                         assertTrue(
                             releaseCloseCommit.await(15, TimeUnit.SECONDS),
                             "Timed out waiting for signing thread to encounter in-progress close lock",
                         )
+                        expectedState
                     }
                 },
             )
@@ -634,7 +745,7 @@ class WebWorkbenchClosedPeriodEdgeTest {
             assertFalse(signFuture.isDone, "Signing transaction must remain blocked until close transaction commits")
 
             releaseCloseCommit.countDown()
-            closeFuture.get(15, TimeUnit.SECONDS)
+            val expectedAfterCloseOnly = closeFuture.get(15, TimeUnit.SECONDS)
             val signResult = signFuture.get(15, TimeUnit.SECONDS)
 
             assertTrue(signResult.isFailure, "Signing overlapping an in-progress close MUST fail once close commits")
@@ -643,16 +754,33 @@ class WebWorkbenchClosedPeriodEdgeTest {
             assertEquals("ERR_WORKBENCH_CLOSED_PERIOD_LOCKED", err.code)
             assertEquals(409, err.httpStatus)
 
+            // Compare complete persisted event, ledger-leg, sealed-act, chain-head, and workbench rows against close-only state.
             val snap = snapshotAllRows(ctx.entityId)
-            assertTrue(
-                snap.events.none { it.contains("fin.p2p_shadow_signed_sample") },
-                "Rejected overlapping signing must commit 0 workbench events",
+            assertEquals(
+                expectedAfterCloseOnly.events,
+                snap.events,
+                "Complete public.event table must match the close-only transaction output with zero added or mutated rows",
             )
-            assertTrue(
-                snap.sealedActs.none { it.contains("fin.p2p_shadow_signed_sample") },
-                "Rejected overlapping signing must commit 0 workbench sealed acts",
+            assertEquals(
+                expectedAfterCloseOnly.ledgerLegs,
+                snap.ledgerLegs,
+                "Complete public.ledger_leg table must match the close-only transaction output",
             )
-            assertEquals(beforeOverlap.ledgerLegs, snap.ledgerLegs, "Rejected overlapping signing must commit 0 ledger legs")
+            assertEquals(
+                beforeOverlap.ledgerLegs,
+                snap.ledgerLegs,
+                "Pre-existing 2026-01 ledger legs must remain byte-for-byte immutable",
+            )
+            assertEquals(
+                expectedAfterCloseOnly.sealedActs,
+                snap.sealedActs,
+                "Complete t3.sealed_act table must match the close-only transaction output with zero added or mutated seals",
+            )
+            assertEquals(
+                expectedAfterCloseOnly.chainHead,
+                readChainHeadRow(ctx.entityId),
+                "Complete t3.entity_chain_head row must match the close-only state with zero extra sequence or hash advancement",
+            )
             assertEquals(beforeOverlap.workbenchCases, snap.workbenchCases, "Rejected overlapping signing must leave shadow_workflow_case byte-identical")
             assertEquals(beforeOverlap.workbenchAudits, snap.workbenchAudits, "Rejected overlapping signing must leave shadow_stage_audit byte-identical")
             val reloaded = ctx.service.loadCaseOrThrow(staged.caseId)
