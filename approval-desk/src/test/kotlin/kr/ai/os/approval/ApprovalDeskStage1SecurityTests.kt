@@ -134,11 +134,86 @@ class ApprovalDeskStage1SecurityTests {
             seedTenant(entityNoPolicy, suffix = "nc", withMatrixAndMandates = false)
 
             val bootTs = Instant.parse("2026-10-01T00:00:00Z")
-            authService.registerWebAuthnPasskey(entityA, "cred_s1_cfo", cfoA.personTokenId!!, cfoA.principalKeyId!!, rpId, b64(cfoKeyPair), caller = cfoA, nowUtc = bootTs)
-            authService.registerWebAuthnPasskey(entityA, "cred_s1_ceo", ceoA.personTokenId!!, ceoA.principalKeyId!!, rpId, b64(ceoKeyPair), caller = cfoA, nowUtc = bootTs.plusSeconds(1))
-            authService.registerWebAuthnPasskey(entityA, "cred_s1_dir", dirA.personTokenId!!, dirA.principalKeyId!!, rpId, b64(dirKeyPair), caller = cfoA, nowUtc = bootTs.plusSeconds(2))
-            authService.registerWebAuthnPasskey(entityA, "cred_s1_fin", finMgrA.personTokenId!!, finMgrA.principalKeyId!!, rpId, b64(finMgrKeyPair), caller = cfoA, nowUtc = bootTs.plusSeconds(3))
+            enrollSelf(entityA, "cred_s1_cfo", cfoA, cfoKeyPair, bootTs)
+            enrollSelf(entityA, "cred_s1_ceo", ceoA, ceoKeyPair, bootTs.plusSeconds(1))
+            enrollSelf(entityA, "cred_s1_dir", dirA, dirKeyPair, bootTs.plusSeconds(2))
+            enrollSelf(entityA, "cred_s1_fin", finMgrA, finMgrKeyPair, bootTs.plusSeconds(3))
         }
+    }
+
+    private fun enrollSelf(entityId: EntityId, credId: String, actor: ActorRef, kp: KeyPair, nowUtc: Instant) {
+        val ch = authService.issueWebAuthnEnrollmentChallenge(entityId, rpId, actor, nowUtc = nowUtc)
+        val clientData = CanonicalJson.serialize(mapOf("type" to "webauthn.create", "challenge" to ch.challengeB64, "origin" to originUrl))
+        val authData = T1AuthAndRecoveryService.buildAuthenticatorData(rpId, 0x05, 0L)
+        val cdHash = CanonicalJson.sha256Bytes(clientData.toByteArray(StandardCharsets.UTF_8))
+        val sig = Signature.getInstance("SHA256withECDSA").apply {
+            initSign(kp.private)
+            update(authData + cdHash)
+        }.sign()
+        authService.registerWebAuthnPasskey(
+            entityId = entityId,
+            credentialId = credId,
+            personTokenId = actor.personTokenId!!,
+            principalKeyId = actor.principalKeyId!!,
+            rpId = rpId,
+            publicKeySpkiB64 = b64(kp),
+            caller = actor,
+            nowUtc = nowUtc,
+            enrollmentProof = WebAuthnEnrollmentProof(
+                challengeId = ch.challengeId,
+                clientDataJson = clientData,
+                authenticatorData = authData,
+                signatureDer = sig,
+                expectedOrigin = originUrl,
+                tlsVersion = "TLSv1.3",
+            ),
+        )
+    }
+
+    private fun buildCard1Assertion(
+        entityId: EntityId,
+        proposalId: UUID,
+        contentSha256: String,
+        credId: String,
+        kp: KeyPair,
+        nextSignCount: Long,
+        exposureMinor: Long = 0L,
+        currencyCode: String = "KRW",
+        cardPattern: CardPattern = CardPattern.STANDARD,
+        highRiskConfirmations: HighRiskConfirmations = HighRiskConfirmations(),
+        rationaleCode: String? = null,
+    ): WebAuthnAssertion {
+        val doc = CanonicalJson.serialize(
+            linkedMapOf<String, Any?>(
+                "schema" to "SignerSawCanonicalDoc_V1",
+                "entity_id" to entityId.value,
+                "proposal_id" to proposalId.toString(),
+                "proposal_content_sha256" to contentSha256,
+                "edited_payload_sha256" to null,
+                "card_pattern" to cardPattern.sanitizerType,
+                "exposure_minor" to exposureMinor,
+                "currency_code" to currencyCode,
+                "high_risk_confirmations" to highRiskConfirmations.toCanonicalMap(),
+                "rationale_code" to rationaleCode,
+                "precedent_rule_ko" to null,
+                "precedent_valid_to_kst" to null,
+            ),
+        )
+        return buildAssertion(credId, kp, CanonicalJson.sha256Tagged(doc), nextSignCount)
+    }
+
+    private fun buildPlanAssertion(
+        entityId: EntityId,
+        planId: UUID,
+        @Suppress("UNUSED_PARAMETER") planTier: PlanTier,
+        @Suppress("UNUSED_PARAMETER") aggregateCapMinor: Long,
+        credId: String,
+        kp: KeyPair,
+        nextSignCount: Long,
+        caller: ActorRef = cfoA,
+    ): WebAuthnAssertion {
+        val (_, docSha) = deskEngine.previewPlanFirstWysiwysDoc(entityId, planId, caller)
+        return buildAssertion(credId, kp, docSha, nextSignCount)
     }
 
     @AfterClass(alwaysRun = true)
@@ -610,12 +685,22 @@ class ApprovalDeskStage1SecurityTests {
     fun test05_m02Lane5bVelocityQuotaConsumption_andAutomaticDowngradeTo5c() {
         val now = Instant.parse("2026-11-05T01:00:00Z")
         // Unlock C4 Lane 5B for FN-01 on entityA via genuine staged + CFO 5D signed sys.c4_lane5b_unlock act + seed ₩3M SLIDING_24H LANE_5B_VELOCITY quota policy.
+        val s1ReplayCertSha = CanonicalJson.sha256Tagged("s1_replay_cert")
+        A04AutonomyEngine(writerPool, authService, writeGate).recordReplayCertificate(
+            entityId = entityA,
+            moduleId = "FN-01",
+            actionSpec = "ap.internal_reclass",
+            certKind = "R2D_UNDO_REPLAY",
+            certificateSha256 = s1ReplayCertSha,
+            certifier = cfoA,
+            nowUtc = now.minusSeconds(1),
+        )
         val unlockStaged = writeGate.submit(
             SubmitBundle(
                 entityId = entityA, actor = staffA, packId = "sys.core", moduleId = "FN-01",
                 recordType = "sys.c4_lane5b_unlock", occurredOn = LocalDate.of(2026, 11, 5), attributedPeriod = periodNov,
                 compartmentId = "FINANCE", stageAsProposal = true, uiLaneLabel = "5D",
-                payload = mapOf("module_id" to "FN-01", "unlock" to true),
+                payload = mapOf("module_id" to "FN-01", "unlock" to true, "rollout_week" to 5, "replay_certificate_sha256" to s1ReplayCertSha.removePrefix("sha256:")),
                 nowUtc = now,
             ),
         )
@@ -623,12 +708,14 @@ class ApprovalDeskStage1SecurityTests {
             SingleItemSignRequest(
                 entityId = entityA, proposalId = unlockStaged.stagedProposalId!!, actor = cfoA,
                 expectedContentSha256 = unlockStaged.contentSha256!!, attributedPeriod = periodNov,
-                workflowCategory = WorkflowCategory.NON_STATUTORY_TEAM_OPS, nowUtc = now.plusSeconds(1),
+                workflowCategory = WorkflowCategory.NON_STATUTORY_TEAM_OPS,
+                passkeyAssertion = buildCard1Assertion(entityA, unlockStaged.stagedProposalId!!, unlockStaged.contentSha256!!, "cred_s1_cfo", cfoKeyPair, ++cfoSignCount),
+                nowUtc = now.plusSeconds(1),
             ),
         ).t3ActId
         deskEngine.configureLane5bRolloutGate(
             entityId = entityA, moduleId = "FN-01", rolloutWeek = 5, exactUndoReplayPassed = true,
-            replayCertificateSha256 = "sha256:s1_replay_cert", cfoUnlockActId = cfoUnlockAct, enableLane5b = true,
+            replayCertificateSha256 = s1ReplayCertSha, cfoUnlockActId = cfoUnlockAct, enableLane5b = true,
             nowUtc = now.plusSeconds(2),
         )
         writeGate.withEntityChainTx(entityA, requestedNowUtc = now.plusSeconds(3)) { tx ->
@@ -705,7 +792,11 @@ class ApprovalDeskStage1SecurityTests {
                 interruptTriggers = listOf("UNLISTED_COUNTERPARTY"), attributedPeriod = periodNov, nowUtc = now.plusSeconds(5),
             ),
         )
-        deskEngine.approvePlanFirstCard(entityA, tierAPlanId, cfoA, periodNov, nowUtc = now.plusSeconds(6))
+        deskEngine.approvePlanFirstCard(
+            entityA, tierAPlanId, cfoA, periodNov,
+            passkeyAssertion = buildPlanAssertion(entityA, tierAPlanId, PlanTier.TIER_A_MANDATE_CHILD, 10_000_000L, "cred_s1_cfo", cfoKeyPair, ++cfoSignCount),
+            nowUtc = now.plusSeconds(6),
+        )
         val childRes = deskEngine.executePlanChildStep(
             entityId = entityA, planId = tierAPlanId, actor = agentA, requestedLane = ApprovalLane.COMMIT_5A,
             partyId = "CP_MRO_S1", amountMinor = 2_500_000L, unitPriceDriftBps = 20,
@@ -974,38 +1065,20 @@ class ApprovalDeskStage1SecurityTests {
                 nowUtc = t0,
                 newHolderPersonTokenId = newPersonTok,
                 newHolderPrincipalKeyId = newPrincipalKey,
+                handoverEffectiveFromUtc = handoverEff,
             )
-            val voteDocMap = linkedMapOf<String, Any?>(
-                "schema" to "SignerSawCanonicalDoc_V1",
-                "kind" to "RECOVERY_QUORUM_VOTE",
-                "entity_id" to entityA.value,
-                "request_id" to req.requestId.toString(),
-                "quorum_id" to "REC_S1_2OF3",
-                "target_seat_id" to targetSeat,
-                "recovery_action" to action,
-            )
-            val execDocMap = linkedMapOf<String, Any?>(
-                "schema" to "SignerSawCanonicalDoc_V1",
-                "kind" to "RECOVERY_QUORUM_EXECUTE",
-                "entity_id" to entityA.value,
-                "request_id" to req.requestId.toString(),
-                "quorum_id" to "REC_S1_2OF3",
-                "target_seat_id" to targetSeat,
-                "recovery_action" to action,
-            )
-            if (action == "EMERGENCY_SEAT_HANDOVER") {
-                voteDocMap["new_holder_person_token_id"] = newPersonTok
-                voteDocMap["new_holder_principal_key_id"] = newPrincipalKey
-                execDocMap["new_holder_person_token_id"] = newPersonTok
-                execDocMap["new_holder_principal_key_id"] = newPrincipalKey
-            }
-            val voteHash = CanonicalJson.sha256Tagged(CanonicalJson.serialize(voteDocMap))
+            val voteHash = CanonicalJson.sha256Tagged(T1AuthAndRecoveryService.buildRecoveryVoteWysiwysDoc(entityA, req))
             authService.castRecoveryVote(entityA, req.requestId, cfoA, buildAssertion("cred_s1_cfo", cfoKeyPair, voteHash, ++cfoSignCount), rpId, originUrl, "TLSv1.3", t0.plusSeconds(2))
-            authService.castRecoveryVote(entityA, req.requestId, ceoA, buildAssertion("cred_s1_ceo", ceoKeyPair, voteHash, ++ceoSignCount), rpId, originUrl, "TLSv1.3", t0.plusSeconds(4))
-            val execHash = CanonicalJson.sha256Tagged(CanonicalJson.serialize(execDocMap))
-            return authService.executeRecoveryAfterTimelock(
+            val afterV2 = authService.castRecoveryVote(entityA, req.requestId, ceoA, buildAssertion("cred_s1_ceo", ceoKeyPair, voteHash, ++ceoSignCount), rpId, originUrl, "TLSv1.3", t0.plusSeconds(4))
+            val execHash = CanonicalJson.sha256Tagged(T1AuthAndRecoveryService.buildRecoveryExecuteWysiwysDoc(entityA, req))
+            val postTimelockAuth = T1AuthAndRecoveryService(
+                writerPool,
+                authorityClock = java.time.Clock.fixed(afterV2.executableAfterUtc!!.plusSeconds(3600), java.time.ZoneOffset.UTC),
+            )
+            return postTimelockAuth.executeRecoveryAfterTimelock(
                 entityId = entityA, requestId = req.requestId, executor = dirA, attributedPeriod = periodNov,
                 passkeyAssertion = buildAssertion("cred_s1_dir", dirKeyPair, execHash, ++dirSignCount),
+                tlsVersion = "TLSv1.3",
                 nowUtc = t0.plusSeconds(25L * 3600L),
                 newHolderPersonTokenId = newPersonTok,
                 newHolderPrincipalKeyId = newPrincipalKey,
@@ -1532,9 +1605,9 @@ class ApprovalDeskStage1SecurityTests {
         val kpDir = genP256()
         val t0 = Instant.now().plusSeconds(10)
 
-        authService.registerWebAuthnPasskey(ent, "cred_b3_cfo", cfo.personTokenId!!, cfo.principalKeyId!!, rpId, b64(kpCfo), caller = cfo, nowUtc = t0)
-        authService.registerWebAuthnPasskey(ent, "cred_b3_ceo", ceo.personTokenId!!, ceo.principalKeyId!!, rpId, b64(kpCeo), caller = cfo, nowUtc = t0.plusSeconds(1))
-        authService.registerWebAuthnPasskey(ent, "cred_b3_dir", dir.personTokenId!!, dir.principalKeyId!!, rpId, b64(kpDir), caller = cfo, nowUtc = t0.plusSeconds(2))
+        enrollSelf(ent, "cred_b3_cfo", cfo, kpCfo, t0)
+        enrollSelf(ent, "cred_b3_ceo", ceo, kpCeo, t0.plusSeconds(1))
+        enrollSelf(ent, "cred_b3_dir", dir, kpDir, t0.plusSeconds(2))
 
         // Seed active credentials for BOTH voted target and unvoted attacker (to prove substitution fails even when attacker has active cred!)
         writerPool.connection.use { conn ->
@@ -1597,24 +1670,11 @@ class ApprovalDeskStage1SecurityTests {
             recoveryAction = "EMERGENCY_SEAT_HANDOVER", reasonCode = "HANDOVER_BINDING_TEST",
             initiator = cfo, nowUtc = t0.plusSeconds(6),
             newHolderPersonTokenId = "pers_voted_ok", newHolderPrincipalKeyId = "pkey_voted_ok",
+            handoverEffectiveFromUtc = t0.plusSeconds(25L * 3600L),
         )
-        val voteHash = CanonicalJson.sha256Tagged(
-            CanonicalJson.serialize(
-                mapOf(
-                    "schema" to "SignerSawCanonicalDoc_V1",
-                    "kind" to "RECOVERY_QUORUM_VOTE",
-                    "entity_id" to ent.value,
-                    "request_id" to req.requestId.toString(),
-                    "quorum_id" to "REC_S1_2OF3",
-                    "target_seat_id" to "SEAT_OPS_LEAD",
-                    "recovery_action" to "EMERGENCY_SEAT_HANDOVER",
-                    "new_holder_person_token_id" to "pers_voted_ok",
-                    "new_holder_principal_key_id" to "pkey_voted_ok",
-                ),
-            ),
-        )
+        val voteHash = CanonicalJson.sha256Tagged(T1AuthAndRecoveryService.buildRecoveryVoteWysiwysDoc(ent, req))
         authService.castRecoveryVote(ent, req.requestId, cfo, buildAssertion("cred_b3_cfo", kpCfo, voteHash, 1L), rpId, originUrl, "TLSv1.3", t0.plusSeconds(8))
-        authService.castRecoveryVote(ent, req.requestId, ceo, buildAssertion("cred_b3_ceo", kpCeo, voteHash, 1L), rpId, originUrl, "TLSv1.3", t0.plusSeconds(10))
+        val afterB3V2 = authService.castRecoveryVote(ent, req.requestId, ceo, buildAssertion("cred_b3_ceo", kpCeo, voteHash, 1L), rpId, originUrl, "TLSv1.3", t0.plusSeconds(10))
 
         // Direct DB mutation of bound handover target MUST be blocked by immutability trigger!
         writerPool.connection.use { conn ->
@@ -1633,27 +1693,18 @@ class ApprovalDeskStage1SecurityTests {
         }
 
         // Execution attempting to substitute unvoted attacker MUST fail closed with ERR_HANDOVER_TARGET_MISMATCH!
-        val execHash = CanonicalJson.sha256Tagged(
-            CanonicalJson.serialize(
-                mapOf(
-                    "schema" to "SignerSawCanonicalDoc_V1",
-                    "kind" to "RECOVERY_QUORUM_EXECUTE",
-                    "entity_id" to ent.value,
-                    "request_id" to req.requestId.toString(),
-                    "quorum_id" to "REC_S1_2OF3",
-                    "target_seat_id" to "SEAT_OPS_LEAD",
-                    "recovery_action" to "EMERGENCY_SEAT_HANDOVER",
-                    "new_holder_person_token_id" to "pers_voted_ok",
-                    "new_holder_principal_key_id" to "pkey_voted_ok",
-                ),
-            ),
+        val execHash = CanonicalJson.sha256Tagged(T1AuthAndRecoveryService.buildRecoveryExecuteWysiwysDoc(ent, req))
+        val postTimelockB3Auth = T1AuthAndRecoveryService(
+            writerPool,
+            authorityClock = java.time.Clock.fixed(afterB3V2.executableAfterUtc!!.plusSeconds(3600), java.time.ZoneOffset.UTC),
         )
         assertEquals(
             "ERR_HANDOVER_TARGET_MISMATCH",
             assertFailsWith<Layer0Error> {
-                authService.executeRecoveryAfterTimelock(
+                postTimelockB3Auth.executeRecoveryAfterTimelock(
                     entityId = ent, requestId = req.requestId, executor = dir, attributedPeriod = periodNov,
                     passkeyAssertion = buildAssertion("cred_b3_dir", kpDir, execHash, 1L),
+                    tlsVersion = "TLSv1.3",
                     nowUtc = t0.plusSeconds(25L * 3600L),
                     newHolderPersonTokenId = "pers_unvoted_evil",
                     newHolderPrincipalKeyId = "pkey_unvoted_evil",
@@ -1709,7 +1760,8 @@ class ApprovalDeskStage1SecurityTests {
         }
 
         // 2. Seed CASH_BLOCKING Art. 398 pending proposal on entB, then run exact division-by-zero predicate-pushdown query as l0_pack_reader on entA!
-        deskEngine.registerRelatedParty(entB, "CP_RP_SIDECHAN", "SEAT_CEO", "pers_ceo_b4b", "pkey_ceo_b4b", "CONTROLLED_CORP", now)
+        val cfoB = ActorRef(ActorKind.HUMAN, "human:cfo_b4b", "SEAT_CFO", "pers_cfo_b4b", "pkey_cfo_b4b", hw2faVerified = true)
+        deskEngine.registerRelatedParty(entB, "CP_RP_SIDECHAN", "SEAT_CEO", "pers_ceo_b4b", "pkey_ceo_b4b", "CONTROLLED_CORP", caller = cfoB, nowUtc = now)
         val propB = writeGate.submit(
             SubmitBundle(
                 entityId = entB, actor = staffB, packId = "vendor.finance.v1", moduleId = "FN-01",
@@ -1788,6 +1840,9 @@ class ApprovalDeskStage1SecurityTests {
         val staff = ActorRef(ActorKind.HUMAN, "human:staff_m12", "SEAT_STAFF", "pers_staff_m12", "pkey_staff_m12")
         val cfo = ActorRef(ActorKind.HUMAN, "human:cfo_m12", "SEAT_CFO", "pers_cfo_m12", "pkey_cfo_m12", hw2faVerified = true)
         val t0 = Instant.parse("2026-11-16T04:00:00Z")
+        val kpCfoM12 = genP256()
+        enrollSelf(ent, "cred_m12_cfo", cfo, kpCfoM12, t0.minusSeconds(10))
+        var m12SignCnt = 0L
 
         // Disable shadow simulation so COMMIT_5A path is live for this test entity
         deskEngine.configureEntityShadowPolicy(ent, shadowYear5aSimulate = false, caller = cfo, nowUtc = t0)
@@ -1805,7 +1860,11 @@ class ApprovalDeskStage1SecurityTests {
                 attributedPeriod = periodNov, nowUtc = t0.plusSeconds(2),
             ),
         )
-        deskEngine.approvePlanFirstCard(ent, expPlanId, cfo, periodNov, nowUtc = t0.plusSeconds(10))
+        deskEngine.approvePlanFirstCard(
+            ent, expPlanId, cfo, periodNov,
+            passkeyAssertion = buildPlanAssertion(ent, expPlanId, PlanTier.TIER_A_MANDATE_CHILD, 5_000_000L, "cred_m12_cfo", kpCfoM12, ++m12SignCnt, caller = cfo),
+            nowUtc = t0.plusSeconds(10),
+        )
         // Advance entity chain past validToUtc (t0 + 3600s)
         deskEngine.configureEntitySplittingCapPolicy(ent, 100_000_000L, 300_000_000L, caller = cfo, nowUtc = t0.plusSeconds(7200L))
         assertEquals(
@@ -1833,8 +1892,12 @@ class ApprovalDeskStage1SecurityTests {
                 attributedPeriod = periodNov, nowUtc = tPlan2.plusSeconds(1),
             ),
         )
-        deskEngine.approvePlanFirstCard(ent, rpPlanId, cfo, periodNov, nowUtc = tPlan2.plusSeconds(5))
-        deskEngine.registerRelatedParty(ent, "CP_MRO_S1", "SEAT_CEO", "pers_ceo_m12", "pkey_ceo_m12", "CONTROLLED_CORP", tPlan2.plusSeconds(10))
+        deskEngine.approvePlanFirstCard(
+            ent, rpPlanId, cfo, periodNov,
+            passkeyAssertion = buildPlanAssertion(ent, rpPlanId, PlanTier.TIER_A_MANDATE_CHILD, 5_000_000L, "cred_m12_cfo", kpCfoM12, ++m12SignCnt, caller = cfo),
+            nowUtc = tPlan2.plusSeconds(5),
+        )
+        deskEngine.registerRelatedParty(ent, "CP_MRO_S1", "SEAT_CEO", "pers_ceo_m12", "pkey_ceo_m12", "CONTROLLED_CORP", caller = cfo, nowUtc = tPlan2.plusSeconds(10))
         assertEquals(
             "ERR_COMM398_RELATED_PARTY_REQUIRES_5D_BOARD",
             assertFailsWith<Layer0Error> {
@@ -1907,7 +1970,7 @@ class ApprovalDeskStage1SecurityTests {
         val a04 = A04AutonomyEngine(writerPool, authService, writeGate)
 
         // Seed a staged proposal + related party + board resolution BEFORE freezing
-        deskEngine.registerRelatedParty(ent, "CP_RP_M3", "SEAT_CEO", "pers_ceo_m3", "pkey_ceo_m3", "CONTROLLED_CORP", now)
+        deskEngine.registerRelatedParty(ent, "CP_RP_M3", "SEAT_CEO", "pers_ceo_m3", "pkey_ceo_m3", "CONTROLLED_CORP", caller = cfo, nowUtc = now)
         val prop = writeGate.submit(
             SubmitBundle(
                 entityId = ent, actor = staff, packId = "vendor.finance.v1", moduleId = "FN-01",
@@ -1949,11 +2012,13 @@ class ApprovalDeskStage1SecurityTests {
                 )
             }.code,
         )
+        // CG4-AD-B14: Safety auto-fallback demotion/closure MUST remain exempt while frozen (reaches entitlement check instead of ERR_APPLICATION_FROZEN)!
         assertEquals(
-            "ERR_APPLICATION_FROZEN",
+            "ERR_MODULE_NOT_LIVE",
             assertFailsWith<Layer0Error> {
                 a04.evaluateAndEnforceAutoFallback(ent, "MF-01", "mf01.internal_wo_resequence", periodNov, nowUtc = now.plusSeconds(8))
             }.code,
+            "Safety auto-fallback MUST bypass ERR_APPLICATION_FROZEN and proceed to entitlement evaluation",
         )
 
         // ALL 6+ ApprovalDeskEngine secondary mutating endpoints MUST reject with ERR_APPLICATION_FROZEN!
@@ -2070,12 +2135,25 @@ class ApprovalDeskStage1SecurityTests {
 
         // MAJOR-5a: commitLane5bReversibleAction MUST enforce splitting caps!
         // Unlock C4 Lane 5B for OPS-01 and set 5M splitting cap + 10M LANE_5B_VELOCITY quota!
+        val kpCfoM45 = genP256()
+        enrollSelf(ent, "cred_m45_cfo", cfo, kpCfoM45, now.plusSeconds(3))
+        val m45ReplayCertSha = CanonicalJson.sha256Tagged("m45_replay_ok")
+        A04AutonomyEngine(writerPool, authService, writeGate).recordReplayCertificate(
+            entityId = ent,
+            moduleId = "OPS-01",
+            actionSpec = "ops.internal_tag",
+            certKind = "R2D_UNDO_REPLAY",
+            certificateSha256 = m45ReplayCertSha,
+            certifier = cfo,
+            nowUtc = now.plusSeconds(3),
+        )
         val unlockProp = writeGate.submit(
             SubmitBundle(
                 entityId = ent, actor = staff, packId = "sys.core", moduleId = "OPS-01",
                 recordType = "sys.c4_lane5b_unlock", occurredOn = LocalDate.of(2026, 11, 16),
                 attributedPeriod = periodNov, compartmentId = "GOV", stageAsProposal = true,
-                uiLaneLabel = "5D", requires2fa = true, exposureMinor = 0L, payload = mapOf("module_id" to "OPS-01"),
+                uiLaneLabel = "5D", requires2fa = true, exposureMinor = 0L,
+                payload = mapOf("module_id" to "OPS-01", "rollout_week" to 6, "replay_certificate_sha256" to m45ReplayCertSha.removePrefix("sha256:")),
                 nowUtc = now.plusSeconds(4),
             ),
         )
@@ -2083,10 +2161,12 @@ class ApprovalDeskStage1SecurityTests {
             SingleItemSignRequest(
                 entityId = ent, proposalId = unlockProp.stagedProposalId!!, actor = cfo,
                 expectedContentSha256 = unlockProp.contentSha256!!, attributedPeriod = periodNov,
-                workflowCategory = WorkflowCategory.NON_STATUTORY_TEAM_OPS, nowUtc = now.plusSeconds(5),
+                workflowCategory = WorkflowCategory.NON_STATUTORY_TEAM_OPS,
+                passkeyAssertion = buildCard1Assertion(ent, unlockProp.stagedProposalId!!, unlockProp.contentSha256!!, "cred_m45_cfo", kpCfoM45, 1L),
+                nowUtc = now.plusSeconds(5),
             ),
         )
-        deskEngine.configureLane5bRolloutGate(ent, "OPS-01", 6, true, "sha256:m45_replay_ok", unlockSign.t3ActId, true, now.plusSeconds(6))
+        deskEngine.configureLane5bRolloutGate(ent, "OPS-01", 6, true, m45ReplayCertSha, unlockSign.t3ActId, true, now.plusSeconds(6))
         deskEngine.configureEntitySplittingCapPolicy(ent, 5_000_000L, 15_000_000L, caller = cfo, counterpartyId = "CP_5B_SPLIT", contractId = "__ANY__", nowUtc = now.plusSeconds(7))
         writerPool.connection.use { conn ->
             conn.autoCommit = false
@@ -2421,6 +2501,9 @@ class ApprovalDeskStage1SecurityTests {
 
         // BLOCKER-2a: Per-step cap bypass attempt: amountMinor = 1_000L with balanced [+500_000_000L, -500_000_000L] legs
         // against 10M aggregate cap / 5M per-step cap / 5M splitting cap -> MUST halt with 0 committed events/legs!
+        val kpCfoP2 = genP256()
+        enrollSelf(ent, "cred_p2b23_cfo", cfo, kpCfoP2, t0.plusSeconds(1))
+        var p2SignCnt = 0L
         val (plan1Id, _) = deskEngine.stagePlanFirstCard(
             PlanFirstRequest(
                 entityId = ent, proposer = staff, moduleId = "OPS-01",
@@ -2432,7 +2515,11 @@ class ApprovalDeskStage1SecurityTests {
                 attributedPeriod = periodNov, nowUtc = t0.plusSeconds(2),
             ),
         )
-        deskEngine.approvePlanFirstCard(ent, plan1Id, cfo, periodNov, nowUtc = t0.plusSeconds(3))
+        deskEngine.approvePlanFirstCard(
+            ent, plan1Id, cfo, periodNov,
+            passkeyAssertion = buildPlanAssertion(ent, plan1Id, PlanTier.TIER_A_MANDATE_CHILD, 10_000_000L, "cred_p2b23_cfo", kpCfoP2, ++p2SignCnt, caller = cfo),
+            nowUtc = t0.plusSeconds(3),
+        )
         val beforeP1 = countEventsAndLegs()
         val p1Decision = deskEngine.executePlanChildStep(
             entityId = ent, planId = plan1Id, actor = cfo, requestedLane = ApprovalLane.COMMIT_5A,
@@ -2460,7 +2547,11 @@ class ApprovalDeskStage1SecurityTests {
                 attributedPeriod = periodNov, nowUtc = t0.plusSeconds(6),
             ),
         )
-        deskEngine.approvePlanFirstCard(ent, plan2Id, cfo, periodNov, nowUtc = t0.plusSeconds(7))
+        deskEngine.approvePlanFirstCard(
+            ent, plan2Id, cfo, periodNov,
+            passkeyAssertion = buildPlanAssertion(ent, plan2Id, PlanTier.TIER_A_MANDATE_CHILD, 4_000_000L, "cred_p2b23_cfo", kpCfoP2, ++p2SignCnt, caller = cfo),
+            nowUtc = t0.plusSeconds(7),
+        )
         val beforeP2 = countEventsAndLegs()
         assertEquals(
             "ERR_PLAN_LIFETIME_CAP_EXCEEDED",
@@ -2491,7 +2582,11 @@ class ApprovalDeskStage1SecurityTests {
                 attributedPeriod = periodNov, nowUtc = t0.plusSeconds(10),
             ),
         )
-        deskEngine.approvePlanFirstCard(ent, plan3Id, cfo, periodNov, nowUtc = t0.plusSeconds(11))
+        deskEngine.approvePlanFirstCard(
+            ent, plan3Id, cfo, periodNov,
+            passkeyAssertion = buildPlanAssertion(ent, plan3Id, PlanTier.TIER_A_MANDATE_CHILD, 10_000_000L, "cred_p2b23_cfo", kpCfoP2, ++p2SignCnt, caller = cfo),
+            nowUtc = t0.plusSeconds(11),
+        )
         val beforeP3 = countEventsAndLegs()
         assertEquals(
             "ERR_TRANSACTION_SPLITTING_BLOCKED",
@@ -2510,12 +2605,23 @@ class ApprovalDeskStage1SecurityTests {
         assertEquals(beforeP3, countEventsAndLegs(), "Splitting-cap ledger-leg bypass MUST commit 0 events and 0 legs")
 
         // BLOCKER-3: commitLane5bReversibleAction MUST block Commercial Act Art. 398 related parties (both caller counterpartyId AND leg partyId)!
+        val p2b3ReplayCertSha = CanonicalJson.sha256Tagged("p2b3_replay_ok")
+        A04AutonomyEngine(writerPool, authService, writeGate).recordReplayCertificate(
+            entityId = ent,
+            moduleId = "OPS-01",
+            actionSpec = "ops.internal_tag",
+            certKind = "R2D_UNDO_REPLAY",
+            certificateSha256 = p2b3ReplayCertSha,
+            certifier = cfo,
+            nowUtc = t0.plusSeconds(12),
+        )
         val unlockProp = writeGate.submit(
             SubmitBundle(
                 entityId = ent, actor = staff, packId = "sys.core", moduleId = "OPS-01",
                 recordType = "sys.c4_lane5b_unlock", occurredOn = LocalDate.of(2026, 11, 16),
                 attributedPeriod = periodNov, compartmentId = "GOV", stageAsProposal = true,
-                uiLaneLabel = "5D", requires2fa = true, exposureMinor = 0L, payload = mapOf("module_id" to "OPS-01"),
+                uiLaneLabel = "5D", requires2fa = true, exposureMinor = 0L,
+                payload = mapOf("module_id" to "OPS-01", "rollout_week" to 6, "replay_certificate_sha256" to p2b3ReplayCertSha.removePrefix("sha256:")),
                 nowUtc = t0.plusSeconds(13),
             ),
         )
@@ -2523,10 +2629,12 @@ class ApprovalDeskStage1SecurityTests {
             SingleItemSignRequest(
                 entityId = ent, proposalId = unlockProp.stagedProposalId!!, actor = cfo,
                 expectedContentSha256 = unlockProp.contentSha256!!, attributedPeriod = periodNov,
-                workflowCategory = WorkflowCategory.NON_STATUTORY_TEAM_OPS, nowUtc = t0.plusSeconds(14),
+                workflowCategory = WorkflowCategory.NON_STATUTORY_TEAM_OPS,
+                passkeyAssertion = buildCard1Assertion(ent, unlockProp.stagedProposalId!!, unlockProp.contentSha256!!, "cred_p2b23_cfo", kpCfoP2, ++p2SignCnt),
+                nowUtc = t0.plusSeconds(14),
             ),
         )
-        deskEngine.configureLane5bRolloutGate(ent, "OPS-01", 6, true, "sha256:p2b3_replay_ok", unlockSign.t3ActId, true, t0.plusSeconds(15))
+        deskEngine.configureLane5bRolloutGate(ent, "OPS-01", 6, true, p2b3ReplayCertSha, unlockSign.t3ActId, true, t0.plusSeconds(15))
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             conn.prepareStatement(
@@ -2537,7 +2645,7 @@ class ApprovalDeskStage1SecurityTests {
             ).use { ps -> ps.setObject(1, UUID.randomUUID()); ps.setString(2, ent.value); ps.executeUpdate() }
             conn.commit()
         }
-        deskEngine.registerRelatedParty(ent, "CP_RP_5B_P2", "SEAT_CEO", "pers_ceo_p2b23", "pkey_ceo_p2b23", "CONTROLLED_CORP", t0.plusSeconds(16))
+        deskEngine.registerRelatedParty(ent, "CP_RP_5B_P2", "SEAT_CEO", "pers_ceo_p2b23", "pkey_ceo_p2b23", "CONTROLLED_CORP", caller = cfo, nowUtc = t0.plusSeconds(16))
         val revSpec = ActionSpecMeta(
             packId = "commercial.v1", moduleId = "OPS-01", actionSpec = "ops.internal_tag",
             recordType = "ops.internal_tag", workflowCategory = WorkflowCategory.NON_STATUTORY_TEAM_OPS,
@@ -2735,7 +2843,13 @@ class ApprovalDeskStage1SecurityTests {
                 attributedPeriod = periodNov, nowUtc = t0.plusSeconds(2),
             ),
         )
-        deskEngine.approvePlanFirstCard(ent, planId, cfo, periodNov, nowUtc = t0.plusSeconds(3))
+        val kpCfoD3 = genP256()
+        enrollSelf(ent, "cred_d3_cfo", cfo, kpCfoD3, t0.plusSeconds(2))
+        deskEngine.approvePlanFirstCard(
+            ent, planId, cfo, periodNov,
+            passkeyAssertion = buildPlanAssertion(ent, planId, PlanTier.TIER_A_MANDATE_CHILD, 10_000_000L, "cred_d3_cfo", kpCfoD3, 1L, caller = cfo),
+            nowUtc = t0.plusSeconds(3),
+        )
 
         fun countEventsLegsAndSplitting(): Triple<Long, Long, Long> = writerPool.connection.use { conn ->
             conn.autoCommit = false
@@ -2869,6 +2983,8 @@ class ApprovalDeskStage1SecurityTests {
                 ps.executeQuery().use { rs -> rs.next(); rs.getTimestamp(1).toInstant() }
             }
         }
+        // CG4-AD-B11: APPLICATION_FREEZE_LIFT binds active freeze_generation >= 1; freeze entity before initiating lift request.
+        authService.freezeEntityApplication(ent, "DELTA3_FREEZE_SETUP", cfo, nowUtc = t0.plusSeconds(10))
         val backdatedNow = Instant.parse("2025-01-01T00:00:00Z")
         val recReq = authService.initiateRecoveryRequest(
             entityId = ent, quorumId = "REC_S1_2OF3", targetSeatId = "SEAT_OPS_LEAD",

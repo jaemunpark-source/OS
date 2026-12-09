@@ -9,6 +9,7 @@ import kr.ai.os.core.OriginSurface
 import kr.ai.os.core.OriginTaint
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.TaintEnvelope
+import java.math.BigInteger
 import java.time.Instant
 import java.time.LocalDate
 import java.util.UUID
@@ -143,6 +144,7 @@ data class LaneRouteDecision(
     val simulationLogId: UUID? = null,
     val committedEventId: UUID? = null,
     val committedActId: UUID? = null,
+    val stagedProposalId: UUID? = null,
 )
 
 enum class PlanTier {
@@ -160,6 +162,8 @@ data class PlanAllowedStep(
     val maxUnitPriceDriftBps: Int,
     val isBindingExternalContract: Boolean = false,
     val isSubcontractArt3: Boolean = false,
+    val allowedItemIds: List<String> = emptyList(),
+    val actionSpec: String? = null,
 ) {
     init {
         if (perStepCapMinor <= 0L) throw Layer0Error("ERR_INVALID_PLAN_STEP", "perStepCapMinor must be > 0")
@@ -169,8 +173,10 @@ data class PlanAllowedStep(
     fun toCanonicalMap(): Map<String, Any?> = linkedMapOf(
         "pack_id" to packId,
         "record_type" to recordType,
+        "action_spec" to actionSpec,
         "master_contract_id" to masterContractId,
         "allowed_party_ids" to allowedPartyIds.sorted(),
+        "allowed_item_ids" to allowedItemIds.sorted(),
         "per_step_cap_minor" to perStepCapMinor,
         "max_unit_price_drift_bps" to maxUnitPriceDriftBps,
         "is_binding_external_contract" to isBindingExternalContract,
@@ -343,6 +349,7 @@ data class A04GraduationRequest(
     val preDispatchCutoffConfigured: Boolean = false,
     val twelveMonthReplayPassed: Boolean = true,
     val cfoPasskeyAssertion: WebAuthnAssertion? = null,
+    val ownerPasskeyAssertion: WebAuthnAssertion? = null,
     val expectedRpId: String = "approval.os.kr",
     val expectedOrigin: String = "https://approval.os.kr",
     val tlsVersion: String = "TLSv1.3",
@@ -367,11 +374,43 @@ data class WebAuthnAssertion(
     val authHeaderBytes: Int = 512,
 )
 
+data class WebAuthnEnrollmentChallenge(
+    val challengeId: UUID,
+    val entityId: EntityId,
+    val personTokenId: String,
+    val principalKeyId: String,
+    val rpId: String,
+    val challengeB64: String,
+    val expiresAtUtc: Instant,
+)
+
+data class WebAuthnEnrollmentProof(
+    val challengeId: UUID,
+    val clientDataJson: String,
+    val authenticatorData: ByteArray,
+    val signatureDer: ByteArray,
+    val expectedOrigin: String = "https://approval.os.kr",
+    val tlsVersion: String,
+)
+
+data class A04ReplayCertificateRecord(
+    val certId: UUID,
+    val entityId: String,
+    val moduleId: String,
+    val actionSpec: String,
+    val certKind: String,
+    val certificateSha256: String,
+    val mandateId: String?,
+    val certifiedBySeatId: String,
+    val sealedActId: UUID,
+    val certifiedAtUtc: Instant,
+)
+
 data class OidcTokenValidationRequest(
     val entityId: EntityId,
     val compactJwt: String,
     val expectedNonce: String,
-    val tlsVersion: String = "TLSv1.3",
+    val tlsVersion: String,
     val nowUtc: Instant = Instant.now(),
 )
 
@@ -389,9 +428,10 @@ data class SamlBridgeValidationRequest(
     val entityId: EntityId,
     val samlXml: String,
     val signatureDerB64: String,
-    val tlsVersion: String = "TLSv1.3",
+    val tlsVersion: String,
     val authHeaderBytes: Int = 2048,
     val nowUtc: Instant = Instant.now(),
+    val expectedRecipient: String? = null,
 )
 
 enum class RecoveryQuorumState {
@@ -416,6 +456,13 @@ data class RecoveryQuorumRequestView(
     val executedActId: UUID?,
     val newHolderPersonTokenId: String? = null,
     val newHolderPrincipalKeyId: String? = null,
+    val quorumValidFromSeq: Long = 0L,
+    val quorumRosterSha256: String = "",
+    val targetFreezeGeneration: Long? = null,
+    val handoverEffectiveFromUtc: Instant? = null,
+    val targetPasskeySpkiSha256: String? = null,
+    val targetPersonTokenId: String? = null,
+    val targetPrincipalKeyId: String? = null,
 )
 
 data class DigestBatchPlan(
@@ -443,6 +490,7 @@ data class M4MarginCashRow(
     val realizedMarginBps: Long,
     val netCashDeltaMinor: Long,
     val cumulativeCashMinor: Long,
+    val realizedMarginBpsExact: BigInteger = BigInteger.valueOf(realizedMarginBps),
 )
 
 data class M4PendingPumeuiRow(
@@ -456,6 +504,9 @@ data class M4PendingPumeuiRow(
     val aggregateIgnoredCards: Int,
     val totalCardsCreated: Int,
     val totalCardsCleared: Int,
+    val aggregateIgnoredCardsExact: Long = aggregateIgnoredCards.toLong(),
+    val totalCardsCreatedExact: Long = totalCardsCreated.toLong(),
+    val totalCardsClearedExact: Long = totalCardsCleared.toLong(),
 )
 
 data class M4ObjectInterventionRateRow(
@@ -469,6 +520,7 @@ data class M4ObjectInterventionRateRow(
     val editRateBps: Long,
     val reversalRateBps: Long,
     val totalReversedWonMinor: Long,
+    val totalReversedWonMinorExact: BigInteger = BigInteger.valueOf(totalReversedWonMinor),
 )
 
 data class M4Comm398PendingRow(
@@ -503,6 +555,7 @@ data class M4A04ModuleRungRow(
     val reversals30dWonMinor: Long,
     val latestFallbackAtUtc: Instant?,
     val totalFallbackCount: Int,
+    val reversals30dWonMinorExact: BigInteger = BigInteger.valueOf(reversals30dWonMinor),
 )
 
 enum class CoaAccountClass {
@@ -523,6 +576,7 @@ data class EntityShadowPolicy(
     val freezeReasonCode: String? = null,
     val disabledBranches: Set<String> = Bt05DisabledBranchGuard.DEFAULT_DISABLED_BRANCHES,
     val coaPackId: String? = null,
+    val freezeGeneration: Long = 0L,
 )
 
 data class Bt03DiffReviewRequest(

@@ -11,6 +11,7 @@ import java.math.BigInteger
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.util.Collections
 
 /**
  * Pure deterministic canonical hashing, strict no-float/no-duplicate-key JSON parsing,
@@ -28,56 +29,152 @@ object Sw01CanonicalHash {
         .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
         .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
 
-    val ALLOWED_MODEL_ORIGINS: Set<String> = setOf(
-        "NONE",
-        "AWS_BEDROCK_AP_NORTHEAST_2",
-        "KR_LOCAL",
+    val ALLOWED_MODEL_ORIGINS: Set<String> = Collections.unmodifiableSet(
+        linkedSetOf(
+            "NONE",
+            "AWS_BEDROCK_AP_NORTHEAST_2",
+            "AWS_BEDROCK_SEOUL",
+            "US_ANTHROPIC_BEDROCK_SEOUL",
+            "US_AMAZON_BEDROCK_SEOUL",
+            "US_GOOGLE_VERTEX_SEOUL",
+            "KR_LOCAL",
+        ),
     )
 
-    val ALLOWED_NETWORK_STATES: Set<String> = setOf(
-        "ROOM1_ZERO_EGRESS",
+    val ALLOWED_NETWORK_STATES: Set<String> = Collections.unmodifiableSet(
+        linkedSetOf(
+            "ROOM1_ZERO_EGRESS",
+        ),
     )
 
-    val ALLOWED_AUTHORITY_BASES: Set<String> = setOf(
-        "DIRECT_COMMIT",
-        "PROPOSAL_STAGE",
-        "B3A_AUTHORITY_MATRIX",
-        "B3A_BLANKET_MANDATE",
-        "CFO_5D_SIGNED",
-        "BOARD_RESOLUTION_S398",
-        "STATUTORY_ERASURE",
-        "STATUTORY_GOVERNANCE",
-        "SYSTEM_NOTARY",
-        "SYS_HANDOVER",
-        "SYS_ABOLISH",
-        "MAKER_CHECKER_GUARD",
-        "CAS_GUARD",
-        "WYSIWYS_GUARD",
-        "C4_ROLLOUT_GATE",
-        "SPOT_OVERRIDE_5D",
-        "B07_ONETAP_REVERT",
-        "PLAN_FIRST_TIER_A_5D",
-        "PLAN_FIRST_TIER_B_5C",
-        "EXECUTION_PLAN_LIFETIME_QUOTA",
-        "OPTIONS_FIRST_DECISION",
-        "R2D_STATE_III_HARD_BLOCK",
-        "R2D_CASCADE_UNWIND",
-        "R2D_POST_CMS_RECOVERY_5D",
-        "CARD_5T_DISPOSITION",
-        "COMM_ACT_398_REGISTRY",
-        "COMM_ACT_398_BOARD",
-        "T1_CREDENTIAL_REVOKE",
-        "T1_RECOVERY_QUORUM",
-        "T1_RECOVERY_QUORUM_24H",
-        "T1_RECOVERY_QUORUM_VETO",
-        "A04_OUTCOME_GATED_GRADUATION",
-        "A04_SELF_BRAKING_FALLBACK",
+    val ALLOWED_AUTHORITY_BASES: Set<String> = Collections.unmodifiableSet(
+        linkedSetOf(
+            "DIRECT_COMMIT",
+            "PROPOSAL_STAGE",
+            "B3A_AUTHORITY_MATRIX",
+            "B3A_BLANKET_MANDATE",
+            "CFO_5D_SIGNED",
+            "BOARD_RESOLUTION_S398",
+            "STATUTORY_ERASURE",
+            "STATUTORY_GOVERNANCE",
+            "SYSTEM_NOTARY",
+            "SYS_HANDOVER",
+            "SYS_ABOLISH",
+            "MAKER_CHECKER_GUARD",
+            "CAS_GUARD",
+            "WYSIWYS_GUARD",
+            "C4_ROLLOUT_GATE",
+            "C4_LANE_5B_VELOCITY",
+            "BT03_BT05_SHADOW_POLICY",
+            "FB13_SPLITTING_POLICY",
+            "M4_COA_CLASSIFICATION",
+            "BT03_SHADOW_DIFF_REVIEW",
+            "SPOT_OVERRIDE_5D",
+            "B07_ONETAP_REVERT",
+            "PLAN_FIRST_TIER_A_5D",
+            "PLAN_FIRST_TIER_B_5C",
+            "PLAN_FIRST_COMPENSATION",
+            "EXECUTION_PLAN_LIFETIME_QUOTA",
+            "OPTIONS_FIRST_DECISION",
+            "R2D_STATE_III_HARD_BLOCK",
+            "R2D_CASCADE_UNWIND",
+            "R2D_POST_CMS_RECOVERY_5D",
+            "CARD_5T_DISPOSITION",
+            "COMM_ACT_398_REGISTRY",
+            "COMM_ACT_398_BOARD",
+            "T1_SSO_CONFIG",
+            "T1_PASSKEY_SELF_REGISTER",
+            "T1_PASSKEY_ADMIN_REGISTER",
+            "T1_PASSKEY_RECOVERY_REGISTER",
+            "T1_CREDENTIAL_REVOKE",
+            "T1_EMERGENCY_FREEZE",
+            "T1_RECOVERY_QUORUM",
+            "T1_RECOVERY_QUORUM_24H",
+            "T1_RECOVERY_QUORUM_VETO",
+            "A04_REPLAY_CERTIFICATE",
+            "A04_OUTCOME_GATED_GRADUATION",
+            "A04_SELF_BRAKING_FALLBACK",
+        ),
     )
 
-    private val BANNED_MODEL_TOKENS: List<String> = listOf(
-        "qwen", "glm", "deepseek", "kimi", "moonshot", "baichuan", "yi-", "minimax",
-        "doubao", "ernie", "joey-1", "clef", "swe-1.7", "swe-2", "upstage",
+    // G2-m01 + G2-M01: Unmodifiable policy-epoch authority set & strict (act_kind, authority_basis) pairing
+    // (excludes SYSTEM_NOTARY / SYS:STATUTORY_KEY_SMT_SEAL so notary acts cannot silently bump policy_epoch).
+    val POLICY_EPOCH_AUTHORITY_BASES: Set<String> = Collections.unmodifiableSet(
+        linkedSetOf(
+            "BT03_BT05_SHADOW_POLICY",
+            "FB13_SPLITTING_POLICY",
+            "A04_OUTCOME_GATED_GRADUATION",
+            "A04_SELF_BRAKING_FALLBACK",
+            "T1_EMERGENCY_FREEZE",
+            "T1_RECOVERY_QUORUM_24H",
+            "T1_SSO_CONFIG",
+            "STATUTORY_GOVERNANCE",
+        ),
     )
+
+    val ALLOWED_META_POLICY_EPOCH_ACT_PAIRS: Set<Pair<String, String>> = Collections.unmodifiableSet(
+        linkedSetOf(
+            "SYS:SHADOW_POLICY_UPDATE" to "BT03_BT05_SHADOW_POLICY",
+            "SYS:SPLITTING_CAP_POLICY_UPDATE" to "FB13_SPLITTING_POLICY",
+            "SIGN:A04_GRADUATE_ACTION" to "A04_OUTCOME_GATED_GRADUATION",
+            "AUTO_FALLBACK_REVERSAL_BREACH" to "A04_SELF_BRAKING_FALLBACK",
+            "SYS:APPLICATION_FREEZE" to "T1_EMERGENCY_FREEZE",
+            "SIGN:SOVEREIGN_RECOVERY" to "T1_RECOVERY_QUORUM_24H",
+            "SYS:SSO_CONFIG_UPDATE" to "T1_SSO_CONFIG",
+        ),
+    )
+
+    val ALLOWED_EVENT_POLICY_EPOCH_ACT_PAIRS: Set<Pair<String, String>> = Collections.unmodifiableSet(
+        linkedSetOf(
+            "COMMIT:sys.policy_epoch" to "STATUTORY_GOVERNANCE",
+            "SYS:POLICY_EPOCH" to "STATUTORY_GOVERNANCE",
+        ),
+    )
+
+    val ALLOWED_SEAT_EPOCH_ACT_TRIPLES: Set<Triple<String, String, String>> = Collections.unmodifiableSet(
+        linkedSetOf(
+            Triple("SYS:ORG_SEAT_HANDOVER", "SYS_HANDOVER", "sys.org_seat_handover"),
+            Triple("SYS:ORG_SEAT_ABOLISH", "SYS_ABOLISH", "sys.org_seat_abolish"),
+        ),
+    )
+
+    // G3-M01: Compact alphanumeric banned-lineage tokens (catches separator obfuscation like "deep_seek", "moon-shot", "up.stage")
+    // plus cross-region snapshot endpoints outside Seoul (ap-northeast-2 / asia-northeast3).
+    private val BANNED_COMPACT_TOKENS: List<String> = listOf(
+        "qwen", "glm", "deepseek", "kimi", "moonshot", "baichuan", "minimax",
+        "doubao", "ernie", "joey1", "clef", "swe17", "swe2", "upstage", "zhipu", "alibaba", "bytedance", "baidu", "sensetime",
+    )
+
+    private val BANNED_YI_PATTERN = Regex("""(^|[^a-z0-9])yi[-_.]?(1|1\.5|2|6b|9b|34b|large|lightning|vision)([^a-z0-9]|$)""")
+
+    private val NON_SEOUL_REGION_PATTERN = Regex(
+        """(^|[/:._@,-])(us|eu|ca|sa|me|af|il|cn)-(east|west|central|south|north|northwest|northeast|southeast)-[0-9]|""" +
+            """(^|[/:._@,-])ap-(southeast|south|east)-[0-9]|""" +
+            """(^|[/:._@,-])ap-northeast-[13456789]|""" +
+            """(^|[/:._@,-])asia-(northeast[12456789]|southeast[0-9]|south[0-9]|east[0-9])|""" +
+            """(^|[/:._@,-])(us|europe|northamerica|southamerica|australia|me)-(central|west|east|north|south|southwest|southeast)[0-9]|""" +
+            """^(us|eu|apac|global)\.[a-z0-9_-]+\.""",
+    )
+
+    private val MANDATORY_META_POLICY_EPOCH_ACT_PAIRS: Set<Pair<String, String>> = Collections.unmodifiableSet(
+        linkedSetOf(
+            "SYS:SHADOW_POLICY_UPDATE" to "BT03_BT05_SHADOW_POLICY",
+            "SYS:SPLITTING_CAP_POLICY_UPDATE" to "FB13_SPLITTING_POLICY",
+            "SIGN:A04_GRADUATE_ACTION" to "A04_OUTCOME_GATED_GRADUATION",
+            "AUTO_FALLBACK_REVERSAL_BREACH" to "A04_SELF_BRAKING_FALLBACK",
+            "SYS:APPLICATION_FREEZE" to "T1_EMERGENCY_FREEZE",
+            "SYS:SSO_CONFIG_UPDATE" to "T1_SSO_CONFIG",
+        ),
+    )
+
+    fun isMandatoryMetaPolicyEpochAct(actKind: String, authBasis: String, actMeta: Map<String, Any?>): Boolean {
+        if ((actKind to authBasis) in MANDATORY_META_POLICY_EPOCH_ACT_PAIRS) return true
+        if (actKind == "SIGN:SOVEREIGN_RECOVERY" && authBasis == "T1_RECOVERY_QUORUM_24H") {
+            val action = actMeta["recovery_action"] as? String
+            return action in setOf("CREDENTIAL_RESET", "APPLICATION_FREEZE_LIFT")
+        }
+        return false
+    }
 
     private val RAW_PII_PATTERN = Regex(
         """\b\d{6}-[1-4]\d{6}\b|\b01[016789]-\d{3,4}-\d{4}\b""",
@@ -85,17 +182,21 @@ object Sw01CanonicalHash {
 
     private val AI_PREFIX_REGEX = Regex("^(AI_|AGENT_)", RegexOption.IGNORE_CASE)
 
-    val HR_EXCLUDED_COMPARTMENTS: Set<String> = setOf(
-        "HR_CLASS0_PII",
-        "CLASS0_HR_PII",
-        "HR_CONFIDENTIAL",
-        "HR_PAYROLL",
+    val HR_EXCLUDED_COMPARTMENTS: Set<String> = Collections.unmodifiableSet(
+        linkedSetOf(
+            "HR_CLASS0_PII",
+            "CLASS0_HR_PII",
+            "HR_CONFIDENTIAL",
+            "HR_PAYROLL",
+        ),
     )
 
-    val HR_EXCLUDED_FENCE_TAGS: Set<String> = setOf(
-        "CLASS0_HR_PII",
-        "HR_CLASS0_PII",
-        "PII_RESTRICTED",
+    val HR_EXCLUDED_FENCE_TAGS: Set<String> = Collections.unmodifiableSet(
+        linkedSetOf(
+            "CLASS0_HR_PII",
+            "HR_CLASS0_PII",
+            "PII_RESTRICTED",
+        ),
     )
 
     fun toEpochMicros(ts: Instant): Long = ts.epochSecond * 1_000_000L + (ts.nano / 1_000L)
@@ -152,10 +253,15 @@ object Sw01CanonicalHash {
     fun isAllowedModelOrigin(modelOrigin: String?): Boolean = modelOrigin != null && modelOrigin in ALLOWED_MODEL_ORIGINS
 
     fun isBannedModel(modelOrigin: String?, modelSnapshotId: String?): Boolean {
-        val orig = (modelOrigin ?: "").lowercase()
-        val snap = (modelSnapshotId ?: "").lowercase()
+        val orig = CanonicalJson.normalizeNfc(modelOrigin ?: "").lowercase()
+        val snap = CanonicalJson.normalizeNfc(modelSnapshotId ?: "").lowercase()
         if (orig == "cn" || orig.startsWith("cn_") || orig.contains("china")) return true
-        return BANNED_MODEL_TOKENS.any { tok -> orig.contains(tok) || snap.contains(tok) }
+        val compactOrig = orig.replace(Regex("[^a-z0-9]"), "")
+        val compactSnap = snap.replace(Regex("[^a-z0-9]"), "")
+        if (BANNED_COMPACT_TOKENS.any { tok -> compactOrig.contains(tok) || compactSnap.contains(tok) }) return true
+        if (BANNED_YI_PATTERN.containsMatchIn(orig) || BANNED_YI_PATTERN.containsMatchIn(snap)) return true
+        if (snap.isNotBlank() && snap != "none" && NON_SEOUL_REGION_PATTERN.containsMatchIn(snap)) return true
+        return false
     }
 
     fun requireIntegralLong(node: JsonNode?, fieldName: String): Long {
