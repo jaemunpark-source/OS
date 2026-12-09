@@ -50,6 +50,13 @@ internal fun verifyOnboardingFinanceSeat(
     claimedSeatIds: Collection<String> = emptyList(),
     allowedRoleCodes: Set<String> = AUTHORIZED_FINANCE_ROLE_CODES,
 ): VerifiedSeatInfo {
+    // G3-B08: Fail closed if caller omits principalKeyId (frozen :core-layer0 skips principal match when null).
+    if (actor.principalKeyId.isNullOrBlank()) {
+        throw OnboardingError(
+            "ERR_ACTOR_NOT_SEATED_OR_EXPIRED",
+            "Human actor '${actor.actorId}' missing required principalKeyId for active finance seat verification",
+        )
+    }
     val seat = try {
         tx.verifyActiveHumanSeatInfo(actor)
     } catch (ex: Layer0Error) {

@@ -66,14 +66,16 @@ SET search_path = onboarding, pg_catalog
 AS $$
 DECLARE
     v_tier TEXT;
+    v_abstained BOOLEAN;
+    v_has_nonzero_detail BOOLEAN := FALSE;
 BEGIN
     IF NEW.reporting_tier IN (
         'TIER1_SETTLED_HARD_WON',
         'TIER2_WORKING_CAPITAL_SPEED',
         'TIER3_STATUTORY_CONTROL_FLOOR'
-    ) AND NEW.amount_krw <> 0 THEN
-        SELECT bouncer_tier
-          INTO v_tier
+    ) THEN
+        SELECT bouncer_tier, abstained_for_lumped_books
+          INTO v_tier, v_abstained
           FROM onboarding.sw00_scan_run
          WHERE entity_id = NEW.entity_id
            AND scan_id = NEW.scan_id;
@@ -83,10 +85,29 @@ BEGIN
                 NEW.entity_id, NEW.scan_id, NEW.workflow_code
                 USING ERRCODE = '23503';
         END IF;
-        IF v_tier = 'RED' THEN
-            RAISE EXCEPTION 'ERR_SW00_RED_MONETARY_FINDING_FORBIDDEN: Tier 1-3 finding % cannot carry nonzero amount_krw=% on RED scan %',
-                NEW.workflow_code, NEW.amount_krw, NEW.scan_id
-                USING ERRCODE = '23514';
+        IF v_tier = 'RED' OR COALESCE(v_abstained, FALSE) THEN
+            IF NEW.amount_krw <> 0 THEN
+                RAISE EXCEPTION 'ERR_SW00_RED_MONETARY_FINDING_FORBIDDEN: Tier 1-3 finding % cannot carry nonzero amount_krw=% on RED/ABSTAIN scan %',
+                    NEW.workflow_code, NEW.amount_krw, NEW.scan_id
+                    USING ERRCODE = '23514';
+            END IF;
+            -- G3-M08(c): Also forbid nonzero monetary detail_json fields (*_krw / recoverable_krw / amount_krw) on RED/ABSTAIN scans!
+            IF NEW.detail_json IS NOT NULL AND jsonb_typeof(NEW.detail_json) = 'object' THEN
+                SELECT EXISTS (
+                    SELECT 1
+                      FROM jsonb_each(NEW.detail_json) AS kv(k, v)
+                     WHERE (lower(kv.k) LIKE '%_krw' OR lower(kv.k) IN ('amount', 'recoverable', 'penalty', 'variance'))
+                       AND (
+                           (jsonb_typeof(kv.v) = 'number' AND (kv.v::text)::numeric <> 0)
+                           OR (jsonb_typeof(kv.v) = 'string' AND trim(kv.v #>> '{}') ~ '^-?[0-9]+(\.[0-9]+)?$' AND (trim(kv.v #>> '{}'))::numeric <> 0)
+                       )
+                ) INTO v_has_nonzero_detail;
+                IF v_has_nonzero_detail THEN
+                    RAISE EXCEPTION 'ERR_SW00_RED_MONETARY_FINDING_FORBIDDEN: Tier 1-3 finding % cannot carry nonzero monetary detail_json field on RED/ABSTAIN scan %',
+                        NEW.workflow_code, NEW.scan_id
+                        USING ERRCODE = '23514';
+                END IF;
+            END IF;
         END IF;
     END IF;
     RETURN NEW;
@@ -111,20 +132,25 @@ BEGIN
             ADD COLUMN v005_unique_enforced BOOLEAN;
         ALTER TABLE onboarding.sbs_export_batch
             DISABLE TRIGGER trg_sbs_batch_immutable;
+        -- G3-M08(a): Only same-tenant legacy rows matching the outbox's owning entity_id may claim
+        -- v005_unique_enforced = TRUE, so a rogue legacy cross-tenant row can never permanently block the rightful owner.
         WITH ranked AS (
-            SELECT batch_id,
+            SELECT b.batch_id,
                    ROW_NUMBER() OVER (
-                       PARTITION BY outbox_id
-                       ORDER BY created_at_utc ASC, batch_id ASC
+                       PARTITION BY b.outbox_id
+                       ORDER BY b.created_at_utc ASC, b.batch_id ASC
                    ) AS rn
-              FROM onboarding.sbs_export_batch
-             WHERE outbox_id IS NOT NULL
+              FROM onboarding.sbs_export_batch b
+              JOIN public.outbound_dispatch_outbox o
+                ON o.outbox_id = b.outbox_id
+               AND o.entity_id = b.entity_id
+             WHERE b.outbox_id IS NOT NULL
         )
         UPDATE onboarding.sbs_export_batch b
-           SET v005_unique_enforced = COALESCE(
-                   (SELECT r.rn = 1 FROM ranked r WHERE r.batch_id = b.batch_id),
-                   TRUE
-               );
+           SET v005_unique_enforced = CASE
+                   WHEN b.outbox_id IS NULL THEN TRUE
+                   ELSE COALESCE((SELECT r.rn = 1 FROM ranked r WHERE r.batch_id = b.batch_id), FALSE)
+               END;
         ALTER TABLE onboarding.sbs_export_batch
             ENABLE TRIGGER trg_sbs_batch_immutable;
         ALTER TABLE onboarding.sbs_export_batch
@@ -173,8 +199,15 @@ BEGIN
                 USING ERRCODE = '23514';
         END IF;
 
-        -- G2-M08: Strict exact or fixed canonical full-key equality (blocks shorter sibling batch_id hijack).
-        IF v_export_key NOT IN (
+        -- G2-M08 & G3-m04: Require exact export_batch_key = batch_id when unlinked (eliminates 'B' vs 'B-KEY' suffix collision);
+        -- when linked to a signed event (mandatory manifest_sha256 match below), allow exact or fixed canonical suffix.
+        IF v_linked_event_id IS NULL THEN
+            IF v_export_key <> NEW.batch_id THEN
+                RAISE EXCEPTION 'ERR_OUTBOX_BATCH_KEY_MISMATCH: unlinked outbox % export_batch_key % must exactly match SBS batch_id %',
+                    NEW.outbox_id, COALESCE(v_export_key, 'NULL'), NEW.batch_id
+                    USING ERRCODE = '23514';
+            END IF;
+        ELSIF v_export_key NOT IN (
             NEW.batch_id,
             NEW.batch_id || '-KEY',
             NEW.batch_id || '-OUTBOX',
@@ -228,11 +261,12 @@ BEGIN
             ADD COLUMN v005_unique_enforced BOOLEAN;
         ALTER TABLE onboarding.bt17_discovered_mapper
             DISABLE TRIGGER trg_bt17_mapper_immutable;
+        -- G3-M08(b): Align canonical winner ordering (frozen_at_utc DESC, mapper_id ASC) with loadFrozenMapper!
         WITH ranked AS (
             SELECT mapper_id,
                    ROW_NUMBER() OVER (
                        PARTITION BY entity_id, header_fingerprint_sha256
-                       ORDER BY frozen_at_utc ASC, mapper_id ASC
+                       ORDER BY frozen_at_utc DESC, mapper_id ASC
                    ) AS rn
               FROM onboarding.bt17_discovered_mapper
         )

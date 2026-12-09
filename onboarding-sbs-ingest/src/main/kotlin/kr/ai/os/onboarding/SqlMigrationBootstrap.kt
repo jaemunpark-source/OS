@@ -65,6 +65,66 @@ object SqlMigrationBootstrap {
     private val SCHEMA_NAME_REGEX = Regex("""^[a-z][a-z0-9_]{1,47}$""")
     private val FORBIDDEN_PROD_MIGRATION_SQL = Regex("""\bDROP\s+SCHEMA\b""", RegexOption.IGNORE_CASE)
 
+    /**
+     * G3-m01: Strips SQL line (`-- ...`) and block (`/* ... */`, including nested) comments while preserving
+     * single-quoted string literals so comment prose cannot trigger false positives and inline comments
+     * (`DROP /* x */ SCHEMA`) cannot evade destructive-DDL detection.
+     */
+    internal fun stripSqlComments(sql: String): String {
+        val sb = StringBuilder(sql.length)
+        var i = 0
+        val n = sql.length
+        var inSingleQuote = false
+        var blockDepth = 0
+        while (i < n) {
+            val c = sql[i]
+            val next = if (i + 1 < n) sql[i + 1] else '\u0000'
+            when {
+                blockDepth > 0 -> {
+                    if (c == '/' && next == '*') {
+                        blockDepth++
+                        i += 2
+                    } else if (c == '*' && next == '/') {
+                        blockDepth--
+                        i += 2
+                        if (blockDepth == 0) sb.append(' ')
+                    } else {
+                        i++
+                    }
+                }
+                inSingleQuote -> {
+                    sb.append(c)
+                    if (c == '\'' && next == '\'') {
+                        sb.append(next)
+                        i += 2
+                    } else {
+                        if (c == '\'') inSingleQuote = false
+                        i++
+                    }
+                }
+                c == '\'' -> {
+                    inSingleQuote = true
+                    sb.append(c)
+                    i++
+                }
+                c == '-' && next == '-' -> {
+                    i += 2
+                    while (i < n && sql[i] != '\n') i++
+                    sb.append('\n')
+                }
+                c == '/' && next == '*' -> {
+                    blockDepth = 1
+                    i += 2
+                }
+                else -> {
+                    sb.append(c)
+                    i++
+                }
+            }
+        }
+        return sb.toString()
+    }
+
     fun applyForwardMigrations(
         cfg: PgConfig,
         schemaName: String,
@@ -109,7 +169,7 @@ object SqlMigrationBootstrap {
 
                 for (spec in migrations) {
                     val sqlText = loadMigrationSql(resourceLoader, spec.resourcePath)
-                    if (FORBIDDEN_PROD_MIGRATION_SQL.containsMatchIn(sqlText)) {
+                    if (FORBIDDEN_PROD_MIGRATION_SQL.containsMatchIn(stripSqlComments(sqlText))) {
                         throw OnboardingError(
                             "ERR_MIGRATION_DESTRUCTIVE_DROP_FORBIDDEN",
                             "Forward migration ${spec.migrationId} in '$schemaName' must never contain DROP SCHEMA",

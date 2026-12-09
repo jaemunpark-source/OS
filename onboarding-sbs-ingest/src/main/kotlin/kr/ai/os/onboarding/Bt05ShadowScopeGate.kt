@@ -144,8 +144,11 @@ object Bt05ShadowScopeGate {
     private val FIXED_ASSET_KEYWORDS = listOf(
         "고정자산", "유형자산", "감가상각", "취득원가", "기계장치", "차량운반구", "비품", "FIXED_ASSET", "DEPRECIATION",
     )
+    // G3-M02: Include canonical Korean payroll roots (`급여`, `임금`, `상여`, `퇴직금`, `노무비`, `제수당`)
+    // so non-standard payroll account codes (e.g. `89990 / 급여`) cannot bypass BT-05 HR-03 shadow scope refusal.
     private val PAYROLL_KEYWORDS = listOf(
-        "임직원급여", "월급여", "상여금", "퇴직급여", "원천징수이행상황", "4대보험", "PAYROLL", "HR-03", "HR03", "WAGE_PAYROLL",
+        "임직원급여", "월급여", "상여금", "퇴직급여", "급여", "임금", "상여", "퇴직금", "노무비", "제수당",
+        "원천징수이행상황", "4대보험", "PAYROLL", "HR-03", "HR03", "WAGE_PAYROLL",
     )
     private val CONSOLIDATION_KEYWORDS = listOf(
         "연결분개", "연결조정", "내부거래제거", "MULTI_ENTITY", "CONSOLIDATION", "INTERCOMPANY_ELIM",

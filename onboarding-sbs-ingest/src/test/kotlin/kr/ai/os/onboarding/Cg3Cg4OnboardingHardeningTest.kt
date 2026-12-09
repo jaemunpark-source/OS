@@ -3448,4 +3448,1374 @@ class Cg3Cg4OnboardingHardeningTest {
             assertFailsWith<OnboardingError> { Sw00LocalPiiScrubber.decodeFlatTextStrict(badBomUtf8) }.code,
         )
     }
+
+    private fun buildRawZipWithDuplicateEntries(entries: List<Pair<String, ByteArray>>): ByteArray {
+        // Raw STORED ZIP builder preserving exact entry order including exact duplicate entry names
+        // (Java's ZipOutputStream rejects duplicate names at creation time, whereas real attackers craft raw ZIPs).
+        val baos = ByteArrayOutputStream()
+        fun writeU16(out: ByteArrayOutputStream, v: Int) {
+            out.write(v and 0xFF)
+            out.write((v ushr 8) and 0xFF)
+        }
+        fun writeU32(out: ByteArrayOutputStream, v: Long) {
+            out.write((v and 0xFF).toInt())
+            out.write(((v ushr 8) and 0xFF).toInt())
+            out.write(((v ushr 16) and 0xFF).toInt())
+            out.write(((v ushr 24) and 0xFF).toInt())
+        }
+        val centralDir = ByteArrayOutputStream()
+        for ((name, data) in entries) {
+            val nameBytes = name.toByteArray(StandardCharsets.UTF_8)
+            val crc = java.util.zip.CRC32().apply { update(data) }.value
+            val offset = baos.size().toLong()
+            // Local file header
+            writeU32(baos, 0x04034B50L)
+            writeU16(baos, 20) // version needed
+            writeU16(baos, 0)  // flags
+            writeU16(baos, 0)  // compression = STORED
+            writeU16(baos, 0)  // mod time
+            writeU16(baos, 0)  // mod date
+            writeU32(baos, crc)
+            writeU32(baos, data.size.toLong())
+            writeU32(baos, data.size.toLong())
+            writeU16(baos, nameBytes.size)
+            writeU16(baos, 0)  // extra len
+            baos.write(nameBytes)
+            baos.write(data)
+            // Central directory entry
+            writeU32(centralDir, 0x02014B50L)
+            writeU16(centralDir, 20)
+            writeU16(centralDir, 20)
+            writeU16(centralDir, 0)
+            writeU16(centralDir, 0)
+            writeU16(centralDir, 0)
+            writeU16(centralDir, 0)
+            writeU32(centralDir, crc)
+            writeU32(centralDir, data.size.toLong())
+            writeU32(centralDir, data.size.toLong())
+            writeU16(centralDir, nameBytes.size)
+            writeU16(centralDir, 0)
+            writeU16(centralDir, 0)
+            writeU16(centralDir, 0)
+            writeU16(centralDir, 0)
+            writeU32(centralDir, 0)
+            writeU32(centralDir, offset)
+            centralDir.write(nameBytes)
+        }
+        val cdOffset = baos.size().toLong()
+        val cdBytes = centralDir.toByteArray()
+        baos.write(cdBytes)
+        // End of central directory
+        writeU32(baos, 0x06054B50L)
+        writeU16(baos, 0)
+        writeU16(baos, 0)
+        writeU16(baos, entries.size)
+        writeU16(baos, entries.size)
+        writeU32(baos, cdBytes.size.toLong())
+        writeU32(baos, cdOffset)
+        writeU16(baos, 0)
+        return baos.toByteArray()
+    }
+
+    @Test
+    fun test14Round3BlockersG3B01ToG3B08LiveExploits() {
+        val at = "\u0040"
+        val testKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY
+        val bizDate = LocalDate.of(2026, 11, 15)
+
+        // =========================================================================
+        // G3-B01: Case-variant <SheetData>홍길동 850412-1234561</SheetData> scrubbed, stripped & air-lock rejected!
+        // =========================================================================
+        val g3b01Xlsx = buildXlsxWithParts(
+            linkedMapOf(
+                "[Content_Types].xml" to """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>""".toByteArray(),
+                "xl/workbook.xml" to """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="S1" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>""".toByteArray(),
+                "xl/_rels/workbook.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>""".toByteArray(),
+                "xl/worksheets/sheet1.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                      <SheetData>홍길동 850412-1234561</SheetData>
+                      <sheetData>
+                        <row r="1"><c r="A1" t="str"><v>전표일자</v></c><c r="B1" t="str"><v>전표번호</v></c><c r="C1" t="str"><v>계정코드</v></c><c r="D1" t="str"><v>차변</v></c><c r="E1" t="str"><v>대변</v></c></row>
+                        <row r="2"><c r="A2" t="str"><v>2026-11-15</v></c><c r="B2" t="str"><v>V-G3B01</v></c><c r="C2" t="str"><v>50100</v></c><c r="D2"><v>100000</v></c><c r="E2"><v>0</v></c></row>
+                      </sheetData>
+                    </worksheet>""".trimIndent().toByteArray(StandardCharsets.UTF_8),
+            ),
+        )
+        val g3b01Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3b01.xlsx", g3b01Xlsx), localSalt, entityA, verifierKey = testKey)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(g3b01Art, verifierKey = testKey)
+        assertTrue(g3b01Art.certificate.totalRedactions >= 2, "G3-B01: PII inside <SheetData> must be accounted & stripped")
+        assertEquals(
+            "ERR_SW00_UNSAFE_OOXML_PART",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(g3b01Art.copy(scrubbedBytes = g3b01Xlsx)),
+                    verifierKey = testKey,
+                )
+            }.code,
+        )
+
+        // =========================================================================
+        // G3-B02: Supplementary invisible Unicode Mn/Cf (U+E0100, U+E0020) stripped via code-point loop!
+        // =========================================================================
+        val vsSupp = String(Character.toChars(0xE0100))
+        val tagSpace = String(Character.toChars(0xE0020))
+        val g3b02Csv = ("전표일자,전표번호,계정코드,계정과목,거래처코드,차변,대변,적요\n" +
+            "2026-11-15,V-G3B02,50100,상품매입,V-01,100000,0,식별 850412${vsSupp}-${tagSpace}1234561 연락 010${vsSupp}-9876-5432\n" +
+            "2026-11-15,V-G3B02,25100,외상매입금,V-01,0,100000,외상").toByteArray(StandardCharsets.UTF_8)
+        val g3b02Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3b02.csv", g3b02Csv), localSalt, entityA, verifierKey = testKey)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(g3b02Art, verifierKey = testKey)
+        val g3b02Out = String(g3b02Art.scrubbedBytes, StandardCharsets.UTF_8)
+        assertFalse(g3b02Out.contains("850412") || g3b02Out.contains("1234561") || g3b02Out.contains("9876"), "G3-B02: Supplementary invisible chars must not bypass RRN/phone scrubbing")
+        assertEquals(
+            "ERR_SW00_UNREDACTED_PII_LEAK",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(g3b02Art.copy(scrubbedBytes = g3b02Csv)),
+                    verifierKey = testKey,
+                )
+            }.code,
+        )
+
+        // =========================================================================
+        // G3-B03: Depth>=2 inline mixed-content XML scrubbed, flattened, and rejected by Room-1 air-lock!
+        // =========================================================================
+        val g3b03Xml = """<?xml version="1.0" encoding="UTF-8"?>
+            <ErpExport erp="DOUZONE">
+              <Contact>sample<em><b>&#64;example.invalid</b></em></Contact>
+              <OtherTag>850412<span><b>-1234561</b></span></OtherTag>
+              <SplitInline><span>850412</span><span><b>-1234561</b></span></SplitInline>
+              <Line>
+                <PostingDate>2026-11-15</PostingDate>
+                <VoucherNo>V-G3B03</VoucherNo>
+                <AccountCode>50100</AccountCode>
+                <AccountName>상품매입</AccountName>
+                <CounterpartyCode>V-01</CounterpartyCode>
+                <DebitKrw>100000</DebitKrw>
+                <CreditKrw>0</CreditKrw>
+                <Memo>정상 매입</Memo>
+              </Line>
+              <Line>
+                <PostingDate>2026-11-15</PostingDate>
+                <VoucherNo>V-G3B03</VoucherNo>
+                <AccountCode>25100</AccountCode>
+                <AccountName>외상매입금</AccountName>
+                <CounterpartyCode>V-01</CounterpartyCode>
+                <DebitKrw>0</DebitKrw>
+                <CreditKrw>100000</CreditKrw>
+                <Memo>외상</Memo>
+              </Line>
+            </ErpExport>""".trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val g3b03Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3b03.xml", g3b03Xml), localSalt, entityA, verifierKey = testKey)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(g3b03Art, verifierKey = testKey)
+        val g3b03Out = String(g3b03Art.scrubbedBytes, StandardCharsets.UTF_8)
+        assertFalse(g3b03Out.contains("example.invalid") || g3b03Out.contains("850412") || g3b03Out.contains("1234561"), "G3-B03: Depth>=2 inline mixed-content XML must be flattened & scrubbed")
+        assertEquals(
+            "ERR_SW00_UNREDACTED_PII_LEAK",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(g3b03Art.copy(scrubbedBytes = g3b03Xml)),
+                    verifierKey = testKey,
+                )
+            }.code,
+        )
+
+        // =========================================================================
+        // G3-B04: Duplicate exact/case-colliding ZIP entries & 13-digit sheet filename smuggling rejected!
+        // =========================================================================
+        val cleanSheetXml = """<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="str"><v>전표일자</v></c><c r="B1" t="str"><v>전표번호</v></c><c r="C1" t="str"><v>계정코드</v></c><c r="D1" t="str"><v>차변</v></c><c r="E1" t="str"><v>대변</v></c></row><row r="2"><c r="A2" t="str"><v>2026-11-15</v></c><c r="B2" t="str"><v>V-1</v></c><c r="C2" t="str"><v>50100</v></c><c r="D2"><v>100000</v></c><c r="E2"><v>0</v></c></row></sheetData></worksheet>""".toByteArray()
+        val piiSheetXml = """<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="str"><v>850412-1234561</v></c></row></sheetData></worksheet>""".toByteArray()
+        val baseWbParts = listOf(
+            "[Content_Types].xml" to """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>""".toByteArray(),
+            "xl/workbook.xml" to """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="S1" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>""".toByteArray(),
+            "xl/_rels/workbook.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>""".toByteArray(),
+        )
+        // (a) Exact duplicate xl/worksheets/sheet1.xml
+        val dupExactXlsx = buildRawZipWithDuplicateEntries(
+            baseWbParts + listOf("xl/worksheets/sheet1.xml" to piiSheetXml, "xl/worksheets/sheet1.xml" to cleanSheetXml),
+        )
+        assertEquals(
+            "ERR_SW00_DUPLICATE_ZIP_ENTRY",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3b04_dup.xlsx", dupExactXlsx), localSalt, entityA, verifierKey = testKey)
+            }.code,
+        )
+        assertEquals(
+            "ERR_SW00_DUPLICATE_ZIP_ENTRY",
+            assertFailsWith<OnboardingError> {
+                Sw00ErpNormalizer.readXlsxAllRowsWithMetaInternal(dupExactXlsx)
+            }.code,
+        )
+        // (b) Case-colliding xl/sharedStrings.xml vs xl/sharedstrings.xml
+        val caseCollideXlsx = buildRawZipWithDuplicateEntries(
+            baseWbParts + listOf(
+                "xl/worksheets/sheet1.xml" to cleanSheetXml,
+                "xl/sharedStrings.xml" to """<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>850412-1234561</t></si></sst>""".toByteArray(),
+                "xl/sharedstrings.xml" to """<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>clean</t></si></sst>""".toByteArray(),
+            ),
+        )
+        assertEquals(
+            "ERR_SW00_DUPLICATE_ZIP_ENTRY",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3b04_case.xlsx", caseCollideXlsx), localSalt, entityA, verifierKey = testKey)
+            }.code,
+        )
+        // (c) 13-digit RRN smuggled in ZIP entry name xl/worksheets/sheet8504121234561.xml
+        val rrnNameXlsx = buildXlsxWithParts(
+            linkedMapOf(
+                "[Content_Types].xml" to """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>""".toByteArray(),
+                "xl/workbook.xml" to """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="S1" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>""".toByteArray(),
+                "xl/_rels/workbook.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet8504121234561.xml"/></Relationships>""".toByteArray(),
+                "xl/worksheets/sheet1.xml" to cleanSheetXml,
+                "xl/worksheets/sheet8504121234561.xml" to cleanSheetXml,
+            ),
+        )
+        val rrnNameArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3b04_rrn_name.xlsx", rrnNameXlsx), localSalt, entityA, verifierKey = testKey)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(rrnNameArt, verifierKey = testKey)
+        assertFalse(String(rrnNameArt.scrubbedBytes, StandardCharsets.ISO_8859_1).contains("8504121234561"), "G3-B04(c): 13-digit sheet filename must be stripped from ZIP & .rels")
+        assertEquals(
+            "ERR_SW00_UNSAFE_OOXML_PART",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(rrnNameArt.copy(scrubbedBytes = rrnNameXlsx)),
+                    verifierKey = testKey,
+                )
+            }.code,
+        )
+
+        // =========================================================================
+        // G3-B05(a)-(e): <rPh> ruby text, accented+curly-apostrophe Latin, app.xml <Manager>,
+        //                CSV 은행거래번호/bank_tx_ref compact bank/sole-prop, and 독고 민수 / 동방 민수!
+        // =========================================================================
+        // (a) & (c): <rPh><t>ジェーン</t></rPh> + docProps/core.xml + docProps/app.xml <Manager>
+        val g3b05Xlsx = buildXlsxWithParts(
+            linkedMapOf(
+                "[Content_Types].xml" to """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>""".toByteArray(),
+                "xl/workbook.xml" to """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="S1" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>""".toByteArray(),
+                "xl/_rels/workbook.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>""".toByteArray(),
+                "docProps/core.xml" to """<?xml version="1.0" encoding="UTF-8"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>Jane Example</dc:creator></cp:coreProperties>""".toByteArray(),
+                "docProps/app.xml" to """<?xml version="1.0" encoding="UTF-8"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Manager>Jane Example</Manager></Properties>""".toByteArray(),
+                "xl/sharedStrings.xml" to """<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2"><si><t>Jane Example</t><rPh sb="0" eb="12"><t>ジェーン</t></rPh></si><si><t>Élodie Anne-Marie D’Costa Smith</t></si></sst>""".toByteArray(),
+                "xl/worksheets/sheet1.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+                      <row r="1"><c r="A1" t="str"><v>전표일자</v></c><c r="B1" t="str"><v>전표번호</v></c><c r="C1" t="str"><v>계정코드</v></c><c r="D1" t="str"><v>차변</v></c><c r="E1" t="str"><v>대변</v></c><c r="F1" t="str"><v>담당자</v></c><c r="G1" t="str"><v>적요</v></c></row>
+                      <row r="2"><c r="A2" t="str"><v>2026-11-15</v></c><c r="B2" t="str"><v>V-RPH1</v></c><c r="C2" t="str"><v>50100</v></c><c r="D2"><v>100000</v></c><c r="E2"><v>0</v></c><c r="F2" t="s"><v>0</v></c><c r="G2" t="str"><v>승인 Jane Example</v></c></row>
+                      <row r="3"><c r="A3" t="str"><v>2026-11-15</v></c><c r="B3" t="str"><v>V-RPH1</v></c><c r="C3" t="str"><v>25100</v></c><c r="D3"><v>0</v></c><c r="E3"><v>100000</v></c><c r="F3" t="s"><v>1</v></c><c r="G3" t="str"><v>정산 Élodie Anne-Marie D’Costa Smith</v></c></row>
+                    </sheetData></worksheet>""".trimIndent().toByteArray(StandardCharsets.UTF_8),
+            ),
+        )
+        val g3b05Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3b05_rph.xlsx", g3b05Xlsx), localSalt, entityA, verifierKey = testKey)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(g3b05Art, verifierKey = testKey)
+        val g3b05Entries = linkedMapOf<String, String>()
+        ZipInputStream(g3b05Art.scrubbedBytes.inputStream()).use { zis ->
+            while (true) {
+                val e = zis.nextEntry ?: break
+                g3b05Entries[e.name] = String(zis.readBytes(), StandardCharsets.UTF_8)
+                zis.closeEntry()
+            }
+        }
+        for ((part, body) in g3b05Entries) {
+            assertFalse(body.contains("Jane Example"), "G3-B05(a)(c): Jane Example must be scrubbed in $part")
+            assertFalse(body.contains("Élodie") || body.contains("D'Costa") || body.contains("D’Costa"), "G3-B05(b): Accented/apostrophe Latin name must be scrubbed in $part")
+            assertFalse(body.contains("ジェーン"), "G3-B05(a): <rPh> ruby text must be stripped in $part")
+        }
+        // (d) & (e): CSV 은행거래번호/bank_tx_ref compact bank/sole-prop + 독고 민수 / 동방 민수 / 독고민수
+        val g3b05Csv = ("전표일자,전표번호,계정코드,계정과목,거래처코드,차변,대변,은행거래번호,적요\n" +
+            "2026-11-15,V-TX1,50100,상품매입,V-01,100000,0,110123456789.00,독고 민수 정산\n" +
+            "2026-11-15,V-TX1,25100,외상매입금,V-01,0,100000,1200100015.00,동방 민수 및 독고민수 확인\n" +
+            "2026-11-15,V-TX2,10300,보통예금,V-02,50000,0,KRW110123456789,입금\n" +
+            "2026-11-15,V-TX2,40100,상품매출,V-02,0,50000,BTX-SAFE-01,매출").toByteArray(StandardCharsets.UTF_8)
+        val g3b05CsvArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3b05_txref.csv", g3b05Csv), localSalt, entityA, verifierKey = testKey)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(g3b05CsvArt, verifierKey = testKey)
+        val g3b05CsvOut = String(g3b05CsvArt.scrubbedBytes, StandardCharsets.UTF_8)
+        assertFalse(g3b05CsvOut.contains("110123456789"), "G3-B05(d): Compact bank digits in 은행거래번호 must be scrubbed")
+        assertFalse(g3b05CsvOut.contains("1200100015"), "G3-B05(d): Compact sole-prop BizNo in 은행거래번호 must be scrubbed")
+        assertFalse(g3b05CsvOut.contains("독고") || g3b05CsvOut.contains("동방"), "G3-B05(e): Double-surname names 독고 민수 / 동방 민수 must be scrubbed")
+        assertTrue(g3b05CsvOut.contains("BTX-SAFE-01"), "Safe alphanumeric bank_tx_ref must be preserved")
+        assertEquals(
+            "ERR_SW00_UNREDACTED_PII_LEAK",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(g3b05CsvArt.copy(scrubbedBytes = g3b05Csv)),
+                    verifierKey = testKey,
+                )
+            }.code,
+        )
+
+        // =========================================================================
+        // G3-B06: Partial DELTA_RETRY cannot advance watermark; HOLD_UNWIND reversal outbox rejected!
+        // =========================================================================
+        val sbsSvc = SbsErpTransferService(writerPool, writeGate)
+        val b06BaseId = "SBS-G3B06-${UUID.randomUUID().toString().take(8)}"
+        val v1 = sampleSbsVoucher(eventId = UUID.randomUUID())
+        val v2 = sampleSbsVoucher(eventId = UUID.randomUUID())
+        val initBundle = SbsTransferProtocol.exportDailyBatch(
+            batchId = b06BaseId,
+            entityId = entityA,
+            businessDate = bizDate,
+            erpProfile = SbsErpProfile.DOUZONE,
+            encoding = SbsFileEncoding.UTF8_BOM,
+            vouchers = listOf(v1, v2),
+            masterSnapshot = sampleSbsMaster(),
+            nowUtc = fixedNow,
+        )
+        val initSubmit = writeGate.submit(
+            SubmitBundle(
+                entityId = entityA,
+                actor = cfoActorA,
+                packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
+                moduleId = "SBS_TRANSFER",
+                recordType = "sbs.g3b06_init",
+                occurredOn = bizDate,
+                attributedPeriod = PeriodId("2026-11"),
+                compartmentId = "FINANCE",
+                payload = mapOf("batch_id" to b06BaseId, "manifest_sha256" to initBundle.manifest.manifestSha256.removePrefix("sha256:")),
+                queueOutboxExportKey = "$b06BaseId-KEY",
+                queueOutboxChannel = "SBS_ERP_FILE",
+            ),
+        )
+        sbsSvc.persistExportBundle(initBundle, outboxId = assertNotNull(initSubmit.outboxId))
+        // Generate a partial DELTA_RETRY for v2 only, persist it unbound, and verify reconcileAndStampWatermark rejects non-INITIAL!
+        val tag1 = initBundle.manifest.vouchers[0].shortRefTag
+        val tag2 = initBundle.manifest.vouchers[1].shortRefTag
+        val deltaBundle = SbsTransferProtocol.generateDeltaRetryBatch(
+            retryBatchId = "$b06BaseId-DELTA",
+            originalBundle = initBundle,
+            missingShortRefTags = listOf(tag2),
+            masterSnapshot = sampleSbsMaster(),
+            nowUtc = fixedNow,
+        )
+        sbsSvc.persistExportBundle(deltaBundle, outboxId = null)
+        assertEquals(
+            "ERR_SBS_INITIAL_BATCH_REQUIRED",
+            assertFailsWith<OnboardingError> {
+                sbsSvc.reconcileAndStampWatermark(
+                    originalManifest = deltaBundle.manifest,
+                    erpPostingLog = listOf(
+                        ErpPostingLogRow("ERP-G3B06-2", bizDate, ErpVoucherStatus.POSTED, 1_000_000L, 1_000_000L, 2, deltaBundle.manifest.vouchers[0].taggedMemo20ByteSafe, tag2),
+                    ),
+                    erpTrialBalance = listOf(
+                        ErpTrialBalanceEntry("50100", 1_000_000L),
+                        ErpTrialBalanceEntry("25100", -1_000_000L),
+                    ),
+                    nowUtc = fixedNow.plusSeconds(60),
+                )
+            }.code,
+        )
+        // (b) Frozen CONTRA_REVERSAL outbox (HOLD_UNWIND) MUST be rejected with ERR_OUTBOX_HOLD_UNWIND_FROZEN!
+        val dupLog = listOf(
+            ErpPostingLogRow("ERP-DUP-1A", bizDate, ErpVoucherStatus.POSTED, 1_000_000L, 1_000_000L, 2, initBundle.manifest.vouchers[0].taggedMemo20ByteSafe, tag1),
+            ErpPostingLogRow("ERP-DUP-1B", bizDate, ErpVoucherStatus.POSTED, 1_000_000L, 1_000_000L, 2, initBundle.manifest.vouchers[0].taggedMemo20ByteSafe, tag1),
+            ErpPostingLogRow("ERP-DUP-2", bizDate, ErpVoucherStatus.POSTED, 1_000_000L, 1_000_000L, 2, initBundle.manifest.vouchers[1].taggedMemo20ByteSafe, tag2),
+        )
+        val dupReport = SbsTransferProtocol.reconcilePostingLog(
+            initBundle.manifest,
+            dupLog,
+            erpTrialBalance = listOf(
+                ErpTrialBalanceEntry("50100", 3_000_000L),
+                ErpTrialBalanceEntry("25100", -3_000_000L),
+            ),
+            nowUtc = fixedNow,
+        )
+        val revBundle = SbsTransferProtocol.generateContraReversalBatch(
+            reversalBatchId = "$b06BaseId-REV",
+            originalBundle = initBundle,
+            duplicateDetails = dupReport.duplicateDetails,
+            masterSnapshot = sampleSbsMaster(),
+            nowUtc = fixedNow,
+        )
+        val revSubmit = writeGate.submit(
+            SubmitBundle(
+                entityId = entityA,
+                actor = cfoActorA,
+                packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
+                moduleId = "SBS_TRANSFER",
+                recordType = "sbs.g3b06_rev",
+                occurredOn = bizDate,
+                attributedPeriod = PeriodId("2026-11"),
+                compartmentId = "FINANCE",
+                payload = mapOf("batch_id" to revBundle.manifest.batchId, "manifest_sha256" to revBundle.manifest.manifestSha256.removePrefix("sha256:")),
+                queueOutboxExportKey = "${revBundle.manifest.batchId}-KEY",
+                queueOutboxChannel = "SBS_ERP_FILE",
+            ),
+        )
+        val revOutboxId = assertNotNull(revSubmit.outboxId)
+        sbsSvc.persistExportBundle(revBundle, outboxId = revOutboxId)
+        // Freeze the reversal outbox into HOLD_UNWIND directly via superuser.
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement("UPDATE public.outbound_dispatch_outbox SET status = 'HOLD_UNWIND' WHERE outbox_id = ?").use { ps ->
+                ps.setObject(1, revOutboxId)
+                assertEquals(1, ps.executeUpdate())
+            }
+        }
+        val revTag = revBundle.manifest.vouchers[0].shortRefTag
+        val revLog = dupLog + listOf(
+            ErpPostingLogRow("ERP-REV-1", bizDate, ErpVoucherStatus.POSTED, 1_000_000L, 1_000_000L, 2, revBundle.manifest.vouchers[0].taggedMemo20ByteSafe, revTag),
+        )
+        assertEquals(
+            "ERR_OUTBOX_HOLD_UNWIND_FROZEN",
+            assertFailsWith<OnboardingError> {
+                sbsSvc.reconcileAndStampWatermark(
+                    originalManifest = initBundle.manifest,
+                    erpPostingLog = revLog,
+                    erpTrialBalance = listOf(
+                        ErpTrialBalanceEntry("50100", 2_000_000L),
+                        ErpTrialBalanceEntry("25100", -2_000_000L),
+                    ),
+                    reversalManifests = listOf(revBundle.manifest),
+                    nowUtc = fixedNow.plusSeconds(120),
+                )
+            }.code,
+        )
+
+        // =========================================================================
+        // G3-B07: BT-17 mapping debit/credit to two zero columns on imbalanced ledger MUST quarantine!
+        // =========================================================================
+        val zeroColCsv = ("일자,문서키,계정키,적요란,Lhs,Rhs,ZeroX,ZeroY\n" +
+            "2026-11-15,D-1,50100,매입,100,0,0,0\n" +
+            "2026-11-15,D-1,25100,외상,0,80,0,0").toByteArray(StandardCharsets.UTF_8)
+        val zeroColArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3b07_zero.csv", zeroColCsv), localSalt, entityA, verifierKey = testKey)
+        val bt17Svc = Bt17UnseenSchemaService(writerPool, verifierKey = testKey)
+        val bogusZeroProvider = object : UnseenSchemaDiscoveryProvider {
+            override val providerId: String = "G3_B07_BOGUS_ZERO"
+            override fun discoverSchema(probe: Bt17SchemaProbe): Bt17SchemaDiscoveryProposal = Bt17SchemaDiscoveryProposal(
+                providerId = providerId,
+                discoveredProfileId = ErpProfileId("BT17_BOGUS_ZERO"),
+                canonicalToColumnIndex = mapOf(
+                    "date" to 0,
+                    "voucher_no" to 1,
+                    "account_code" to 2,
+                    "memo" to 3,
+                    "debit" to 6, // ZeroX = 0
+                    "credit" to 7, // ZeroY = 0
+                ),
+            )
+        }
+        assertEquals(
+            "ERR_BT17_ZERO_LEDGER_OR_UNMAPPED_AMOUNT_QUARANTINED",
+            assertFailsWith<OnboardingError> {
+                bt17Svc.discoverFreezeAndMap(
+                    entityId = entityA,
+                    artifact = zeroColArt,
+                    discoveryProvider = bogusZeroProvider,
+                    nowUtc = fixedNow,
+                )
+            }.code,
+        )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityA)
+            conn.prepareStatement(
+                "SELECT count(*) FROM onboarding.bt17_quarantine_log WHERE entity_id = ? AND reason_code = 'ERR_BT17_ZERO_LEDGER_OR_UNMAPPED_AMOUNT_QUARANTINED'",
+            ).use { ps ->
+                ps.setString(1, entityA.value)
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next() && rs.getInt(1) >= 1, "G3-B07: Zero-sum BT-17 spoof must write a quarantine row")
+                }
+            }
+            conn.commit()
+        }
+
+        // =========================================================================
+        // G3-B08: ActorRef(..., principalKeyId = null) rejected by all onboarding services!
+        // =========================================================================
+        val nullPrincipalActor = cfoActorA.copy(principalKeyId = null)
+        val cleanScanCsv = ("전표일자,전표번호,계정코드,계정과목,거래처코드,차변,대변,적요\n" +
+            "2026-11-15,V-B08,50100,상품매입,V-01,100000,0,정상\n" +
+            "2026-11-15,V-B08,25100,외상매입금,V-01,0,100000,외상").toByteArray(StandardCharsets.UTF_8)
+        val cleanScanArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3b08.csv", cleanScanCsv), localSalt, entityA, verifierKey = testKey)
+        val sw00Svc = Sw00FreeScanService(
+            writerPool = writerPool,
+            shadowScope = null,
+            executionMode = Sw00ExecutionMode.NON_SHADOW_FREE_SCAN,
+            writeGate = writeGate,
+            verifierKey = testKey,
+        )
+        assertEquals(
+            "ERR_ACTOR_NOT_SEATED_OR_EXPIRED",
+            assertFailsWith<OnboardingError> {
+                sw00Svc.executeAndPersistScan(
+                    artifact = cleanScanArt,
+                    actor = nullPrincipalActor,
+                    nowUtc = fixedNow,
+                )
+            }.code,
+        )
+        val ruleSvc = RuleReplyBatchService(writerPool, writeGate = writeGate)
+        assertEquals(
+            "ERR_ACTOR_NOT_SEATED_OR_EXPIRED",
+            assertFailsWith<OnboardingError> {
+                ruleSvc.compileApplyAndPersistAtomically(
+                    entityId = entityA,
+                    runKey = "RUN-G3B08-NULLP",
+                    replies = listOf(
+                        RatifiedRuleReply(
+                            ruleId = "R-G3B08",
+                            predicate = RuleReplyPredicate(accountCodeEquals = "50100"),
+                            actionKind = RuleReplyActionKind.ASSIGN_COST_CENTER,
+                            targetCostCenter = "CC-01",
+                            ratifiedBySeatId = cfoActorA.seatId!!,
+                            ratifiedAtUtc = fixedNow,
+                            managerReplyNoteKo = "null principal test",
+                        ),
+                    ),
+                    inputLines = listOf(
+                        NormalizedJournalLine(1, Sw00ErpProfile.DOUZONE, "V-B08", bizDate, "50100", "상품매입", "V-01", 100_000L, 0L, "매입"),
+                        NormalizedJournalLine(2, Sw00ErpProfile.DOUZONE, "V-B08", bizDate, "25100", "외상매입금", "V-01", 0L, 100_000L, "외상"),
+                    ),
+                    actor = nullPrincipalActor,
+                    nowUtc = fixedNow,
+                )
+            }.code,
+        )
+        val clusterSvc = ConventionClusterService(writerPool, writeGate = writeGate)
+        assertEquals(
+            "ERR_ACTOR_NOT_SEATED_OR_EXPIRED",
+            assertFailsWith<OnboardingError> {
+                clusterSvc.persistClusterResolution(
+                    resolution = RatifiedClusterResolution(
+                        entityId = entityA,
+                        clusterKey = "CONV_MISSING_COST_CENTER:g3b08",
+                        category = ConventionCategory.CONV_MISSING_COST_CENTER,
+                        disposition = ClusterResolutionDisposition.ACCEPT_FIRM_CONVENTION,
+                        resolvedBySeatId = cfoActorA.seatId!!,
+                        collapsedRowCount = 2,
+                        sampleDocIds = listOf("V-1"),
+                        resolvedAtUtc = fixedNow,
+                    ),
+                    actor = nullPrincipalActor,
+                )
+            }.code,
+        )
+    }
+
+    @Test
+    fun test15Round3MajorsG3M01ToG3M08AndMinorsG3m01ToG3m05LivePg18() {
+        val at = "\u0040"
+        val testKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY
+        val bizDate = LocalDate.of(2026, 11, 15)
+
+        // =========================================================================
+        // G3-M01(a)(b): PAN, Korean landline, Unicode email, post-2020 compact RRN, .rels xmlns, <rPr><rFont>,
+        //               ALPHA/2025/BETA non-collision, and sole-prop DebitKrw=1000000000.00 preservation!
+        // =========================================================================
+        val g3m01Csv = ("전표일자,전표번호,계정코드,계정과목,거래처코드,차변,대변,담당자,적요\n" +
+            "2026-11-15,V-M01,50100,상품매입,V-01,100000,0,Alpha Beta,카드 4111-1111-1111-1111 유선 02-1234-5678 메일 사용자${at}example.test 신규 2105153987654\n" +
+            "2026-11-15,V-M01,25100,외상매입금,V-01,0,100000,,코드 ALPHA/2025/BETA 정산").toByteArray(StandardCharsets.UTF_8)
+        val g3m01Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3m01.csv", g3m01Csv), localSalt, entityA, verifierKey = testKey)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(g3m01Art, verifierKey = testKey)
+        val g3m01Out = String(g3m01Art.scrubbedBytes, StandardCharsets.UTF_8)
+        assertFalse(g3m01Out.contains("4111-1111-1111-1111"), "G3-M01(a): 16-digit PAN must be scrubbed")
+        assertFalse(g3m01Out.contains("02-1234-5678"), "G3-M01(a): Korean landline must be scrubbed")
+        assertFalse(g3m01Out.contains("example.test"), "G3-M01(a): Unicode email must be scrubbed")
+        assertFalse(g3m01Out.contains("2105153987654"), "G3-M01(a): Post-2020 compact RRN must be scrubbed")
+        assertTrue(g3m01Out.contains("ALPHA/2025/BETA"), "G3-M01(b): ALPHA/2025/BETA must NOT false-match Alpha Beta")
+        assertEquals(
+            "ERR_SW00_UNREDACTED_PII_LEAK",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(g3m01Art.copy(scrubbedBytes = g3m01Csv)),
+                    verifierKey = testKey,
+                )
+            }.code,
+        )
+        // <rPr><rFont val="850412-1234561"/></rPr> + .rels bad xmlns scrubbed cleanly & rejected if forged!
+        val g3m01Xlsx = buildXlsxWithParts(
+            linkedMapOf(
+                "[Content_Types].xml" to """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>""".toByteArray(),
+                "xl/workbook.xml" to """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="S1" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>""".toByteArray(),
+                "xl/_rels/workbook.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships" xmlns:p="http://evil.invalid/850412-1234561"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>""".toByteArray(),
+                "xl/sharedStrings.xml" to """<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><r><rPr><rFont val="850412-1234561"/></rPr><t>상품매입</t></r></si></sst>""".toByteArray(),
+                "xl/worksheets/sheet1.xml" to """<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="str"><v>전표일자</v></c><c r="B1" t="str"><v>전표번호</v></c><c r="C1" t="str"><v>계정코드</v></c><c r="D1" t="str"><v>계정과목</v></c><c r="E1" t="str"><v>차변</v></c><c r="F1" t="str"><v>대변</v></c></row><row r="2"><c r="A2" t="str"><v>2026-11-15</v></c><c r="B2" t="str"><v>V-RPR</v></c><c r="C2" t="str"><v>50100</v></c><c r="D2" t="s"><v>0</v></c><c r="E2"><v>100000</v></c><c r="F2"><v>0</v></c></row></sheetData></worksheet>""".toByteArray(),
+            ),
+        )
+        val g3m01XlsxArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3m01_rpr.xlsx", g3m01Xlsx), localSalt, entityA, verifierKey = testKey)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(g3m01XlsxArt, verifierKey = testKey)
+        assertFalse(String(g3m01XlsxArt.scrubbedBytes, StandardCharsets.ISO_8859_1).contains("850412-1234561"))
+        assertEquals(
+            "ERR_SW00_UNSAFE_OOXML_PART",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(g3m01XlsxArt.copy(scrubbedBytes = g3m01Xlsx)),
+                    verifierKey = testKey,
+                )
+            }.code,
+        )
+        // XML <VendorType>개인사업자</VendorType><DebitKrw>1000000000</DebitKrw> must NOT overwrite ₩1B debit!
+        val g3m01SoleXml = """<?xml version="1.0" encoding="UTF-8"?>
+            <ErpExport erp="DOUZONE">
+              <Line>
+                <PostingDate>2026-11-15</PostingDate>
+                <VoucherNo>V-1B</VoucherNo>
+                <AccountCode>50100</AccountCode>
+                <AccountName>상품매입</AccountName>
+                <CounterpartyCode>SP-01</CounterpartyCode>
+                <VendorType>개인사업자</VendorType>
+                <DebitKrw>1000000000</DebitKrw>
+                <CreditKrw>0</CreditKrw>
+                <Memo>대규모 매입</Memo>
+              </Line>
+              <Line>
+                <PostingDate>2026-11-15</PostingDate>
+                <VoucherNo>V-1B</VoucherNo>
+                <AccountCode>25100</AccountCode>
+                <AccountName>외상매입금</AccountName>
+                <CounterpartyCode>SP-01</CounterpartyCode>
+                <DebitKrw>0</DebitKrw>
+                <CreditKrw>1000000000</CreditKrw>
+                <Memo>외상</Memo>
+              </Line>
+            </ErpExport>""".trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val g3m01SoleArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3m01_1b.xml", g3m01SoleXml), localSalt, entityA, verifierKey = testKey)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(g3m01SoleArt, verifierKey = testKey)
+        val g3m01SoleNorm = Sw00ErpNormalizer.normalizeScrubbedArtifact(g3m01SoleArt, verifierKey = testKey)
+        assertEquals(1_000_000_000L, g3m01SoleNorm.lines[0].debitKrw, "G3-M01(b): ₩1B debit in sole-prop XML line must NOT be corrupted into TOK_SOLEPROP")
+        // Also verify scrubber preserves `1000000000.00` decimal representation in DebitKrw without overwriting to TOK_SOLEPROP!
+        val g3m01SoleDecXml = String(g3m01SoleXml, StandardCharsets.UTF_8).replace(">1000000000<", ">1000000000.00<").toByteArray(StandardCharsets.UTF_8)
+        val g3m01SoleDecArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3m01_1b_dec.xml", g3m01SoleDecXml), localSalt, entityA, verifierKey = testKey)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(g3m01SoleDecArt, verifierKey = testKey)
+        assertTrue(String(g3m01SoleDecArt.scrubbedBytes, StandardCharsets.UTF_8).contains("<DebitKrw>1000000000.00</DebitKrw>"))
+
+        // =========================================================================
+        // G3-M02: Account 89990 / 급여 refused by Bt05ShadowScopeGate!
+        // =========================================================================
+        val g3m02Line = NormalizedJournalLine(1, Sw00ErpProfile.DOUZONE, "V-PAY", bizDate, "89990", "급여", "E-01", 3_000_000L, 0L, "월급여")
+        assertEquals(
+            "ERR_BT05_HR03_PAYROLL_DISABLED_VERIFIED",
+            assertFailsWith<OnboardingError> {
+                Bt05ShadowScopeGate.assertJournalLinesWithinShadowScope(Firm1ShadowScopeConfig(entityA), listOf(g3m02Line))
+            }.code,
+        )
+
+        // =========================================================================
+        // G3-M03(a)-(g): SW00 FreeScan accounting correctness + DB-authoritative resolvedClusterKeys + negative reversal!
+        // =========================================================================
+        // (a) 의제매입 skipped by WF05 (only WF36 Tier-3)
+        val deemedCsv = ("전표일자,전표번호,계정코드,계정과목,거래처코드,차변,대변,증빙구분,적요\n" +
+            "2026-11-15,V-DEEM,50100,원재료,FARM-1,1000000,0,의제매입,농산물 의제매입\n" +
+            "2026-11-15,V-DEEM,10300,보통예금,FARM-1,0,1000000,의제매입,지급").toByteArray(StandardCharsets.UTF_8)
+        val deemedArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3m03_deem.csv", deemedCsv), localSalt, entityA, verifierKey = testKey)
+        val deemedScan = Sw00FreeScanAnalyzer.analyze(deemedArt, verifierKey = testKey, nowUtc = fixedNow)
+        assertTrue(deemedScan.findings.none { it.workflowRowNo == 5 }, "G3-M03(a): Deemed-VAT voucher must NOT emit WF05 Tier-1 10% finding")
+        assertTrue(deemedScan.findings.any { it.workflowRowNo == 36 }, "G3-M03(a): Deemed-VAT voucher must emit WF36 Tier-3 finding")
+
+        // (b) & (d): Same-day duplicate AP card payouts (WF04+WF32 no ₩900k double-count on ₩600k spend) + rolling 3rd AP payout (Nov 1/7/13)
+        val wf04Wf32Csv = ("전표일자,전표번호,계정코드,계정과목,거래처코드,차변,대변,증빙구분,적요\n" +
+            "2026-11-04,V-D1,25100,외상매입금,REST-A,300000,0,법인카드,카드결제\n" +
+            "2026-11-04,V-D1,10300,보통예금,REST-A,0,300000,법인카드,출금\n" +
+            "2026-11-04,V-D2,25100,외상매입금,REST-A,300000,0,법인카드,카드결제\n" +
+            "2026-11-04,V-D2,10300,보통예금,REST-A,0,300000,법인카드,출금\n" +
+            "2026-11-07,V-D3,25100,외상매입금,SUP-ROLL,200000,0,세금계산서,정기공급\n" +
+            "2026-11-07,V-D3,10300,보통예금,SUP-ROLL,0,200000,세금계산서,이체\n" +
+            "2026-11-13,V-D4,25100,외상매입금,SUP-ROLL,200000,0,세금계산서,정기공급\n" +
+            "2026-11-13,V-D4,10300,보통예금,SUP-ROLL,0,200000,세금계산서,이체\n" +
+            "2026-11-01,V-D0,25100,외상매입금,SUP-ROLL,200000,0,세금계산서,정기공급\n" +
+            "2026-11-01,V-D0,10300,보통예금,SUP-ROLL,0,200000,세금계산서,이체").toByteArray(StandardCharsets.UTF_8)
+        val wf04Wf32Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3m03_dup.csv", wf04Wf32Csv), localSalt, entityA, verifierKey = testKey)
+        val wf04Wf32Scan = Sw00FreeScanAnalyzer.analyze(wf04Wf32Art, verifierKey = testKey, nowUtc = fixedNow)
+        assertTrue(wf04Wf32Scan.findings.any { it.workflowRowNo == 4 && it.sourceDocId == "V-D2" }, "G3-M03(b): WF04 must flag duplicate V-D2")
+        assertTrue(wf04Wf32Scan.findings.any { it.workflowRowNo == 32 && it.sourceDocId.contains("REST-A") }, "G3-M03(b): WF32 must flag same-day split billing")
+        val restATier1 = wf04Wf32Scan.findings.filter {
+            it.reportingTier == ReportingTier.TIER1_SETTLED_HARD_WON &&
+                (it.sourceDocId in setOf("V-D1", "V-D2") || it.sourceDocId.contains("REST-A"))
+        }.sumOf { it.amountKrw }
+        assertEquals(600_000L, restATier1, "G3-M03(b): WF04+WF32 combined Tier-1 ($restATier1) must equal actual ₩600k spend (no ₩900k double-count!)")
+        val rollWf04 = wf04Wf32Scan.findings.filter { it.workflowRowNo == 4 && it.sourceDocId in setOf("V-D3", "V-D4") }
+        assertEquals(2, rollWf04.size, "G3-M03(d): WF04 rolling 7-day chain (Nov 1 / Nov 7 / Nov 13) must flag BOTH Nov 7 and Nov 13")
+
+        // (c) WF29 & WF36 multi-line voucher: compliant line 1 does not suppress non-compliant line 2 on same voucher!
+        val wf29MultiCsv = ("전표일자,전표번호,계정코드,계정과목,거래처코드,차변,대변,증빙구분,하도급여부,수령일,지급일,부가세액,적요\n" +
+            "2026-11-15,V-29M,50100,외주가공비,SUB-01,100000,0,세금계산서,Y,2026-10-15,2026-11-15,,정상 하도급\n" +
+            "2026-11-15,V-29M,50100,외주가공비,SUB-01,200000,0,세금계산서,Y,2026-08-01,2026-11-15,,지연 하도급 106일\n" +
+            "2026-11-15,V-29M,10300,보통예금,SUB-01,0,300000,세금계산서,,,,,이체\n" +
+            "2026-11-15,V-36M,50100,원재료,FARM-02,104000,0,의제매입,,,,4000,농산물 의제매입 정상\n" +
+            "2026-11-15,V-36M,50100,원재료,FARM-02,208000,0,의제매입,,,,0,농산물 의제매입 누락\n" +
+            "2026-11-15,V-36M,10300,보통예금,FARM-02,0,312000,의제매입,,,,,이체").toByteArray(StandardCharsets.UTF_8)
+        val wf29Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3m03_wf29.csv", wf29MultiCsv), localSalt, entityA, verifierKey = testKey)
+        val wf29Scan = Sw00FreeScanAnalyzer.analyze(wf29Art, verifierKey = testKey, nowUtc = fixedNow)
+        assertTrue(wf29Scan.findings.any { it.workflowRowNo == 29 && it.sourceDocId == "V-29M" }, "G3-M03(c): Compliant line 1 must not suppress WF29 >60d violation on line 2")
+        assertTrue(wf29Scan.findings.any { it.workflowRowNo == 36 && it.sourceDocId == "V-36M" }, "G3-M03(c): Compliant line 1 must not suppress WF36 deemed-VAT violation on line 2")
+
+        // (e) WF16 blank bankTxRef rows reconciled individually (no +100k / -100k zero-netting!)
+        val wf16BlankCsv = ("전표일자,전표번호,계정코드,계정과목,거래처코드,차변,대변,적요\n" +
+            "2026-11-15,V-B16,50100,상품매입,V-01,50000,0,정상\n" +
+            "2026-11-15,V-B16,25100,외상매입금,V-01,0,50000,외상").toByteArray(StandardCharsets.UTF_8)
+        val wf16Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3m03_wf16.csv", wf16BlankCsv), localSalt, entityA, verifierKey = testKey)
+        val wf16Scan = Sw00FreeScanAnalyzer.analyze(
+            artifact = wf16Art,
+            bankStatements = listOf(
+                Sw00BankStatementRow("", bizDate, "CP-1", 100_000L, 0L, "입금"),
+                Sw00BankStatementRow("", bizDate, "CP-2", 0L, 100_000L, "출금"),
+            ),
+            verifierKey = testKey,
+            nowUtc = fixedNow,
+        )
+        val wf16Variance = wf16Scan.findings.filter { it.workflowRowNo == 16 }.sumOf { it.amountKrw }
+        assertEquals(200_000L, wf16Variance, "G3-M03(e): Blank bankTxRef rows +100k and -100k must NOT net to ₩0")
+
+        // (f) & (g): Caller-supplied fake resolvedClusterKeys ignored in Sw00FreeScanService; negative reversal-only ledger persists cleanly!
+        val wf37Entity = EntityId("KR-G3M03-WF37")
+        val wf37Cfo = seedEntityAndSeats(wf37Entity, seedOpenPeriod = true).first
+        val wf37Csv = ("전표일자,전표번호,계정코드,계정과목,거래처코드,차변,대변,적요\n" +
+            (1..5).joinToString("\n") { idx ->
+                "2026-11-${10 + idx},V-C$idx,83100,잡비,V-37,100000,0,공장 소모품 $idx\n" +
+                    "2026-11-${10 + idx},V-C$idx,10300,보통예금,V-37,0,100000,이체"
+            }).toByteArray(StandardCharsets.UTF_8)
+        val wf37Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3m03_wf37.csv", wf37Csv), localSalt, wf37Entity, verifierKey = testKey)
+        val sw00Svc = Sw00FreeScanService(
+            writerPool = writerPool,
+            shadowScope = null,
+            executionMode = Sw00ExecutionMode.NON_SHADOW_FREE_SCAN,
+            writeGate = writeGate,
+            verifierKey = testKey,
+        )
+        val baselineWf37 = Sw00FreeScanAnalyzer.analyze(wf37Art, verifierKey = testKey, nowUtc = fixedNow)
+        val wf37ClusterKey = assertNotNull(baselineWf37.brakeBClusters.firstOrNull()?.clusterKey)
+        assertTrue(baselineWf37.findings.any { it.workflowRowNo == 37 }, "Baseline WF37 routine cluster finding must exist")
+        val persistedWf37 = sw00Svc.executeAndPersistScan(
+            artifact = wf37Art,
+            actor = wf37Cfo,
+            resolvedClusterKeys = setOf(wf37ClusterKey), // untrusted caller-supplied suppression key NOT in DB!
+            nowUtc = fixedNow,
+        )
+        assertTrue(persistedWf37.findings.any { it.workflowRowNo == 37 }, "G3-M03(f): Unratified caller-supplied resolvedClusterKeys must NOT suppress WF37")
+        val negRevCsv = ("전표일자,전표번호,계정코드,계정과목,거래처코드,차변,대변,적요\n" +
+            "2026-11-15,V-NEG,50100,상품매입,V-01,-1000,0,역분개\n" +
+            "2026-11-15,V-NEG,25100,외상매입금,V-01,0,-1000,역분개").toByteArray(StandardCharsets.UTF_8)
+        val negRevArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3m03_neg.csv", negRevCsv), localSalt, wf37Entity, verifierKey = testKey)
+        val negRevPersisted = sw00Svc.executeAndPersistScan(
+            artifact = negRevArt,
+            actor = wf37Cfo,
+            nowUtc = fixedNow,
+        )
+        assertEquals(1_000L, negRevPersisted.financialBridge.totalDebitKrw, "G3-M03(g): Balanced negative reversal totalDebitKrw must be non-negative")
+        assertEquals(0L, negRevPersisted.financialBridge.trialBalanceDriftKrw)
+
+        // =========================================================================
+        // G3-M04(a)(b)(c) & G3-m03: OPC-UA wrapped unit_scale conflict, KST ISO date, backdate & closed occurred_on period,
+        //                           post-close byte-identical replay, and strict UTF-8 JSON decode!
+        // =========================================================================
+        val plantSvc = PlantIngestService(writerPool, writeGate = writeGate)
+        // (a) Wrapped unit_scale: {"v":0,"scale":0} vs qty_minor: {"v":125,"scale":2}
+        val wrappedScaleOpcua = """{"messageType":"ReadResponse","nodes":[{"work_order_no":"WO-1","item_id":"IT-1","lot_id":"LOT-1","timestamp":"2026-11-15T10:00:00+09:00","qty_minor":{"v":125,"scale":2},"unit_scale":{"v":0,"scale":0}}]}""".toByteArray(StandardCharsets.UTF_8)
+        assertEquals(
+            "ERR_PLANT_OPCUA_SCALE_CONFLICT",
+            assertFailsWith<OnboardingError> {
+                PlantPayloadNormalizer.normalize(
+                    PlantIngestRequest(
+                        entityId = entityA,
+                        batchId = "PLT-G3M04-SCALE",
+                        inputFormat = PlantInputFormat.OPC_UA_JSON,
+                        transportVerb = "OPCUA_READ_ONLY",
+                        sourceUri = "opc.tcp://plant.local:4840/opcua",
+                        payloadBytes = wrappedScaleOpcua,
+                        ingestedAtUtc = fixedNow,
+                    ),
+                )
+            }.code,
+        )
+        // (b) 2026-11-30T15:30:00Z -> Asia/Seoul 2026-12-01 (matches 2026-12-01T00:30:00+09:00)
+        val kstCsv = "work_order_no,occurred_on,attributed_period,item_id,lot_id,movement_kind,qty_minor,material_cost_krw\nW1,2026-11-30T15:30:00Z,2026-12,I1,L1,FINISHED_GOODS_RECEIPT,100,1000\nW2,2026-12-01T00:30:00+09:00,2026-12,I1,L2,FINISHED_GOODS_RECEIPT,100,1000".toByteArray(StandardCharsets.UTF_8)
+        val kstParsed = PlantPayloadNormalizer.normalize(
+            PlantIngestRequest(
+                entityId = entityA,
+                batchId = "PLT-G3M04-KST",
+                inputFormat = PlantInputFormat.CSV,
+                transportVerb = "READ_ONLY_FILE",
+                sourceUri = "csv://drop/g3m04.csv",
+                payloadBytes = kstCsv,
+                ingestedAtUtc = fixedNow,
+            ),
+        )
+        assertEquals(LocalDate.of(2026, 12, 1), kstParsed.second[0].occurredOn, "G3-M04(b): 2026-11-30T15:30:00Z must resolve to KST 2026-12-01")
+        assertEquals(kstParsed.second[0].occurredOn, kstParsed.second[1].occurredOn)
+        // (c) attributed_period < occurred_on month rejected with ERR_PLANT_PERIOD_BACKDATE_FORBIDDEN!
+        val backdateCsv = "work_order_no,occurred_on,attributed_period,item_id,lot_id,movement_kind,qty_minor,material_cost_krw\nW1,2026-12-01,2026-11,I1,L1,FINISHED_GOODS_RECEIPT,100,1000".toByteArray(StandardCharsets.UTF_8)
+        assertEquals(
+            "ERR_PLANT_PERIOD_BACKDATE_FORBIDDEN",
+            assertFailsWith<OnboardingError> {
+                plantSvc.ingestReadOnlyBatch(
+                    PlantIngestRequest(
+                        entityId = entityA,
+                        batchId = "PLT-G3M04-BD",
+                        inputFormat = PlantInputFormat.CSV,
+                        transportVerb = "READ_ONLY_FILE",
+                        sourceUri = "csv://drop/bd.csv",
+                        payloadBytes = backdateCsv,
+                        ingestedAtUtc = fixedNow,
+                    ),
+                )
+            }.code,
+        )
+        // (c) Unprovisioned occurred_on period (2026-10) with open attributed_period (2026-11) rejected with ERR_WR01_PERIOD_NOT_PROVISIONED,
+        //     AND explicitly CLOSED occurred_on period (2026-10) rejected with ERR_WR01_PERIOD_NOT_OPEN!
+        val octCsv = "work_order_no,occurred_on,attributed_period,item_id,lot_id,movement_kind,qty_minor,material_cost_krw\nW10,2026-10-15,2026-11,I10,L10,FINISHED_GOODS_RECEIPT,100,1000".toByteArray(StandardCharsets.UTF_8)
+        assertEquals(
+            "ERR_WR01_PERIOD_NOT_PROVISIONED",
+            assertFailsWith<OnboardingError> {
+                plantSvc.ingestReadOnlyBatch(
+                    PlantIngestRequest(
+                        entityId = entityA,
+                        batchId = "PLT-G3M04-OCT-UNPROV",
+                        inputFormat = PlantInputFormat.CSV,
+                        transportVerb = "READ_ONLY_FILE",
+                        sourceUri = "csv://drop/oct.csv",
+                        payloadBytes = octCsv,
+                        ingestedAtUtc = fixedNow,
+                    ),
+                )
+            }.code,
+        )
+        DatabasePool.preProvisionPeriods(cfg, listOf(PeriodId("2026-10")))
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement(
+                """
+                INSERT INTO public.period (row_id, entity_id, book_id, period_id, start_on, end_on, state, valid_from_seq)
+                VALUES (?, ?, 'STATUTORY', '2026-10', DATE '2026-10-01', DATE '2026-10-31', 'FILED_LOCKED', 0)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, entityA.value)
+                ps.executeUpdate()
+            }
+        }
+        assertEquals(
+            "ERR_WR01_PERIOD_NOT_OPEN",
+            assertFailsWith<OnboardingError> {
+                plantSvc.ingestReadOnlyBatch(
+                    PlantIngestRequest(
+                        entityId = entityA,
+                        batchId = "PLT-G3M04-OCT-CLOSED",
+                        inputFormat = PlantInputFormat.CSV,
+                        transportVerb = "READ_ONLY_FILE",
+                        sourceUri = "csv://drop/oct.csv",
+                        payloadBytes = octCsv,
+                        ingestedAtUtc = fixedNow,
+                    ),
+                )
+            }.code,
+        )
+        // G3-m03(a): Strict UTF-8 JSON decode rejects invalid byte 0xFF with ERR_ENCODING_CORRUPT!
+        assertEquals(
+            "ERR_ENCODING_CORRUPT",
+            assertFailsWith<OnboardingError> {
+                PlantPayloadNormalizer.normalize(
+                    PlantIngestRequest(
+                        entityId = entityA,
+                        batchId = "PLT-G3M03-BADUTF8",
+                        inputFormat = PlantInputFormat.REST_JSON,
+                        transportVerb = "GET",
+                        sourceUri = "https://plant.local/api",
+                        payloadBytes = byteArrayOf('{'.code.toByte(), 0xFF.toByte(), '}'.code.toByte()),
+                        ingestedAtUtc = fixedNow,
+                    ),
+                )
+            }.code,
+        )
+        // G3-m03(b): Byte-identical IDEMPOTENT_REPLAY succeeds even after attributed_period is FILED_LOCKED!
+        val replayEntity = EntityId("KR-G3M03-REPLAY")
+        seedEntityAndSeats(replayEntity, seedOpenPeriod = true)
+        val replayCsv = "work_order_no,occurred_on,attributed_period,item_id,lot_id,movement_kind,qty_minor,material_cost_krw\nWR1,2026-11-15,2026-11,IR1,LR1,FINISHED_GOODS_RECEIPT,100,1000".toByteArray(StandardCharsets.UTF_8)
+        val replayReq = PlantIngestRequest(
+            entityId = replayEntity,
+            batchId = "PLT-G3M03-REPLAY",
+            inputFormat = PlantInputFormat.CSV,
+            transportVerb = "READ_ONLY_FILE",
+            sourceUri = "csv://drop/rep.csv",
+            payloadBytes = replayCsv,
+            ingestedAtUtc = fixedNow,
+        )
+        val firstRes = plantSvc.ingestReadOnlyBatch(replayReq)
+        assertEquals(PlantIngestStatus.STAGED, firstRes.status)
+        DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
+            conn.autoCommit = true
+            conn.prepareStatement(
+                """
+                UPDATE public.period SET valid_to_seq = 1 WHERE entity_id = ? AND book_id = 'STATUTORY' AND period_id = '2026-11' AND valid_to_seq IS NULL
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, replayEntity.value)
+                assertEquals(1, ps.executeUpdate())
+            }
+            conn.prepareStatement(
+                """
+                INSERT INTO public.period (row_id, entity_id, book_id, period_id, start_on, end_on, state, valid_from_seq)
+                VALUES (?, ?, 'STATUTORY', '2026-11', DATE '2026-11-01', DATE '2026-11-30', 'FILED_LOCKED', 1)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, replayEntity.value)
+                ps.executeUpdate()
+            }
+        }
+        val secondRes = plantSvc.ingestReadOnlyBatch(replayReq.copy(ingestedAtUtc = fixedNow.plusSeconds(30)))
+        assertEquals(PlantIngestStatus.IDEMPOTENT_REPLAY, secondRes.status, "G3-m03: Byte-identical replay must succeed after period close")
+
+        // =========================================================================
+        // G3-M05: RuleReplyCompiler refuses SPLIT when VAT leg/vatAmountKrw exists & NFC-normalizes predicates!
+        // =========================================================================
+        val splitProg = RuleReplyCompiler.compile(
+            entityId = entityA,
+            replies = listOf(
+                RatifiedRuleReply(
+                    ruleId = "R-G3M05-SPLIT",
+                    predicate = RuleReplyPredicate(accountCodeEquals = "50100"),
+                    actionKind = RuleReplyActionKind.SPLIT_GROSS_TO_NET_AND_VAT_10PCT,
+                    vatAccountCode = "13500",
+                    vatAccountName = "부가세대급금",
+                    ratifiedBySeatId = cfoActorA.seatId!!,
+                    ratifiedAtUtc = fixedNow,
+                    managerReplyNoteKo = "중복 부가세 분리 방지",
+                ),
+            ),
+        )
+        assertEquals(
+            "ERR_RULE_REPLY_CANNOT_SPLIT_LINE",
+            assertFailsWith<OnboardingError> {
+                RuleReplyCompiler.applyBatchDeterministic(
+                    splitProg,
+                    "RUN-G3M05-EXISTING-VAT",
+                    listOf(
+                        NormalizedJournalLine(1, Sw00ErpProfile.DOUZONE, "V-HASVAT", bizDate, "50100", "상품매입", "V-01", 100_000L, 0L, "매입"),
+                        NormalizedJournalLine(2, Sw00ErpProfile.DOUZONE, "V-HASVAT", bizDate, "13500", "부가세대급금", "V-01", 10_000L, 0L, "부가세"),
+                        NormalizedJournalLine(3, Sw00ErpProfile.DOUZONE, "V-HASVAT", bizDate, "25100", "외상매입금", "V-01", 0L, 110_000L, "외상"),
+                    ),
+                )
+            }.code,
+        )
+        assertEquals(
+            "ERR_RULE_REPLY_CANNOT_SPLIT_LINE",
+            assertFailsWith<OnboardingError> {
+                RuleReplyCompiler.applyBatchDeterministic(
+                    splitProg,
+                    "RUN-G3M05-VATAMT",
+                    listOf(
+                        NormalizedJournalLine(1, Sw00ErpProfile.DOUZONE, "V-VATAMT", bizDate, "50100", "상품매입", "V-01", 110_000L, 0L, "매입", vatAmountKrw = 10_000L),
+                        NormalizedJournalLine(2, Sw00ErpProfile.DOUZONE, "V-VATAMT", bizDate, "25100", "외상매입금", "V-01", 0L, 110_000L, "외상"),
+                    ),
+                )
+            }.code,
+        )
+        val nfdMemo = java.text.Normalizer.normalize("한빛정밀", java.text.Normalizer.Form.NFD)
+        val nfcMemo = java.text.Normalizer.normalize("한빛정밀", java.text.Normalizer.Form.NFC)
+        assertNotEquals(nfdMemo, nfcMemo)
+        val nfdProg = RuleReplyCompiler.compile(
+            entityId = entityA,
+            replies = listOf(
+                RatifiedRuleReply(
+                    ruleId = "R-G3M05-NFD",
+                    predicate = RuleReplyPredicate(memoContains = nfdMemo),
+                    actionKind = RuleReplyActionKind.ASSIGN_COST_CENTER,
+                    targetCostCenter = "CC-NFC",
+                    ratifiedBySeatId = cfoActorA.seatId!!,
+                    ratifiedAtUtc = fixedNow,
+                    managerReplyNoteKo = "NFC 정규화",
+                ),
+            ),
+        )
+        val nfcProg = RuleReplyCompiler.compile(
+            entityId = entityA,
+            replies = listOf(
+                RatifiedRuleReply(
+                    ruleId = "R-G3M05-NFD",
+                    predicate = RuleReplyPredicate(memoContains = nfcMemo),
+                    actionKind = RuleReplyActionKind.ASSIGN_COST_CENTER,
+                    targetCostCenter = "CC-NFC",
+                    ratifiedBySeatId = cfoActorA.seatId!!,
+                    ratifiedAtUtc = fixedNow,
+                    managerReplyNoteKo = "NFC 정규화",
+                ),
+            ),
+        )
+        assertEquals(nfcProg.programSha256, nfdProg.programSha256, "G3-M05: NFD & NFC predicates must compile to identical programSha256")
+        val nfdApply = RuleReplyCompiler.applyBatchDeterministic(
+            nfdProg,
+            "RUN-G3M05-NFC",
+            listOf(
+                NormalizedJournalLine(1, Sw00ErpProfile.DOUZONE, "V-NFC", bizDate, "50100", "상품매입", "V-01", 100_000L, 0L, nfcMemo),
+                NormalizedJournalLine(2, Sw00ErpProfile.DOUZONE, "V-NFC", bizDate, "25100", "외상매입금", "V-01", 0L, 100_000L, "외상"),
+            ),
+        )
+        assertEquals("CC-NFC", nfdApply.allOutputLines[0].costCenter, "G3-M05: NFD-authored predicate must match NFC line")
+
+        // =========================================================================
+        // G3-M06: Crash recovery after outboxFinalize reuses receipt reconcile_id in sbs_reconciliation_run!
+        // =========================================================================
+        val sbsSvc = SbsErpTransferService(writerPool, writeGate)
+        val recBatchId = "SBS-G3M06-${UUID.randomUUID().toString().take(8)}"
+        val recBundle = SbsTransferProtocol.exportDailyBatch(
+            batchId = recBatchId,
+            entityId = entityA,
+            businessDate = bizDate,
+            erpProfile = SbsErpProfile.DOUZONE,
+            encoding = SbsFileEncoding.UTF8_BOM,
+            vouchers = listOf(sampleSbsVoucher(eventId = UUID.randomUUID())),
+            masterSnapshot = sampleSbsMaster(),
+            nowUtc = fixedNow,
+        )
+        val recSubmit = writeGate.submit(
+            SubmitBundle(
+                entityId = entityA,
+                actor = cfoActorA,
+                packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
+                moduleId = "SBS_TRANSFER",
+                recordType = "sbs.g3m06",
+                occurredOn = bizDate,
+                attributedPeriod = PeriodId("2026-11"),
+                compartmentId = "FINANCE",
+                payload = mapOf("batch_id" to recBatchId, "manifest_sha256" to recBundle.manifest.manifestSha256.removePrefix("sha256:")),
+                queueOutboxExportKey = "$recBatchId-KEY",
+                queueOutboxChannel = "SBS_ERP_FILE",
+            ),
+        )
+        val recOutboxId = assertNotNull(recSubmit.outboxId)
+        sbsSvc.persistExportBundle(recBundle, outboxId = recOutboxId)
+        // Simulate crash AFTER outboxFinalize(DISPATCHED) with a persisted receipt reconcile_id, BEFORE sbs_reconciliation_run insert!
+        val expectedReceiptReconcileId = UUID.randomUUID()
+        val recClaim = assertNotNull(
+            generateSequence { writeGate.outboxClaim(entityA, "sbs-g3m06-worker") }
+                .take(30)
+                .firstOrNull { it.outboxId == recOutboxId },
+        )
+        writeGate.outboxFinalize(
+            outboxId = recClaim.outboxId,
+            workerId = recClaim.claimedBy,
+            dispatchAttempts = recClaim.dispatchAttempts,
+            finalStatus = "DISPATCHED",
+            vendorReceipt = linkedMapOf(
+                "reconcile_id" to expectedReceiptReconcileId.toString(),
+                "batch_id" to recBatchId,
+                "status" to "RECONCILED_CLEAN",
+                "watermark_utc" to fixedNow.toString(),
+            ),
+        )
+        val recTag = recBundle.manifest.vouchers[0].shortRefTag
+        val recoveredReport = sbsSvc.reconcileAndStampWatermark(
+            originalManifest = recBundle.manifest,
+            erpPostingLog = listOf(
+                ErpPostingLogRow("ERP-G3M06", bizDate, ErpVoucherStatus.POSTED, 1_000_000L, 1_000_000L, 2, recBundle.manifest.vouchers[0].taggedMemo20ByteSafe, recTag),
+            ),
+            erpTrialBalance = listOf(
+                ErpTrialBalanceEntry("50100", 1_000_000L),
+                ErpTrialBalanceEntry("25100", -1_000_000L),
+            ),
+            outboxClaim = recClaim,
+            nowUtc = fixedNow.plusSeconds(90),
+        )
+        assertEquals(expectedReceiptReconcileId, recoveredReport.reconcileId, "G3-M06: Crash recovery must reuse vendor_receipt_json.reconcile_id")
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityA)
+            conn.prepareStatement("SELECT reconcile_id FROM onboarding.sbs_reconciliation_run WHERE entity_id = ? AND batch_id = ?").use { ps ->
+                ps.setString(1, entityA.value)
+                ps.setString(2, recBatchId)
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals(expectedReceiptReconcileId, rs.getObject(1, UUID::class.java), "G3-M06: Persisted sbs_reconciliation_run.reconcile_id must match receipt")
+                }
+            }
+            conn.commit()
+        }
+
+        // =========================================================================
+        // G3-M07(a)-(e): Duplicate XLSX cell coord r, strict timestamp suffix, date1904 epoch,
+        //                dated PAGE 21 preservation, and currency-only KRW rejection!
+        // =========================================================================
+        val dupCellXlsx = buildXlsxWithParts(
+            linkedMapOf(
+                "[Content_Types].xml" to """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>""".toByteArray(),
+                "xl/workbook.xml" to """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="S1" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>""".toByteArray(),
+                "xl/_rels/workbook.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>""".toByteArray(),
+                "xl/worksheets/sheet1.xml" to """<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="str"><v>전표일자</v></c><c r="A1" t="str"><v>중복</v></c></row></sheetData></worksheet>""".toByteArray(),
+            ),
+        )
+        assertEquals(
+            "ERR_SW00_DUPLICATE_XLSX_CELL",
+            assertFailsWith<OnboardingError> { Sw00ErpNormalizer.readXlsxAllRowsWithMetaInternal(dupCellXlsx) }.code,
+        )
+        assertNull(Sw00ErpNormalizer.parseFlexibleDate("2024-02-29Tgarbage"), "G3-M07(b): Garbage timestamp suffix must be rejected")
+        assertNull(Sw00ErpNormalizer.parseFlexibleDate("2026-11-16 invalid"), "G3-M07(b): Invalid space suffix must be rejected")
+        assertEquals(LocalDate.of(2026, 11, 16), Sw00ErpNormalizer.parseFlexibleDate("2026-11-16T09:30:00+09:00"))
+        // (c) date1904="1" epoch (serial 44879 = 1904-01-01 + 44879 days = 2026-11-15)
+        val epoch1904Xlsx = buildXlsxWithParts(
+            linkedMapOf(
+                "[Content_Types].xml" to """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>""".toByteArray(),
+                "xl/workbook.xml" to """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><workbookPr date1904="1"/><sheets><sheet name="S1" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>""".toByteArray(),
+                "xl/_rels/workbook.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>""".toByteArray(),
+                "xl/worksheets/sheet1.xml" to """<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="str"><v>전표일자</v></c><c r="B1" t="str"><v>전표번호</v></c><c r="C1" t="str"><v>계정코드</v></c><c r="D1" t="str"><v>계정과목</v></c><c r="E1" t="str"><v>거래처코드</v></c><c r="F1" t="str"><v>차변</v></c><c r="G1" t="str"><v>대변</v></c><c r="H1" t="str"><v>적요</v></c></row><row r="2"><c r="A2"><v>44879</v></c><c r="B2" t="str"><v>V-1904</v></c><c r="C2" t="str"><v>50100</v></c><c r="D2" t="str"><v>상품매입</v></c><c r="E2" t="str"><v>V-01</v></c><c r="F2"><v>100000</v></c><c r="G2"><v>0</v></c><c r="H2" t="str"><v>Mac Excel</v></c></row><row r="3"><c r="A3"><v>44879</v></c><c r="B3" t="str"><v>V-1904</v></c><c r="C3" t="str"><v>25100</v></c><c r="D3" t="str"><v>외상매입금</v></c><c r="E3" t="str"><v>V-01</v></c><c r="F3"><v>0</v></c><c r="G3"><v>100000</v></c><c r="H3" t="str"><v>Mac Excel</v></c></row></sheetData></worksheet>""".toByteArray(),
+            ),
+        )
+        val epoch1904Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3m07_1904.xlsx", epoch1904Xlsx), localSalt, entityA, verifierKey = testKey)
+        val epoch1904Norm = Sw00ErpNormalizer.normalizeScrubbedArtifact(epoch1904Art, verifierKey = testKey)
+        assertEquals(LocalDate.of(2026, 11, 15), epoch1904Norm.lines[0].postingDate, "G3-M07(c): date1904=1 serial 44879 must resolve to 2026-11-15")
+        // (d) Dated row with PAGE 21 in col 0/1 preserved!
+        val page21Csv = ("전표번호,전표일자,계정코드,계정과목,거래처코드,차변,대변,적요\n" +
+            "PAGE 21,2026-11-15,50100,상품매입,V-01,100000,0,정상\n" +
+            "PAGE 21,2026-11-15,25100,외상매입금,V-01,0,100000,외상").toByteArray(StandardCharsets.UTF_8)
+        val page21Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("g3m07_page21.csv", page21Csv), localSalt, entityA, verifierKey = testKey)
+        val page21Norm = Sw00ErpNormalizer.normalizeScrubbedArtifact(page21Art, verifierKey = testKey)
+        assertEquals(2, page21Norm.lines.size, "G3-M07(d): Dated PAGE 21 posting rows must NOT be dropped as page breaks")
+        // (e) Currency-only token with no digits fails closed!
+        assertEquals(
+            "ERR_INVALID_INTEGER_AMOUNT",
+            assertFailsWith<OnboardingError> { Sw00ErpNormalizer.parseStrictIntegerKrw("KRW", "debit") }.code,
+        )
+
+        // =========================================================================
+        // G3-M08(a)(b)(c): V004->V005 upgrade: rogue legacy cross-tenant outbox gets FALSE (owner unblocked),
+        //                  newest bt17_discovered_mapper gets TRUE, and RED finding detail_json nonzero KRW blocked!
+        // =========================================================================
+        val g3m08Db = "os_g3m08_v004_v005_test"
+        val g3m08Cfg = baseCfg.copy(database = g3m08Db)
+        DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
+            conn.autoCommit = true
+            conn.createStatement().use { st ->
+                st.execute("DROP DATABASE IF EXISTS $g3m08Db WITH (FORCE)")
+                st.execute("CREATE DATABASE $g3m08Db")
+            }
+        }
+        try {
+            DatabasePool.bootstrapSchemaAndRoles(g3m08Cfg, resetSchemas = false)
+            DatabasePool.preProvisionPeriods(g3m08Cfg, listOf(PeriodId("2026-11")))
+            val v1To4 = OnboardingDatabaseBootstrap.applyForwardMigrations(g3m08Cfg, targetMaxVersion = 4)
+            assertEquals(4, v1To4.currentVersion)
+
+            val g3Pool = DatabasePool.createPool(g3m08Cfg, g3m08Cfg.writerRole, g3m08Cfg.writerPassword, "g3m08-w", maxPoolSize = 4)
+            try {
+                val ownerEnt = EntityId("KR-G3M08-OWNER")
+                val rogueEnt = EntityId("KR-G3M08-ROGUE")
+                val ownerOutboxId = UUID.randomUUID()
+                val olderMapperId = UUID.randomUUID()
+                val newerMapperId = UUID.randomUUID()
+                val dupFp = "sha256:g3m08-dup-fp"
+                DriverManager.getConnection(g3m08Cfg.jdbcUrl(), g3m08Cfg.superUser, g3m08Cfg.superPassword).use { conn ->
+                    conn.autoCommit = false
+                    // Seed an outbox owned by ownerEnt, and a ROGUE legacy V004 sbs_export_batch row owned by rogueEnt pointing to ownerOutboxId!
+                    conn.prepareStatement(
+                        """
+                        INSERT INTO public.outbound_dispatch_outbox (
+                            outbox_id, entity_id, export_batch_key, target_channel, payload_sha256, status
+                        ) VALUES (?, ?, 'SBS-OWNER-EXACT', 'SBS_ERP_FILE', 'sha256:p', 'QUEUED')
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setObject(1, ownerOutboxId); ps.setString(2, ownerEnt.value); ps.executeUpdate()
+                    }
+                    conn.prepareStatement(
+                        """
+                        INSERT INTO onboarding.sbs_export_batch (
+                            batch_id, entity_id, business_date, batch_kind, erp_profile, encoding_name,
+                            voucher_count, line_count, total_debit_krw, total_credit_krw,
+                            payload_sha256, manifest_sha256, manifest_json, outbox_id, created_at_utc
+                        ) VALUES ('SBS-ROGUE-LEGACY', ?, DATE '2026-11-15', 'INITIAL', 'DOUZONE', 'UTF8_BOM',
+                                  1, 2, 100000, 100000, 'sha256:r', 'sha256:r', '{}'::jsonb, ?, TIMESTAMPTZ '2026-11-10T00:00:00Z')
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setString(1, rogueEnt.value); ps.setObject(2, ownerOutboxId); ps.executeUpdate()
+                    }
+                    // Seed 2 legacy bt17_discovered_mapper rows (older & newer) with same header fingerprint!
+                    for ((mid, prof, ts) in listOf(
+                        Triple(olderMapperId, "BT17_DUP_OLD", "2026-11-01T00:00:00Z"),
+                        Triple(newerMapperId, "BT17_DUP_NEW", "2026-11-15T00:00:00Z"),
+                    )) {
+                        conn.prepareStatement(
+                            """
+                            INSERT INTO onboarding.bt17_discovered_mapper (
+                                mapper_id, entity_id, erp_profile, input_format, header_fingerprint_sha256,
+                                discovery_provider_id, column_map_json, mapper_sha256, frozen_at_utc
+                            ) VALUES (?, ?, ?, 'CSV', ?, 'LEGACY_V004', '{"posting_date":0}'::jsonb, ?, ?::timestamptz)
+                            """.trimIndent(),
+                        ).use { ps ->
+                            ps.setObject(1, mid); ps.setString(2, ownerEnt.value); ps.setString(3, prof)
+                            ps.setString(4, dupFp); ps.setString(5, "sha256:$mid"); ps.setString(6, ts); ps.executeUpdate()
+                        }
+                    }
+                    conn.commit()
+                }
+                // Apply V005 upgrade!
+                OnboardingDatabaseBootstrap.applyForwardMigrations(g3m08Cfg)
+                // (a) Verify rogue legacy cross-tenant row got v005_unique_enforced = FALSE, so rightful owner CAN bind ownerOutboxId!
+                DriverManager.getConnection(g3m08Cfg.jdbcUrl(), g3m08Cfg.superUser, g3m08Cfg.superPassword).use { conn ->
+                    conn.autoCommit = true
+                    conn.prepareStatement("SELECT v005_unique_enforced FROM onboarding.sbs_export_batch WHERE batch_id = 'SBS-ROGUE-LEGACY'").use { ps ->
+                        ps.executeQuery().use { rs ->
+                            assertTrue(rs.next())
+                            assertFalse(rs.getBoolean(1), "G3-M08(a): Rogue cross-tenant legacy sbs_export_batch must have v005_unique_enforced = FALSE")
+                        }
+                    }
+                    conn.prepareStatement("SELECT mapper_id, v005_unique_enforced FROM onboarding.bt17_discovered_mapper WHERE entity_id = ?").use { ps ->
+                        ps.setString(1, ownerEnt.value)
+                        ps.executeQuery().use { rs ->
+                            val flags = mutableMapOf<UUID, Boolean>()
+                            while (rs.next()) flags[rs.getObject(1, UUID::class.java)] = rs.getBoolean(2)
+                            assertEquals(true, flags[newerMapperId], "G3-M08(b): Newest legacy bt17_discovered_mapper must get v005_unique_enforced = TRUE")
+                            assertEquals(false, flags[olderMapperId], "G3-M08(b): Older duplicate bt17_discovered_mapper must get v005_unique_enforced = FALSE")
+                        }
+                    }
+                }
+                // Rightful owner binds ownerOutboxId with exact key 'SBS-OWNER-EXACT' (G3-M08(a) + G3-m04!)
+                g3Pool.connection.use { conn ->
+                    conn.autoCommit = false
+                    OnboardingDatabaseBootstrap.setLocalEntityContext(conn, ownerEnt)
+                    // G3-m04: Unlinked outbox with key 'SBS-OWNER-EXACT' must REJECT shorter batch_id 'SBS-OWNER'!
+                    val spM04 = conn.setSavepoint("sp_g3m04")
+                    val m04Err = assertFailsWith<PSQLException> {
+                        conn.prepareStatement(
+                            """
+                            INSERT INTO onboarding.sbs_export_batch (
+                                batch_id, entity_id, business_date, batch_kind, erp_profile, encoding_name,
+                                voucher_count, line_count, total_debit_krw, total_credit_krw,
+                                payload_sha256, manifest_sha256, manifest_json, outbox_id, created_at_utc
+                            ) VALUES ('SBS-OWNER', ?, DATE '2026-11-15', 'INITIAL', 'DOUZONE', 'UTF8_BOM',
+                                      1, 2, 100000, 100000, 'sha256:o', 'sha256:o', '{}'::jsonb, ?, now())
+                            """.trimIndent(),
+                        ).use { ps ->
+                            ps.setString(1, ownerEnt.value); ps.setObject(2, ownerOutboxId); ps.executeUpdate()
+                        }
+                    }
+                    assertEquals("23514", m04Err.sqlState, "G3-m04: Unlinked outbox must require exact export_batch_key == batch_id")
+                    conn.rollback(spM04)
+
+                    // Exact key 'SBS-OWNER-EXACT' succeeds for rightful owner despite rogue legacy row!
+                    conn.prepareStatement(
+                        """
+                        INSERT INTO onboarding.sbs_export_batch (
+                            batch_id, entity_id, business_date, batch_kind, erp_profile, encoding_name,
+                            voucher_count, line_count, total_debit_krw, total_credit_krw,
+                            payload_sha256, manifest_sha256, manifest_json, outbox_id, created_at_utc
+                        ) VALUES ('SBS-OWNER-EXACT', ?, DATE '2026-11-15', 'INITIAL', 'DOUZONE', 'UTF8_BOM',
+                                  1, 2, 100000, 100000, 'sha256:o', 'sha256:o', '{}'::jsonb, ?, now())
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setString(1, ownerEnt.value); ps.setObject(2, ownerOutboxId); ps.executeUpdate()
+                    }
+                    conn.commit()
+                }
+            } finally {
+                g3Pool.close()
+            }
+        } finally {
+            runCatching {
+                DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
+                    conn.autoCommit = true
+                    conn.createStatement().use { it.execute("DROP DATABASE IF EXISTS $g3m08Db WITH (FORCE)") }
+                }
+            }
+        }
+        // G3-M08(c): RED Tier-1 finding with amount_krw = 0 AND detail_json = {"recoverable_krw": 500000} rejected with 23514!
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityA)
+            val redScanId = UUID.randomUUID()
+            val redCertId = UUID.randomUUID()
+            conn.prepareStatement(
+                """
+                INSERT INTO onboarding.sw00_zero_pii_certificate (
+                    cert_id, entity_id, scan_id, input_format, erp_profile, input_sha256,
+                    scrubbed_output_sha256, redaction_counts_json, total_redactions,
+                    residual_leak_count, pipa_basis, certificate_sha256, created_at_utc
+                ) VALUES (?, ?, ?, 'CSV', 'DOUZONE', 'sha256:i', 'sha256:s', '{}'::jsonb, 0, 0, 'PIPA_58_2_LOCAL_ZERO_PII', 'sha256:c', now())
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, redCertId); ps.setString(2, entityA.value); ps.setObject(3, redScanId); ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                """
+                INSERT INTO onboarding.sw00_scan_run (
+                    scan_id, entity_id, erp_profile, zero_pii_cert_id, audience_roles,
+                    public_privacy_policy_edit_required, bouncer_tier, abstained_for_lumped_books,
+                    joinable_rate_bps, lumped_summary_rate_bps, unexplained_residual_rate_bps,
+                    total_voucher_count, total_line_count, total_debit_krw, total_credit_krw,
+                    trial_balance_drift_krw, tier1_settled_hard_won_krw, tier2_working_capital_krw,
+                    tier3_control_exposure_krw, tier4_statement_bridge_krw, ebit_krw,
+                    working_capital_net_krw, workflows_executed_count, scorecard_sha256, created_at_utc
+                ) VALUES (?, ?, 'DOUZONE', ?, ARRAY['CFO'], FALSE, 'RED', TRUE,
+                          0, 0, 0, 1, 2, 1000, 1000, 0, 0, 0, 0, 0, 0, 0, 12, 'sha256:r', now())
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, redScanId); ps.setString(2, entityA.value); ps.setObject(3, redCertId); ps.executeUpdate()
+            }
+            val spRedDet = conn.setSavepoint("sp_g3m08_red_detail")
+            val redDetErr = assertFailsWith<PSQLException> {
+                conn.prepareStatement(
+                    """
+                    INSERT INTO onboarding.sw00_diagnostic_finding (
+                        finding_id, scan_id, entity_id, workflow_row_no, workflow_code,
+                        reporting_tier, source_doc_id, amount_krw, lag_days,
+                        is_misconduct_or_statutory, collapsed_by_brake_b, brake_b_cluster_key,
+                        detail_json, created_at_utc
+                    ) VALUES (?, ?, ?, 5, 'WF05_LEAK', 'TIER1_SETTLED_HARD_WON', 'V-RED', 0, NULL, FALSE, FALSE, NULL, '{"recoverable_krw": 500000}'::jsonb, now())
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, UUID.randomUUID()); ps.setObject(2, redScanId); ps.setString(3, entityA.value); ps.executeUpdate()
+                }
+            }
+            assertEquals("23514", redDetErr.sqlState, "G3-M08(c): RED finding with amount_krw=0 and nonzero detail_json.recoverable_krw must fail with 23514")
+            conn.rollback(spRedDet)
+            conn.rollback()
+        }
+
+        // =========================================================================
+        // G3-m01, G3-m02, G3-m05: SQL comment stripping, trimmed clusterKey persistence, and unpadded artifact.fileName!
+        // =========================================================================
+        // G3-m01: Commented DROP SCHEMA ignored; inline comment-split DROP /* x */ SCHEMA caught!
+        val safeCommentSql = "-- DROP SCHEMA public;\nSELECT 1;"
+        val strippedSafe = SqlMigrationBootstrap.stripSqlComments(safeCommentSql)
+        assertFalse(strippedSafe.contains("DROP SCHEMA"), "G3-m01: Commented DDL must be stripped before scanning")
+        val sneakySql = "DROP /* bypass */ SCHEMA public;"
+        val strippedSneaky = SqlMigrationBootstrap.stripSqlComments(sneakySql)
+        assertTrue(Regex("""\bDROP\s+SCHEMA\b""", RegexOption.IGNORE_CASE).containsMatchIn(strippedSneaky), "G3-m01: Inline comment-split DROP /* bypass */ SCHEMA must be caught")
+
+        // G3-m02: ConventionClusterService persists trimmed clusterKey consistently!
+        val clusterSvc = ConventionClusterService(writerPool, writeGate = writeGate)
+        val rawPaddedKey = "  CONV_MISSING_COST_CENTER:g3m02_${UUID.randomUUID().toString().take(6)}  "
+        val resSha1 = clusterSvc.persistClusterResolution(
+            resolution = RatifiedClusterResolution(
+                entityId = entityA,
+                clusterKey = rawPaddedKey,
+                category = ConventionCategory.CONV_MISSING_COST_CENTER,
+                disposition = ClusterResolutionDisposition.ACCEPT_FIRM_CONVENTION,
+                resolvedBySeatId = cfoActorA.seatId!!,
+                collapsedRowCount = 3,
+                sampleDocIds = listOf("V-G3M02"),
+                resolvedAtUtc = fixedNow,
+            ),
+            actor = cfoActorA,
+        )
+        val resSha2 = clusterSvc.persistClusterResolution(
+            resolution = RatifiedClusterResolution(
+                entityId = entityA,
+                clusterKey = rawPaddedKey.trim(),
+                category = ConventionCategory.CONV_MISSING_COST_CENTER,
+                disposition = ClusterResolutionDisposition.ACCEPT_FIRM_CONVENTION,
+                resolvedBySeatId = cfoActorA.seatId!!,
+                collapsedRowCount = 3,
+                sampleDocIds = listOf("V-G3M02"),
+                resolvedAtUtc = fixedNow,
+            ),
+            actor = cfoActorA,
+        )
+        assertEquals(resSha1, resSha2, "G3-m02: Trimmed repeat lookup must return identical digest")
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityA)
+            conn.prepareStatement("SELECT cluster_key FROM onboarding.convention_cluster_rule WHERE entity_id = ? AND cluster_key = ?").use { ps ->
+                ps.setString(1, entityA.value)
+                ps.setString(2, rawPaddedKey.trim())
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next(), "G3-m02: Persisted cluster_key must be trimmed in PG18")
+                    assertEquals(rawPaddedKey.trim(), rs.getString(1))
+                }
+            }
+            conn.commit()
+        }
+
+        // G3-m05: Leading/trailing whitespace in artifact.fileName fails closed!
+        assertEquals(
+            "ERR_SW00_CERT_TAMPER_DETECTED",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(g3m01Art.copy(fileName = " ${g3m01Art.fileName} "), verifierKey = testKey)
+            }.code,
+        )
+    }
 }

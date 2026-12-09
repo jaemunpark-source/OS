@@ -8,12 +8,18 @@ import kr.ai.os.core.Layer0Error
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.SourceChannel
 import kr.ai.os.core.WriteGate
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.sql.Date
 import java.sql.Timestamp
 import java.text.Normalizer
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 
@@ -496,10 +502,11 @@ object PlantPayloadNormalizer {
             }
             val plantCode = cell(cols, "plant_code", "plant").ifBlank { "PLANT-01" }
             val lineCode = cell(cols, "line_code", "line")
-            val occurredOn = Sw00ErpNormalizer.parseFlexibleDate(cell(cols, "occurred_on", "production_date", "date"))
-                ?: throw OnboardingError("ERR_PLANT_INVALID_DATE", "Invalid occurred_on at CSV line $lineNo")
-            val periodRaw = cell(cols, "attributed_period", "period").ifBlank { occurredOn.format(PERIOD_FMT) }
+            val occurredOn = parsePlantOccurredDateKst(cell(cols, "occurred_on", "production_date", "date"), "CSV line $lineNo")
+            val occurredPeriod = PeriodId(occurredOn.format(PERIOD_FMT))
+            val periodRaw = cell(cols, "attributed_period", "period").ifBlank { occurredPeriod.value }
             val period = PeriodId(periodRaw)
+            assertNoPeriodBackdate(occurredPeriod, period, "CSV line $lineNo")
             val itemId = cell(cols, "item_id", "sku_code", "item_code").ifBlank {
                 throw OnboardingError("ERR_PLANT_MISSING_FIELD", "Missing item_id at CSV line $lineNo")
             }
@@ -593,9 +600,10 @@ object PlantPayloadNormalizer {
             val workOrder = requireText(rec, "work_order_no", lineNo)
             val plantCode = rec.path("plant_code").asText(defaultPlant).ifBlank { defaultPlant }
             val lineCode = rec.path("line_code").asText("")
-            val occurredOn = Sw00ErpNormalizer.parseFlexibleDate(requireText(rec, "occurred_on", lineNo))
-                ?: throw OnboardingError("ERR_PLANT_INVALID_DATE", "Invalid occurred_on at REST record #$lineNo")
-            val period = PeriodId(rec.path("attributed_period").asText(occurredOn.format(PERIOD_FMT)))
+            val occurredOn = parsePlantOccurredDateKst(requireText(rec, "occurred_on", lineNo), "REST record #$lineNo")
+            val occurredPeriod = PeriodId(occurredOn.format(PERIOD_FMT))
+            val period = PeriodId(rec.path("attributed_period").asText(occurredPeriod.value))
+            assertNoPeriodBackdate(occurredPeriod, period, "REST record #$lineNo")
             val itemId = requireText(rec, "item_id", lineNo)
             val lotId = requireText(rec, "lot_id", lineNo)
             val parentLot = rec.path("parent_lot_id").takeIf { !it.isMissingNode && !it.isNull && it.asText().isNotBlank() }?.asText()
@@ -675,11 +683,13 @@ object PlantPayloadNormalizer {
                 ?: throw OnboardingError("ERR_PLANT_MISSING_FIELD", "OPC-UA message #$lineNo missing work_order_no")
             val plantCode = values["plant_code"] ?: defaultPlant
             val lineCode = values["line_code"] ?: ""
-            val occurredRaw = values["occurred_on"] ?: values["timestamp"]?.take(10)
+            // G3-M04(b): Parse full ISO-8601 timestamp into Asia/Seoul (KST) local date instead of naive `.take(10)`.
+            val occurredRaw = values["occurred_on"] ?: values["timestamp"]
                 ?: throw OnboardingError("ERR_PLANT_INVALID_DATE", "OPC-UA message #$lineNo missing occurred_on/timestamp")
-            val occurredOn = Sw00ErpNormalizer.parseFlexibleDate(occurredRaw)
-                ?: throw OnboardingError("ERR_PLANT_INVALID_DATE", "Invalid date '$occurredRaw' in OPC-UA message #$lineNo")
-            val period = PeriodId(values["attributed_period"] ?: occurredOn.format(PERIOD_FMT))
+            val occurredOn = parsePlantOccurredDateKst(occurredRaw, "OPC-UA message #$lineNo")
+            val occurredPeriod = PeriodId(occurredOn.format(PERIOD_FMT))
+            val period = PeriodId(values["attributed_period"] ?: occurredPeriod.value)
+            assertNoPeriodBackdate(occurredPeriod, period, "OPC-UA message #$lineNo")
             val itemId = values["item_id"] ?: values["sku"]
                 ?: throw OnboardingError("ERR_PLANT_MISSING_FIELD", "OPC-UA message #$lineNo missing item_id")
             val lotId = values["lot_id"] ?: values["lot"]
@@ -743,8 +753,58 @@ object PlantPayloadNormalizer {
         return out
     }
 
+    private val KST_ZONE: ZoneId = ZoneId.of("Asia/Seoul")
+
+    private fun parsePlantOccurredDateKst(raw: String, context: String): LocalDate {
+        val s = CanonicalJson.normalizeNfc(raw).trim()
+        if (s.isEmpty()) {
+            throw OnboardingError("ERR_PLANT_INVALID_DATE", "Missing occurred_on/timestamp at $context")
+        }
+        if (s.contains('T') || s.contains('t')) {
+            return try {
+                OffsetDateTime.parse(s).atZoneSameInstant(KST_ZONE).toLocalDate()
+            } catch (_: java.time.format.DateTimeParseException) {
+                try {
+                    Instant.parse(s).atZone(KST_ZONE).toLocalDate()
+                } catch (_: java.time.format.DateTimeParseException) {
+                    try {
+                        LocalDateTime.parse(s).toLocalDate()
+                    } catch (ex: java.time.format.DateTimeParseException) {
+                        throw OnboardingError("ERR_PLANT_INVALID_DATE", "Invalid ISO-8601 timestamp '$raw' at $context: ${ex.message}")
+                    }
+                }
+            }
+        }
+        return Sw00ErpNormalizer.parseFlexibleDate(s)
+            ?: throw OnboardingError("ERR_PLANT_INVALID_DATE", "Invalid occurred_on '$raw' at $context")
+    }
+
+    private fun assertNoPeriodBackdate(occurredPeriod: PeriodId, attributedPeriod: PeriodId, context: String) {
+        // G3-M04(c): Reject attributed_period preceding occurred_on's calendar year-month (backdating trap).
+        if (attributedPeriod.value < occurredPeriod.value) {
+            throw OnboardingError(
+                "ERR_PLANT_PERIOD_BACKDATE_FORBIDDEN",
+                "attributed_period '${attributedPeriod.value}' cannot precede occurred_on period '${occurredPeriod.value}' at $context",
+            )
+        }
+    }
+
     private fun parseAndGuardJson(bytes: ByteArray): JsonNode {
-        val text = String(bytes, StandardCharsets.UTF_8)
+        // G3-m03: Decode UTF-8 strictly (CodingErrorAction.REPORT) instead of silent U+FFFD replacement.
+        val payload = if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+            bytes.copyOfRange(3, bytes.size)
+        } else {
+            bytes
+        }
+        val text = try {
+            StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(payload))
+                .toString()
+        } catch (ex: CharacterCodingException) {
+            throw OnboardingError("ERR_ENCODING_CORRUPT", "Invalid UTF-8 byte sequence in plant JSON payload: ${ex.message}")
+        }
         val root = try {
             CanonicalJson.mapper.readTree(text)
         } catch (ex: Exception) {
@@ -798,8 +858,18 @@ object PlantPayloadNormalizer {
                 if (vNode.isContainerNode || sNode.isContainerNode) {
                     throw OnboardingError("ERR_PLANT_SCHEMA_INVALID", "OPC-UA scaled node '$rawKey' requires scalar v/scale")
                 }
-                if (normKey in qtyAliasKeys) {
-                    val scaleClean = CanonicalJson.normalizeNfc(sNode.asText()).trim()
+                val scaleClean = CanonicalJson.normalizeNfc(sNode.asText()).trim()
+                if (normKey == "unit_scale") {
+                    // G3-M04(a): Wrapped unit_scale must have scale == 0 and record explicitScaleRaw so qty_minor.scale conflict is caught!
+                    val metaScale = Sw00ErpNormalizer.parseStrictIntegerKrw(scaleClean, "opcua.unit_scale.scale")
+                    if (metaScale != 0L) {
+                        throw OnboardingError(
+                            "ERR_PLANT_OPCUA_SCALE_CONFLICT",
+                            "OPC-UA wrapped unit_scale must have scale=0, got '$scaleClean'",
+                        )
+                    }
+                    explicitScaleRaw = CanonicalJson.normalizeNfc(vNode.asText()).trim()
+                } else if (normKey in qtyAliasKeys) {
                     qtyEmbeddedScaleRaw = scaleClean
                 }
                 vNode.asText()
@@ -815,12 +885,16 @@ object PlantPayloadNormalizer {
             }
             out[normKey] = CanonicalJson.normalizeNfc(valueStr).trim()
         }
-        // CG4 Major #13(b): Reject conflicting explicit `unit_scale` vs embedded `qty.scale`.
-        if (explicitScaleRaw != null && qtyEmbeddedScaleRaw != null && explicitScaleRaw != qtyEmbeddedScaleRaw) {
-            throw OnboardingError(
-                "ERR_PLANT_OPCUA_SCALE_CONFLICT",
-                "Conflicting OPC-UA scales: unit_scale='$explicitScaleRaw' vs qty.scale='$qtyEmbeddedScaleRaw'",
-            )
+        // CG4 Major #13(b) & G3-M04(a): Reject conflicting explicit `unit_scale` (plain or wrapped) vs embedded `qty.scale`.
+        if (explicitScaleRaw != null && qtyEmbeddedScaleRaw != null) {
+            val expInt = Sw00ErpNormalizer.parseStrictIntegerKrw(explicitScaleRaw, "opcua.explicit_unit_scale")
+            val embInt = Sw00ErpNormalizer.parseStrictIntegerKrw(qtyEmbeddedScaleRaw, "opcua.qty.scale")
+            if (expInt != embInt) {
+                throw OnboardingError(
+                    "ERR_PLANT_OPCUA_SCALE_CONFLICT",
+                    "Conflicting OPC-UA scales: unit_scale='$explicitScaleRaw' vs qty.scale='$qtyEmbeddedScaleRaw'",
+                )
+            }
         }
         if (qtyEmbeddedScaleRaw != null && "unit_scale" !in out) {
             out["unit_scale"] = qtyEmbeddedScaleRaw
@@ -957,46 +1031,18 @@ class PlantIngestService(
         }
         val sourceChannel = SourceChannel.EXTERNAL_SYSTEM_SNAPSHOT_READ
         val distinctPeriods = rows.map { it.attributedPeriod }.distinct().sortedBy { it.value }
+        // G3-M04(c): Verify BOTH attributed_period AND occurred_on's period are OPEN (prevent closed-period smuggling via forward attributed_period).
+        val periodFmt = DateTimeFormatter.ofPattern("yyyy-MM")
+        val periodsToVerifyOpen = (distinctPeriods + rows.map { PeriodId(it.occurredOn.format(periodFmt)) })
+            .distinct()
+            .sortedBy { it.value }
         val tx03aBatchRefId = "TX03A:${request.entityId.value}:${request.batchId}:${payloadSha.removePrefix("sha256:").take(16)}"
 
         return writeGate.withEntityChainTx(
             entityId = request.entityId,
             requestedNowUtc = null,
         ) { tx ->
-            assertPeriodsOpenInTx(tx, request.entityId, distinctPeriods)
-            val exec = tx.moduleExecutor()
-
-            val candidateUuid = UUID.randomUUID()
-            val insertedUuid = exec.queryModuleOwnedWriteReturning(
-                allowedSchema = OnboardingDatabaseBootstrap.SCHEMA_NAME,
-                sql = """
-                    INSERT INTO onboarding.plant_ingest_batch (
-                        ingest_uuid, entity_id, batch_id, input_format, transport_mode,
-                        source_channel, origin_taint, source_uri, payload_sha256,
-                        row_count, total_cogs_krw, tx03a_staging_batch_ref, ingested_at_utc
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT (entity_id, batch_id) DO NOTHING
-                    RETURNING ingest_uuid
-                """.trimIndent(),
-                binder = { ps ->
-                    ps.setObject(1, candidateUuid)
-                    ps.setString(2, request.entityId.value)
-                    ps.setString(3, request.batchId)
-                    ps.setString(4, request.inputFormat.name)
-                    ps.setString(5, transportMode)
-                    ps.setString(6, sourceChannel.name)
-                    ps.setString(7, sourceChannel.originTaint.name)
-                    ps.setString(8, CanonicalJson.normalizeNfc(request.sourceUri))
-                    ps.setString(9, payloadSha)
-                    ps.setInt(10, rows.size)
-                    ps.setLong(11, totalCogs)
-                    ps.setString(12, tx03aBatchRefId)
-                    ps.setTimestamp(13, Timestamp.from(request.ingestedAtUtc))
-                },
-                mapper = { rs -> if (rs.next()) rs.getObject(1) as UUID else null },
-            )
-
-            if (insertedUuid == null) {
+            fun loadExistingReplayOrConflict(): PlantIngestResult? {
                 val existing = tx.queryReadOnly(
                     sql = """
                         SELECT ingest_uuid, payload_sha256, input_format, transport_mode, ingested_at_utc, tx03a_staging_batch_ref
@@ -1021,10 +1067,7 @@ class PlantIngestService(
                             null
                         }
                     },
-                ) ?: throw OnboardingError(
-                    "ERR_PLANT_BATCH_CONFLICT",
-                    "Concurrent batch '${request.batchId}' vanished after conflict",
-                )
+                ) ?: return null
 
                 val existingUuid = existing[0] as UUID
                 val existingSha = existing[1] as String
@@ -1040,7 +1083,6 @@ class PlantIngestService(
                             "(existing=$existingFormat, requested=${request.inputFormat.name})",
                     )
                 }
-                // CG4 Major #13(a): Reload persisted staging rows with their actual persisted staging_id UUIDs.
                 val persistedRows = tx.queryReadOnly(
                     sql = """
                         SELECT staging_id, batch_id, work_order_no, plant_code, line_code,
@@ -1102,7 +1144,7 @@ class PlantIngestService(
                     },
                     mapper = { rs -> if (rs.next()) rs.getTimestamp(1).toInstant() else existingTs },
                 )
-                return@withEntityChainTx PlantIngestResult(
+                return PlantIngestResult(
                     ingestUuid = existingUuid,
                     entityId = request.entityId,
                     batchId = request.batchId,
@@ -1125,6 +1167,51 @@ class PlantIngestService(
                         payloadSha256 = payloadSha,
                     ),
                 )
+            }
+
+            // G3-m03: Check byte-identical IDEMPOTENT_REPLAY BEFORE open-period rejection so closing a period
+            // does not break exact idempotent replay of an already-staged batch!
+            loadExistingReplayOrConflict()?.let { return@withEntityChainTx it }
+
+            assertPeriodsOpenInTx(tx, request.entityId, periodsToVerifyOpen)
+            val exec = tx.moduleExecutor()
+
+            val candidateUuid = UUID.randomUUID()
+            val insertedUuid = exec.queryModuleOwnedWriteReturning(
+                allowedSchema = OnboardingDatabaseBootstrap.SCHEMA_NAME,
+                sql = """
+                    INSERT INTO onboarding.plant_ingest_batch (
+                        ingest_uuid, entity_id, batch_id, input_format, transport_mode,
+                        source_channel, origin_taint, source_uri, payload_sha256,
+                        row_count, total_cogs_krw, tx03a_staging_batch_ref, ingested_at_utc
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT (entity_id, batch_id) DO NOTHING
+                    RETURNING ingest_uuid
+                """.trimIndent(),
+                binder = { ps ->
+                    ps.setObject(1, candidateUuid)
+                    ps.setString(2, request.entityId.value)
+                    ps.setString(3, request.batchId)
+                    ps.setString(4, request.inputFormat.name)
+                    ps.setString(5, transportMode)
+                    ps.setString(6, sourceChannel.name)
+                    ps.setString(7, sourceChannel.originTaint.name)
+                    ps.setString(8, CanonicalJson.normalizeNfc(request.sourceUri))
+                    ps.setString(9, payloadSha)
+                    ps.setInt(10, rows.size)
+                    ps.setLong(11, totalCogs)
+                    ps.setString(12, tx03aBatchRefId)
+                    ps.setTimestamp(13, Timestamp.from(request.ingestedAtUtc))
+                },
+                mapper = { rs -> if (rs.next()) rs.getObject(1) as UUID else null },
+            )
+
+            if (insertedUuid == null) {
+                return@withEntityChainTx loadExistingReplayOrConflict()
+                    ?: throw OnboardingError(
+                        "ERR_PLANT_BATCH_CONFLICT",
+                        "Concurrent batch '${request.batchId}' vanished after conflict",
+                    )
             }
 
             val insRow = """

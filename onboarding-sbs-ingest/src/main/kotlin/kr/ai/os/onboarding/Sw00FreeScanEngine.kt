@@ -603,10 +603,10 @@ object Sw00FreeScanAnalyzer {
                         ),
                     ),
                 )
-            } else {
-                seenByCpAmt[p.cp to p.amount] = p
-                if (p.taxRef.isNotBlank()) seenByTaxRef[p.taxRef] = p
             }
+            // G3-M03(d): Always advance seenByCpAmt to the latest payout date so rolling <=7d chains (e.g. Nov 1/7/13) are caught!
+            seenByCpAmt[p.cp to p.amount] = p
+            if (p.taxRef.isNotBlank()) seenByTaxRef.putIfAbsent(p.taxRef, p)
         }
     }
 
@@ -619,7 +619,12 @@ object Sw00FreeScanAnalyzer {
             val vNo = disambiguatedVoucherDocId(vKey.first, vKey.second, datesByVoucherNo)
             val taxLine = lines.firstOrNull { it.supplyAmountKrw != null && it.vatAmountKrw != null } ?: continue
             val evUpper = taxLine.evidenceType.uppercase()
-            if (evUpper.contains("ZERO") || evUpper.contains("영세") || evUpper.contains("EXEMPT") || evUpper.contains("면세")) {
+            // G3-M03(a): Skip deemed-input-VAT vouchers (`의제매입`, 4/104 handled by WF36 Tier-3) so they are not misclassified as 10% VAT overbill in WF05 Tier-1!
+            if (lines.any { it.isDeemedVatEligible } ||
+                evUpper.contains("ZERO") || evUpper.contains("영세") ||
+                evUpper.contains("EXEMPT") || evUpper.contains("면세") ||
+                evUpper.contains("의제매입") || taxLine.memo.contains("의제매입")
+            ) {
                 continue
             }
             val supply = taxLine.supplyAmountKrw!!
@@ -828,9 +833,29 @@ object Sw00FreeScanAnalyzer {
         val allGlBankLines = lines.filter { KoreanAccountClassifier.isBankDepositAccount(it) }
         val glBankByRef = allGlBankLines.filter { it.bankTxRef.isNotBlank() }.groupBy { it.bankTxRef }
         val unreferencedGlBankLines = allGlBankLines.filter { it.bankTxRef.isBlank() }
-        val stmtByRef = bankStatements.groupBy { it.bankTxRef }
+        // G3-M03(e): Reconcile blank bankTxRef rows individually (never group & net unrelated +₩100k/-₩100k blank-ref statement rows to ₩0!).
+        val stmtByRef = bankStatements.filter { it.bankTxRef.isNotBlank() }.groupBy { it.bankTxRef }
+        val unreferencedStmts = bankStatements.withIndex().filter { it.value.bankTxRef.isBlank() }
 
         var totalVariance = 0L
+        for ((idx, stmtRow) in unreferencedStmts) {
+            val absAmt = absExactKrw(
+                subtractExactKrw(stmtRow.depositKrw, stmtRow.withdrawalKrw, "wf16.unrefStmt@$idx"),
+                "wf16.absUnrefStmt@$idx",
+            )
+            if (absAmt == 0L) continue
+            totalVariance = addExactKrw(totalVariance, absAmt, "wf16.totalVariance")
+            findings.add(
+                Sw00DiagnosticFinding(
+                    workflowRowNo = 16,
+                    workflowCode = "WF16_BANK_RECON_TIEOUT",
+                    reportingTier = ReportingTier.TIER4_STATEMENT_BRIDGE,
+                    sourceDocId = "UNREF_STMT:${stmtRow.txDate}:${idx + 1}",
+                    amountKrw = absAmt,
+                    detail = mapOf("recon_gap_kind" to "UNREFERENCED_BANK_STATEMENT_ROW", "tx_date" to stmtRow.txDate.toString()),
+                ),
+            )
+        }
         for ((ref, stmtRows) in stmtByRef) {
             val stmtNet = stmtRows.sumOfExactKrw("wf16.stmtNet@$ref") {
                 subtractExactKrw(it.depositKrw, it.withdrawalKrw, "wf16.stmtRowNet@$ref")
@@ -958,10 +983,11 @@ object Sw00FreeScanAnalyzer {
         for (line in lines) {
             val vKey = line.postingDate to line.voucherNo
             val docKey = disambiguatedVoucherDocId(line, datesByVoucherNo)
-            if (!line.isSubcontract || line.receiptDate == null || !seenVouchers.add(vKey)) continue
+            // G3-M03(c): Only mark seenVouchers when an actual >60d violation fires (don't let compliant line 1 suppress non-compliant line 2!).
+            if (!line.isSubcontract || line.receiptDate == null || vKey in seenVouchers) continue
             val settleDate = line.paidDate ?: asOfDate
             val elapsedDays = ChronoUnit.DAYS.between(line.receiptDate, settleDate).toInt()
-            if (elapsedDays > 60) {
+            if (elapsedDays > 60 && seenVouchers.add(vKey)) {
                 val baseAmt = maxOf(line.debitKrw, line.creditKrw)
                 findings.add(
                     Sw00DiagnosticFinding(
@@ -992,6 +1018,12 @@ object Sw00FreeScanAnalyzer {
             (it.evidenceType.contains("CARD", ignoreCase = true) || it.evidenceType.contains("법인카드")) && it.debitKrw > 0L
         }
         val flaggedVouchers = linkedSetOf<Pair<LocalDate, String>>()
+        // G3-M03(b): Track vouchers already counted in Tier-1 (e.g. WF04 duplicate payments) so WF32 individual and
+        // split-billing findings NEVER double-count Tier-1 above actual gross card spend!
+        val priorTier1Docs = findings
+            .filter { it.reportingTier == ReportingTier.TIER1_SETTLED_HARD_WON }
+            .map { it.sourceDocId }
+            .toSet()
 
         for (line in cardLines) {
             val reasons = mutableListOf<String>()
@@ -1010,28 +1042,40 @@ object Sw00FreeScanAnalyzer {
             val vKey = line.postingDate to line.voucherNo
             val docKey = disambiguatedVoucherDocId(line, datesByVoucherNo)
             if (reasons.isNotEmpty() && flaggedVouchers.add(vKey)) {
+                val alreadyInTier1 = docKey in priorTier1Docs
                 findings.add(
                     Sw00DiagnosticFinding(
                         workflowRowNo = 32,
                         workflowCode = "WF32_CORP_CARD_POLICY_ANOMALY",
                         reportingTier = ReportingTier.TIER1_SETTLED_HARD_WON,
                         sourceDocId = docKey,
-                        amountKrw = line.debitKrw,
+                        amountKrw = if (alreadyInTier1) 0L else line.debitKrw,
                         isMisconductOrStatutory = true,
-                        detail = mapOf("anomalies" to reasons, "merchant_category" to line.cardMerchantCategory),
+                        detail = mapOf(
+                            "anomalies" to reasons,
+                            "merchant_category" to line.cardMerchantCategory,
+                            "already_counted_in_tier1" to alreadyInTier1,
+                        ),
                     ),
                 )
             }
         }
 
         // Same-day, same-counterparty corporate card split-billing trap (never suppressed by individual flags).
+        val alreadyTier1FlaggedDocs = findings
+            .filter { it.reportingTier == ReportingTier.TIER1_SETTLED_HARD_WON }
+            .map { it.sourceDocId }
+            .toSet()
         val groupedByDayMerchant = cardLines.groupBy { it.postingDate to it.counterpartyCode }
         for ((key, grp) in groupedByDayMerchant) {
             if (key.second.isBlank() || grp.size < 2) continue
             val totalDay = grp.sumOfExactKrw("wf32.totalDay") { it.debitKrw }
             if (totalDay > CARD_SPLIT_CAP_KRW && grp.all { it.debitKrw <= CARD_SPLIT_CAP_KRW }) {
                 val unflaggedSum = grp
-                    .filter { (it.postingDate to it.voucherNo) !in flaggedVouchers }
+                    .filter {
+                        val docId = disambiguatedVoucherDocId(it, datesByVoucherNo)
+                        (it.postingDate to it.voucherNo) !in flaggedVouchers && docId !in alreadyTier1FlaggedDocs
+                    }
                     .sumOfExactKrw("wf32.unflaggedSum") { it.debitKrw }
                 val clusterDocId = "SPLIT:${key.first}:${key.second}"
                 findings.add(
@@ -1066,12 +1110,13 @@ object Sw00FreeScanAnalyzer {
         for (line in lines) {
             val vKey = line.postingDate to line.voucherNo
             val docKey = disambiguatedVoucherDocId(line, datesByVoucherNo)
-            if (line.isDeemedVatEligible && line.debitKrw > 0L && seenDeemed.add(vKey)) {
+            // G3-M03(c): Only mark seenDeemed when an actual deemed-VAT gap fires (compliant line 1 must not hide non-compliant line 2!).
+            if (line.isDeemedVatEligible && line.debitKrw > 0L && vKey !in seenDeemed) {
                 val claimedVat = line.vatAmountKrw ?: 0L
                 // 부가가치세법 §42: 4/104 integer floor (overflow-safe via BigInteger ratio).
                 // CG4 Major #8(d): Report statutory deemed-VAT gaps in TIER3_STATUTORY_CONTROL_FLOOR (never Tier 1 settled hard-won cash).
                 val eligibleCredit = ratioFloorExactKrw(line.debitKrw, 4L, 104L, "wf36.deemedVat")
-                if (claimedVat != eligibleCredit) {
+                if (claimedVat != eligibleCredit && seenDeemed.add(vKey)) {
                     val gap = absExactKrw(subtractExactKrw(eligibleCredit, claimedVat, "wf36.gap"), "wf36.absGap")
                     val gapKind = if (claimedVat < eligibleCredit) "UNCLAIMED_DEEMED_VAT" else "OVERCLAIMED_DEEMED_VAT"
                     findings.add(
@@ -1119,6 +1164,8 @@ object Sw00FreeScanAnalyzer {
         val accountNets = linkedMapOf<String, Long>()
         var totalDr = 0L
         var totalCr = 0L
+        var grossNonNegDr = 0L
+        var grossNonNegCr = 0L
         var revenue = 0L
         var cogs = 0L
         var sga = 0L
@@ -1130,6 +1177,18 @@ object Sw00FreeScanAnalyzer {
         for (line in lines) {
             totalDr = addExactKrw(totalDr, line.debitKrw, "wf37.totalDr")
             totalCr = addExactKrw(totalCr, line.creditKrw, "wf37.totalCr")
+            // G3-M03(g): Maintain non-negative gross turnover preserving exact identity grossNonNegDr - grossNonNegCr == totalDr - totalCr
+            // so balanced negative reversal-only ledgers (-1000/-1000) never crash PG CHECK (total_debit_krw >= 0)!
+            if (line.debitKrw >= 0L) {
+                grossNonNegDr = addExactKrw(grossNonNegDr, line.debitKrw, "wf37.grossDr")
+            } else {
+                grossNonNegCr = addExactKrw(grossNonNegCr, absExactKrw(line.debitKrw, "wf37.negDr"), "wf37.grossCrFromNegDr")
+            }
+            if (line.creditKrw >= 0L) {
+                grossNonNegCr = addExactKrw(grossNonNegCr, line.creditKrw, "wf37.grossCr")
+            } else {
+                grossNonNegDr = addExactKrw(grossNonNegDr, absExactKrw(line.creditKrw, "wf37.negCr"), "wf37.grossDrFromNegCr")
+            }
             val net = subtractExactKrw(line.debitKrw, line.creditKrw, "wf37.lineNet")
             val crMinusDr = subtractExactKrw(line.creditKrw, line.debitKrw, "wf37.crMinusDr")
             accountNets[line.accountCode] = addExactKrw(accountNets[line.accountCode] ?: 0L, net, "wf37.accountNet")
@@ -1167,12 +1226,14 @@ object Sw00FreeScanAnalyzer {
         }
 
         val tbDrift = subtractExactKrw(totalDr, totalCr, "wf37.tbDrift")
+        val reportedDr = if (totalDr >= 0L && totalCr >= 0L) totalDr else grossNonNegDr
+        val reportedCr = if (totalDr >= 0L && totalCr >= 0L) totalCr else grossNonNegCr
         val ebit = subtractExactKrw(subtractExactKrw(revenue, cogs, "wf37.grossProfit"), sga, "wf37.ebit")
         val wcNet = subtractExactKrw(addExactKrw(arNet, invNet, "wf37.arPlusInv"), apNet, "wf37.wcNet")
 
         return Sw00FinancialBridge(
-            totalDebitKrw = totalDr,
-            totalCreditKrw = totalCr,
+            totalDebitKrw = reportedDr,
+            totalCreditKrw = reportedCr,
             trialBalanceDriftKrw = tbDrift,
             accountNetBalancesKrw = accountNets.toSortedMap(),
             revenueKrw = revenue,
@@ -1371,7 +1432,9 @@ class Sw00FreeScanService(
                 allowedRoleCodes = audienceRoles.map { it.name }.toSet(),
             )
 
-            val effectiveResolvedKeys = resolvedClusterKeys ?: tx.queryReadOnly(
+            // G3-M03(f): Load tenant's persisted ratified cluster keys from PG18 unconditionally and intersect
+            // any caller-supplied filter against them so untrusted callers can NEVER suppress active findings!
+            val persistedClusterKeys = tx.queryReadOnly(
                 sql = """
                     SELECT cluster_key
                     FROM onboarding.convention_cluster_rule
@@ -1385,6 +1448,11 @@ class Sw00FreeScanService(
                     out
                 },
             )
+            val effectiveResolvedKeys = if (resolvedClusterKeys == null) {
+                persistedClusterKeys
+            } else {
+                persistedClusterKeys.intersect(resolvedClusterKeys.map { CanonicalJson.normalizeNfc(it).trim() }.toSet())
+            }
 
             val result = Sw00FreeScanAnalyzer.analyze(
                 artifact = artifact,

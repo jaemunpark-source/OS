@@ -36,20 +36,26 @@ data class RuleReplyPredicate(
         }
     }
 
+    // G3-M05: NFC-normalize predicate strings on construction & matching so NFD/NFC inputs never diverge from programSha256.
+    private val normAccountCode: String? = accountCodeEquals?.let { CanonicalJson.normalizeNfc(it) }
+    private val normCounterparty: String? = counterpartyEquals?.let { CanonicalJson.normalizeNfc(it) }
+    private val normMemo: String? = memoContains?.let { CanonicalJson.normalizeNfc(it) }
+    private val normEvidenceType: String? = evidenceTypeEquals?.let { CanonicalJson.normalizeNfc(it) }
+
     fun matches(line: NormalizedJournalLine): Boolean {
-        if (!accountCodeEquals.isNullOrBlank() && line.accountCode != accountCodeEquals) return false
-        if (!counterpartyEquals.isNullOrBlank() && line.counterpartyCode != counterpartyEquals) return false
-        if (!memoContains.isNullOrBlank() && !line.memo.contains(memoContains, ignoreCase = true)) return false
-        if (!evidenceTypeEquals.isNullOrBlank() && !line.evidenceType.equals(evidenceTypeEquals, ignoreCase = true)) return false
+        if (!normAccountCode.isNullOrBlank() && CanonicalJson.normalizeNfc(line.accountCode) != normAccountCode) return false
+        if (!normCounterparty.isNullOrBlank() && CanonicalJson.normalizeNfc(line.counterpartyCode) != normCounterparty) return false
+        if (!normMemo.isNullOrBlank() && !CanonicalJson.normalizeNfc(line.memo).contains(normMemo, ignoreCase = true)) return false
+        if (!normEvidenceType.isNullOrBlank() && !CanonicalJson.normalizeNfc(line.evidenceType).equals(normEvidenceType, ignoreCase = true)) return false
         return true
     }
 
     fun canonicalSignature(): String = CanonicalJson.serialize(
         linkedMapOf(
-            "account_code_equals" to (accountCodeEquals ?: ""),
-            "counterparty_equals" to (counterpartyEquals ?: ""),
-            "memo_contains" to CanonicalJson.normalizeNfc(memoContains ?: "").lowercase(),
-            "evidence_type_equals" to (evidenceTypeEquals?.uppercase() ?: ""),
+            "account_code_equals" to (normAccountCode ?: ""),
+            "counterparty_equals" to (normCounterparty ?: ""),
+            "memo_contains" to (normMemo ?: "").lowercase(),
+            "evidence_type_equals" to (normEvidenceType?.uppercase() ?: ""),
         ),
     )
 }
@@ -257,6 +263,13 @@ object RuleReplyCompiler {
 
             val appliedIds = linkedSetOf<String>()
             val nextLines = mutableListOf<NormalizedJournalLine>()
+            // G3-M05: Detect whether the voucher already carries a VAT leg (13500/25500/VAT account class) before splitting.
+            val voucherAlreadyHasVatLeg = vLines.any { ln ->
+                val cls = KoreanAccountClassifier.classify(ln.accountCode, ln.accountName)
+                cls == CanonicalKoreanAccountClass.VAT_INPUT ||
+                    cls == CanonicalKoreanAccountClass.VAT_OUTPUT ||
+                    ln.accountCode.trim() in setOf("13500", "1350", "25500", "2550")
+            }
 
             for (origLine in vLines) {
                 var cur = origLine
@@ -285,6 +298,18 @@ object RuleReplyCompiler {
                                 throw OnboardingError(
                                     "ERR_RULE_REPLY_CANNOT_SPLIT_LINE",
                                     "Line in voucher '$voucherNo' was already split by an earlier rule (rule=${rule.ruleId})",
+                                )
+                            }
+                            // G3-M05: Refuse double-VAT split when voucher already has a VAT leg OR line already carries nonzero vatAmountKrw.
+                            val curClass = KoreanAccountClassifier.classify(cur.accountCode, cur.accountName)
+                            if (voucherAlreadyHasVatLeg ||
+                                (cur.vatAmountKrw != null && cur.vatAmountKrw != 0L) ||
+                                curClass == CanonicalKoreanAccountClass.VAT_INPUT ||
+                                curClass == CanonicalKoreanAccountClass.VAT_OUTPUT
+                            ) {
+                                throw OnboardingError(
+                                    "ERR_RULE_REPLY_CANNOT_SPLIT_LINE",
+                                    "Voucher '$voucherNo' already carries a VAT leg or nonzero vatAmountKrw=${cur.vatAmountKrw}; refusing double-VAT split (rule=${rule.ruleId})",
                                 )
                             }
                             if (cur.debitKrw > 0L && cur.creditKrw == 0L) {

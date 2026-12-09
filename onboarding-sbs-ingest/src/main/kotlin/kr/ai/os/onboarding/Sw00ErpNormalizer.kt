@@ -180,6 +180,12 @@ object KoreanAccountClassifier {
 
 object Sw00ErpNormalizer {
     private val EXCEL_EPOCH: LocalDate = LocalDate.of(1899, 12, 30)
+    private val EXCEL_1904_EPOCH: LocalDate = LocalDate.of(1904, 1, 1)
+    private val TRAILING_ZERO_DEC_REGEX = Regex("""\.0+$""")
+    private val STRICT_TIME_SUFFIX_REGEX = Regex(
+        """^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,9})?)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?$""",
+        RegexOption.IGNORE_CASE,
+    )
     private val STRICT_COMPACT_DATE_FMT: DateTimeFormatter =
         DateTimeFormatter.ofPattern("uuuuMMdd").withResolverStyle(ResolverStyle.STRICT)
     private val STRICT_DASH_DATE_FMT: DateTimeFormatter =
@@ -229,7 +235,11 @@ object Sw00ErpNormalizer {
         if (unquoted.isEmpty() || unquoted == "-") return 0L
 
         val outerClean = stripOuterCurrencyDecorations(unquoted)
-        if (outerClean.isEmpty() || outerClean == "-") return 0L
+        // G3-M07(e): Reject currency-only tokens with no digits (e.g. "KRW", "₩", "원") instead of returning 0L!
+        if (outerClean.isEmpty()) {
+            throw OnboardingError("ERR_INVALID_INTEGER_AMOUNT", "Currency-only token without digits in $fieldName: '$raw'")
+        }
+        if (outerClean == "-") return 0L
 
         val accountingNeg = outerClean.startsWith("(") && outerClean.endsWith(")")
         val triangleNeg = !accountingNeg && (outerClean.startsWith("△") || outerClean.startsWith("▲"))
@@ -277,18 +287,31 @@ object Sw00ErpNormalizer {
         return if (isNeg) negateExactKrw(magnitude, fieldName) else magnitude
     }
 
-    fun parseFlexibleDate(raw: String): LocalDate? {
+    fun parseFlexibleDate(raw: String, use1904Epoch: Boolean = false): LocalDate? {
         val s = CanonicalJson.normalizeNfc(raw).trim()
         if (s.isEmpty() || s == "-") return null
-        // Excel serial date (including `.0` integer-formatted cells like `46331.0`)
-        val serialCandidate = s.removeSuffix(".0")
+        // Excel serial date (including `.0` / `.00` integer-formatted cells; honors <workbookPr date1904="1"/> per G3-M07(c)).
+        val serialCandidate = s.replace(TRAILING_ZERO_DEC_REGEX, "")
         if (serialCandidate.length == 5 && serialCandidate.all { it.isDigit() }) {
             val serial = serialCandidate.toLong()
-            if (serial in 30_000L..70_000L) {
-                return EXCEL_EPOCH.plusDays(serial)
+            val minSerial = if (use1904Epoch) 25_000L else 30_000L
+            if (serial in minSerial..70_000L) {
+                val epoch = if (use1904Epoch) EXCEL_1904_EPOCH else EXCEL_EPOCH
+                return epoch.plusDays(serial)
             }
         }
-        val dateHead = s.substringBefore('T').substringBefore(' ').trim()
+        // G3-M07(b): Strictly validate any timestamp suffix after 'T' / ' ' (reject "2024-02-29Tgarbage" / "2026-11-16 invalid").
+        val sepIdx = s.indexOfFirst { it == 'T' || it == 't' || it == ' ' }
+        val dateHead: String
+        if (sepIdx >= 0) {
+            dateHead = s.substring(0, sepIdx).trim()
+            val timeTail = s.substring(sepIdx + 1).trim()
+            if (timeTail.isNotEmpty() && !STRICT_TIME_SUFFIX_REGEX.matches(timeTail)) {
+                return null
+            }
+        } else {
+            dateHead = s
+        }
         if (dateHead.length == 8 && dateHead.all { it.isDigit() }) {
             return runCatching { LocalDate.parse(dateHead, STRICT_COMPACT_DATE_FMT) }.getOrNull()
         }
@@ -297,13 +320,17 @@ object Sw00ErpNormalizer {
     }
 
     /**
-     * G2-M11: Fail closed on non-blank unparseable optional dates (`paidDate`, `dueDate`, `supplyDate`, `receiptDate`)
+     * G2-M11 & G3-M07: Fail closed on non-blank unparseable optional dates (`paidDate`, `dueDate`, `supplyDate`, `receiptDate`)
      * instead of silently coercing malformed date strings to `null` (which would suppress overdue/late/60-day findings).
      */
-    internal fun parseOptionalDateStrict(raw: String, fieldContext: String): LocalDate? {
+    internal fun parseOptionalDateStrict(
+        raw: String,
+        fieldContext: String,
+        use1904Epoch: Boolean = false,
+    ): LocalDate? {
         val s = CanonicalJson.normalizeNfc(raw).trim()
         if (s.isEmpty() || s == "-") return null
-        return parseFlexibleDate(s)
+        return parseFlexibleDate(s, use1904Epoch = use1904Epoch)
             ?: throw OnboardingError(
                 "ERR_SW00_INVALID_DATE",
                 "Invalid optional date value '$raw' in $fieldContext",
@@ -400,8 +427,8 @@ object Sw00ErpNormalizer {
                     normalizeTabularRows(rawRows, artifact.inputFormat, profileOverride)
                 }
                 Sw00InputFormat.XLSX -> {
-                    val rawRows = readXlsxAllRows(artifact.scrubbedBytes, preferVendorAgnostic = false)
-                    normalizeTabularRows(rawRows, Sw00InputFormat.XLSX, profileOverride)
+                    val (rawRows, use1904Epoch) = readXlsxAllRowsWithMeta(artifact.scrubbedBytes, preferVendorAgnostic = false)
+                    normalizeTabularRows(rawRows, Sw00InputFormat.XLSX, profileOverride, use1904Epoch = use1904Epoch)
                 }
                 Sw00InputFormat.XML -> normalizeXmlBytes(artifact.scrubbedBytes, profileOverride)
             }
@@ -419,6 +446,7 @@ object Sw00ErpNormalizer {
         rawRows: List<Pair<Int, List<String>>>,
         format: Sw00InputFormat,
         profileOverride: Sw00ErpProfile?,
+        use1904Epoch: Boolean = false,
     ): Sw00NormalizedLedger {
         var headerRowIdx = -1
         for (i in rawRows.indices) {
@@ -448,7 +476,7 @@ object Sw00ErpNormalizer {
             val trimmedCols = cols.map { CanonicalJson.normalizeNfc(it).trim() }
             if (trimmedCols.all { it.isEmpty() }) continue
             val dateColIdx = colMap["date"]
-            if (isSubtotalOrPageBreakRow(trimmedCols, dateColIdx)) {
+            if (isSubtotalOrPageBreakRow(trimmedCols, dateColIdx, use1904Epoch)) {
                 skippedSubtotals++
                 continue
             }
@@ -458,7 +486,7 @@ object Sw00ErpNormalizer {
                 return trimmedCols.getOrNull(idx) ?: ""
             }
 
-            val postingDate = parseFlexibleDate(get("date"))
+            val postingDate = parseFlexibleDate(get("date"), use1904Epoch = use1904Epoch)
                 ?: throw OnboardingError("ERR_SW00_INVALID_DATE", "Invalid or missing posting date at line $lineNo")
             val voucherNo = get("voucher_no").ifEmpty { "V-$lineNo" }
             val accountCode = get("account_code")
@@ -478,10 +506,10 @@ object Sw00ErpNormalizer {
                 lineNo = lineNo,
             )
 
-            val supplyDate = parseOptionalDateStrict(get("supply_date"), "supply_date@line:$lineNo")
-            val dueDate = parseOptionalDateStrict(get("due_date"), "due_date@line:$lineNo")
-            val receiptDate = parseOptionalDateStrict(get("receipt_date"), "receipt_date@line:$lineNo")
-            val paidDate = parseOptionalDateStrict(get("paid_date"), "paid_date@line:$lineNo")
+            val supplyDate = parseOptionalDateStrict(get("supply_date"), "supply_date@line:$lineNo", use1904Epoch)
+            val dueDate = parseOptionalDateStrict(get("due_date"), "due_date@line:$lineNo", use1904Epoch)
+            val receiptDate = parseOptionalDateStrict(get("receipt_date"), "receipt_date@line:$lineNo", use1904Epoch)
+            val paidDate = parseOptionalDateStrict(get("paid_date"), "paid_date@line:$lineNo", use1904Epoch)
             val supplyAmount = get("supply_amount").takeIf { it.isNotEmpty() }?.let {
                 parseStrictIntegerKrw(it, "supply_amount@line:$lineNo")
             }
@@ -756,26 +784,44 @@ object Sw00ErpNormalizer {
     private fun readXlsxAllRows(
         xlsxBytes: ByteArray,
         preferVendorAgnostic: Boolean = false,
-    ): List<Pair<Int, List<String>>> {
-        // CG4 Major #7: Enforce zip-bomb, path-traversal, and uncompressed-size limits before opening any XLSX stream.
+    ): List<Pair<Int, List<String>>> = readXlsxAllRowsWithMeta(xlsxBytes, preferVendorAgnostic).first
+
+    private fun readXlsxAllRowsWithMeta(
+        xlsxBytes: ByteArray,
+        preferVendorAgnostic: Boolean = false,
+    ): Pair<List<Pair<Int, List<String>>>, Boolean> {
+        // CG4 Major #7 & G3-B04: Enforce zip-bomb, path-traversal, duplicate-entry, and uncompressed-size limits.
         Sw00IntakeFirewall.validateXlsxZipContainer(xlsxBytes, "workbook.xlsx")
         val entries = linkedMapOf<String, ByteArray>()
         ZipInputStream(ByteArrayInputStream(xlsxBytes)).use { zis ->
             while (true) {
                 val e = zis.nextEntry ?: break
-                entries[e.name.lowercase()] = zis.readBytes()
+                val lower = e.name.lowercase()
+                if (lower in entries) {
+                    throw OnboardingError(
+                        "ERR_SW00_DUPLICATE_ZIP_ENTRY",
+                        "Duplicate case-insensitive XLSX ZIP entry '${e.name}' detected",
+                    )
+                }
+                entries[lower] = zis.readBytes()
                 zis.closeEntry()
             }
         }
+        // G3-M07(c): Detect <workbookPr date1904="1"|"true"/> for Mac Excel 1904 date system.
+        val use1904Epoch = entries["xl/workbook.xml"]?.let { wbBytes ->
+            val wbDoc = Sw00LocalPiiScrubber.parseXmlHardened(wbBytes)
+            val wbPrs = wbDoc.getElementsByTagNameNS("*", "workbookPr")
+            (0 until wbPrs.length).any { idx ->
+                val attr = (wbPrs.item(idx) as Element).getAttribute("date1904").trim()
+                attr == "1" || attr.equals("true", ignoreCase = true)
+            }
+        } ?: false
+
         val sharedStrings = entries["xl/sharedstrings.xml"]?.let { ssBytes ->
             val doc = Sw00LocalPiiScrubber.parseXmlHardened(ssBytes)
             val sis = doc.getElementsByTagNameNS("*", "si")
             (0 until sis.length).map { i ->
-                val si = sis.item(i) as Element
-                val ts = si.getElementsByTagNameNS("*", "t")
-                val sb = StringBuilder()
-                for (j in 0 until ts.length) sb.append(ts.item(j).textContent ?: "")
-                CanonicalJson.normalizeNfc(sb.toString())
+                Sw00LocalPiiScrubber.collectVisibleRichText(sis.item(i) as Element)
             }
         } ?: emptyList()
 
@@ -799,7 +845,7 @@ object Sw00ErpNormalizer {
                     cols.count { it.isNotBlank() } >= 4 && looksLikeHeaderRow(cols)
                 }
                 if (hdrIdx >= 0 && hdrIdx + 1 < rows.size) {
-                    return rows
+                    return rows to use1904Epoch
                 }
             }
         }
@@ -826,7 +872,7 @@ object Sw00ErpNormalizer {
                 bestSheet = rows
             }
         }
-        return bestSheet ?: parsedSheets.firstOrNull() ?: emptyList()
+        return (bestSheet ?: parsedSheets.firstOrNull() ?: emptyList()) to use1904Epoch
     }
 
     private fun parseSingleWorksheetRows(
@@ -883,6 +929,13 @@ object Sw00ErpNormalizer {
                     vText != null -> CanonicalJson.normalizeNfc(vText)
                     else -> ""
                 }
+                // G3-M07(a): Fail closed on duplicate XLSX cell coordinate `r` within the same row.
+                if (colIdx in byCol) {
+                    throw OnboardingError(
+                        "ERR_SW00_DUPLICATE_XLSX_CELL",
+                        "Duplicate XLSX cell coordinate '${c.getAttribute("r")}' (colIdx=$colIdx) in row $rowNum",
+                    )
+                }
                 byCol[colIdx] = cellVal
             }
             val rowList = (0..maxCol).map { byCol[it] ?: "" }
@@ -909,13 +962,17 @@ object Sw00ErpNormalizer {
         return hasDate && hasAcct && hasAmt
     }
 
-    private fun isSubtotalOrPageBreakRow(cols: List<String>, dateColIdx: Int?): Boolean {
+    private fun isSubtotalOrPageBreakRow(
+        cols: List<String>,
+        dateColIdx: Int?,
+        use1904Epoch: Boolean = false,
+    ): Boolean {
         val firstNonEmpty = cols.firstOrNull { it.isNotEmpty() }?.removePrefix("'")?.uppercase() ?: return true
         if (firstNonEmpty.startsWith("---") || firstNonEmpty.startsWith("===")) return true
-        if (firstNonEmpty.startsWith("PAGE ") || firstNonEmpty.startsWith("페이지")) return true
-        // M-11: Preserve valid dated posting rows even if col 1 (e.g., voucherNo/memo/label) contains "TOTAL" or "계".
-        val hasValidDate = dateColIdx != null && parseFlexibleDate(cols.getOrNull(dateColIdx) ?: "") != null
+        // M-11 & G3-M07(d): Preserve valid dated posting rows even if col 0/1 contains "PAGE 21", "페이지", or "TOTAL".
+        val hasValidDate = dateColIdx != null && parseFlexibleDate(cols.getOrNull(dateColIdx) ?: "", use1904Epoch) != null
         if (hasValidDate) return false
+        if (firstNonEmpty.startsWith("PAGE ") || firstNonEmpty.startsWith("페이지")) return true
         val leadingSubtotal = cols.take(2).any { cell ->
             val u = cell.uppercase().replace(" ", "")
             u in SUBTOTAL_TOKENS || u == "[소계]" || u == "[합계]" || u == "[월계]"
@@ -1027,14 +1084,17 @@ object Sw00ErpNormalizer {
             accountName.contains("감가상각")
     }
 
-    internal fun readXlsxAllRowsInternal(
+    internal fun readXlsxAllRowsWithMetaInternal(
         xlsxBytes: ByteArray,
         preferVendorAgnostic: Boolean = false,
-    ): List<Pair<Int, List<String>>> =
-        readXlsxAllRows(xlsxBytes, preferVendorAgnostic)
+    ): Pair<List<Pair<Int, List<String>>>, Boolean> =
+        readXlsxAllRowsWithMeta(xlsxBytes, preferVendorAgnostic)
 
-    internal fun isSubtotalOrPageBreakRowInternal(cols: List<String>, dateColIdx: Int?): Boolean =
-        isSubtotalOrPageBreakRow(cols, dateColIdx)
+    internal fun isSubtotalOrPageBreakRowInternal(
+        cols: List<String>,
+        dateColIdx: Int?,
+        use1904Epoch: Boolean = false,
+    ): Boolean = isSubtotalOrPageBreakRow(cols, dateColIdx, use1904Epoch)
 
     internal fun resolveDebitCreditInternal(
         debitRaw: String,

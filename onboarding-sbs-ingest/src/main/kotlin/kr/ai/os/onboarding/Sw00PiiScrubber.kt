@@ -243,6 +243,7 @@ object Sw00IntakeFirewall {
         var entries = 0
         var totalUncompressed = 0L
         var hasWorkbook = false
+        val seenLowerNames = hashSetOf<String>()
         ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
             while (true) {
                 val entry = zis.nextEntry ?: break
@@ -254,6 +255,10 @@ object Sw00IntakeFirewall {
                 // G2-M02: Reject any backslash, leading slash, drive prefix, or parent traversal for canonical ZIP paths.
                 if (name.contains("..") || name.startsWith("/") || name.contains('\\') || name.contains(":/") || name.contains(":\\")) {
                     throw OnboardingError("ERR_SW00_ZIP_PATH_TRAVERSAL", "ZIP path traversal or non-canonical entry '$name' in '$fileName'")
+                }
+                // G3-B04: Reject exact or case-colliding duplicate ZIP entries to prevent scrubber/air-lock/normalizer divergence.
+                if (!seenLowerNames.add(name.lowercase())) {
+                    throw OnboardingError("ERR_SW00_DUPLICATE_ZIP_ENTRY", "Duplicate or case-colliding ZIP entry '$name' in '$fileName'")
                 }
                 if (name.equals("xl/workbook.xml", ignoreCase = true)) hasWorkbook = true
                 val buf = ByteArray(8192)
@@ -354,8 +359,20 @@ object Sw00LocalPiiScrubber {
         "issubcontract", "isdeemedvateligible", "isrelatedparty", "boardapproved", "boardapproved398",
         "costcenter", "taxinvoiceref", "banktxref", "receiptdate", "paiddate", "supplyamountkrw",
         "vatamountkrw", "amendreasoncode", "linememo", "creator", "lastmodifiedby", "author",
-        "displayname", "ceo", "owner", "remark", "note", "oddheader", "oddfooter",
+        "displayname", "ceo", "owner", "manager", "remark", "note", "oddheader", "oddfooter",
         "evenheader", "evenfooter", "firstheader", "firstfooter",
+    )
+    private val XML_RECORD_CONTAINER_TAGS: Set<String> = setOf(
+        "line", "lines", "voucher", "vouchers", "taxinvoice", "taxinvoices",
+        "exchangeddocument", "taxinvoicedocument", "taxinvoicesettlement",
+        "taxinvoicetradesettlement", "taxinvoicetradeheader", "taxinvoicetradelineitem",
+        "row", "rows", "record", "records", "entry", "entries", "erpexport",
+        "worksheet", "sheetdata", "sst", "si", "workbook", "sheets", "relationships",
+        "comments", "commentlist", "comment", "properties", "coreproperties",
+    )
+    private val INLINE_MARKUP_TAGS: Set<String> = setOf(
+        "span", "em", "b", "i", "u", "strong", "font", "small", "sub", "sup",
+        "mark", "s", "del", "ins", "code", "a", "p", "div", "seg", "part", "chunk",
     )
     private val ACCOUNTING_HEADER_SUFFIXES = listOf(
         "일자", "날짜", "시각", "시간", "코드", "번호", "순번", "금액", "원화", "가액", "세액",
@@ -381,13 +398,14 @@ object Sw00LocalPiiScrubber {
         Regex("""^xl/sharedstrings\.xml$"""),
         Regex("""^xl/styles\.xml$"""),
         Regex("""^xl/calcchain\.xml$"""),
-        Regex("""^xl/worksheets/sheet\d+\.xml$"""),
-        Regex("""^xl/worksheets/_rels/sheet\d+\.xml\.rels$"""),
-        Regex("""^xl/comments\d+\.xml$"""),
-        Regex("""^xl/threadedcomments/threadedcomment\d+\.xml$"""),
-        Regex("""^xl/persons/person\d*\.xml$"""),
-        Regex("""^xl/pivotcache/pivotcache(?:definition|records)\d+\.xml$"""),
-        Regex("""^xl/theme/theme\d+\.xml$"""),
+        // G3-B04: Bound all numeric OOXML part indices to 1..6 digits (prevents 10-15 digit PII smuggling in ZIP entry names).
+        Regex("""^xl/worksheets/sheet\d{1,6}\.xml$"""),
+        Regex("""^xl/worksheets/_rels/sheet\d{1,6}\.xml\.rels$"""),
+        Regex("""^xl/comments\d{1,6}\.xml$"""),
+        Regex("""^xl/threadedcomments/threadedcomment\d{1,6}\.xml$"""),
+        Regex("""^xl/persons/person\d{0,6}\.xml$"""),
+        Regex("""^xl/pivotcache/pivotcache(?:definition|records)\d{1,6}\.xml$"""),
+        Regex("""^xl/theme/theme\d{1,6}\.xml$"""),
         Regex("""^docprops/(?:core|app|custom)\.xml$"""),
     )
     private val EXTERNAL_REL_URI_PREFIXES = listOf("http://", "https://", "mailto:", "ftp://", "file:", "tel:", "javascript:")
@@ -411,8 +429,17 @@ object Sw00LocalPiiScrubber {
 
     // Korean mobile phones (010/011/016/017/018/019), hyphenated, parenthesized prefix, en/em-dash, dot, whitespace/NBSP/newline, international +82, or compact 10-11 digits.
     private const val PHONE_SEP = """(?:$PII_SEP|[\s\u00A0]*\.[\s\u00A0]*)?"""
+    private const val REQUIRED_PHONE_SEP = """(?:$PII_SEP|[\s\u00A0]*\.[\s\u00A0]*)"""
     private val PHONE_REGEX = Regex(
         """(?<!\d)(?:(?:\+?82${PHONE_SEP}(?:\(0?1[016789]\)|0?1[016789])|(?:\(01[016789]\)|01[016789]))${PHONE_SEP}\d{3,4}${PHONE_SEP}\d{4})(?!\d)""",
+    )
+    // G3-M01: Korean landline / VoIP phones (02, 031..033, 041..044, 051..055, 061..064, 070) with explicit separators.
+    private val LANDLINE_PHONE_REGEX = Regex(
+        """(?<!\d)(?:(?:\+?82${REQUIRED_PHONE_SEP}(?:\(0?(?:2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70)\)|0?(?:2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70))|(?:\(0(?:2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70)\)|0(?:2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70)))${REQUIRED_PHONE_SEP}\d{3,4}${REQUIRED_PHONE_SEP}\d{4})(?!\d)""",
+    )
+    // G3-M01: 16-digit payment card PAN (4-4-4-4 grouped or compact 16 digits; strictly Luhn + IIN verified).
+    private val CARD_PAN_REGEX = Regex(
+        """(?<!\d)((?:\d{4}$PII_SEP){3}\d{4}|\d{16})(?!\d)""",
     )
 
     // Hyphenated, en/em-dash, or whitespace-separated Korean bank account numbers (11..15 digits, 3-4 groups or 2 groups).
@@ -439,7 +466,7 @@ object Sw00LocalPiiScrubber {
     )
 
     private val BIZ_NO_REGEX = Regex("""(?<!\d)(\d{3})$PII_SEP(\d{2})$PII_SEP(\d{5})(?!\d)""")
-    private val BIZ_NO_COMPACT_REGEX = Regex("""(?<!\d)(\d{3})(\d{2})(\d{5})(?!\d)""")
+    private val BIZ_NO_COMPACT_REGEX = Regex("""(?<!\d)(\d{3})(\d{2})(\d{5})(?:\.0+)?(?!\d)""")
     private val BIZ_NO_LABELED_CUES = listOf("사업자", "bizno", "biz_no", "tax_id", "등록번호", "공급자", "거래처")
 
     private val RRN_POSITIVE_CUES = listOf(
@@ -454,10 +481,14 @@ object Sw00LocalPiiScrubber {
         "차변", "대변", "금액", "공급가액", "부가세", "세액", "잔액", "단가", "수량",
         "debit", "credit", "amount", "supply", "vat", "balance", "qty", "cost", "price", "total",
     )
+    // G3-B05(d): Remove bank-tx-ref columns from SERIAL_COLUMN_KEYWORDS so CSV/XLSX enforce compact bank & sole-prop BizNo identically to bank statements.
     private val SERIAL_COLUMN_KEYWORDS = listOf(
-        "전표번호", "결의번호", "순번", "세금계산서번호", "승인번호", "은행거래번호", "계좌거래번호",
+        "전표번호", "결의번호", "순번", "세금계산서번호", "승인번호",
         "송장", "주문번호", "voucher", "transid", "recordkey", "baseref", "invoice", "issueid",
-        "slip", "serial", "bank_tx_ref", "tax_invoice_ref",
+        "slip", "serial", "tax_invoice_ref",
+    )
+    private val BANK_TX_REF_COLUMN_KEYWORDS = listOf(
+        "은행거래번호", "계좌거래번호", "bank_tx_ref", "banktxref",
     )
     private val ACCOUNT_OR_EVIDENCE_COLUMN_KEYWORDS = listOf(
         "계정과목", "계정명", "계정라벨", "account_name", "accountname",
@@ -465,18 +496,18 @@ object Sw00LocalPiiScrubber {
         "가맹점업종", "업종", "merchant",
     )
 
-    // Split "@" using Unicode escape so repo hygiene scanner has zero false positives.
+    // G3-M01: Split "@" using Unicode escape so repo hygiene scanner has zero false positives; support Unicode local/domain parts.
     private val EMAIL_REGEX = Regex(
-        """[A-Za-z0-9._%+-]+""" + "\u0040" + """[A-Za-z0-9.-]+\.[A-Za-z]{2,}""",
+        """[\p{L}\p{N}._%+-]+""" + "\u0040" + """[\p{L}\p{N}.-]+\.[\p{L}]{2,}""",
     )
 
     private val ROLE_INLINE_NAME_REGEX = Regex(
         """(대표자|담당자|작성자|승인자|결재자|기안자|지급자|수령인|수취인|입금자|출금자|신청자|요청자|사용자|예금주|성명|개인사업자|대표)\s*[:：(\s]?\s*([가-힣]{2,4})(?=(?:님|씨|과장|대리|부장|팀장|이사|대표)?[()\s,;/|·]|$)""",
     )
 
-    // High-coverage Korean surname family set (>99.5% of Korean population) for bare & spaced name scrubbing.
+    // High-coverage Korean surname family set (>99.5% of Korean population + all first syllables of KR_DOUBLE_SURNAMES: 독/동/사, G3-B05(e)).
     private const val KR_SURNAME_CLASS =
-        "김이박최정강조윤장임한오서신권황안송류전홍고문양손배백허유남심노하곽성차주우구민진지엄채원천방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제탁국어은편용"
+        "김이박최정강조윤장임한오서신권황안송류전홍고문양손배백허유남심노하곽성차주우구민진지엄채원천방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제탁국어은편용독동사"
 
     private val SPACED_KOREAN_NAME_1_1_1_REGEX = Regex(
         """(?<![가-힣])([$KR_SURNAME_CLASS])[\s\u00A0]+([가-힣])[\s\u00A0]+([가-힣])(?![가-힣])""",
@@ -490,8 +521,13 @@ object Sw00LocalPiiScrubber {
     private val KR_DOUBLE_SURNAMES = setOf(
         "남궁", "제갈", "선우", "사공", "황보", "독고", "서문", "동방", "어금", "소봉", "장곡", "황목",
     )
+    private val KR_DOUBLE_SURNAMES_PATTERN = KR_DOUBLE_SURNAMES.joinToString("|")
+    // G3-B05(e): Match double-surname names directly from KR_DOUBLE_SURNAMES (spaced 2+2 and unspaced 4-char).
     private val SPACED_KOREAN_NAME_2_2_REGEX = Regex(
-        """(?<![가-힣])([$KR_SURNAME_CLASS][가-힣])[\s\u00A0]+([가-힣]{2})(?=(?:님|씨|과장|대리|부장|팀장|이사|대표|주임|사원|차장|상무|전무|의|을|를|은|는|이|가|과|와|에|께|에게)?(?:[^가-힣]|$))""",
+        """(?<![가-힣])($KR_DOUBLE_SURNAMES_PATTERN)[\s\u00A0]+([가-힣]{2})(?=(?:님|씨|과장|대리|부장|팀장|이사|대표|주임|사원|차장|상무|전무|의|을|를|은|는|이|가|과|와|에|께|에게)?(?:[^가-힣]|$))""",
+    )
+    private val BARE_DOUBLE_SURNAME_4CHAR_NAME_REGEX = Regex(
+        """(?<![가-힣])($KR_DOUBLE_SURNAMES_PATTERN[가-힣]{2})(?=(?:의|을|를|은|는|이|가|과|와|에|께|에게|님|씨)?(?:[^가-힣]|$))""",
     )
     private val HONORIFIC_KOREAN_NAME_REGEX = Regex(
         """(?<![가-힣])([$KR_SURNAME_CLASS][가-힣]{1,2})[\s\u00A0]*(?=님|씨|과장|대리|부장|팀장|이사|대표|주임|사원|차장|상무|전무|에게|께)""",
@@ -515,9 +551,10 @@ object Sw00LocalPiiScrubber {
         "user_name", "username", "full_name", "fullname", "person_name", "personname",
         "owner_name", "ownername", "contact_name", "contactname",
     )
+    // G3-B05(c): Include "manager" so OOXML docProps/app.xml <Manager> is harvested, scrubbed, and air-lock enforced.
     private val XML_PERSON_TAG_KEYWORDS = listOf(
         "creator", "lastmodifiedby", "author", "displayname", "person", "ceo", "owner",
-        "approver", "requester", "drafter", "payee", "depositor",
+        "manager", "approver", "requester", "drafter", "payee", "depositor",
     )
     private val BANK_COLUMN_KEYWORDS = listOf(
         "계좌", "입금계좌", "출금계좌", "bank_acct", "bank_account", "account_no",
@@ -600,6 +637,7 @@ object Sw00LocalPiiScrubber {
         "전표아이디", "거래처아이디", "차변원화", "대변원화", "전표날짜", "기록날짜", "차변금액", "대변금액",
         "발생금액", "거래처명", "계정과목명", "과목라벨", "계정라벨", "증빙종류", "비고메모", "정기예금",
         "회사명", "소재지", "지급처", "매입처", "매출처", "거래선",
+        "사유서", "사업부", "사내망", "동일건", "동월분", "독립적", "사전승", "사후정", "사용료", "사무실", "사옥비", "사내식", "동종업", "동의서",
     )
 
     private val BARE_KOREAN_NAME_REGEX = Regex("""^[가-힣]{2,4}$""")
@@ -880,8 +918,14 @@ object Sw00LocalPiiScrubber {
                 "ZeroPiiCertificate metadata invariant mismatch (format/pipaBasis/redaction sum/encoding)",
             )
         }
-        // CG4-OB-B05(c): Reject path traversal or unredacted PII in artifact.fileName and discoveredProfileId (M-09).
-        val cleanArtifactName = CanonicalJson.normalizeNfc(artifact.fileName.trim())
+        // CG4-OB-B05(c) & G3-m05: Enforce exact unpadded artifact.fileName (reject leading/trailing whitespace) and path/PII hygiene.
+        if (artifact.fileName != artifact.fileName.trim()) {
+            throw OnboardingError(
+                "ERR_SW00_CERT_TAMPER_DETECTED",
+                "ZeroPiiCertificate artifact filename must not contain leading/trailing whitespace: '${artifact.fileName}'",
+            )
+        }
+        val cleanArtifactName = CanonicalJson.normalizeNfc(artifact.fileName)
         if (cleanArtifactName.isEmpty() ||
             cleanArtifactName.contains("..") ||
             cleanArtifactName.startsWith("/") ||
@@ -1246,12 +1290,61 @@ object Sw00LocalPiiScrubber {
             after.contains('원') || after.contains("KRW", ignoreCase = true)
     }
 
+    internal fun isPost2020CompactRrn(digits13: String): Boolean {
+        if (digits13.length != 13 || !digits13.all { it.isDigit() }) return false
+        val gender = digits13[6]
+        if (gender != '3' && gender != '4' && gender != '7' && gender != '8') return false
+        val yy = digits13.substring(0, 2).toInt()
+        val mm = digits13.substring(2, 4).toInt()
+        val dd = digits13.substring(4, 6).toInt()
+        val date = runCatching { LocalDate.of(2000 + yy, mm, dd) }.getOrNull() ?: return false
+        return !date.isBefore(LocalDate.of(2020, 10, 1)) && !date.isAfter(LocalDate.of(2029, 12, 31))
+    }
+
+    internal fun isValidLuhn(digits: String): Boolean {
+        if (digits.length !in 15..16 || !digits.all { it.isDigit() }) return false
+        var sum = 0
+        var dbl = false
+        for (i in digits.length - 1 downTo 0) {
+            var d = digits[i] - '0'
+            if (dbl) {
+                d *= 2
+                if (d > 9) d -= 9
+            }
+            sum += d
+            dbl = !dbl
+        }
+        return sum % 10 == 0
+    }
+
+    private fun isLikelyCardPan(
+        matched: String,
+        fullText: String,
+        matchStart: Int,
+        matchEnd: Int,
+        isMoneyColumn: Boolean,
+        isSerialColumn: Boolean,
+    ): Boolean {
+        val digits = matched.filter { it.isDigit() }
+        if (digits.length != 16) return false
+        if (digits[0] !in setOf('3', '4', '5', '6', '9')) return false
+        if (!isValidLuhn(digits)) return false
+        val isGrouped = matched.length > 16
+        if (!isGrouped) {
+            if (isMoneyColumn || isSerialColumn) return false
+            if (hasImmediateSerialPrefix(fullText, matchStart)) return false
+            if (hasCurrencyAdjacentCue(fullText, matchStart, matchEnd)) return false
+        }
+        return true
+    }
+
     private fun isLikelyCompactRrnOrFrn(
         compact13: String,
         fullCellText: String,
         matchStart: Int,
         isSerialColumn: Boolean,
         harvestedRrnCompact: Set<String>,
+        isMoneyColumn: Boolean = false,
     ): Boolean {
         if (compact13 in harvestedRrnCompact) return true
         val validDate = isValidKoreanRrnFrnDate(compact13.substring(0, 6), compact13[6])
@@ -1260,7 +1353,10 @@ object Sw00LocalPiiScrubber {
         // CG4-OB-B05(d): Check mod-11 BEFORE serial-column suppression so genuine RRNs inside
         // serial columns are never skipped (non-RRN invoice serials still fail mod-11).
         if (isValidKoreanRrnFrnMod11(compact13)) return true
-        if (isSerialColumn || hasImmediateSerialPrefix(fullCellText, matchStart)) return false
+        if (isMoneyColumn || isSerialColumn || hasImmediateSerialPrefix(fullCellText, matchStart)) return false
+        if (hasCurrencyAdjacentCue(fullCellText, matchStart, minOf(fullCellText.length, matchStart + 13))) return false
+        // G3-M01: Catch post-Oct 2020 compact Korean RRNs (random 6-digit tail with no mod-11 checksum).
+        if (isPost2020CompactRrn(compact13)) return true
         return false
     }
 
@@ -1336,30 +1432,40 @@ object Sw00LocalPiiScrubber {
         val decoded = decodeSpreadsheetMlEscapes(s)
         val nfc = CanonicalJson.normalizeNfc(decoded)
         val sb = StringBuilder(nfc.length)
-        for (ch in nfc) {
-            val chType = Character.getType(ch)
-            // BLOCKER-2: Strip invisible Unicode format/zero-width chars, non-spacing combining marks (\u034F, \uFE00..\uFE0F), and Hangul fillers.
-            if (chType == Character.FORMAT.toInt() ||
-                chType == Character.NON_SPACING_MARK.toInt() ||
-                ch == '\u180E' || ch == '\u3164' || ch == '\uFFA0' || ch == '\u115F' || ch == '\u1160'
+        // G3-B02: Full Unicode code-point iteration stripping ALL Format (Cf), Non-Spacing Marks (Mn),
+        // supplementary variation selectors (U+E0100..U+E01EF), Unicode tag chars (U+E0000..U+E007F),
+        // identifier-ignorable controls, and Hangul fillers while preserving precomposed NFC letters (e.g. É).
+        var i = 0
+        while (i < nfc.length) {
+            val cp = nfc.codePointAt(i)
+            i += Character.charCount(cp)
+            val cpType = Character.getType(cp)
+            val isIgnorableControl = cp != '\t'.code && cp != '\n'.code && cp != '\r'.code && Character.isIdentifierIgnorable(cp)
+            if (cpType == Character.FORMAT.toInt() ||
+                cpType == Character.NON_SPACING_MARK.toInt() ||
+                cp in 0xE0100..0xE01EF ||
+                cp in 0xE0000..0xE007F ||
+                isIgnorableControl ||
+                cp == 0x180E || cp == 0x3164 || cp == 0xFFA0 || cp == 0x115F || cp == 0x1160
             ) {
                 continue
             }
             when {
-                chType == Character.SPACE_SEPARATOR.toInt() -> sb.append(' ')
-                ch in '\uFF10'..'\uFF19' -> sb.append((ch.code - 0xFF10 + '0'.code).toChar())
-                ch in '\uFF21'..'\uFF3A' -> sb.append((ch.code - 0xFF21 + 'A'.code).toChar())
-                ch in '\uFF41'..'\uFF5A' -> sb.append((ch.code - 0xFF41 + 'a'.code).toChar())
-                ch == '\uFF3F' -> sb.append('_')
-                ch == '\uFF0D' || ch == '\u2212' || ch == '\u2015' || ch == '\uFE63' || ch in '\u2010'..'\u2014' -> sb.append('-')
-                ch == '\uFF0B' -> sb.append('+')
-                ch == '\uFF20' -> sb.append('\u0040')
-                ch == '\uFF0E' -> sb.append('.')
-                ch == '\uFF05' -> sb.append('%')
-                ch == '\uFF08' -> sb.append('(')
-                ch == '\uFF09' -> sb.append(')')
-                ch == '\uFF0C' -> sb.append(',')
-                else -> sb.append(ch)
+                cpType == Character.SPACE_SEPARATOR.toInt() -> sb.append(' ')
+                cp in 0xFF10..0xFF19 -> sb.append((cp - 0xFF10 + '0'.code).toChar())
+                cp in 0xFF21..0xFF3A -> sb.append((cp - 0xFF21 + 'A'.code).toChar())
+                cp in 0xFF41..0xFF5A -> sb.append((cp - 0xFF41 + 'a'.code).toChar())
+                cp == 0xFF3F -> sb.append('_')
+                cp == 0xFF0D || cp == 0x2212 || cp == 0x2015 || cp == 0xFE63 || cp in 0x2010..0x2014 -> sb.append('-')
+                cp == 0x2018 || cp == 0x2019 || cp == 0x02BC || cp == 0xFF07 -> sb.append('\'')
+                cp == 0xFF0B -> sb.append('+')
+                cp == 0xFF20 -> sb.append('\u0040')
+                cp == 0xFF0E -> sb.append('.')
+                cp == 0xFF05 -> sb.append('%')
+                cp == 0xFF08 -> sb.append('(')
+                cp == 0xFF09 -> sb.append(')')
+                cp == 0xFF0C -> sb.append(',')
+                else -> sb.appendCodePoint(cp)
             }
         }
         return CanonicalJson.normalizeNfc(sb.toString())
@@ -1599,8 +1705,8 @@ object Sw00LocalPiiScrubber {
                 }
                 Node.ELEMENT_NODE -> {
                     val el = ch as Element
-                    val tag = (el.localName ?: el.nodeName).lowercase()
-                    when (tag) {
+                    val exactTag = el.localName ?: el.nodeName
+                    when (exactTag) {
                         "t" -> {
                             var tCh = el.firstChild
                             while (tCh != null) {
@@ -1627,8 +1733,9 @@ object Sw00LocalPiiScrubber {
                                     }
                                     Node.ELEMENT_NODE -> {
                                         val rSub = rCh as Element
-                                        val rSubTag = (rSub.localName ?: rSub.nodeName).lowercase()
-                                        if (rSubTag == "t") {
+                                        val rSubExact = rSub.localName ?: rSub.nodeName
+                                        // G3-M01: Strict exact-case <t> only (all <rPr> formatting nodes are stripped during scrub).
+                                        if (rSubExact == "t") {
                                             var rtCh = rSub.firstChild
                                             while (rtCh != null) {
                                                 if (rtCh.nodeType == Node.ELEMENT_NODE) {
@@ -1638,13 +1745,6 @@ object Sw00LocalPiiScrubber {
                                                     )
                                                 }
                                                 rtCh = rtCh.nextSibling
-                                            }
-                                        } else if (rSubTag == "rpr") {
-                                            if (!(rSub.textContent ?: "").isBlank()) {
-                                                throw OnboardingError(
-                                                    "ERR_SW00_UNSAFE_OOXML_PART",
-                                                    "Room-1 air-lock rejected non-whitespace text inside <rPr> in '$partName'",
-                                                )
                                             }
                                         } else {
                                             throw OnboardingError(
@@ -1671,20 +1771,58 @@ object Sw00LocalPiiScrubber {
     }
 
     private fun validateScrubbedXlsxAllowlist(xlsxBytes: ByteArray) {
+        val seenLowerNames = hashSetOf<String>()
         ZipInputStream(ByteArrayInputStream(xlsxBytes)).use { zis ->
             while (true) {
                 val entry = zis.nextEntry ?: break
                 val name = entry.name
                 val lower = name.lowercase()
+                // G3-B04: Reject exact or case-colliding duplicate ZIP entries AND scan ALL ZIP entry filenames for PII/10+ digits.
+                if (!seenLowerNames.add(lower)) {
+                    throw OnboardingError(
+                        "ERR_SW00_DUPLICATE_ZIP_ENTRY",
+                        "Room-1 air-lock rejected duplicate or case-colliding ZIP entry '$name'",
+                    )
+                }
                 if (!isAllowedOoxmlPartPath(name)) {
                     throw OnboardingError(
                         "ERR_SW00_UNSAFE_OOXML_PART",
                         "Room-1 air-lock rejected non-allowlisted OOXML part '$name'",
                     )
                 }
+                val entryNameLeaks = detectResidualPiiInText("ZIP_ENTRY_NAME", name, allowBareNameCheck = true)
+                if (entryNameLeaks.isNotEmpty() || TEN_PLUS_DIGIT_RUN_REGEX.containsMatchIn(name)) {
+                    throw OnboardingError(
+                        "ERR_SW00_UNREDACTED_PII_LEAK",
+                        "Room-1 air-lock rejected PII or 10+ digit run in ZIP entry filename '$name'",
+                    )
+                }
                 if (lower.endsWith(".rels")) {
                     val bytes = zis.readBytes()
                     val doc = parseXmlHardened(bytes)
+                    // G3-M01: Enforce <extLst>/<ext> & strict xmlns allowlist on .rels XML parts too.
+                    if (doc.getElementsByTagNameNS("*", "extLst").length > 0 ||
+                        doc.getElementsByTagNameNS("*", "ext").length > 0
+                    ) {
+                        throw OnboardingError(
+                            "ERR_SW00_UNSAFE_OOXML_PART",
+                            "Room-1 air-lock rejected unstripped <extLst>/<ext> extension element in '$name'",
+                        )
+                    }
+                    val allRelEls = doc.getElementsByTagNameNS("*", "*")
+                    for (i in 0 until allRelEls.length) {
+                        val el = allRelEls.item(i) as Element
+                        val attrs = el.attributes
+                        for (aIdx in 0 until attrs.length) {
+                            val attr = attrs.item(aIdx)
+                            if (isXmlnsDeclAttr(attr) && !isSafeXmlNamespaceAttr(attr)) {
+                                throw OnboardingError(
+                                    "ERR_SW00_UNSAFE_OOXML_PART",
+                                    "Room-1 air-lock rejected non-allowlisted XML namespace declaration '${attr.nodeName}=${attr.nodeValue}' in '$name'",
+                                )
+                            }
+                        }
+                    }
                     val rels = doc.getElementsByTagNameNS("*", "Relationship")
                     for (i in 0 until rels.length) {
                         val rel = rels.item(i) as Element
@@ -1713,13 +1851,20 @@ object Sw00LocalPiiScrubber {
                             "Room-1 air-lock rejected unstripped <extLst>/<ext> extension element in '$name'",
                         )
                     }
-                    // G2-B02: Reject ANY non-allowlisted xmlns / xmlns:* declaration across EVERY OOXML XML part.
+                    // G2-B02 & G3-B01: Reject ANY non-allowlisted xmlns / xmlns:* declaration and case-variant <SheetData>.
                     val allEls = doc.getElementsByTagNameNS("*", "*")
                     val isSharedStrings = lower == "xl/sharedstrings.xml"
                     val isWorksheet = lower.startsWith("xl/worksheets/sheet") && lower.endsWith(".xml")
                     for (i in 0 until allEls.length) {
                         val el = allEls.item(i) as Element
-                        val tag = (el.localName ?: el.nodeName).lowercase()
+                        val exactLocal = el.localName ?: el.nodeName
+                        val tag = exactLocal.lowercase()
+                        if (isWorksheet && tag == "sheetdata" && exactLocal != "sheetData") {
+                            throw OnboardingError(
+                                "ERR_SW00_UNSAFE_OOXML_PART",
+                                "Room-1 air-lock rejected case-variant <$exactLocal> element in '$name'",
+                            )
+                        }
                         val allowed = if (isSharedStrings || isWorksheet) ALLOWED_OOXML_STRUCTURAL_ATTRS[tag] else null
                         val attrs = el.attributes
                         for (aIdx in 0 until attrs.length) {
@@ -1744,14 +1889,14 @@ object Sw00LocalPiiScrubber {
                             }
                         }
                     }
-                    // G2-B04: Enforce strict <sst> -> <si> -> (<t> | <r>) hierarchy in sharedStrings.xml (no <rPh> or rogue text).
+                    // G2-B04: Enforce strict exact-case <sst> -> <si> -> (<t> | <r>) hierarchy in sharedStrings.xml.
                     if (isSharedStrings) {
                         val root = doc.documentElement
-                        val rootTag = (root.localName ?: root.nodeName).lowercase()
-                        if (rootTag != "sst") {
+                        val rootExact = root.localName ?: root.nodeName
+                        if (rootExact != "sst") {
                             throw OnboardingError(
                                 "ERR_SW00_UNSAFE_OOXML_PART",
-                                "Room-1 air-lock rejected unexpected root <$rootTag> in '$name'",
+                                "Room-1 air-lock rejected unexpected root <$rootExact> in '$name'",
                             )
                         }
                         var ch = root.firstChild
@@ -1767,8 +1912,8 @@ object Sw00LocalPiiScrubber {
                                 }
                                 Node.ELEMENT_NODE -> {
                                     val siEl = ch as Element
-                                    val siTag = (siEl.localName ?: siEl.nodeName).lowercase()
-                                    if (siTag != "si") {
+                                    val siExact = siEl.localName ?: siEl.nodeName
+                                    if (siExact != "si") {
                                         throw OnboardingError(
                                             "ERR_SW00_UNSAFE_OOXML_PART",
                                             "Room-1 air-lock rejected non-<si> element <${siEl.nodeName}> inside <sst> in '$name'",
@@ -1780,7 +1925,7 @@ object Sw00LocalPiiScrubber {
                             ch = ch.nextSibling
                         }
                     }
-                    // G2-B03: Enforce strict <sheetData> -> <row> -> <c> -> single <f>/<v>/<is> hierarchy in worksheets.
+                    // G2-B03 & G3-B01: Enforce strict exact-case <sheetData> -> <row> -> <c> -> single <f>/<v>/<is> hierarchy in worksheets.
                     if (isWorksheet) {
                         val sheetDatas = doc.getElementsByTagNameNS("*", "sheetData")
                         for (sdIdx in 0 until sheetDatas.length) {
@@ -1798,7 +1943,7 @@ object Sw00LocalPiiScrubber {
                                     }
                                     Node.ELEMENT_NODE -> {
                                         val rowEl = sdCh as Element
-                                        if (!(rowEl.localName ?: rowEl.nodeName).equals("row", ignoreCase = true)) {
+                                        if ((rowEl.localName ?: rowEl.nodeName) != "row") {
                                             throw OnboardingError(
                                                 "ERR_SW00_UNSAFE_OOXML_PART",
                                                 "Room-1 air-lock rejected unexpected element <${rowEl.nodeName}> inside <sheetData> in '$name'",
@@ -1817,7 +1962,7 @@ object Sw00LocalPiiScrubber {
                                                 }
                                                 Node.ELEMENT_NODE -> {
                                                     val cEl = rCh as Element
-                                                    if (!(cEl.localName ?: cEl.nodeName).equals("c", ignoreCase = true)) {
+                                                    if ((cEl.localName ?: cEl.nodeName) != "c") {
                                                         throw OnboardingError(
                                                             "ERR_SW00_UNSAFE_OOXML_PART",
                                                             "Room-1 air-lock rejected unexpected element <${cEl.nodeName}> inside <row> in '$name'",
@@ -1839,7 +1984,7 @@ object Sw00LocalPiiScrubber {
                                                             }
                                                             Node.ELEMENT_NODE -> {
                                                                 val sub = cCh as Element
-                                                                when ((sub.localName ?: sub.nodeName).lowercase()) {
+                                                                when (sub.localName ?: sub.nodeName) {
                                                                     "f" -> {
                                                                         fCount++
                                                                         var subCh = sub.firstChild
@@ -1910,6 +2055,7 @@ object Sw00LocalPiiScrubber {
         val headerRowIdx: Int = -1,
         val personCols: Set<String> = emptySet(),
         val bankCols: Set<String> = emptySet(),
+        val bankTxRefCols: Set<String> = emptySet(),
         val moneyCols: Set<String> = emptySet(),
         val serialCols: Set<String> = emptySet(),
         val accountOrEvidenceCols: Set<String> = emptySet(),
@@ -1925,6 +2071,11 @@ object Sw00LocalPiiScrubber {
         return SERIAL_COLUMN_KEYWORDS.any { lower.contains(it) }
     }
 
+    private fun isBankTxRefColumnName(name: String): Boolean {
+        val lower = name.lowercase()
+        return BANK_TX_REF_COLUMN_KEYWORDS.any { lower.contains(it) }
+    }
+
     private fun isAccountOrEvidenceColumnName(name: String): Boolean {
         val lower = name.lowercase()
         return ACCOUNT_OR_EVIDENCE_COLUMN_KEYWORDS.any { lower.contains(it) }
@@ -1937,6 +2088,7 @@ object Sw00LocalPiiScrubber {
         val accountOrEvidenceOnlyIndices: Set<Int> = emptySet(),
         val personIndices: Set<Int> = emptySet(),
         val bankIndices: Set<Int> = emptySet(),
+        val bankTxRefIndices: Set<Int> = emptySet(),
     )
 
     private fun scrubDelimitedText(
@@ -1958,7 +2110,10 @@ object Sw00LocalPiiScrubber {
             if (PERSON_COLUMN_KEYWORDS.any { h.lowercase().contains(it) }) idx else null
         }.toSet()
         val bankCols = headers.mapIndexedNotNull { idx, h ->
-            if (BANK_COLUMN_KEYWORDS.any { h.lowercase().contains(it) }) idx else null
+            if (BANK_COLUMN_KEYWORDS.any { h.lowercase().contains(it) } && !isBankTxRefColumnName(h)) idx else null
+        }.toSet()
+        val bankTxRefCols = headers.mapIndexedNotNull { idx, h ->
+            if (isBankTxRefColumnName(h)) idx else null
         }.toSet()
         val moneyCols = headers.mapIndexedNotNull { idx, h ->
             if (isMoneyColumnName(h)) idx else null
@@ -1998,6 +2153,7 @@ object Sw00LocalPiiScrubber {
                     harvestedRrnCompact = harvestedRrnCompact,
                     isMoneyColumn = isDataRow && colIdx in moneyCols,
                     isSerialColumn = isDataRow && colIdx in serialCols,
+                    isBankTxRefColumn = isDataRow && colIdx in bankTxRefCols,
                     allowBareNameHarvest = !(isDataRow && colIdx in accountOrEvidenceCols),
                     isHeaderRow = isHeaderRow,
                 )
@@ -2025,6 +2181,7 @@ object Sw00LocalPiiScrubber {
                     harvestedRrnCompact = harvestedRrnCompact,
                     isMoneyColumn = isDataRow && colIdx in moneyCols,
                     isSerialColumn = isDataRow && colIdx in serialCols,
+                    isBankTxRefColumn = isDataRow && colIdx in bankTxRefCols,
                     allowBareNameScrub = !(isDataRow && colIdx in accountOrEvidenceCols),
                     isHeaderRow = isHeaderRow,
                     harvestedLatinRegex = harvestedLatinRegex,
@@ -2050,6 +2207,7 @@ object Sw00LocalPiiScrubber {
         val usedInNonAcctEv = mutableSetOf<Int>()
         val usedInPerson = mutableSetOf<Int>()
         val usedInBank = mutableSetOf<Int>()
+        val usedInBankTxRef = mutableSetOf<Int>()
 
         for ((name, bytes) in entriesMap) {
             val lower = name.lowercase()
@@ -2076,7 +2234,8 @@ object Sw00LocalPiiScrubber {
             val headerRowIdx = findTabularHeaderRowIndex(rowOrderedLists, includeSmallLookup = true)
             val headerMap = if (headerRowIdx >= 0) rowMaps[headerRowIdx] else emptyMap()
             val personCols = headerMap.filterValues { h -> PERSON_COLUMN_KEYWORDS.any { h.lowercase().contains(it) } }.keys
-            val bankCols = headerMap.filterValues { h -> BANK_COLUMN_KEYWORDS.any { h.lowercase().contains(it) } }.keys
+            val bankCols = headerMap.filterValues { h -> BANK_COLUMN_KEYWORDS.any { h.lowercase().contains(it) } && !isBankTxRefColumnName(h) }.keys
+            val bankTxRefCols = headerMap.filterValues { isBankTxRefColumnName(it) }.keys
             val moneyCols = headerMap.filterValues { isMoneyColumnName(it) }.keys
             val serialCols = headerMap.filterValues { isSerialColumnName(it) }.keys
             val acctEvCols = headerMap.filterValues { isAccountOrEvidenceColumnName(it) }.keys
@@ -2084,6 +2243,7 @@ object Sw00LocalPiiScrubber {
                 headerRowIdx = headerRowIdx,
                 personCols = personCols,
                 bankCols = bankCols,
+                bankTxRefCols = bankTxRefCols,
                 moneyCols = moneyCols,
                 serialCols = serialCols,
                 accountOrEvidenceCols = acctEvCols,
@@ -2105,6 +2265,7 @@ object Sw00LocalPiiScrubber {
                     if (isData && colLetter in acctEvCols) usedInAcctEv.add(ssIdx) else usedInNonAcctEv.add(ssIdx)
                     if (isData && colLetter in personCols) usedInPerson.add(ssIdx)
                     if (isData && colLetter in bankCols) usedInBank.add(ssIdx)
+                    if (isData && colLetter in bankTxRefCols) usedInBankTxRef.add(ssIdx)
                 }
             }
         }
@@ -2115,6 +2276,7 @@ object Sw00LocalPiiScrubber {
             accountOrEvidenceOnlyIndices = usedInAcctEv - usedInNonAcctEv,
             personIndices = usedInPerson,
             bankIndices = usedInBank,
+            bankTxRefIndices = usedInBankTxRef,
         )
     }
 
@@ -2139,7 +2301,10 @@ object Sw00LocalPiiScrubber {
         harvestedRrnCompact: Set<String>,
         harvestedLatinRegex: Regex? = null,
     ) {
-        stripCommentsAndPis(doc.documentElement)
+        scrubAndRemoveCommentsAndPis(
+            doc, localSalt, counts, harvestedNames, harvestedBankDigits,
+            harvestedSolePropBizNos, harvestedRrnCompact, harvestedLatinRegex,
+        )
         val rels = doc.getElementsByTagNameNS("*", "Relationship")
         val toRemove = mutableListOf<Node>()
         for (i in 0 until rels.length) {
@@ -2161,8 +2326,23 @@ object Sw00LocalPiiScrubber {
             }
         }
         for (node in toRemove) {
+            scrubGenericXmlTextNodes(
+                node, localSalt, counts, harvestedNames, harvestedBankDigits,
+                harvestedSolePropBizNos, harvestedRrnCompact, harvestedLatinRegex,
+            )
             node.parentNode?.removeChild(node)
         }
+        // G3-M01: Strip any non-allowlisted xmlns declarations on .rels parts before generic XML scrubbing.
+        sanitizeOoxmlStructuralAttributes(
+            doc = doc,
+            localSalt = localSalt,
+            counts = counts,
+            harvestedNames = harvestedNames,
+            harvestedBankDigits = harvestedBankDigits,
+            harvestedSolePropBizNos = harvestedSolePropBizNos,
+            harvestedRrnCompact = harvestedRrnCompact,
+            harvestedLatinRegex = harvestedLatinRegex,
+        )
         scrubGenericXmlTextNodes(
             node = doc.documentElement,
             localSalt = localSalt,
@@ -2186,29 +2366,28 @@ object Sw00LocalPiiScrubber {
         val root = doc.documentElement ?: return
         var ch = root.firstChild
         while (ch != null) {
-            if (ch.nodeType == Node.ELEMENT_NODE && (ch.localName ?: ch.nodeName).equals("si", ignoreCase = true)) {
+            if (ch.nodeType == Node.ELEMENT_NODE && (ch.localName ?: ch.nodeName) == "si") {
                 var siCh = ch.firstChild
                 while (siCh != null) {
-                    val siTag = if (siCh.nodeType == Node.ELEMENT_NODE) (siCh.localName ?: siCh.nodeName).lowercase() else ""
+                    val siExact = if (siCh.nodeType == Node.ELEMENT_NODE) (siCh.localName ?: siCh.nodeName) else ""
                     when {
                         siCh.nodeType == Node.TEXT_NODE || siCh.nodeType == Node.CDATA_SECTION_NODE -> {
                             if (!siCh.nodeValue.isNullOrBlank()) {
                                 harvestGenericXmlNode(siCh, false, localSalt, harvestedNames, harvestedBankDigits, harvestedSolePropBizNos, harvestedRrnCompact)
                             }
                         }
-                        siCh.nodeType == Node.ELEMENT_NODE && siTag == "r" -> {
+                        siCh.nodeType == Node.ELEMENT_NODE && siExact == "r" -> {
                             var rCh = siCh.firstChild
                             while (rCh != null) {
-                                val rTag = if (rCh.nodeType == Node.ELEMENT_NODE) (rCh.localName ?: rCh.nodeName).lowercase() else ""
-                                if (rCh.nodeType != Node.ELEMENT_NODE || (rTag != "t" && rTag != "rpr")) {
-                                    harvestGenericXmlNode(rCh, false, localSalt, harvestedNames, harvestedBankDigits, harvestedSolePropBizNos, harvestedRrnCompact)
-                                } else if (rTag == "rpr" && !(rCh.textContent ?: "").isBlank()) {
+                                val rExact = if (rCh.nodeType == Node.ELEMENT_NODE) (rCh.localName ?: rCh.nodeName) else ""
+                                // G3-M01: Always harvest <rPr> (including empty-text <rPr><rFont val="..."/></rPr>) and any non-<t> child.
+                                if (rCh.nodeType != Node.ELEMENT_NODE || rExact != "t") {
                                     harvestGenericXmlNode(rCh, false, localSalt, harvestedNames, harvestedBankDigits, harvestedSolePropBizNos, harvestedRrnCompact)
                                 }
                                 rCh = rCh.nextSibling
                             }
                         }
-                        siCh.nodeType == Node.ELEMENT_NODE && siTag != "t" -> {
+                        siCh.nodeType == Node.ELEMENT_NODE && siExact != "t" -> {
                             // G2-B04: Harvest <rPh>, <phoneticPr>, and any non-canonical children of <si>.
                             harvestGenericXmlNode(siCh, false, localSalt, harvestedNames, harvestedBankDigits, harvestedSolePropBizNos, harvestedRrnCompact)
                         }
@@ -2232,14 +2411,21 @@ object Sw00LocalPiiScrubber {
         harvestedSolePropBizNos: MutableSet<String>,
         harvestedRrnCompact: MutableSet<String>,
     ): ByteArray {
-        // CG4-OB-B05(b)(c): Strict OOXML part allowlist — strip all non-allowlisted binary/embedded/media/macro/custom-named parts.
+        // CG4-OB-B05(b)(c) & G3-B04: Strict OOXML part allowlist & duplicate ZIP entry rejection.
         val entriesMap = linkedMapOf<String, ByteArray>()
+        val seenLowerNames = hashSetOf<String>()
         ZipInputStream(ByteArrayInputStream(xlsxBytes)).use { zis ->
             while (true) {
                 val e = zis.nextEntry ?: break
                 val rawName = e.name
                 val bytes = zis.readBytes()
                 zis.closeEntry()
+                if (!seenLowerNames.add(rawName.lowercase())) {
+                    throw OnboardingError(
+                        "ERR_SW00_DUPLICATE_ZIP_ENTRY",
+                        "Duplicate or case-colliding ZIP entry '$rawName' rejected during XLSX scrub",
+                    )
+                }
                 if (!isAllowedOoxmlPartPath(rawName)) {
                     continue
                 }
@@ -2251,7 +2437,7 @@ object Sw00LocalPiiScrubber {
         val sharedStrings = readSharedStringsList(sharedStringsEntry?.value)
         val (worksheetColumnHints, ssUsage) = collectSharedStringUsageFromWorksheets(entriesMap, sharedStrings)
 
-        // Harvest shared strings with column-aware money/serial/header/person/bank context (Major #6 & DEF-06).
+        // Harvest shared strings with column-aware money/serial/header/person/bank/bankTxRef context (Major #6, DEF-06, G3-B05).
         for ((idx, s) in sharedStrings.withIndex()) {
             val folded = foldFullWidthAscii(s)
             val isSole = SOLE_PROP_MARKERS.any { folded.contains(it, ignoreCase = true) }
@@ -2274,6 +2460,7 @@ object Sw00LocalPiiScrubber {
                 harvestedRrnCompact = harvestedRrnCompact,
                 isMoneyColumn = idx in ssUsage.moneyOnlyIndices,
                 isSerialColumn = idx in ssUsage.serialOnlyIndices,
+                isBankTxRefColumn = idx in ssUsage.bankTxRefIndices,
                 allowBareNameHarvest = idx !in ssUsage.accountOrEvidenceOnlyIndices,
                 isHeaderRow = idx in ssUsage.headerOnlyIndices,
             )
@@ -2340,8 +2527,8 @@ object Sw00LocalPiiScrubber {
         for ((name, bytes) in entriesMap) {
             val lower = name.lowercase()
             val doc = parseXmlHardened(bytes)
-            // B-02: Strip all <extLst>/<ext> extension subtrees across every OOXML XML part after accounting redactions.
-            if (lower.endsWith(".xml")) {
+            // B-02 & G3-M01: Strip all <extLst>/<ext> extension subtrees across every OOXML XML and .rels part after accounting redactions.
+            if (lower.endsWith(".xml") || lower.endsWith(".rels")) {
                 stripOoxmlExtensions(
                     doc = doc,
                     localSalt = localSalt,
@@ -2656,8 +2843,8 @@ object Sw00LocalPiiScrubber {
                 }
                 Node.ELEMENT_NODE -> {
                     val el = ch as Element
-                    val tag = (el.localName ?: el.nodeName).lowercase()
-                    when (tag) {
+                    val exactTag = el.localName ?: el.nodeName
+                    when (exactTag) {
                         "t" -> {
                             // Ensure <t> holds only flat text (no nested markup).
                             var hasNestedEl = false
@@ -2688,8 +2875,8 @@ object Sw00LocalPiiScrubber {
                                     }
                                     Node.ELEMENT_NODE -> {
                                         val rSub = rCh as Element
-                                        val rSubTag = (rSub.localName ?: rSub.nodeName).lowercase()
-                                        if (rSubTag == "t") {
+                                        val rSubExact = rSub.localName ?: rSub.nodeName
+                                        if (rSubExact == "t") {
                                             var hasNestedEl = false
                                             var tc = rSub.firstChild
                                             while (tc != null) {
@@ -2697,15 +2884,8 @@ object Sw00LocalPiiScrubber {
                                                 tc = tc.nextSibling
                                             }
                                             if (hasNestedEl) rSub.textContent = rSub.textContent ?: ""
-                                        } else if (rSubTag == "rpr") {
-                                            if (!(rSub.textContent ?: "").isBlank()) {
-                                                scrubGenericXmlTextNodes(
-                                                    rSub, localSalt, counts, harvestedNames, harvestedBankDigits,
-                                                    harvestedSolePropBizNos, harvestedRrnCompact, harvestedLatinRegex = harvestedLatinRegex,
-                                                )
-                                                el.removeChild(rSub)
-                                            }
                                         } else {
+                                            // G3-M01: Always scrub & strip <rPr> (including <rPr><rFont val="..."/></rPr>) and any non-<t> child.
                                             scrubGenericXmlTextNodes(
                                                 rSub, localSalt, counts, harvestedNames, harvestedBankDigits,
                                                 harvestedSolePropBizNos, harvestedRrnCompact, harvestedLatinRegex = harvestedLatinRegex,
@@ -2748,7 +2928,7 @@ object Sw00LocalPiiScrubber {
             var rCh = root.firstChild
             while (rCh != null) {
                 val rNext = rCh.nextSibling
-                val isSi = rCh.nodeType == Node.ELEMENT_NODE && (rCh.localName ?: rCh.nodeName).equals("si", ignoreCase = true)
+                val isSi = rCh.nodeType == Node.ELEMENT_NODE && (rCh.localName ?: rCh.nodeName) == "si"
                 if (!isSi) {
                     when (rCh.nodeType) {
                         Node.TEXT_NODE, Node.CDATA_SECTION_NODE -> {
@@ -2800,6 +2980,7 @@ object Sw00LocalPiiScrubber {
                 harvestedRrnCompact = harvestedRrnCompact,
                 isMoneyColumn = i in ssUsage.moneyOnlyIndices,
                 isSerialColumn = i in ssUsage.serialOnlyIndices,
+                isBankTxRefColumn = i in ssUsage.bankTxRefIndices,
                 allowBareNameScrub = i !in ssUsage.accountOrEvidenceOnlyIndices,
                 isHeaderRow = i in ssUsage.headerOnlyIndices,
                 harvestedLatinRegex = harvestedLatinRegex,
@@ -2895,18 +3076,21 @@ object Sw00LocalPiiScrubber {
         isMoneyColumn: Boolean,
         isSerialColumn: Boolean,
         harvestedRrnCompact: Set<String>,
+        isBankTxRefColumn: Boolean = false,
     ): Boolean {
         if (isMoneyColumn || isSerialColumn) return false
         val digits = g1 + g2
         if (digits.length !in 11..15) return false
         if (COMPACT_DATE_8_REGEX.matches(g1)) return false
         if (ISO_DATE_PREFIX_REGEX.containsMatchIn(matched) || BIZ_NO_REGEX.matches(matched)) return false
-        if (PHONE_REGEX.matches(matched) || PHONE_REGEX.matches(digits)) return false
+        if (PHONE_REGEX.matches(matched) || PHONE_REGEX.matches(digits) || LANDLINE_PHONE_REGEX.matches(matched)) return false
         if (digits.length == 13 && isValidKoreanRrnFrnDate(digits.substring(0, 6), digits[6])) return false
         if (digits in harvestedRrnCompact) return false
-        if (hasImmediateSerialPrefix(fullText, matchStart)) return false
-        if (hasAlphanumericCodePrefix(fullText, matchStart)) return false
-        if (hasCurrencyAdjacentCue(fullText, matchStart, matchEnd)) return false
+        if (!isBankTxRefColumn) {
+            if (hasImmediateSerialPrefix(fullText, matchStart)) return false
+            if (hasAlphanumericCodePrefix(fullText, matchStart)) return false
+            if (hasCurrencyAdjacentCue(fullText, matchStart, matchEnd)) return false
+        }
         return true
     }
 
@@ -2924,8 +3108,9 @@ object Sw00LocalPiiScrubber {
         }
     }
 
-    private val PERSON_NAME_ONLY_CHARS_REGEX = Regex("""^[A-Za-z가-힣\s\u00A0.'-]+$""")
-    private val LATIN_WORD_REGEX = Regex("""[A-Za-z][A-Za-z.'-]{0,30}""")
+    // G3-B05(b): Support full Unicode letters (\p{L}, e.g. Élodie) and apostrophes (curly apostrophes normalized to ' by foldFullWidthAscii).
+    private val PERSON_NAME_ONLY_CHARS_REGEX = Regex("""^[\p{L}\s\u00A0.'-]+$""")
+    private val NON_HANGUL_LETTER_WORD_REGEX = Regex("""[\p{L}&&[^가-힣]][\p{L}.'\-&&[^가-힣]]{0,30}""")
 
     private fun isPersonXmlTag(tag: String): Boolean {
         val lower = tag.lowercase()
@@ -2958,13 +3143,12 @@ object Sw00LocalPiiScrubber {
     }
 
     /**
-     * G2-B06 & G2-M04: Precompiles all harvested Latin/mixed-script personal names ONCE per document into
-     * a single alternation Regex whose whitespace tokens match `[\s\u00A0]+` (handling arbitrary word count
-     * and multi-space variants in O(N) without per-cell Regex compilation).
+     * G2-B06, G2-M04 & G3-B05(b): Precompiles all harvested Latin/Unicode non-Hangul personal names ONCE per document
+     * into a single Unicode case-insensitive alternation Regex (`(?iu)`) whose whitespace tokens match `[\s\u00A0]+`.
      */
     private fun buildHarvestedLatinNameRegex(harvestedNames: Set<String>): Regex? {
         val latinNames = harvestedNames
-            .filter { name -> name.any { it in 'a'..'z' } }
+            .filter { name -> name.any { ch -> Character.isLetter(ch) && ch !in '\uAC00'..'\uD7A3' } }
             .sortedByDescending { it.length }
         if (latinNames.isEmpty()) return null
         val alternation = latinNames.mapNotNull { name ->
@@ -2972,7 +3156,7 @@ object Sw00LocalPiiScrubber {
             if (parts.isEmpty()) null else parts.joinToString("""[\s\u00A0]+""") { Regex.escape(it) }
         }.joinToString("|")
         if (alternation.isEmpty()) return null
-        return Regex("""(?<![A-Za-z0-9])(?:$alternation)(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+        return Regex("""(?iu)(?<![\p{L}\p{N}])(?:$alternation)(?![\p{L}\p{N}])""")
     }
 
     private fun isXmlNamespacePrefixUsed(root: Element, prefix: String): Boolean {
@@ -2995,7 +3179,16 @@ object Sw00LocalPiiScrubber {
         return false
     }
 
-    private fun isInlineLeafMarkupOnly(el: Element): Boolean {
+    /**
+     * G3-B03: Recursive depth-bounded (<=128) inline mixed-content subtree check.
+     * Returns true iff `el` is NOT an ERP record container and NO descendant is a structured
+     * record/scalar/person/bank/money/serial/bankTxRef tag — catching depth>=2 split markup such as
+     * `<Contact>sample<em><b>@example.invalid</b></em></Contact>` and `<OtherTag>850412<span><b>-1234561</b></span></OtherTag>`.
+     */
+    private fun isInlineMixedContentSubtree(el: Element, depth: Int = 0): Boolean {
+        if (depth > 128) return false
+        val elTag = (el.localName ?: el.nodeName).lowercase()
+        if (elTag in XML_RECORD_CONTAINER_TAGS) return false
         var sawChildEl = false
         var ch = el.firstChild
         while (ch != null) {
@@ -3003,19 +3196,48 @@ object Sw00LocalPiiScrubber {
                 sawChildEl = true
                 val ce = ch as Element
                 val cTag = (ce.localName ?: ce.nodeName).lowercase()
-                if (cTag in XML_SCALAR_FIELD_TAGS || isMoneyColumnName(cTag) || isSerialColumnName(cTag)) {
+                if (cTag in XML_RECORD_CONTAINER_TAGS ||
+                    cTag in XML_SCALAR_FIELD_TAGS ||
+                    isPersonXmlTag(cTag) ||
+                    isBankXmlTag(cTag) ||
+                    isMoneyColumnName(cTag) ||
+                    isSerialColumnName(cTag) ||
+                    isBankTxRefColumnName(cTag)
+                ) {
                     return false
                 }
-                var g = ce.firstChild
-                while (g != null) {
-                    if (g.nodeType == Node.ELEMENT_NODE) return false
-                    g = g.nextSibling
+                if (hasChildElementNode(ce) && !isInlineMixedContentSubtree(ce, depth + 1)) {
+                    return false
                 }
             }
             ch = ch.nextSibling
         }
         return sawChildEl
     }
+
+    private fun isInlineFormattingOnlySubtree(el: Element, depth: Int = 0): Boolean {
+        if (depth > 128) return false
+        val elTag = (el.localName ?: el.nodeName).lowercase()
+        if (elTag in XML_RECORD_CONTAINER_TAGS) return false
+        var sawChildEl = false
+        var ch = el.firstChild
+        while (ch != null) {
+            if (ch.nodeType == Node.ELEMENT_NODE) {
+                sawChildEl = true
+                val ce = ch as Element
+                val cTag = (ce.localName ?: ce.nodeName).lowercase()
+                if (cTag !in INLINE_MARKUP_TAGS) return false
+                if (hasChildElementNode(ce) && !isInlineFormattingOnlySubtree(ce, depth + 1)) {
+                    return false
+                }
+            }
+            ch = ch.nextSibling
+        }
+        return sawChildEl
+    }
+
+    private fun isInlineMixedCandidate(el: Element, hasNonBlankDirectText: Boolean): Boolean =
+        if (hasNonBlankDirectText) isInlineMixedContentSubtree(el) else isInlineFormattingOnlySubtree(el)
 
     private fun harvestPersonCandidate(raw: String, harvestedNames: MutableSet<String>) {
         val trimmed = foldFullWidthAscii(raw).trim()
@@ -3052,16 +3274,17 @@ object Sw00LocalPiiScrubber {
         isSerialColumn: Boolean = false,
         allowBareNameHarvest: Boolean = true,
         isHeaderRow: Boolean = false,
+        isBankTxRefColumn: Boolean = false,
     ) {
         for (m in RRN_FRN_HYPHEN_REGEX.findAll(folded)) {
             if (isValidKoreanRrnFrnDate(m.groupValues[1], m.groupValues[2][0])) {
                 harvestedRrnCompact.add(m.groupValues[1] + m.groupValues[2])
             }
         }
-        // CG4 Major #6: Also populate harvestedRrnCompact from unhyphenated 13-digit RRNs/FRNs.
+        // CG4 Major #6 & G3-M01: Also populate harvestedRrnCompact from unhyphenated 13-digit RRNs/FRNs (including post-2020).
         for (m in RRN_FRN_COMPACT_REGEX.findAll(folded)) {
             val compact13 = m.groupValues[1] + m.groupValues[2]
-            if (isLikelyCompactRrnOrFrn(compact13, folded, m.range.first, isSerialColumn, harvestedRrnCompact)) {
+            if (isLikelyCompactRrnOrFrn(compact13, folded, m.range.first, isSerialColumn, harvestedRrnCompact, isMoneyColumn)) {
                 harvestedRrnCompact.add(compact13)
             }
         }
@@ -3081,7 +3304,7 @@ object Sw00LocalPiiScrubber {
                 harvestedNames.add(compact)
             }
         }
-        // CG4-OB-B05(d): Harvest 2+1 (`김철 수`) and 2+2 double-surname (`남궁 민수`) spaced Korean names.
+        // CG4-OB-B05(d) & G3-B05(e): Harvest 2+1 (`김철 수`) and 2+2 double-surname (`남궁 민수`, `독고 민수`) spaced Korean names.
         for (m in SPACED_KOREAN_NAME_2_1_REGEX.findAll(folded)) {
             val first2 = m.groupValues[1]
             val last1 = m.groupValues[2]
@@ -3105,6 +3328,12 @@ object Sw00LocalPiiScrubber {
             }
         }
         if (allowBareNameHarvest) {
+            for (m in BARE_DOUBLE_SURNAME_4CHAR_NAME_REGEX.findAll(folded)) {
+                val cand = m.groupValues[1]
+                if (isBareNameAllowed(cand, folded, m.range.first, isHeaderRow)) {
+                    harvestedNames.add(cand)
+                }
+            }
             for (m in HONORIFIC_KOREAN_NAME_REGEX.findAll(folded)) {
                 val cand = m.groupValues[1]
                 if (isBareNameAllowed(cand, folded, m.range.first, isHeaderRow)) {
@@ -3122,7 +3351,8 @@ object Sw00LocalPiiScrubber {
             val matched = m.groupValues[1]
             if (BIZ_NO_REGEX.matches(matched) ||
                 ISO_DATE_PREFIX_REGEX.containsMatchIn(matched) ||
-                PHONE_REGEX.matches(matched)
+                PHONE_REGEX.matches(matched) ||
+                LANDLINE_PHONE_REGEX.matches(matched)
             ) {
                 continue
             }
@@ -3131,7 +3361,7 @@ object Sw00LocalPiiScrubber {
                 harvestedBankDigits.putIfAbsent(digits, tokenize("BANK", digits, localSalt))
             }
         }
-        // CG4-OB-B05(d): Harvest 2-group split bank accounts (`110-123456789`, `110123 456789`).
+        // CG4-OB-B05(d) & G3-B05(d): Harvest 2-group split bank accounts (`110-123456789`, `110123 456789`).
         for (m in BANK_2GROUP_REGEX.findAll(folded)) {
             if (isTwoGroupBankAccount(
                     matched = m.value,
@@ -3143,6 +3373,7 @@ object Sw00LocalPiiScrubber {
                     isMoneyColumn = isMoneyColumn,
                     isSerialColumn = isSerialColumn,
                     harvestedRrnCompact = harvestedRrnCompact,
+                    isBankTxRefColumn = isBankTxRefColumn,
                 )
             ) {
                 val digits = m.groupValues[1] + m.groupValues[2]
@@ -3158,10 +3389,12 @@ object Sw00LocalPiiScrubber {
         if (!isMoneyColumn && !isSerialColumn) {
             for (m in BANK_UNLABELED_COMPACT_REGEX.findAll(folded)) {
                 val digits = m.groupValues[1]
-                if (hasImmediateSerialPrefix(folded, m.range.first)) continue
-                if (hasCurrencyAdjacentCue(folded, m.range.first, m.range.last + 1)) continue
+                if (!isBankTxRefColumn) {
+                    if (hasImmediateSerialPrefix(folded, m.range.first)) continue
+                    if (hasCurrencyAdjacentCue(folded, m.range.first, m.range.last + 1)) continue
+                }
                 if (PHONE_REGEX.matches(digits)) continue
-                if (digits.length == 13 && isLikelyCompactRrnOrFrn(digits, folded, m.range.first, isSerialColumn, harvestedRrnCompact)) continue
+                if (digits.length == 13 && isLikelyCompactRrnOrFrn(digits, folded, m.range.first, isSerialColumn, harvestedRrnCompact, isMoneyColumn)) continue
                 harvestedBankDigits.putIfAbsent(digits, tokenize("BANK", digits, localSalt))
             }
         }
@@ -3175,18 +3408,21 @@ object Sw00LocalPiiScrubber {
                 harvestedSolePropBizNos.add(hyphenForm)
             }
         }
-        val hasBizLabel = BIZ_NO_LABELED_CUES.any { folded.contains(it, ignoreCase = true) }
-        for (m in BIZ_NO_COMPACT_REGEX.findAll(folded)) {
-            val compact10 = m.value
-            if (PHONE_REGEX.matches(compact10)) continue
-            val mid2 = m.groupValues[2]
-            val hyphenForm = "${m.groupValues[1]}-$mid2-${m.groupValues[3]}"
-            val soleByCode = isSolePropBizNoMiddleDigits(mid2) &&
-                !isMoneyColumn && !isSerialColumn &&
-                (isSolePropContext || hasBizLabel || isValidKoreanBizNoChecksum(compact10))
-            if (isSolePropContext && mid2.toIntOrNull() !in 81..88 || soleByCode) {
-                harvestedSolePropBizNos.add(compact10)
-                harvestedSolePropBizNos.add(hyphenForm)
+        // G3-M01(b) & G3-B05(d): Enforce `!isMoneyColumn && !isSerialColumn` UNCONDITIONALLY on compact BizNo harvesting
+        // so `<VendorType>개인사업자</VendorType><DebitKrw>1000000000.00</DebitKrw>` never harvests or corrupts a ₩1B debit!
+        if (!isMoneyColumn && !isSerialColumn) {
+            val hasBizLabel = BIZ_NO_LABELED_CUES.any { folded.contains(it, ignoreCase = true) }
+            for (m in BIZ_NO_COMPACT_REGEX.findAll(folded)) {
+                val mid2 = m.groupValues[2]
+                val compact10 = m.groupValues[1] + mid2 + m.groupValues[3]
+                if (PHONE_REGEX.matches(compact10)) continue
+                val hyphenForm = "${m.groupValues[1]}-$mid2-${m.groupValues[3]}"
+                val soleByCode = isSolePropBizNoMiddleDigits(mid2) &&
+                    (isSolePropContext || hasBizLabel || isValidKoreanBizNoChecksum(compact10))
+                if (soleByCode) {
+                    harvestedSolePropBizNos.add(compact10)
+                    harvestedSolePropBizNos.add(hyphenForm)
+                }
             }
         }
     }
@@ -3206,6 +3442,7 @@ object Sw00LocalPiiScrubber {
         allowBareNameScrub: Boolean = true,
         isHeaderRow: Boolean = false,
         harvestedLatinRegex: Regex? = null,
+        isBankTxRefColumn: Boolean = false,
     ): String {
         var text = foldFullWidthAscii(rawCell)
         if (text.isEmpty()) return text
@@ -3223,14 +3460,14 @@ object Sw00LocalPiiScrubber {
             }
         }
 
-        // 2. Unhyphenated 13-digit RRN / FRN (mod-11 check + context cues to prevent invoice/slip serial false positives).
+        // 2. Unhyphenated 13-digit RRN / FRN (mod-11 check + post-2020 + context cues).
         val cellSnapshotBeforeCompactRrn = text
         text = RRN_FRN_COMPACT_REGEX.replace(text) { m ->
             val compact13 = m.groupValues[1] + m.groupValues[2]
             if (compact13 in harvestedBankDigits) {
                 counts["BANK"] = (counts["BANK"] ?: 0) + 1
                 harvestedBankDigits.getValue(compact13)
-            } else if (isLikelyCompactRrnOrFrn(compact13, cellSnapshotBeforeCompactRrn, m.range.first, isSerialColumn, harvestedRrnCompact)) {
+            } else if (isLikelyCompactRrnOrFrn(compact13, cellSnapshotBeforeCompactRrn, m.range.first, isSerialColumn, harvestedRrnCompact, isMoneyColumn)) {
                 val gender = m.groupValues[2][0]
                 val kind = if (gender in '5'..'8') "FRN" else "RRN"
                 counts[kind] = (counts[kind] ?: 0) + 1
@@ -3240,7 +3477,7 @@ object Sw00LocalPiiScrubber {
             }
         }
 
-        // 3. Korean mobile phone numbers (M-02: exempt strictly validated integer KRW amounts in money columns, e.g. 821012345678).
+        // 3. Korean mobile & landline phone numbers (M-02: exempt strictly validated integer KRW amounts in money columns; G3-M01: add landline).
         val isStrictNumericMoneyCell = isMoneyColumn && STRICT_MONEY_CELL_FOR_PHONE_EXEMPT_REGEX.matches(text.trim())
         if (!isStrictNumericMoneyCell) {
             text = PHONE_REGEX.replace(text) { m ->
@@ -3248,12 +3485,29 @@ object Sw00LocalPiiScrubber {
                 counts["PHONE"] = (counts["PHONE"] ?: 0) + 1
                 tokenize("PHONE", digits, localSalt)
             }
+            text = LANDLINE_PHONE_REGEX.replace(text) { m ->
+                val digits = m.value.filter { it.isDigit() }
+                counts["PHONE"] = (counts["PHONE"] ?: 0) + 1
+                tokenize("PHONE", digits, localSalt)
+            }
         }
 
-        // 4. Email addresses.
+        // 4. Email addresses (including Unicode local/domain parts — G3-M01).
         text = EMAIL_REGEX.replace(text) { m ->
             counts["EMAIL"] = (counts["EMAIL"] ?: 0) + 1
             tokenize("EMAIL", m.value.lowercase(), localSalt)
+        }
+
+        // 4b. 16-digit payment card PANs (Luhn + IIN verified — G3-M01).
+        val panSnap = text
+        text = CARD_PAN_REGEX.replace(text) { m ->
+            if (isLikelyCardPan(m.value, panSnap, m.range.first, m.range.last + 1, isMoneyColumn, isSerialColumn)) {
+                val digits = m.value.filter { it.isDigit() }
+                counts["CARD_PAN"] = (counts["CARD_PAN"] ?: 0) + 1
+                tokenize("CARD", digits, localSalt)
+            } else {
+                m.value
+            }
         }
 
         // 5. Hyphenated, en/em-dash, or space-separated bank accounts (3-4 groups and 2 groups).
@@ -3283,6 +3537,7 @@ object Sw00LocalPiiScrubber {
                     isMoneyColumn = isMoneyColumn,
                     isSerialColumn = isSerialColumn,
                     harvestedRrnCompact = harvestedRrnCompact,
+                    isBankTxRefColumn = isBankTxRefColumn,
                 )
             ) {
                 val digits = m.groupValues[1] + m.groupValues[2]
@@ -3333,8 +3588,10 @@ object Sw00LocalPiiScrubber {
             val bankSnap = text
             text = BANK_UNLABELED_COMPACT_REGEX.replace(text) { m ->
                 val digits = m.groupValues[1]
-                if (hasImmediateSerialPrefix(bankSnap, m.range.first) ||
-                    hasCurrencyAdjacentCue(bankSnap, m.range.first, m.range.last + 1)
+                if (!isBankTxRefColumn && (
+                        hasImmediateSerialPrefix(bankSnap, m.range.first) ||
+                            hasCurrencyAdjacentCue(bankSnap, m.range.first, m.range.last + 1)
+                    )
                 ) {
                     m.value
                 } else {
@@ -3355,11 +3612,12 @@ object Sw00LocalPiiScrubber {
                 m.value
             }
         }
-        if (harvestedSolePropBizNos.isNotEmpty()) {
+        if (harvestedSolePropBizNos.isNotEmpty() && !isMoneyColumn && !isSerialColumn) {
             text = BIZ_NO_COMPACT_REGEX.replace(text) { m ->
-                if (m.value in harvestedSolePropBizNos) {
+                val compact10 = m.groupValues[1] + m.groupValues[2] + m.groupValues[3]
+                if (compact10 in harvestedSolePropBizNos) {
                     counts["SOLE_PROP_ID"] = (counts["SOLE_PROP_ID"] ?: 0) + 1
-                    tokenize("SOLEPROP", m.value, localSalt)
+                    tokenize("SOLEPROP", compact10, localSalt)
                 } else {
                     m.value
                 }
@@ -3368,8 +3626,8 @@ object Sw00LocalPiiScrubber {
         if (!isMoneyColumn && !isSerialColumn) {
             val hasBizLabel = BIZ_NO_LABELED_CUES.any { text.contains(it, ignoreCase = true) }
             text = BIZ_NO_COMPACT_REGEX.replace(text) { m ->
-                val compact10 = m.value
                 val mid2 = m.groupValues[2]
+                val compact10 = m.groupValues[1] + mid2 + m.groupValues[3]
                 if (!PHONE_REGEX.matches(compact10) &&
                     isSolePropBizNoMiddleDigits(mid2) &&
                     (hasBizLabel || isValidKoreanBizNoChecksum(compact10))
@@ -3481,6 +3739,16 @@ object Sw00LocalPiiScrubber {
             }
         }
         if (allowBareNameScrub) {
+            val dblSnap = text
+            text = BARE_DOUBLE_SURNAME_4CHAR_NAME_REGEX.replace(text) { m ->
+                val cand = m.groupValues[1]
+                if (!isBareNameAllowed(cand, dblSnap, m.range.first, isHeaderRow)) {
+                    m.value
+                } else {
+                    counts["PERSON_NAME"] = (counts["PERSON_NAME"] ?: 0) + 1
+                    tokenize("PERSON", cand, localSalt)
+                }
+            }
             val honSnap = text
             text = HONORIFIC_KOREAN_NAME_REGEX.replace(text) { m ->
                 val cand = m.groupValues[1]
@@ -3525,20 +3793,20 @@ object Sw00LocalPiiScrubber {
             val sd = sheetDatas.item(sdIdx) as Element
             var sdCh = sd.firstChild
             while (sdCh != null) {
-                if (sdCh.nodeType != Node.ELEMENT_NODE || !(sdCh.localName ?: sdCh.nodeName).equals("row", ignoreCase = true)) {
+                if (sdCh.nodeType != Node.ELEMENT_NODE || (sdCh.localName ?: sdCh.nodeName) != "row") {
                     harvestGenericXmlNode(sdCh, false, localSalt, harvestedNames, harvestedBankDigits, harvestedSolePropBizNos, harvestedRrnCompact)
                 } else {
                     var rCh = sdCh.firstChild
                     while (rCh != null) {
-                        if (rCh.nodeType != Node.ELEMENT_NODE || !(rCh.localName ?: rCh.nodeName).equals("c", ignoreCase = true)) {
+                        if (rCh.nodeType != Node.ELEMENT_NODE || (rCh.localName ?: rCh.nodeName) != "c") {
                             harvestGenericXmlNode(rCh, false, localSalt, harvestedNames, harvestedBankDigits, harvestedSolePropBizNos, harvestedRrnCompact)
                         } else {
                             var cCh = rCh.firstChild
                             while (cCh != null) {
-                                val cSubTag = if (cCh.nodeType == Node.ELEMENT_NODE) (cCh.localName ?: cCh.nodeName).lowercase() else ""
-                                if (cCh.nodeType != Node.ELEMENT_NODE || cSubTag !in setOf("f", "v", "is")) {
+                                val cSubExact = if (cCh.nodeType == Node.ELEMENT_NODE) (cCh.localName ?: cCh.nodeName) else ""
+                                if (cCh.nodeType != Node.ELEMENT_NODE || cSubExact !in setOf("f", "v", "is")) {
                                     harvestGenericXmlNode(cCh, false, localSalt, harvestedNames, harvestedBankDigits, harvestedSolePropBizNos, harvestedRrnCompact)
-                                } else if (cSubTag == "is") {
+                                } else if (cSubExact == "is") {
                                     harvestGenericXmlNode(cCh, false, localSalt, harvestedNames, harvestedBankDigits, harvestedSolePropBizNos, harvestedRrnCompact)
                                 }
                                 cCh = cCh.nextSibling
@@ -3595,6 +3863,7 @@ object Sw00LocalPiiScrubber {
                                             harvestedRrnCompact = harvestedRrnCompact,
                                             isMoneyColumn = isDataRow && colLetter in hints.moneyCols,
                                             isSerialColumn = isDataRow && colLetter in hints.serialCols,
+                                            isBankTxRefColumn = isDataRow && colLetter in hints.bankTxRefCols,
                                             allowBareNameHarvest = !(isDataRow && colLetter in hints.accountOrEvidenceCols),
                                             isHeaderRow = isHeaderRow,
                                         )
@@ -3642,12 +3911,13 @@ object Sw00LocalPiiScrubber {
                     harvestedRrnCompact = harvestedRrnCompact,
                     isMoneyColumn = isDataRow && colLetter in hints.moneyCols,
                     isSerialColumn = isDataRow && colLetter in hints.serialCols,
+                    isBankTxRefColumn = isDataRow && colLetter in hints.bankTxRefCols,
                     allowBareNameHarvest = !(isDataRow && colLetter in hints.accountOrEvidenceCols),
                     isHeaderRow = isHeaderRow,
                 )
             }
         }
-        // CG4-OB-B05(b): Harvest ALL non-<sheetData> worksheet elements (headerFooter/oddHeader/oddFooter/hyperlinks/comments/PIs).
+        // CG4-OB-B05(b) & G3-B01: Harvest ALL non-<sheetData> worksheet elements using STRICT EXACT CASE `"sheetData"`.
         var docChild = doc.firstChild
         while (docChild != null) {
             if (docChild != doc.documentElement) {
@@ -3660,7 +3930,7 @@ object Sw00LocalPiiScrubber {
             var child = root.firstChild
             while (child != null) {
                 val isSheetData = child.nodeType == Node.ELEMENT_NODE &&
-                    ((child.localName ?: child.nodeName).equals("sheetData", ignoreCase = true))
+                    ((child.localName ?: child.nodeName) == "sheetData")
                 if (!isSheetData) {
                     harvestGenericXmlNode(child, false, localSalt, harvestedNames, harvestedBankDigits, harvestedSolePropBizNos, harvestedRrnCompact)
                 }
@@ -3786,17 +4056,17 @@ object Sw00LocalPiiScrubber {
                     harvestFromFreeText(combined, isSole, localSalt, harvestedNames, harvestedBankDigits, harvestedSolePropBizNos, harvestedRrnCompact)
                 }
 
-                // G2-B05: Include declared person/bank XML tags in strict scalar harvesting even without direct text
-                // (e.g. <EmployeeName><span>John</span><span>Doe</span></EmployeeName>).
-                val isStrictScalarTag = tag in XML_SCALAR_FIELD_TAGS || isPersonXmlTag(tag) || isBankXmlTag(tag)
-                val isScalarOrInlineMixed = hasChildElement && (isStrictScalarTag || (hasNonBlankDirectText && isInlineLeafMarkupOnly(el)))
+                // G2-B05 & G3-B03: Include declared person/bank/bankTxRef XML tags AND recursive depth<=128 inline mixed-content subtrees.
+                val isStrictScalarTag = tag in XML_SCALAR_FIELD_TAGS || isPersonXmlTag(tag) || isBankXmlTag(tag) || isBankTxRefColumnName(tag)
+                val isScalarOrInlineMixed = hasChildElement && (isStrictScalarTag || isInlineMixedCandidate(el, hasNonBlankDirectText))
                 val isPersonTag = (!hasChildElement || isStrictScalarTag) && isPersonXmlTag(tag)
                 val isBankTag = (!hasChildElement || isStrictScalarTag) && isBankXmlTag(tag)
+                val isBankTxRefTag = (!hasChildElement || isStrictScalarTag) && isBankTxRefColumnName(tag)
                 val isMoneyTag = !hasChildElement && isMoneyColumnName(tag)
                 val isSerialTag = !hasChildElement && isSerialColumnName(tag)
                 val allowBareName = (hasChildElement && !isScalarOrInlineMixed) || !isAccountOrEvidenceColumnName(tag)
 
-                // B-03 & G2-B05: Harvest concatenated el.textContent on strict scalar/person/bank tags or inline mixed-content tags.
+                // B-03, G2-B05 & G3-B03: Harvest concatenated el.textContent on strict scalar/person/bank tags or inline mixed-content subtrees.
                 if (isScalarOrInlineMixed) {
                     val combinedText = foldFullWidthAscii(el.textContent ?: "")
                     if (combinedText.isNotBlank()) {
@@ -3818,6 +4088,7 @@ object Sw00LocalPiiScrubber {
                             harvestedRrnCompact = harvestedRrnCompact,
                             isMoneyColumn = isMoneyTag,
                             isSerialColumn = isSerialTag,
+                            isBankTxRefColumn = isBankTxRefTag,
                             allowBareNameHarvest = allowBareName,
                         )
                     }
@@ -3849,6 +4120,7 @@ object Sw00LocalPiiScrubber {
                         harvestedRrnCompact = harvestedRrnCompact,
                         isMoneyColumn = isMoneyTag,
                         isSerialColumn = isSerialTag,
+                        isBankTxRefColumn = isBankTxRefTag,
                         allowBareNameHarvest = allowBareName,
                     )
                 }
@@ -3887,14 +4159,14 @@ object Sw00LocalPiiScrubber {
         scrubAndRemoveCommentsAndPis(doc, localSalt, counts, harvestedNames, harvestedBankDigits, harvestedSolePropBizNos, harvestedRrnCompact, harvestedLatinRegex)
         sanitizeOoxmlStructuralAttributes(doc, localSalt, counts, harvestedNames, harvestedBankDigits, harvestedSolePropBizNos, harvestedRrnCompact, harvestedLatinRegex)
 
-        // G2-B03: Strip direct non-whitespace text and unexpected child elements under <sheetData> and <row> after accounting redactions.
+        // G2-B03 & G3-B01: Strip direct non-whitespace text and unexpected/case-variant child elements under <sheetData> and <row>.
         val sheetDatas = doc.getElementsByTagNameNS("*", "sheetData")
         for (sdIdx in 0 until sheetDatas.length) {
             val sd = sheetDatas.item(sdIdx) as Element
             var sdCh = sd.firstChild
             while (sdCh != null) {
                 val sdNext = sdCh.nextSibling
-                val isRow = sdCh.nodeType == Node.ELEMENT_NODE && (sdCh.localName ?: sdCh.nodeName).equals("row", ignoreCase = true)
+                val isRow = sdCh.nodeType == Node.ELEMENT_NODE && (sdCh.localName ?: sdCh.nodeName) == "row"
                 if (!isRow) {
                     when (sdCh.nodeType) {
                         Node.TEXT_NODE, Node.CDATA_SECTION_NODE -> {
@@ -3920,7 +4192,7 @@ object Sw00LocalPiiScrubber {
                     var rCh = rowEl.firstChild
                     while (rCh != null) {
                         val rNext = rCh.nextSibling
-                        val isCell = rCh.nodeType == Node.ELEMENT_NODE && (rCh.localName ?: rCh.nodeName).equals("c", ignoreCase = true)
+                        val isCell = rCh.nodeType == Node.ELEMENT_NODE && (rCh.localName ?: rCh.nodeName) == "c"
                         if (!isCell) {
                             when (rCh.nodeType) {
                                 Node.TEXT_NODE, Node.CDATA_SECTION_NODE -> {
@@ -3959,13 +4231,14 @@ object Sw00LocalPiiScrubber {
                 val c = cells.item(cIdx) as Element
                 val colLetter = c.getAttribute("r").takeWhile { it.isLetter() }.ifEmpty { columnIndexToLetters(cIdx) }
                 val isBankCol = isDataRow && colLetter in hints.bankCols
+                val isBankTxRefCol = isDataRow && colLetter in hints.bankTxRefCols
                 val isPersonCol = isDataRow && colLetter in hints.personCols
                 val isMoneyCol = isDataRow && colLetter in hints.moneyCols
                 val isSerialCol = isDataRow && colLetter in hints.serialCols
                 val allowBareName = !(isDataRow && colLetter in hints.accountOrEvidenceCols)
                 val cellType = c.getAttribute("t")
 
-                // G2-B03: Collect ALL <f>/<v>/<is> children, strip direct text & unexpected elements (e.g. <custom>),
+                // G2-B03: Collect ALL exact-case <f>/<v>/<is> children, strip direct text & unexpected elements (e.g. <custom>),
                 // and strip duplicate <f>/<v>/<is> elements after accounting all PII redactions.
                 val fEls = mutableListOf<Element>()
                 val vEls = mutableListOf<Element>()
@@ -3979,14 +4252,14 @@ object Sw00LocalPiiScrubber {
                             if (raw.isNotBlank()) {
                                 scrubSingleCell(
                                     raw, localSalt, isBankCol, isPersonCol, counts, harvestedNames, harvestedBankDigits,
-                                    harvestedSolePropBizNos, harvestedRrnCompact, isMoneyCol, isSerialCol, allowBareName, isHeaderRow, harvestedLatinRegex,
+                                    harvestedSolePropBizNos, harvestedRrnCompact, isMoneyCol, isSerialCol, allowBareName, isHeaderRow, harvestedLatinRegex, isBankTxRefCol,
                                 )
                                 c.removeChild(child)
                             }
                         }
                         Node.ELEMENT_NODE -> {
                             val sub = child as Element
-                            when ((sub.localName ?: sub.nodeName).lowercase()) {
+                            when (sub.localName ?: sub.nodeName) {
                                 "f" -> fEls.add(sub)
                                 "v" -> vEls.add(sub)
                                 "is" -> isEls.add(sub)
@@ -4010,7 +4283,7 @@ object Sw00LocalPiiScrubber {
                     if (raw.isNotBlank()) {
                         scrubSingleCell(
                             raw, localSalt, isBankCol, isPersonCol, counts, harvestedNames, harvestedBankDigits,
-                            harvestedSolePropBizNos, harvestedRrnCompact, isMoneyCol, isSerialCol, allowBareName, isHeaderRow, harvestedLatinRegex,
+                            harvestedSolePropBizNos, harvestedRrnCompact, isMoneyCol, isSerialCol, allowBareName, isHeaderRow, harvestedLatinRegex, isBankTxRefCol,
                         )
                     }
                     c.removeChild(extraF)
@@ -4033,7 +4306,7 @@ object Sw00LocalPiiScrubber {
                         if (raw.isNotBlank()) {
                             scrubSingleCell(
                                 raw, localSalt, isBankCol, isPersonCol, counts, harvestedNames, harvestedBankDigits,
-                                harvestedSolePropBizNos, harvestedRrnCompact, isMoneyCol, isSerialCol, allowBareName, isHeaderRow, harvestedLatinRegex,
+                                harvestedSolePropBizNos, harvestedRrnCompact, isMoneyCol, isSerialCol, allowBareName, isHeaderRow, harvestedLatinRegex, isBankTxRefCol,
                             )
                         }
                         c.removeChild(extraV)
@@ -4044,7 +4317,7 @@ object Sw00LocalPiiScrubber {
                     val fRaw = fEl.textContent ?: ""
                     val fScrubbed = scrubSingleCell(
                         fRaw, localSalt, isBankCol, isPersonCol, counts, harvestedNames, harvestedBankDigits,
-                        harvestedSolePropBizNos, harvestedRrnCompact, isMoneyCol, isSerialCol, allowBareName, isHeaderRow, harvestedLatinRegex,
+                        harvestedSolePropBizNos, harvestedRrnCompact, isMoneyCol, isSerialCol, allowBareName, isHeaderRow, harvestedLatinRegex, isBankTxRefCol,
                     )
                     if (fScrubbed != fRaw) {
                         c.removeChild(fEl)
@@ -4066,7 +4339,7 @@ object Sw00LocalPiiScrubber {
                     val raw = collectTextNodes(isEl)
                     val scrubbed = scrubSingleCell(
                         raw, localSalt, isBankCol, isPersonCol, counts, harvestedNames, harvestedBankDigits,
-                        harvestedSolePropBizNos, harvestedRrnCompact, isMoneyCol, isSerialCol, allowBareName, isHeaderRow, harvestedLatinRegex,
+                        harvestedSolePropBizNos, harvestedRrnCompact, isMoneyCol, isSerialCol, allowBareName, isHeaderRow, harvestedLatinRegex, isBankTxRefCol,
                     )
                     if (scrubbed != raw) {
                         collapseSiToSingleTextNode(doc, isEl, scrubbed)
@@ -4079,7 +4352,7 @@ object Sw00LocalPiiScrubber {
                         if (ssIdx == null || ssIdx !in 0 until sharedStringCount) {
                             val scrubbed = scrubSingleCell(
                                 rawV, localSalt, isBankCol, isPersonCol, counts, harvestedNames, harvestedBankDigits,
-                                harvestedSolePropBizNos, harvestedRrnCompact, isMoneyCol, isSerialCol, allowBareName, isHeaderRow, harvestedLatinRegex,
+                                harvestedSolePropBizNos, harvestedRrnCompact, isMoneyCol, isSerialCol, allowBareName, isHeaderRow, harvestedLatinRegex, isBankTxRefCol,
                             )
                             c.setAttribute("t", "str")
                             vEl.textContent = scrubbed
@@ -4090,7 +4363,7 @@ object Sw00LocalPiiScrubber {
                         val raw = vEl.textContent ?: ""
                         val scrubbed = scrubSingleCell(
                             raw, localSalt, isBankCol, isPersonCol, counts, harvestedNames, harvestedBankDigits,
-                            harvestedSolePropBizNos, harvestedRrnCompact, isMoneyCol, isSerialCol, allowBareName, isHeaderRow, harvestedLatinRegex,
+                            harvestedSolePropBizNos, harvestedRrnCompact, isMoneyCol, isSerialCol, allowBareName, isHeaderRow, harvestedLatinRegex, isBankTxRefCol,
                         )
                         if (scrubbed != raw) {
                             if (cellType.isEmpty() || cellType == "n") {
@@ -4104,15 +4377,16 @@ object Sw00LocalPiiScrubber {
                 }
             }
         }
-        // CG4-OB-B05(b): Scrub ALL non-<sheetData> worksheet elements (headerFooter/oddHeader/oddFooter/hyperlinks/etc.).
+        // CG4-OB-B05(b) & G3-B01: Scrub ALL non-<sheetData> worksheet elements using STRICT EXACT CASE `"sheetData"`,
+        // and strip any case-variant `<SheetData>` spoof element after accounting its redactions.
         val root = doc.documentElement
         if (root != null) {
             var child = root.firstChild
             while (child != null) {
                 val next = child.nextSibling
-                val isSheetData = child.nodeType == Node.ELEMENT_NODE &&
-                    ((child.localName ?: child.nodeName).equals("sheetData", ignoreCase = true))
-                if (!isSheetData) {
+                val exactChildLocal = if (child.nodeType == Node.ELEMENT_NODE) (child.localName ?: child.nodeName) else ""
+                val isExactSheetData = child.nodeType == Node.ELEMENT_NODE && exactChildLocal == "sheetData"
+                if (!isExactSheetData) {
                     scrubGenericXmlTextNodes(
                         node = child,
                         localSalt = localSalt,
@@ -4123,8 +4397,24 @@ object Sw00LocalPiiScrubber {
                         harvestedRrnCompact = harvestedRrnCompact,
                         harvestedLatinRegex = harvestedLatinRegex,
                     )
+                    if (child.nodeType == Node.ELEMENT_NODE && exactChildLocal.equals("sheetData", ignoreCase = true)) {
+                        root.removeChild(child)
+                    }
                 }
                 child = next
+            }
+            // Strip any nested case-variant <SheetData> spoof elements anywhere inside the worksheet.
+            val allRemaining = doc.getElementsByTagNameNS("*", "*")
+            val rogueSheetDatas = mutableListOf<Element>()
+            for (i in 0 until allRemaining.length) {
+                val el = allRemaining.item(i) as Element
+                val local = el.localName ?: el.nodeName
+                if (local.equals("sheetData", ignoreCase = true) && local != "sheetData") {
+                    rogueSheetDatas.add(el)
+                }
+            }
+            for (el in rogueSheetDatas) {
+                el.parentNode?.removeChild(el)
             }
         }
     }
@@ -4273,11 +4563,11 @@ object Sw00LocalPiiScrubber {
                 }
                 probe = probe.nextSibling
             }
-            // G2-B05: Flatten strict scalar ERP fields AND declared person/bank XML tags with nested children
-            // (e.g. <EmployeeName><span>John</span><span>Doe</span></EmployeeName>).
-            val isStrictScalarTag = tag in XML_SCALAR_FIELD_TAGS || isPersonXmlTag(tag) || isBankXmlTag(tag)
+            // G2-B05 & G3-B03: Flatten strict scalar ERP fields AND declared person/bank/bankTxRef XML tags with nested children.
+            val isStrictScalarTag = tag in XML_SCALAR_FIELD_TAGS || isPersonXmlTag(tag) || isBankXmlTag(tag) || isBankTxRefColumnName(tag)
             val isPersonTag = (!hasChildElement || isStrictScalarTag) && isPersonXmlTag(tag)
             val isBankTag = (!hasChildElement || isStrictScalarTag) && isBankXmlTag(tag)
+            val isBankTxRefTag = (!hasChildElement || isStrictScalarTag) && isBankTxRefColumnName(tag)
             val isMoneyTag = !hasChildElement && isMoneyColumnName(tag)
             val isSerialTag = !hasChildElement && isSerialColumnName(tag)
             val allowBareName = (hasChildElement && !isStrictScalarTag) || !isAccountOrEvidenceColumnName(tag)
@@ -4303,7 +4593,7 @@ object Sw00LocalPiiScrubber {
                 val scrubbed = if (fullRaw.isNotBlank()) {
                     scrubSingleCell(
                         fullRaw, localSalt, isBankTag, isPersonTag, counts, harvestedNames, harvestedBankDigits,
-                        harvestedSolePropBizNos, harvestedRrnCompact, isMoneyTag, isSerialTag, allowBareName, harvestedLatinRegex = harvestedLatinRegex,
+                        harvestedSolePropBizNos, harvestedRrnCompact, isMoneyTag, isSerialTag, allowBareName, harvestedLatinRegex = harvestedLatinRegex, isBankTxRefColumn = isBankTxRefTag,
                     )
                 } else {
                     fullRaw
@@ -4315,9 +4605,10 @@ object Sw00LocalPiiScrubber {
                 return
             }
 
-            // G2-M01: For non-scalar containers (including benign mixed-content like <Vouchers>note<Voucher>...</Voucher></Vouchers>),
-            // scrub direct TEXT/CDATA runs and child elements IN PLACE, preserving child element structure.
-            val inlineLeafOnly = hasChildElement && hasNonBlankDirectText && isInlineLeafMarkupOnly(el)
+            // G2-M01 & G3-B03: For non-scalar containers (including benign mixed-content like <Vouchers>note<Voucher>...</Voucher></Vouchers>),
+            // scrub direct TEXT/CDATA runs and child elements IN PLACE, preserving child element structure;
+            // flatten recursive inline mixed-content subtrees (up to depth 128) ONLY if cross-element split PII survives!
+            val inlineMixedSubtree = hasChildElement && isInlineMixedCandidate(el, hasNonBlankDirectText)
             var child = el.firstChild
             while (child != null) {
                 if (child.nodeType == Node.TEXT_NODE || child.nodeType == Node.CDATA_SECTION_NODE) {
@@ -4335,7 +4626,7 @@ object Sw00LocalPiiScrubber {
                     val scrubbed = if (raw.isNotBlank()) {
                         scrubSingleCell(
                             raw, localSalt, isBankTag, isPersonTag, counts, harvestedNames, harvestedBankDigits,
-                            harvestedSolePropBizNos, harvestedRrnCompact, isMoneyTag, isSerialTag, allowBareName, harvestedLatinRegex = harvestedLatinRegex,
+                            harvestedSolePropBizNos, harvestedRrnCompact, isMoneyTag, isSerialTag, allowBareName, harvestedLatinRegex = harvestedLatinRegex, isBankTxRefColumn = isBankTxRefTag,
                         )
                     } else {
                         raw
@@ -4354,9 +4645,10 @@ object Sw00LocalPiiScrubber {
                     child = next
                 }
             }
-            // Defense-in-depth for unknown inline mixed-content tags carrying split PII (e.g. <CustomNote>850412<em>-1234561</em></CustomNote>):
+            // G3-B03: Defense-in-depth for arbitrary depth>=2 inline mixed-content tags carrying split PII
+            // (e.g. `<Contact>sample<em><b>@example.invalid</b></em></Contact>`, `<OtherTag>850412<span><b>-1234561</b></span></OtherTag>`):
             // flatten ONLY if post-scrub el.textContent still contains cross-element split PII!
-            if (inlineLeafOnly) {
+            if (inlineMixedSubtree) {
                 val postText = el.textContent ?: ""
                 if (postText.isNotBlank() && detectResidualPiiInText(
                         location = "XML_MIXED",
@@ -4398,6 +4690,7 @@ object Sw00LocalPiiScrubber {
         val isPersonCell: Boolean = false,
         val allowBareNameCheck: Boolean = true,
         val isHeaderRow: Boolean = false,
+        val isBankTxRefCell: Boolean = false,
     )
 
     private fun collectXmlTagAttrCommentScanUnits(locPrefix: String, doc: Document, units: MutableList<ScannableUnit>) {
@@ -4498,18 +4791,16 @@ object Sw00LocalPiiScrubber {
                         }
                         probe = probe.nextSibling
                     }
-                    // G2-B05 & G2-M01: Include declared person/bank tags in strict scalar scan; only concatenate
-                    // non-scalar mixed-content when children are inline leaf markup (avoids false positives across record containers).
-                    val isStrictScalarTag = tag in XML_SCALAR_FIELD_TAGS || isPersonXmlTag(tag) || isBankXmlTag(tag)
-                    val isScalarOrInlineMixed = hasChildElement && (isStrictScalarTag || (hasNonBlankDirectText && isInlineLeafMarkupOnly(el)))
+                    // G2-B05, G2-M01 & G3-B03: Include declared person/bank/bankTxRef tags AND recursive depth<=128 inline mixed-content subtrees.
+                    val isStrictScalarTag = tag in XML_SCALAR_FIELD_TAGS || isPersonXmlTag(tag) || isBankXmlTag(tag) || isBankTxRefColumnName(tag)
+                    val isScalarOrInlineMixed = hasChildElement && (isStrictScalarTag || isInlineMixedCandidate(el, hasNonBlankDirectText))
                     val isMoney = !hasChildElement && isMoneyColumnName(tag)
                     val isSerial = !hasChildElement && isSerialColumnName(tag)
+                    val isBankTxRef = (!hasChildElement || isStrictScalarTag) && isBankTxRefColumnName(tag)
                     val isPerson = (!hasChildElement || isStrictScalarTag) && isPersonXmlTag(tag)
                     val allowBare = (hasChildElement && !isScalarOrInlineMixed) || !isAccountOrEvidenceColumnName(tag)
 
-                    // B-03 & G2-B05: Scan full DOM-concatenated el.textContent on strict scalar/person/bank tags or inline mixed-content
-                    // so nested tags like <Memo>ceo_leak<em>@firm</em>.co.kr</Memo> or <EmployeeName><span>John</span><span>Doe</span></EmployeeName>
-                    // can NEVER evade Room-1 air-lock!
+                    // B-03, G2-B05 & G3-B03: Scan full DOM-concatenated el.textContent on strict scalar/person/bank/bankTxRef tags or inline mixed-content subtrees.
                     if (isScalarOrInlineMixed) {
                         val fullText = el.textContent
                         if (!fullText.isNullOrBlank()) {
@@ -4521,6 +4812,7 @@ object Sw00LocalPiiScrubber {
                                     isSerialCell = isSerial,
                                     isPersonCell = isPerson,
                                     allowBareNameCheck = allowBare,
+                                    isBankTxRefCell = isBankTxRef,
                                 ),
                             )
                         }
@@ -4542,6 +4834,7 @@ object Sw00LocalPiiScrubber {
                                     isSerialCell = isSerial,
                                     isPersonCell = !hasChildElement && isPerson,
                                     allowBareNameCheck = allowBare,
+                                    isBankTxRefCell = isBankTxRef,
                                 ),
                             )
                         }
@@ -4592,6 +4885,7 @@ object Sw00LocalPiiScrubber {
         isPersonCell: Boolean = false,
         isHeaderRow: Boolean = false,
         harvestedLatinRegex: Regex? = null,
+        isBankTxRefCell: Boolean = false,
     ): List<String> {
         val leaks = mutableListOf<String>()
         val folded = foldFullWidthAscii(text)
@@ -4616,15 +4910,24 @@ object Sw00LocalPiiScrubber {
         }
         for (m in RRN_FRN_COMPACT_REGEX.findAll(folded)) {
             val compact13 = m.groupValues[1] + m.groupValues[2]
-            if (isLikelyCompactRrnOrFrn(compact13, folded, m.range.first, isSerialCell, harvestedRrnCompact)) {
+            if (isLikelyCompactRrnOrFrn(compact13, folded, m.range.first, isSerialCell, harvestedRrnCompact, isMoneyCell)) {
                 leaks.add("$location:RRN_FRN_COMPACT")
                 break
             }
         }
-        // M-02: Exempt strictly validated integer KRW cells inside money columns (e.g. 821012345678) from phone false-positive.
+        // M-02 & G3-M01: Exempt strictly validated integer KRW cells inside money columns; enforce mobile + Korean landline phones.
         val isStrictNumericMoneyCell = isMoneyCell && STRICT_MONEY_CELL_FOR_PHONE_EXEMPT_REGEX.matches(folded.trim())
-        if (!isStrictNumericMoneyCell && PHONE_REGEX.containsMatchIn(folded)) leaks.add("$location:PHONE")
+        if (!isStrictNumericMoneyCell && (PHONE_REGEX.containsMatchIn(folded) || LANDLINE_PHONE_REGEX.containsMatchIn(folded))) {
+            leaks.add("$location:PHONE")
+        }
         if (EMAIL_REGEX.containsMatchIn(folded)) leaks.add("$location:EMAIL")
+        // G3-M01: Detect 16-digit Luhn + IIN verified payment card PANs.
+        for (m in CARD_PAN_REGEX.findAll(folded)) {
+            if (isLikelyCardPan(m.value, folded, m.range.first, m.range.last + 1, isMoneyCell, isSerialCell)) {
+                leaks.add("$location:CARD_PAN")
+                break
+            }
+        }
         for (m in BANK_HYPHEN_REGEX.findAll(folded)) {
             val candidate = m.groupValues[1]
             if (!BIZ_NO_REGEX.matches(candidate) &&
@@ -4646,6 +4949,7 @@ object Sw00LocalPiiScrubber {
                     isMoneyColumn = isMoneyCell,
                     isSerialColumn = isSerialCell,
                     harvestedRrnCompact = harvestedRrnCompact,
+                    isBankTxRefColumn = isBankTxRefCell,
                 )
             ) {
                 leaks.add("$location:BANK_2GROUP")
@@ -4656,10 +4960,12 @@ object Sw00LocalPiiScrubber {
         if (!isMoneyCell && !isSerialCell) {
             for (m in BANK_UNLABELED_COMPACT_REGEX.findAll(folded)) {
                 val digits = m.groupValues[1]
-                if (hasImmediateSerialPrefix(folded, m.range.first)) continue
-                if (hasCurrencyAdjacentCue(folded, m.range.first, m.range.last + 1)) continue
+                if (!isBankTxRefCell) {
+                    if (hasImmediateSerialPrefix(folded, m.range.first)) continue
+                    if (hasCurrencyAdjacentCue(folded, m.range.first, m.range.last + 1)) continue
+                }
                 if (PHONE_REGEX.matches(digits)) continue
-                if (digits.length == 13 && isLikelyCompactRrnOrFrn(digits, folded, m.range.first, isSerialCell, harvestedRrnCompact)) continue
+                if (digits.length == 13 && isLikelyCompactRrnOrFrn(digits, folded, m.range.first, isSerialCell, harvestedRrnCompact, isMoneyCell)) continue
                 leaks.add("$location:BANK_UNLABELED_COMPACT")
                 break
             }
@@ -4670,13 +4976,12 @@ object Sw00LocalPiiScrubber {
                 break
             }
         }
-        // G2-B07: Share compact labeled/checksum sole-prop BizNo detection with detectResidualPiiInText
-        // so compact sole-prop BizNos (e.g. `사업자 1200100015 정산`) are caught even when harvestedSolePropBizNos is empty.
+        // G2-B07 & G3-B05(d): Share compact labeled/checksum sole-prop BizNo detection (including .00 float suffixes).
         if (!isMoneyCell && !isSerialCell) {
             val hasBizLabel = BIZ_NO_LABELED_CUES.any { folded.contains(it, ignoreCase = true) }
             for (m in BIZ_NO_COMPACT_REGEX.findAll(folded)) {
-                val compact10 = m.value
                 val mid2 = m.groupValues[2]
+                val compact10 = m.groupValues[1] + mid2 + m.groupValues[3]
                 if (!PHONE_REGEX.matches(compact10) &&
                     isSolePropBizNoMiddleDigits(mid2) &&
                     (hasBizLabel || isValidKoreanBizNoChecksum(compact10))
@@ -4733,6 +5038,12 @@ object Sw00LocalPiiScrubber {
             }
         }
         if (allowBareNameCheck) {
+            for (m in BARE_DOUBLE_SURNAME_4CHAR_NAME_REGEX.findAll(folded)) {
+                if (isBareNameAllowed(m.groupValues[1], folded, m.range.first, isHeaderRow)) {
+                    leaks.add("$location:BARE_PERSON_NAME")
+                    break
+                }
+            }
             for (m in HONORIFIC_KOREAN_NAME_REGEX.findAll(folded)) {
                 if (isBareNameAllowed(m.groupValues[1], folded, m.range.first, isHeaderRow)) {
                     leaks.add("$location:BARE_PERSON_NAME")
@@ -4786,7 +5097,7 @@ object Sw00LocalPiiScrubber {
                 }
             }
             if (!foundName) {
-                // G2-B06 & G2-M04: Match arbitrary-length harvested Latin names (including 4+ words & multi-space) via precompiled Regex.
+                // G2-B06, G2-M04 & G3-B05(b): Match arbitrary-length harvested Latin/Unicode names via precompiled `(?iu)` Regex.
                 val effectiveLatinRegex = harvestedLatinRegex ?: buildHarvestedLatinNameRegex(harvestedNames)
                 if (effectiveLatinRegex != null && effectiveLatinRegex.containsMatchIn(folded)) {
                     leaks.add("$location:HARVESTED_PERSON_NAME")
@@ -4803,9 +5114,10 @@ object Sw00LocalPiiScrubber {
                     break
                 }
             }
-            if (!foundBiz) {
+            if (!foundBiz && !isMoneyCell && !isSerialCell) {
                 for (m in BIZ_NO_COMPACT_REGEX.findAll(folded)) {
-                    if (m.value in harvestedSolePropBizNos) {
+                    val compact10 = m.groupValues[1] + m.groupValues[2] + m.groupValues[3]
+                    if (compact10 in harvestedSolePropBizNos) {
                         leaks.add("$location:HARVESTED_SOLE_PROP_ID")
                         break
                     }
@@ -4841,20 +5153,39 @@ object Sw00LocalPiiScrubber {
                     break
                 }
             }
-            // G2-B06: Match full harvested Latin phrase lengths (up to 12 words / 80 chars, matching harvester cap).
-            val latinWords = LATIN_WORD_REGEX.findAll(folded).map { it.value.lowercase() }.toList()
-            val maxLatinSpan = minOf(12, latinWords.size)
-            latinFp@ for (i in latinWords.indices) {
-                val phraseBuf = StringBuilder()
-                for (span in 1..maxLatinSpan) {
-                    if (i + span > latinWords.size) break
-                    if (span > 1) phraseBuf.append(' ')
-                    phraseBuf.append(latinWords[i + span - 1])
-                    if (phraseBuf.length > 80) break
-                    val phrase = phraseBuf.toString()
-                    if (phrase.length >= 2 && computeLeakFingerprint(leakFingerprintKey, "NAME", phrase) in harvestedLeakFingerprints) {
-                        leaks.add("$location:FINGERPRINT_PERSON_NAME")
-                        break@latinFp
+            // G2-B06, G3-B05(b) & G3-M01(b): Match full harvested Unicode non-Hangul phrase lengths (up to 12 words / 80 chars)
+            // strictly within whitespace-contiguous word segments so non-whitespace separators (`ALPHA/2025/BETA`) NEVER false-match `Alpha Beta`!
+            val wordMatches = NON_HANGUL_LETTER_WORD_REGEX.findAll(folded).toList()
+            if (wordMatches.isNotEmpty()) {
+                val segments = mutableListOf<MutableList<String>>()
+                var currentSeg = mutableListOf(wordMatches[0].value.lowercase())
+                segments.add(currentSeg)
+                for (idx in 1 until wordMatches.size) {
+                    val prev = wordMatches[idx - 1]
+                    val curr = wordMatches[idx]
+                    val gap = folded.substring(prev.range.last + 1, curr.range.first)
+                    if (gap.isNotEmpty() && gap.all { it.isWhitespace() || it == '\u00A0' }) {
+                        currentSeg.add(curr.value.lowercase())
+                    } else {
+                        currentSeg = mutableListOf(curr.value.lowercase())
+                        segments.add(currentSeg)
+                    }
+                }
+                latinFp@ for (seg in segments) {
+                    val maxSpan = minOf(12, seg.size)
+                    for (i in seg.indices) {
+                        val phraseBuf = StringBuilder()
+                        for (span in 1..maxSpan) {
+                            if (i + span > seg.size) break
+                            if (span > 1) phraseBuf.append(' ')
+                            phraseBuf.append(seg[i + span - 1])
+                            if (phraseBuf.length > 80) break
+                            val phrase = phraseBuf.toString()
+                            if (phrase.length >= 2 && computeLeakFingerprint(leakFingerprintKey, "NAME", phrase) in harvestedLeakFingerprints) {
+                                leaks.add("$location:FINGERPRINT_PERSON_NAME")
+                                break@latinFp
+                            }
+                        }
                     }
                 }
             }
@@ -4864,7 +5195,7 @@ object Sw00LocalPiiScrubber {
                     leaks.add("$location:FINGERPRINT_BANK_DIGITS")
                     break
                 }
-                if (d.length == 10 && computeLeakFingerprint(leakFingerprintKey, "SOLEPROP", d) in harvestedLeakFingerprints) {
+                if (d.length == 10 && !isMoneyCell && !isSerialCell && computeLeakFingerprint(leakFingerprintKey, "SOLEPROP", d) in harvestedLeakFingerprints) {
                     leaks.add("$location:FINGERPRINT_SOLE_PROP_ID")
                     break
                 }
@@ -4923,6 +5254,7 @@ object Sw00LocalPiiScrubber {
                     text = row.bankTxRef,
                     isSerialCell = false,
                     allowBareNameCheck = true,
+                    isBankTxRefCell = true,
                 ),
             )
             leaks.addAll(
@@ -4974,6 +5306,7 @@ object Sw00LocalPiiScrubber {
                 }.toSet()
                 val moneyCols = headers.mapIndexedNotNull { idx, h -> if (isMoneyColumnName(h)) idx else null }.toSet()
                 val serialCols = headers.mapIndexedNotNull { idx, h -> if (isSerialColumnName(h)) idx else null }.toSet()
+                val bankTxRefCols = headers.mapIndexedNotNull { idx, h -> if (isBankTxRefColumnName(h)) idx else null }.toSet()
                 val acctEvCols = headers.mapIndexedNotNull { idx, h -> if (isAccountOrEvidenceColumnName(h)) idx else null }.toSet()
                 for ((rIdx, cols) in rows.withIndex()) {
                     val isHeader = rIdx == headerIdx
@@ -4989,6 +5322,7 @@ object Sw00LocalPiiScrubber {
                                 isPersonCell = isData && cIdx in personCols,
                                 allowBareNameCheck = !(isData && cIdx in acctEvCols),
                                 isHeaderRow = isHeader,
+                                isBankTxRefCell = isData && cIdx in bankTxRefCols,
                             ),
                         )
                     }
@@ -5000,10 +5334,22 @@ object Sw00LocalPiiScrubber {
             }
             Sw00InputFormat.XLSX -> {
                 val entries = linkedMapOf<String, ByteArray>()
+                val seenLowerNames = hashSetOf<String>()
                 ZipInputStream(ByteArrayInputStream(scrubbedBytes)).use { zis ->
                     while (true) {
                         val e = zis.nextEntry ?: break
                         val lower = e.name.lowercase()
+                        // G3-B04: Fail closed on duplicate/case-colliding ZIP entries & scan ALL entry names for PII/10+ digits.
+                        if (!seenLowerNames.add(lower)) {
+                            throw OnboardingError(
+                                "ERR_SW00_DUPLICATE_ZIP_ENTRY",
+                                "Residual PII scanner rejected duplicate or case-colliding ZIP entry '${e.name}'",
+                            )
+                        }
+                        units.add(ScannableUnit("ZIP_ENTRY_NAME", e.name, allowBareNameCheck = true))
+                        if (TEN_PLUS_DIGIT_RUN_REGEX.containsMatchIn(e.name)) {
+                            units.add(ScannableUnit("ZIP_ENTRY_NAME", e.name, isBankTxRefCell = true))
+                        }
                         if (lower.endsWith(".xml") || lower.endsWith(".rels")) {
                             entries[e.name] = zis.readBytes()
                         }
@@ -5023,7 +5369,7 @@ object Sw00LocalPiiScrubber {
                             val root = doc.documentElement
                             var rootCh = root?.firstChild
                             while (rootCh != null) {
-                                if (rootCh.nodeType != Node.ELEMENT_NODE || !(rootCh.localName ?: rootCh.nodeName).equals("si", ignoreCase = true)) {
+                                if (rootCh.nodeType != Node.ELEMENT_NODE || (rootCh.localName ?: rootCh.nodeName) != "si") {
                                     extractDecodedXmlScanUnitsForNode("$name:sst_extra", rootCh, units)
                                 }
                                 rootCh = rootCh.nextSibling
@@ -5042,20 +5388,21 @@ object Sw00LocalPiiScrubber {
                                             isPersonCell = siIdx in ssUsage.personIndices,
                                             allowBareNameCheck = siIdx !in ssUsage.accountOrEvidenceOnlyIndices,
                                             isHeaderRow = siIdx in ssUsage.headerOnlyIndices,
+                                            isBankTxRefCell = siIdx in ssUsage.bankTxRefIndices,
                                         ),
                                     )
                                 }
-                                // Scan direct text, <rPh>, and any non-<t>/<r> children inside <si> (defense-in-depth for G2-B04).
+                                // Scan direct text, <rPh>, <rPr>, and any non-exact-<t>/<r> children inside <si>.
                                 var siCh = siEl.firstChild
                                 while (siCh != null) {
-                                    val siTag = if (siCh.nodeType == Node.ELEMENT_NODE) (siCh.localName ?: siCh.nodeName).lowercase() else ""
-                                    if (siCh.nodeType != Node.ELEMENT_NODE || (siTag != "t" && siTag != "r")) {
+                                    val siExact = if (siCh.nodeType == Node.ELEMENT_NODE) (siCh.localName ?: siCh.nodeName) else ""
+                                    if (siCh.nodeType != Node.ELEMENT_NODE || (siExact != "t" && siExact != "r")) {
                                         extractDecodedXmlScanUnitsForNode("$name:si_extra", siCh, units)
-                                    } else if (siTag == "r") {
+                                    } else if (siExact == "r") {
                                         var rCh = siCh.firstChild
                                         while (rCh != null) {
-                                            val rTag = if (rCh.nodeType == Node.ELEMENT_NODE) (rCh.localName ?: rCh.nodeName).lowercase() else ""
-                                            if (rCh.nodeType != Node.ELEMENT_NODE || rTag != "t") {
+                                            val rExact = if (rCh.nodeType == Node.ELEMENT_NODE) (rCh.localName ?: rCh.nodeName) else ""
+                                            if (rCh.nodeType != Node.ELEMENT_NODE || rExact != "t") {
                                                 extractDecodedXmlScanUnitsForNode("$name:r_extra", rCh, units)
                                             }
                                             rCh = rCh.nextSibling
@@ -5066,19 +5413,19 @@ object Sw00LocalPiiScrubber {
                             }
                         }
                         lower.startsWith("xl/worksheets/sheet") && lower.endsWith(".xml") -> {
-                            // B-02 & G2-B03: Scan EVERY element/attr/comment/PI AND ALL retained text/extra nodes inside <sheetData>/<row>/<c>.
+                            // B-02, G2-B03 & G3-B01: Scan EVERY element/attr/comment/PI AND ALL retained text/extra nodes inside <sheetData>/<row>/<c>.
                             collectXmlTagAttrCommentScanUnits(name, doc, units)
                             val sheetDatas = doc.getElementsByTagNameNS("*", "sheetData")
                             for (sdIdx in 0 until sheetDatas.length) {
                                 val sd = sheetDatas.item(sdIdx) as Element
                                 var sdCh = sd.firstChild
                                 while (sdCh != null) {
-                                    if (sdCh.nodeType != Node.ELEMENT_NODE || !(sdCh.localName ?: sdCh.nodeName).equals("row", ignoreCase = true)) {
+                                    if (sdCh.nodeType != Node.ELEMENT_NODE || (sdCh.localName ?: sdCh.nodeName) != "row") {
                                         extractDecodedXmlScanUnitsForNode("$name:sheetData_extra", sdCh, units)
                                     } else {
                                         var rCh = sdCh.firstChild
                                         while (rCh != null) {
-                                            if (rCh.nodeType != Node.ELEMENT_NODE || !(rCh.localName ?: rCh.nodeName).equals("c", ignoreCase = true)) {
+                                            if (rCh.nodeType != Node.ELEMENT_NODE || (rCh.localName ?: rCh.nodeName) != "c") {
                                                 extractDecodedXmlScanUnitsForNode("$name:row_extra", rCh, units)
                                             }
                                             rCh = rCh.nextSibling
@@ -5099,6 +5446,7 @@ object Sw00LocalPiiScrubber {
                                     val colL = c.getAttribute("r").takeWhile { it.isLetter() }.ifEmpty { columnIndexToLetters(cIdx) }
                                     val isMoneyCell = isData && colL in hints.moneyCols
                                     val isSerialCell = isData && colL in hints.serialCols
+                                    val isBankTxRefCell = isData && colL in hints.bankTxRefCols
                                     val isPersonCell = isData && colL in hints.personCols
                                     val allowBare = !(isData && colL in hints.accountOrEvidenceCols)
                                     val isTypeS = c.getAttribute("t") == "s"
@@ -5113,6 +5461,7 @@ object Sw00LocalPiiScrubber {
                                                 isPersonCell = isPersonCell,
                                                 allowBareNameCheck = allowBare,
                                                 isHeaderRow = isHeader,
+                                                isBankTxRefCell = isBankTxRefCell,
                                             ),
                                         )
                                     }
@@ -5121,7 +5470,7 @@ object Sw00LocalPiiScrubber {
                                     while (cCh != null) {
                                         if (cCh.nodeType == Node.ELEMENT_NODE) {
                                             val sub = cCh as Element
-                                            when ((sub.localName ?: sub.nodeName).lowercase()) {
+                                            when (sub.localName ?: sub.nodeName) {
                                                 "v" -> {
                                                     val rawV = sub.textContent ?: ""
                                                     if (rawV.isNotBlank()) {
@@ -5136,6 +5485,7 @@ object Sw00LocalPiiScrubber {
                                                                     isPersonCell = isPersonCell,
                                                                     allowBareNameCheck = allowBare,
                                                                     isHeaderRow = isHeader,
+                                                                    isBankTxRefCell = isBankTxRefCell,
                                                                 ),
                                                             )
                                                         }
@@ -5166,6 +5516,7 @@ object Sw00LocalPiiScrubber {
                                                                 isPersonCell = isPersonCell,
                                                                 allowBareNameCheck = allowBare,
                                                                 isHeaderRow = isHeader,
+                                                                isBankTxRefCell = isBankTxRefCell,
                                                             ),
                                                         )
                                                     }
@@ -5181,7 +5532,7 @@ object Sw00LocalPiiScrubber {
                                     }
                                 }
                             }
-                            // CG4-OB-B05(b): Scan ALL non-<sheetData> worksheet parts (headerFooter/oddHeader/oddFooter/hyperlinks/comments/PIs).
+                            // CG4-OB-B05(b) & G3-B01: Scan ALL non-<sheetData> worksheet parts using STRICT EXACT CASE `"sheetData"`.
                             var docCh = doc.firstChild
                             while (docCh != null) {
                                 if (docCh != doc.documentElement) {
@@ -5194,7 +5545,7 @@ object Sw00LocalPiiScrubber {
                                 var child = root.firstChild
                                 while (child != null) {
                                     val isSheetData = child.nodeType == Node.ELEMENT_NODE &&
-                                        ((child.localName ?: child.nodeName).equals("sheetData", ignoreCase = true))
+                                        ((child.localName ?: child.nodeName) == "sheetData")
                                     if (!isSheetData) {
                                         extractDecodedXmlScanUnitsForNode(name, child, units)
                                     }
@@ -5229,6 +5580,7 @@ object Sw00LocalPiiScrubber {
                     isPersonCell = u.isPersonCell,
                     isHeaderRow = u.isHeaderRow,
                     harvestedLatinRegex = harvestedLatinRegex,
+                    isBankTxRefCell = u.isBankTxRefCell,
                 ),
             )
         }
@@ -5269,15 +5621,45 @@ object Sw00LocalPiiScrubber {
         return out
     }
 
-    private fun collectTextNodes(el: Element): String {
-        val tNodes = el.getElementsByTagNameNS("*", "t")
-        if (tNodes.length == 0) return CanonicalJson.normalizeNfc(el.textContent ?: "")
+    /**
+     * G3-B05(a): Collects ONLY visible OOXML rich-text `<t>` and `<r>/<t>` children, ignoring phonetic ruby runs
+     * (`<rPh>`, `<phoneticPr>`) so ruby text never breaks person harvesting or diverges between scrubber & normalizer.
+     */
+    internal fun collectVisibleRichText(el: Element): String {
         val sb = StringBuilder()
-        for (j in 0 until tNodes.length) {
-            sb.append(tNodes.item(j).textContent ?: "")
+        var foundStructuredT = false
+        var ch = el.firstChild
+        while (ch != null) {
+            if (ch.nodeType == Node.ELEMENT_NODE) {
+                val childEl = ch as Element
+                val tag = childEl.localName ?: childEl.nodeName
+                if (tag == "t") {
+                    foundStructuredT = true
+                    sb.append(childEl.textContent ?: "")
+                } else if (tag == "r") {
+                    var rCh = childEl.firstChild
+                    while (rCh != null) {
+                        if (rCh.nodeType == Node.ELEMENT_NODE) {
+                            val rSub = rCh as Element
+                            if ((rSub.localName ?: rSub.nodeName) == "t") {
+                                foundStructuredT = true
+                                sb.append(rSub.textContent ?: "")
+                            }
+                        }
+                        rCh = rCh.nextSibling
+                    }
+                }
+            }
+            ch = ch.nextSibling
         }
-        return CanonicalJson.normalizeNfc(sb.toString())
+        return if (foundStructuredT) {
+            CanonicalJson.normalizeNfc(sb.toString())
+        } else {
+            CanonicalJson.normalizeNfc(el.textContent ?: "")
+        }
     }
+
+    private fun collectTextNodes(el: Element): String = collectVisibleRichText(el)
 
     private fun collapseSiToSingleTextNode(doc: Document, container: Element, newText: String) {
         val ns = container.namespaceURI

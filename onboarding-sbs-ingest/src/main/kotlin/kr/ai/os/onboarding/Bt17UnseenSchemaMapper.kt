@@ -144,6 +144,7 @@ object Bt17UnseenSchemaMapper {
         val headers: List<String>,
         val dataRows: List<Pair<Int, List<String>>>,
         val headerFingerprintSha256: String,
+        val use1904Epoch: Boolean = false,
     )
 
     /**
@@ -156,7 +157,7 @@ object Bt17UnseenSchemaMapper {
         verifierKey: ByteArray? = null,
     ): HygienicTabularData {
         Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact, verifierKey = verifierKey)
-        val rawRows: List<Pair<Int, List<String>>> = when (artifact.inputFormat) {
+        val (rawRows, use1904Epoch) = when (artifact.inputFormat) {
             Sw00InputFormat.CSV, Sw00InputFormat.TSV -> {
                 val (text, _, _) = Sw00LocalPiiScrubber.decodeFlatTextStrict(artifact.scrubbedBytes)
                 val delimiter = if (artifact.inputFormat == Sw00InputFormat.TSV) {
@@ -166,12 +167,13 @@ object Bt17UnseenSchemaMapper {
                 }
                 Sw00LocalPiiScrubber.parseDelimitedRecords(text, delimiter).map { (lineNo, cols) ->
                     lineNo to cols.map { Sw00LocalPiiScrubber.foldFullWidthAscii(it).trim() }
-                }
+                } to false
             }
             Sw00InputFormat.XLSX -> {
-                Sw00ErpNormalizer.readXlsxAllRowsInternal(artifact.scrubbedBytes, preferVendorAgnostic = true).map { (lineNo, cols) ->
+                val (rows, is1904) = Sw00ErpNormalizer.readXlsxAllRowsWithMetaInternal(artifact.scrubbedBytes, preferVendorAgnostic = true)
+                rows.map { (lineNo, cols) ->
                     lineNo to cols.map { Sw00LocalPiiScrubber.foldFullWidthAscii(it).trim() }
-                }
+                } to is1904
             }
             Sw00InputFormat.XML -> throw OnboardingError(
                 "ERR_BT17_XML_NOT_TABULAR",
@@ -202,6 +204,7 @@ object Bt17UnseenSchemaMapper {
             headers = headers,
             dataRows = dataRows,
             headerFingerprintSha256 = fingerprint,
+            use1904Epoch = use1904Epoch,
         )
     }
 
@@ -412,7 +415,7 @@ object Bt17UnseenSchemaMapper {
         for ((lineNo, cols) in hygienic.dataRows) {
             if (cols.all { it.isEmpty() }) continue
             val dateIdx = colMap["date"]
-            if (Sw00ErpNormalizer.isSubtotalOrPageBreakRowInternal(cols, dateIdx)) {
+            if (Sw00ErpNormalizer.isSubtotalOrPageBreakRowInternal(cols, dateIdx, hygienic.use1904Epoch)) {
                 skippedSubtotals++
                 continue
             }
@@ -422,7 +425,7 @@ object Bt17UnseenSchemaMapper {
                 return cols.getOrNull(idx)?.trim() ?: ""
             }
 
-            val postingDate = Sw00ErpNormalizer.parseFlexibleDate(get("date"))
+            val postingDate = Sw00ErpNormalizer.parseFlexibleDate(get("date"), hygienic.use1904Epoch)
                 ?: throw OnboardingError("ERR_SW00_INVALID_DATE", "Invalid or missing posting date at line $lineNo")
             // CG4 Major #5: Reject blank voucher_no and blank account_code explicitly instead of inventing synthetic IDs.
             val voucherNo = get("voucher_no")
@@ -449,10 +452,10 @@ object Bt17UnseenSchemaMapper {
                 lineNo = lineNo,
             )
 
-            val supplyDate = Sw00ErpNormalizer.parseOptionalDateStrict(get("supply_date"), "bt17.supply_date@line:$lineNo")
-            val dueDate = Sw00ErpNormalizer.parseOptionalDateStrict(get("due_date"), "bt17.due_date@line:$lineNo")
-            val receiptDate = Sw00ErpNormalizer.parseOptionalDateStrict(get("receipt_date"), "bt17.receipt_date@line:$lineNo")
-            val paidDate = Sw00ErpNormalizer.parseOptionalDateStrict(get("paid_date"), "bt17.paid_date@line:$lineNo")
+            val supplyDate = Sw00ErpNormalizer.parseOptionalDateStrict(get("supply_date"), "bt17.supply_date@line:$lineNo", hygienic.use1904Epoch)
+            val dueDate = Sw00ErpNormalizer.parseOptionalDateStrict(get("due_date"), "bt17.due_date@line:$lineNo", hygienic.use1904Epoch)
+            val receiptDate = Sw00ErpNormalizer.parseOptionalDateStrict(get("receipt_date"), "bt17.receipt_date@line:$lineNo", hygienic.use1904Epoch)
+            val paidDate = Sw00ErpNormalizer.parseOptionalDateStrict(get("paid_date"), "bt17.paid_date@line:$lineNo", hygienic.use1904Epoch)
             val supplyAmount = get("supply_amount").takeIf { it.isNotEmpty() }?.let {
                 Sw00ErpNormalizer.parseStrictIntegerKrw(it, "supply_amount@line:$lineNo")
             }
@@ -722,6 +725,31 @@ class Bt17UnseenSchemaService(
                     "BT-17 unseen-schema tie-out failed (drift=$drift KRW, brokenVouchers=${brokenVouchers.size}, quarantineId=${receipt.quarantineId})",
                 )
             }
+            // G3-B07: Fail closed & quarantine when mapped debit & credit both sum to zero (blocks spoofing
+            // an imbalanced ledger by mapping debit/credit to two zero columns so drift trivially equals ₩0!).
+            val grossMagnitudeDr = ledger.lines.fold(0L) { acc, l -> addExactKrw(acc, absExactKrw(l.debitKrw, "bt17.grossDr"), "bt17.sumGrossDr") }
+            val grossMagnitudeCr = ledger.lines.fold(0L) { acc, l -> addExactKrw(acc, absExactKrw(l.creditKrw, "bt17.grossCr"), "bt17.sumGrossCr") }
+            if ((totalDebit == 0L && totalCredit == 0L) || (grossMagnitudeDr == 0L && grossMagnitudeCr == 0L)) {
+                val receipt = persistQuarantine(
+                    entityId = entityId,
+                    profileId = activeMapper.discoveredProfileId.value,
+                    headerFingerprintSha256 = activeMapper.headerFingerprintSha256,
+                    reasonCode = "ERR_BT17_ZERO_LEDGER_OR_UNMAPPED_AMOUNT_QUARANTINED",
+                    unmappedColumns = emptyList(),
+                    detail = mapOf(
+                        "total_debit_krw" to totalDebit,
+                        "total_credit_krw" to totalCredit,
+                        "gross_debit_krw" to grossMagnitudeDr,
+                        "gross_credit_krw" to grossMagnitudeCr,
+                        "line_count" to ledger.lines.size,
+                    ),
+                    nowUtc = nowUtc,
+                )
+                throw OnboardingError(
+                    "ERR_BT17_ZERO_LEDGER_OR_UNMAPPED_AMOUNT_QUARANTINED",
+                    "BT-17 quarantined zero-amount mapped ledger (totalDebit=$totalDebit, totalCredit=$totalCredit, quarantineId=${receipt.quarantineId})",
+                )
+            }
             return Triple(ledger, totalDebit, totalCredit)
         }
 
@@ -775,7 +803,7 @@ class Bt17UnseenSchemaService(
                            column_map_json, mapper_sha256, frozen_at_utc
                     FROM onboarding.bt17_discovered_mapper
                     WHERE entity_id = ? AND header_fingerprint_sha256 = ?
-                    ORDER BY frozen_at_utc DESC, mapper_id ASC LIMIT 1
+                    ORDER BY v005_unique_enforced DESC, frozen_at_utc DESC, mapper_id ASC LIMIT 1
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setString(1, entityId.value)

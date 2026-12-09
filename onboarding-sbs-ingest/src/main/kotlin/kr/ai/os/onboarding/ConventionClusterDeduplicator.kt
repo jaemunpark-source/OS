@@ -234,14 +234,17 @@ class ConventionClusterService(
         actor: ActorRef,
     ): String {
         ConventionClusterDeduplicator.validateResolution(resolution)
+        // G3-m02: Normalize & trim clusterKey and resolvedBySeatId consistently across digest, INSERT, and conflict lookup.
+        val normalizedClusterKey = CanonicalJson.normalizeNfc(resolution.clusterKey).trim()
+        val normalizedSeatId = CanonicalJson.normalizeNfc(resolution.resolvedBySeatId).trim()
         val ruleSha = CanonicalJson.sha256Tagged(
             CanonicalJson.serialize(
                 linkedMapOf(
                     "entity_id" to resolution.entityId.value,
-                    "cluster_key" to resolution.clusterKey,
+                    "cluster_key" to normalizedClusterKey,
                     "convention_category" to resolution.category.name,
                     "resolution_disposition" to resolution.disposition.name,
-                    "resolved_by_seat_id" to resolution.resolvedBySeatId,
+                    "resolved_by_seat_id" to normalizedSeatId,
                     "collapsed_row_count" to resolution.collapsedRowCount,
                 ),
             ),
@@ -253,7 +256,7 @@ class ConventionClusterService(
             verifyOnboardingFinanceSeat(
                 tx = tx,
                 actor = actor,
-                claimedSeatIds = listOf(resolution.resolvedBySeatId),
+                claimedSeatIds = listOf(normalizedSeatId),
             )
             val exec = tx.moduleExecutor()
             val insertedSha = exec.queryModuleOwnedWriteReturning(
@@ -270,10 +273,10 @@ class ConventionClusterService(
                 binder = { ps ->
                     ps.setObject(1, resolution.clusterRuleId)
                     ps.setString(2, resolution.entityId.value)
-                    ps.setString(3, resolution.clusterKey)
+                    ps.setString(3, normalizedClusterKey)
                     ps.setString(4, resolution.category.name)
                     ps.setString(5, resolution.disposition.name)
-                    ps.setString(6, resolution.resolvedBySeatId)
+                    ps.setString(6, normalizedSeatId)
                     ps.setInt(7, resolution.collapsedRowCount)
                     ps.setArray(8, exec.createArrayOf("text", resolution.sampleDocIds.toTypedArray()))
                     ps.setString(9, ruleSha)
@@ -293,7 +296,7 @@ class ConventionClusterService(
                 """.trimIndent(),
                 binder = { ps ->
                     ps.setString(1, resolution.entityId.value)
-                    ps.setString(2, resolution.clusterKey)
+                    ps.setString(2, normalizedClusterKey)
                 },
                 mapper = { rs ->
                     if (!rs.next()) null
