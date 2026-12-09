@@ -17,6 +17,7 @@ object Layer1AccountingModule {
     const val MOD_SL03_AR_SALES: String = "SL-03"
     const val MOD_CS040_FX: String = "CS-040"
     const val MOD_CS051_WHT: String = "CS-051"
+    const val MOD_FA01_FIXED_ASSETS: String = "FA-01"
 }
 
 /**

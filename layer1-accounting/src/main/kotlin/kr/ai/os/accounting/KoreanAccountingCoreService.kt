@@ -360,6 +360,129 @@ data class QuarterlyVatReturnPack(
     val unsignedReturnSha256: String,
 )
 
+/**
+ * BT-05 / ACC-003 Runtime Off-Switch Guard (`DISABLED_VERIFIED`) for fixed-asset (`20xx`) and
+ * depreciation (`8180`) postings in Layer 1. Fails closed with `ERR_DISABLED_VERIFIED_BRANCH`
+ * whenever `FA-01` is not actively entitled (`LIVE`, `eval_passed = TRUE`, writable `eval_rung`).
+ */
+object Layer1FixedAssetOffSwitchGuard {
+    const val BRANCH_FIXED_ASSETS: String = "fixed_assets_ledger_and_depreciation_20xx_8180"
+
+    private val WRITABLE_EVAL_RUNGS: Set<String> = setOf("RUNG_2_DRAFT", "RUNG_3_AUTO_STATUTORY")
+
+    fun isFixedAssetOrDepreciationAccount(accountOrBinId: String): Boolean {
+        val acct = CanonicalJson.normalizeNfc(accountOrBinId).trim().uppercase()
+        return acct.startsWith("20") || acct.startsWith("8180")
+    }
+
+    fun touchesFixedAssetBranch(
+        recordType: String,
+        legs: List<LedgerLegInput> = emptyList(),
+        payload: Map<String, Any?> = emptyMap(),
+    ): Boolean {
+        val rtLow = CanonicalJson.normalizeNfc(recordType).trim().lowercase()
+        val explicitBranch = payload["disabled_verified_branch"]?.toString()
+            ?.let { CanonicalJson.normalizeNfc(it).trim() }
+        val payloadModule = payload["module_id"]?.toString()
+            ?.let { CanonicalJson.normalizeNfc(it).trim().uppercase() }
+
+        if (explicitBranch == BRANCH_FIXED_ASSETS ||
+            payloadModule == Layer1AccountingModule.MOD_FA01_FIXED_ASSETS ||
+            rtLow == BRANCH_FIXED_ASSETS ||
+            rtLow.contains("fixed_asset") ||
+            rtLow.contains("depreciation")
+        ) {
+            return true
+        }
+        if (legs.any { isFixedAssetOrDepreciationAccount(it.accountOrBinId) }) {
+            return true
+        }
+        val singlePayloadAcct = payload["account_or_bin_id"]?.toString()
+        if (singlePayloadAcct != null && isFixedAssetOrDepreciationAccount(singlePayloadAcct)) {
+            return true
+        }
+        return when (val codes = payload["account_codes"]) {
+            is Collection<*> -> codes.any { it?.toString()?.let(::isFixedAssetOrDepreciationAccount) == true }
+            is Array<*> -> codes.any { it?.toString()?.let(::isFixedAssetOrDepreciationAccount) == true }
+            is String -> isFixedAssetOrDepreciationAccount(codes)
+            else -> false
+        }
+    }
+
+    fun assertFixedAssetsEntitledLive(conn: Connection, entityId: EntityId) {
+        val sql = """
+            SELECT activation_state, eval_passed, eval_rung
+            FROM public.entitlement_module
+            WHERE entity_id = ? AND module_id = ? AND valid_to_seq IS NULL
+            ORDER BY valid_from_seq DESC LIMIT 1
+        """.trimIndent()
+        conn.prepareStatement(sql).use { ps ->
+            ps.setString(1, entityId.value)
+            ps.setString(2, Layer1AccountingModule.MOD_FA01_FIXED_ASSETS)
+            ps.executeQuery().use { rs ->
+                if (!rs.next()) {
+                    throwDisabledRefusal(entityId, "not provisioned")
+                }
+                verifyEntitlementValues(
+                    entityId = entityId,
+                    activationState = rs.getString("activation_state"),
+                    evalPassed = rs.getBoolean("eval_passed"),
+                    evalRung = rs.getString("eval_rung"),
+                )
+            }
+        }
+    }
+
+    fun assertFixedAssetsEntitledLive(exec: ModuleTxExecutor, entityId: EntityId) {
+        val row = exec.queryReadOnly(
+            sql = """
+                SELECT activation_state, eval_passed, eval_rung
+                FROM public.entitlement_module
+                WHERE entity_id = ? AND module_id = ? AND valid_to_seq IS NULL
+                ORDER BY valid_from_seq DESC LIMIT 1
+            """.trimIndent(),
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, Layer1AccountingModule.MOD_FA01_FIXED_ASSETS)
+            },
+            mapper = { rs ->
+                if (!rs.next()) {
+                    null
+                } else {
+                    Triple(
+                        rs.getString("activation_state"),
+                        rs.getBoolean("eval_passed"),
+                        rs.getString("eval_rung"),
+                    )
+                }
+            },
+        ) ?: throwDisabledRefusal(entityId, "not provisioned")
+
+        verifyEntitlementValues(entityId, row.first, row.second, row.third)
+    }
+
+    private fun verifyEntitlementValues(
+        entityId: EntityId,
+        activationState: String?,
+        evalPassed: Boolean,
+        evalRung: String?,
+    ) {
+        if (activationState != "LIVE" || !evalPassed || evalRung !in WRITABLE_EVAL_RUNGS) {
+            throwDisabledRefusal(
+                entityId,
+                "state=$activationState eval_passed=$evalPassed eval_rung=$evalRung",
+            )
+        }
+    }
+
+    private fun throwDisabledRefusal(entityId: EntityId, detail: String): Nothing {
+        throw Layer0Error(
+            "ERR_DISABLED_VERIFIED_BRANCH",
+            "Feature/branch '$BRANCH_FIXED_ASSETS' is visibly switched off (DISABLED_VERIFIED) for entity '${entityId.value}' (${Layer1AccountingModule.MOD_FA01_FIXED_ASSETS} $detail); 0 DB writes and 0 model calls permitted",
+        )
+    }
+}
+
 class KoreanAccountingCoreService(
     private val writerPool: HikariDataSource,
     private val writeGate: WriteGate,
@@ -519,6 +642,17 @@ class KoreanAccountingCoreService(
                 "Feature/branch 'multi_entity_rollup_consolidation' is visibly switched off (DISABLED_VERIFIED); 0 DB writes permitted",
             )
         }
+        val touchesFixedAssets = Layer1FixedAssetOffSwitchGuard.touchesFixedAssetBranch(
+            recordType = req.recordType,
+            legs = req.legs,
+            payload = req.payload,
+        )
+        if (touchesFixedAssets) {
+            writerPool.connection.use { conn ->
+                conn.autoCommit = true
+                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(conn, req.entityId)
+            }
+        }
         if (req.actor.actorKind == ActorKind.AGENT) {
             throw Layer0Error("ERR_AGENT_NO_JEONGYEOL", "Agents cannot directly commit GL journal entries")
         }
@@ -570,6 +704,9 @@ class KoreanAccountingCoreService(
                 nowUtc = req.nowUtc,
             ),
         ) { conn, _ ->
+            if (touchesFixedAssets) {
+                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(conn, req.entityId)
+            }
             Layer1PeriodLockGuard.assertPeriodWritableInTx(
                 conn = conn,
                 entityId = req.entityId,
@@ -688,6 +825,13 @@ class KoreanAccountingCoreService(
      * Subcontracting Act & Act No. 21340, FB-1.3 deterministic `전결` & rolling 24h-30d splitting guard, and ₩0 conservation.
      */
     fun postApVoucher(req: ApVoucherRequest): ApVoucherResult {
+        val touchesFixedAssets = Layer1FixedAssetOffSwitchGuard.isFixedAssetOrDepreciationAccount(req.expenseAccountId)
+        if (touchesFixedAssets) {
+            writerPool.connection.use { conn ->
+                conn.autoCommit = true
+                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(conn, req.entityId)
+            }
+        }
         if (req.supplyAmountKrw <= 0L) {
             throw Layer0Error("ERR_INVALID_AMOUNT", "AP supply amount must be > 0 KRW")
         }
@@ -776,6 +920,9 @@ class KoreanAccountingCoreService(
                 nowUtc = req.nowUtc,
             ),
         ) { conn, eventId ->
+            if (touchesFixedAssets) {
+                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(conn, req.entityId)
+            }
             Layer1PeriodLockGuard.assertPeriodWritableInTx(conn, req.entityId, "STATUTORY", req.attributedPeriod, req.actor)
             val match = verifyThreeWayMatch(conn, req.entityId, req.threeWayMatch)
             if (!match.matched) {
@@ -882,6 +1029,13 @@ class KoreanAccountingCoreService(
         bundleId: UUID = UUID.randomUUID(),
         nowUtc: Instant = Instant.now(),
     ): ApVoucherResult {
+        val touchesFixedAssets = Layer1FixedAssetOffSwitchGuard.isFixedAssetOrDepreciationAccount(expenseAccountId)
+        if (touchesFixedAssets) {
+            writerPool.connection.use { conn ->
+                conn.autoCommit = true
+                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(conn, entityId)
+            }
+        }
         if (deliveryRecordIds.isEmpty() || consolidatedSupplyKrw <= 0L) {
             throw Layer0Error("ERR_INVALID_AMOUNT", "Monthly consolidation requires >= 1 delivery record and positive supply KRW")
         }
@@ -940,6 +1094,9 @@ class KoreanAccountingCoreService(
             ),
         ) { tx, eventId ->
             val exec = tx.moduleExecutor()
+            if (touchesFixedAssets) {
+                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(exec, entityId)
+            }
             Layer1PeriodLockGuard.assertPeriodWritableInTx(exec, entityId, "STATUTORY", attributedPeriod, actor)
             val seq = lookupEventRecordedSeq(exec, entityId, attributedPeriod, eventId)
             val actId = lookupAuthorityActId(exec, entityId, attributedPeriod, eventId)

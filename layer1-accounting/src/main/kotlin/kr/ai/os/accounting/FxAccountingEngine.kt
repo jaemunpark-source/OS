@@ -652,6 +652,13 @@ class FxAccountingService(
                 "Foreign exchange bank wire execution is permanently forbidden; emit unsigned export pack only",
             )
         }
+        val touchesFixedAssets = Layer1FixedAssetOffSwitchGuard.isFixedAssetOrDepreciationAccount(req.expenseAccountId)
+        if (touchesFixedAssets) {
+            writerPool.connection.use { conn ->
+                conn.autoCommit = true
+                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(conn, req.entityId)
+            }
+        }
         if (req.foreignAmount.amountMinor <= 0L) {
             throw Layer0Error("ERR_INVALID_AMOUNT", "Foreign AP amount must be > 0")
         }
@@ -749,6 +756,9 @@ class FxAccountingService(
 
         var persistedPackId: UUID? = null
         val res = writeGate.submit(bundle) { conn, eventId ->
+            if (touchesFixedAssets) {
+                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(conn, req.entityId)
+            }
             Layer1PeriodLockGuard.assertPeriodWritableInTx(conn, req.entityId, "STATUTORY", req.attributedPeriod, req.actor)
             val actId = lookupAuthorityActId(conn, req.entityId, req.attributedPeriod, eventId)
             val recordedAtUtc = Layer1PeriodLockGuard.lookupEventRecordedAt(conn, req.entityId, req.attributedPeriod, eventId)
