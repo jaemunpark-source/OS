@@ -708,6 +708,7 @@ class WebWorkbenchServer(
         Thread(r, "wb-read-timeout-watchdog").apply { isDaemon = true }
     }
     private val timeoutCloseCount = AtomicLong(0L)
+    private val earlyErrorDrainAbortCount = AtomicLong(0L)
 
     init {
         require(bodyReadTimeoutMs > 0L) { "bodyReadTimeoutMs must be > 0 (got $bodyReadTimeoutMs)" }
@@ -723,6 +724,8 @@ class WebWorkbenchServer(
     fun boundPort(): Int = server.address.port
 
     fun observedTimeoutCloses(): Long = timeoutCloseCount.get()
+
+    fun observedEarlyErrorDrainAborts(): Long = earlyErrorDrainAbortCount.get()
 
     override fun close() {
         server.stop(0)
@@ -1443,10 +1446,10 @@ class WebWorkbenchServer(
      * PR28-M01: Guard `ex.close()` against unread-body drain blocking if `ServerConfig` was initialized
      * with a non-zero `drainAmount` before [WebWorkbenchServer] configured `sun.net.httpserver.drainAmount=0`.
      */
-    private fun drainBufferedRequestBytesNonBlocking(ex: HttpExchange) {
-        // Non-blocking drain of small already-buffered bodies (<=64 KiB) before closing early 4xx exchanges
-        // avoids kernel TCP RST with sun.net.httpserver.drainAmount=0 while staying 0ms slowloris-safe.
-        try {
+    private fun drainBufferedRequestBytesNonBlocking(ex: HttpExchange): Boolean {
+        // Non-blocking drain of small already-buffered bodies (<=64 KiB) BEFORE sending/closing early 4xx
+        // responses avoids kernel TCP RST with sun.net.httpserver.drainAmount=0 while staying 0ms slowloris-safe.
+        return try {
             val stream = ex.requestBody
             var remaining = EARLY_ERROR_NONBLOCKING_DRAIN_BYTES
             val scratch = ByteArray(4096)
@@ -1458,8 +1461,10 @@ class WebWorkbenchServer(
                 if (n <= 0) break
                 remaining -= n
             }
+            true
         } catch (_: IOException) {
-            // Peer already closed or reset before non-blocking drain; ex.close() cleans up the exchange.
+            earlyErrorDrainAbortCount.incrementAndGet()
+            false
         }
     }
 
@@ -1472,9 +1477,6 @@ class WebWorkbenchServer(
         if (!needsCloseGuard) {
             ex.close()
             return
-        }
-        if (responseStatus in 400..499) {
-            drainBufferedRequestBytesNonBlocking(ex)
         }
         val workerThread = Thread.currentThread()
         val closeLock = Any()
@@ -1607,6 +1609,9 @@ class WebWorkbenchServer(
         val bytes = html.toByteArray(StandardCharsets.UTF_8)
         addSecurityHeaders(ex)
         if (status >= 400) {
+            if (status in 400..499) {
+                drainBufferedRequestBytesNonBlocking(ex)
+            }
             ex.responseHeaders.set("Connection", "close")
         }
         ex.responseHeaders.set("Content-Type", "text/html; charset=utf-8")
@@ -1618,6 +1623,9 @@ class WebWorkbenchServer(
         val bytes = CanonicalJson.serialize(payload).toByteArray(StandardCharsets.UTF_8)
         addSecurityHeaders(ex)
         if (status >= 400) {
+            if (status in 400..499) {
+                drainBufferedRequestBytesNonBlocking(ex)
+            }
             ex.responseHeaders.set("Connection", "close")
         }
         ex.responseHeaders.set("Content-Type", "application/json; charset=utf-8")

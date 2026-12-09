@@ -113,7 +113,7 @@ jobs:
           fi
           echo "OWNER_LABEL_GUARD=PASS"
 
-  check:
+  build-and-test:
     runs-on: ubuntu-latest
 
     steps:
@@ -269,3 +269,25 @@ jobs:
           path: build/reports/release_profile_status.json
           if-no-files-found: ignore
           retention-days: 30
+
+  check:
+    if: always()
+    needs: [ build-and-test, owner-label-guard ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce combined build-and-test + owner-label-guard merge gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BUILD_RESULT: ${{ needs.build-and-test.result }}
+          LABEL_RESULT: ${{ needs.owner-label-guard.result }}
+        run: |
+          set -euo pipefail
+          echo "CHECK_AGGREGATE event=$EVENT_NAME build_and_test=$BUILD_RESULT owner_label_guard=$LABEL_RESULT"
+          if [ "$BUILD_RESULT" != "success" ]; then
+            echo "ERROR: build-and-test did not succeed (result=$BUILD_RESULT)" >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$LABEL_RESULT" != "success" ]; then
+            echo "ERROR: owner-label-guard did not succeed (result=$LABEL_RESULT)" >&2
+            exit 1
+          fi

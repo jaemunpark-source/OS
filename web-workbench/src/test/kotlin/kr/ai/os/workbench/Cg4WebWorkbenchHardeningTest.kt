@@ -1797,27 +1797,27 @@ class Cg4WebWorkbenchHardeningTest {
                     }
                     if (matchState == 4) break
                 }
+                assertTrue(matchState == 4, "Expected complete HTTP header terminator CRLFCRLF")
                 val headers = headerBuf.toString(StandardCharsets.UTF_8).removeSuffix("\r\n\r\n")
                 val status = headers.lineSequence().first().split(" ")[1].toInt()
-                val contentLen = headers.lineSequence()
-                    .drop(1)
-                    .firstOrNull { it.lowercase().startsWith("content-length:") }
-                    ?.substringAfter(':')
-                    ?.trim()
-                    ?.toIntOrNull()
-                val bodyRead = if (contentLen != null && contentLen >= 0) {
-                    val buf = ByteArray(contentLen)
-                    var off = 0
-                    while (off < contentLen) {
-                        val n = input.read(buf, off, contentLen - off)
-                        if (n < 0) break
-                        off += n
-                    }
-                    buf.copyOf(off)
-                } else {
-                    input.readBytes()
+                val contentLen = assertNotNull(
+                    headers.lineSequence()
+                        .drop(1)
+                        .firstOrNull { it.lowercase().startsWith("content-length:") }
+                        ?.substringAfter(':')
+                        ?.trim()
+                        ?.toIntOrNull(),
+                    "Expected Content-Length header on HTTP response: $headers",
+                )
+                val buf = ByteArray(contentLen)
+                var off = 0
+                while (off < contentLen) {
+                    val n = input.read(buf, off, contentLen - off)
+                    assertTrue(n >= 0, "Premature EOF before Content-Length ($off/$contentLen)")
+                    off += n
                 }
-                return Triple(status, headers, bodyRead.toString(StandardCharsets.UTF_8))
+                assertEquals(-1, input.read(), "Expected clean TCP FIN EOF after Content-Length body (no RST or extra bytes)")
+                return Triple(status, headers, buf.toString(StandardCharsets.UTF_8))
             }
         }
 

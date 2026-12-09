@@ -1798,27 +1798,27 @@ class WebWorkbenchIntegrationTest {
                 }
                 if (matchState == 4) break
             }
+            assertTrue(matchState == 4, "Expected complete HTTP header terminator CRLFCRLF")
             val headersBlock = headerBuf.toString(StandardCharsets.UTF_8).removeSuffix("\r\n\r\n")
             val statusCode = headersBlock.lineSequence().first().split(" ")[1].toInt()
-            val contentLength = headersBlock.lineSequence()
-                .drop(1)
-                .firstOrNull { it.lowercase().startsWith("content-length:") }
-                ?.substringAfter(':')
-                ?.trim()
-                ?.toIntOrNull()
-            val bodyBytesRead = if (contentLength != null && contentLength >= 0) {
-                val buf = ByteArray(contentLength)
-                var offset = 0
-                while (offset < contentLength) {
-                    val n = input.read(buf, offset, contentLength - offset)
-                    if (n < 0) break
-                    offset += n
-                }
-                buf.copyOf(offset)
-            } else {
-                input.readBytes()
+            val contentLength = assertNotNull(
+                headersBlock.lineSequence()
+                    .drop(1)
+                    .firstOrNull { it.lowercase().startsWith("content-length:") }
+                    ?.substringAfter(':')
+                    ?.trim()
+                    ?.toIntOrNull(),
+                "Expected Content-Length header on HTTP response: $headersBlock",
+            )
+            val buf = ByteArray(contentLength)
+            var offset = 0
+            while (offset < contentLength) {
+                val n = input.read(buf, offset, contentLength - offset)
+                assertTrue(n >= 0, "Premature EOF before Content-Length ($offset/$contentLength)")
+                offset += n
             }
-            return Triple(statusCode, headersBlock, bodyBytesRead.toString(StandardCharsets.UTF_8))
+            assertEquals(-1, input.read(), "Expected clean TCP FIN EOF after Content-Length body (no RST or extra bytes)")
+            return Triple(statusCode, headersBlock, buf.toString(StandardCharsets.UTF_8))
         }
 
         fun sendRawPost(extraHeaders: List<String>): Pair<Int, String> {
@@ -2013,27 +2013,27 @@ class WebWorkbenchIntegrationTest {
                 }
                 if (matchState == 4) break
             }
+            assertTrue(matchState == 4, "Expected complete HTTP header terminator CRLFCRLF")
             val hdrs = headerBuf.toString(StandardCharsets.UTF_8).removeSuffix("\r\n\r\n")
             val code = hdrs.lineSequence().first().split(" ")[1].toInt()
-            val contentLen = hdrs.lineSequence()
-                .drop(1)
-                .firstOrNull { it.lowercase().startsWith("content-length:") }
-                ?.substringAfter(':')
-                ?.trim()
-                ?.toIntOrNull()
-            val bodyRead = if (contentLen != null && contentLen >= 0) {
-                val buf = ByteArray(contentLen)
-                var off = 0
-                while (off < contentLen) {
-                    val n = input.read(buf, off, contentLen - off)
-                    if (n < 0) break
-                    off += n
-                }
-                buf.copyOf(off)
-            } else {
-                input.readBytes()
+            val contentLen = assertNotNull(
+                hdrs.lineSequence()
+                    .drop(1)
+                    .firstOrNull { it.lowercase().startsWith("content-length:") }
+                    ?.substringAfter(':')
+                    ?.trim()
+                    ?.toIntOrNull(),
+                "Expected Content-Length header on HTTP response: $hdrs",
+            )
+            val buf = ByteArray(contentLen)
+            var off = 0
+            while (off < contentLen) {
+                val n = input.read(buf, off, contentLen - off)
+                assertTrue(n >= 0, "Premature EOF before Content-Length ($off/$contentLen)")
+                off += n
             }
-            Triple(code, hdrs, bodyRead.toString(StandardCharsets.UTF_8))
+            assertEquals(-1, input.read(), "Expected clean TCP FIN EOF after Content-Length body (no RST or extra bytes)")
+            Triple(code, hdrs, buf.toString(StandardCharsets.UTF_8))
         }
         assertEquals(403, statusCode, "R3 MINOR-1: Cross-origin cookie POST must return 403")
         assertTrue(

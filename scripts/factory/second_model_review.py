@@ -374,8 +374,33 @@ def parse_prior_review_comment(comment_body: str) -> PriorReviewContext | None:
     )
 
 
-def fetch_prior_review_context(repo: str, pr_number: int) -> tuple[PriorReviewContext | None, tuple[str, ...]]:
-    """Fetch latest reviewer comment state + any Accepted Tradeoffs from PR comments."""
+def resolve_authenticated_gh_login() -> str | None:
+    proc = run_cmd(["gh", "api", "user", "--jq", ".login"], timeout=20)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    return proc.stdout.strip().lower()
+
+
+def fetch_prior_review_context(
+    repo: str,
+    pr_number: int,
+    *,
+    trusted_review_authors: frozenset[str] | None = None,
+    trusted_tradeoff_authors: frozenset[str] | None = None,
+) -> tuple[PriorReviewContext | None, tuple[str, ...]]:
+    """Fetch authenticated prior review state + owner-authored Accepted Tradeoffs from PR comments.
+
+    Never trusts PR-author body text or arbitrary commenters:
+    - Prior review state requires comment author in `{repo_owner, authenticated_gh_login}` (or explicit `trusted_review_authors`).
+    - Accepted Tradeoffs ledger entries require comment author == `repo_owner` (or explicit `trusted_tradeoff_authors`).
+    """
+    repo_owner = repo.split("/", 1)[0].strip().lower()
+    if trusted_tradeoff_authors is None:
+        trusted_tradeoff_authors = frozenset({repo_owner})
+    if trusted_review_authors is None:
+        actor = resolve_authenticated_gh_login()
+        trusted_review_authors = frozenset({a for a in (repo_owner, actor) if a})
+
     list_proc = run_cmd(
         [
             "gh",
@@ -393,9 +418,14 @@ def fetch_prior_review_context(repo: str, pr_number: int) -> tuple[PriorReviewCo
     prior_ctx: PriorReviewContext | None = None
     tradeoffs: list[str] = []
     for c in comments:
+        author = str(((c.get("user") or {}).get("login")) or "").strip().lower()
         body = str(c.get("body") or "")
-        tradeoffs.extend(parse_accepted_tradeoffs(body))
+        if author in trusted_tradeoff_authors:
+            tradeoffs.extend(parse_accepted_tradeoffs(body))
     for c in reversed(comments):
+        author = str(((c.get("user") or {}).get("login")) or "").strip().lower()
+        if author not in trusted_review_authors:
+            continue
         body = str(c.get("body") or "")
         parsed = parse_prior_review_comment(body)
         if parsed is not None:
@@ -736,7 +766,8 @@ def invoke_reviewer_cli(
         if reviewer == "claude":
             cmd = ["claude", "-p", "--output-format", "text"]
             if sandbox_enabled:
-                cmd.extend(["--allowedTools", "Read,Glob,Grep,Bash"])
+                # Strictly read-only file inspection tools (never Bash without an OS-level sandbox)
+                cmd.extend(["--allowedTools", "Read,Glob,Grep"])
             else:
                 cmd.extend(["--tools", ""])
             proc = run_cmd(cmd, cwd=run_cwd, timeout=timeout, stdin_text=prompt, env=clean_env)
@@ -787,8 +818,8 @@ def post_commit_status(
 
 
 def verify_required_checks_passed_for_sha(repo: str, sha: str) -> bool:
-    """Verify GitHub Actions `check`, `owner-label-guard` (if present), AND `second-model-review` succeeded for `sha`."""
-    for check_name, required_present in (("check", True), ("owner-label-guard", False)):
+    """Verify GitHub Actions `check`, `owner-label-guard` (fail-closed on API/lookup error), AND `second-model-review` succeeded."""
+    for check_name, required_present in (("check", True), ("owner-label-guard", True)):
         ci_proc = run_cmd(
             [
                 "gh",
@@ -800,9 +831,7 @@ def verify_required_checks_passed_for_sha(repo: str, sha: str) -> bool:
             timeout=20,
         )
         if ci_proc.returncode != 0 or not ci_proc.stdout.strip():
-            if required_present:
-                return False
-            continue
+            return False
         ci_runs = json.loads(ci_proc.stdout)
         if not ci_runs:
             if required_present:
@@ -1097,8 +1126,7 @@ def review_pr(
                 )
             return verdict, zone, pr
 
-    prior_ctx, comment_tradeoffs = fetch_prior_review_context(repo, pr_number)
-    accepted_tradeoffs = tuple(dict.fromkeys(parse_accepted_tradeoffs(pr["body"]) + comment_tradeoffs))
+    prior_ctx, accepted_tradeoffs = fetch_prior_review_context(repo, pr_number)
     review_mode = "full"
     review_round = 1
     prior_findings: tuple[str, ...] = ()

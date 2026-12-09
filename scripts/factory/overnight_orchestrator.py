@@ -552,27 +552,54 @@ def has_executable_test_assertion(kotlin_source: str) -> bool:
 
 
 def extract_kotlin_fqcn(kotlin_path: Path) -> str:
-    """Resolve package + test class name from a Kotlin test source file."""
+    """Resolve package + test class name matching `kotlin_path.stem` (avoiding helper classes above it)."""
     src = strip_kotlin_comments(kotlin_path.read_text(encoding="utf-8"))
     pkg_m = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)", src, re.MULTILINE)
-    cls_m = re.search(r"\bclass\s+([A-Za-z0-9_]+)\b", src)
-    if not cls_m:
-        raise RuntimeError(f"Could not locate Kotlin test class declaration in {kotlin_path}")
-    cls_name = cls_m.group(1)
+    stem = kotlin_path.stem
+    stem_m = re.search(rf"\bclass\s+{re.escape(stem)}\b", src)
+    if stem_m:
+        cls_name = stem
+    else:
+        acc_matches = re.findall(r"\bclass\s+([A-Za-z0-9_]*AcceptanceLockedTest)\b", src)
+        if len(acc_matches) == 1:
+            cls_name = acc_matches[0]
+        else:
+            raise RuntimeError(
+                f"Could not unambiguously resolve acceptance test class for {kotlin_path.name} "
+                f"(expected class '{stem}')"
+            )
     return f"{pkg_m.group(1)}.{cls_name}" if pkg_m else cls_name
 
 
-def parse_junit_xml_counts(xml_path: Path) -> tuple[int, int, int, int]:
-    """Return `(tests, failures, errors, skipped)` from a Gradle JUnit XML file."""
+def parse_junit_xml_cases(xml_path: Path) -> tuple[tuple[int, int, int, int], list[dict[str, Any]]]:
+    """Return `((tests, failures, errors, skipped), per_testcase_outcomes)` from a Gradle JUnit XML file."""
     import xml.etree.ElementTree as ET
 
     root = ET.parse(xml_path).getroot()
-    return (
+    counts = (
         int(root.attrib.get("tests", "0")),
         int(root.attrib.get("failures", "0")),
         int(root.attrib.get("errors", "0")),
         int(root.attrib.get("skipped", "0")),
     )
+    cases: list[dict[str, Any]] = []
+    for tc in root.findall("testcase"):
+        cases.append(
+            {
+                "name": str(tc.attrib.get("name") or ""),
+                "classname": str(tc.attrib.get("classname") or ""),
+                "failed": tc.find("failure") is not None,
+                "errored": tc.find("error") is not None,
+                "skipped": tc.find("skipped") is not None,
+            }
+        )
+    return counts, cases
+
+
+def parse_junit_xml_counts(xml_path: Path) -> tuple[int, int, int, int]:
+    """Return `(tests, failures, errors, skipped)` from a Gradle JUnit XML file."""
+    counts, _ = parse_junit_xml_cases(xml_path)
+    return counts
 
 
 def verify_acceptance_test_fails_red_before_green(
@@ -582,7 +609,7 @@ def verify_acceptance_test_fails_red_before_green(
     worker_env: dict[str, str],
     timeout: int = 300,
 ) -> dict[str, dict[str, int]]:
-    """Fail-closed Red-Before-Green mutant check: new locked acceptance tests MUST compile and FAIL on unpatched code."""
+    """Fail-closed Red-Before-Green mutant check: every new acceptance test case MUST compile, execute, and FAIL on baseline."""
     results: dict[str, dict[str, int]] = {}
     for rel in sorted(new_test_paths):
         module_name = rel.split("/", 1)[0]
@@ -610,13 +637,27 @@ def verify_acceptance_test_fails_red_before_green(
                 f"RED_BEFORE_GREEN_COMPILE_OR_MISSING_XML:{rel} (exit={proc.returncode}; "
                 f"expected JUnit XML at {xml_path.relative_to(worktree_dir)})"
             )
-        tests, failures, errors, skipped = parse_junit_xml_counts(xml_path)
+        (tests, failures, errors, skipped), cases = parse_junit_xml_cases(xml_path)
         results[rel] = {"tests": tests, "failures": failures, "errors": errors, "skipped": skipped}
-        if tests <= 0 or (failures + errors) <= 0:
+        if tests <= 0 or not cases:
             raise RuntimeError(
-                f"RED_BEFORE_GREEN_VACUOUS_PASS:{rel} passed on unpatched code "
-                f"(tests={tests}, failures={failures}, errors={errors}, skipped={skipped}); "
-                "refusing to lock a non-failing acceptance exam."
+                f"RED_BEFORE_GREEN_NO_CASES_EXECUTED:{rel} (tests={tests}, cases={len(cases)})"
+            )
+        if skipped > 0 or any(c["skipped"] for c in cases):
+            raise RuntimeError(
+                f"RED_BEFORE_GREEN_SKIPPED_CASES:{rel} (skipped={skipped}); skipped tests cannot prove red-before-green."
+            )
+        if errors > 0 or any(c["errored"] for c in cases):
+            raise RuntimeError(
+                f"RED_BEFORE_GREEN_SETUP_OR_RUNTIME_ERROR:{rel} (errors={errors}); "
+                "setup/runtime errors cannot prove behavioral failure."
+            )
+        non_failing = [c["name"] for c in cases if not c["failed"]]
+        if non_failing or failures != len(cases):
+            raise RuntimeError(
+                f"RED_BEFORE_GREEN_VACUOUS_PASS:{rel} had non-failing test case(s) on unpatched baseline: "
+                f"{', '.join(non_failing) or f'failures={failures}!=tests={len(cases)}'}; "
+                "every acceptance test case must fail red before locking."
             )
     return results
 
