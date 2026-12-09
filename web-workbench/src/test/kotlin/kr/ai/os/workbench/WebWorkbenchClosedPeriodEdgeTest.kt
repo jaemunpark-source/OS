@@ -18,6 +18,11 @@ import kr.ai.os.onboarding.Sw00InputFormat
 import org.testng.annotations.AfterClass
 import org.testng.annotations.BeforeClass
 import org.testng.annotations.Test
+import java.net.URI
+import java.net.URLEncoder
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -34,9 +39,11 @@ import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -49,7 +56,8 @@ class WebWorkbenchClosedPeriodEdgeTest {
     private lateinit var sw01Dir: Path
     private lateinit var reviewerKeyPair: KeyPair
 
-    private val testDbName = "os_wb_closed_period_edge_test"
+    private val testDbName = "os_wb_closed_edge_${UUID.randomUUID().toString().replace("-", "").take(12)}_test"
+    private var dbCreated = false
     private val localSalt = "wb-closed-period-edge-salt-2026"
 
     private val makerActor = ActorRef(
@@ -73,8 +81,17 @@ class WebWorkbenchClosedPeriodEdgeTest {
     private data class EdgeContext(
         val entityId: EntityId,
         val service: WebWorkbenchService,
+        val sessionRegistry: WorkbenchSessionRegistry,
         val stepUpRegistry: WorkbenchStepUpRegistry,
         val reviewerSession: WorkbenchSession,
+    )
+
+    private data class FullRowSnapshot(
+        val events: List<String>,
+        val ledgerLegs: List<String>,
+        val sealedActs: List<String>,
+        val workbenchCases: List<String>,
+        val workbenchAudits: List<String>,
     )
 
     @BeforeClass
@@ -87,10 +104,10 @@ class WebWorkbenchClosedPeriodEdgeTest {
         DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
             conn.autoCommit = true
             conn.createStatement().use { st ->
-                st.execute("DROP DATABASE IF EXISTS $testDbName WITH (FORCE)")
                 st.execute("CREATE DATABASE $testDbName")
             }
         }
+        dbCreated = true
 
         DatabasePool.bootstrapSchemaAndRoles(cfg, resetSchemas = false)
         DatabasePool.preProvisionPeriods(
@@ -110,18 +127,47 @@ class WebWorkbenchClosedPeriodEdgeTest {
 
     @AfterClass(alwaysRun = true)
     fun tearDown() {
-        if (::writerPool.isInitialized) writerPool.close()
-        if (::baseCfg.isInitialized) {
-            runCatching {
+        var cleanupFailure: Throwable? = null
+        fun recordFailure(err: Throwable) {
+            if (cleanupFailure == null) {
+                cleanupFailure = err
+            } else {
+                cleanupFailure!!.addSuppressed(err)
+            }
+        }
+
+        if (::writerPool.isInitialized) {
+            try {
+                writerPool.close()
+            } catch (t: Throwable) {
+                recordFailure(t)
+            }
+        }
+
+        if (dbCreated && ::baseCfg.isInitialized) {
+            try {
                 DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
                     conn.autoCommit = true
                     conn.createStatement().use { st ->
                         st.execute("DROP DATABASE IF EXISTS $testDbName WITH (FORCE)")
                     }
                 }
+            } catch (t: Throwable) {
+                recordFailure(t)
             }
         }
-        if (::sw01Dir.isInitialized) sw01Dir.toFile().deleteRecursively()
+
+        if (::sw01Dir.isInitialized) {
+            try {
+                if (!sw01Dir.toFile().deleteRecursively() && Files.exists(sw01Dir)) {
+                    recordFailure(IllegalStateException("Failed to delete temporary directory $sw01Dir"))
+                }
+            } catch (t: Throwable) {
+                recordFailure(t)
+            }
+        }
+
+        cleanupFailure?.let { throw it }
     }
 
     private fun createContext(entityCode: String, seedPeriods: List<Triple<String, String, String>>): EdgeContext {
@@ -130,14 +176,14 @@ class WebWorkbenchClosedPeriodEdgeTest {
         val seatCompartments = listOf("FINANCE", "GOV")
         val holdIso = "2026-01-01T00:00:00Z"
 
+        // Provision t3.entity_chain_head strictly through WriteGate (single-writer core boundary).
+        writeGate.withEntityChainTx(
+            entityId = entityId,
+            requestedNowUtc = Instant.parse(holdIso),
+        ) { }
+
         writerPool.connection.use { conn ->
             conn.autoCommit = false
-            conn.prepareStatement(
-                "INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?, 'default') ON CONFLICT DO NOTHING",
-            ).use { ps ->
-                ps.setString(1, eid)
-                ps.executeUpdate()
-            }
             conn.prepareStatement(
                 "INSERT INTO t1_legal_entity (row_id, entity_id, jurisdiction_code, functional_currency, functional_minor_unit_scale, external_reg_ids_json, iana_timezone, fiscal_year_end_mmdd, required_packs, attributes_json, valid_from_seq) VALUES (?, ?, 'KR', 'KRW', 0, ?::jsonb, 'Asia/Seoul', '12-31', ?, ?::jsonb, 0)",
             ).use { ps ->
@@ -243,7 +289,7 @@ class WebWorkbenchClosedPeriodEdgeTest {
         val stepUpRegistry = WorkbenchStepUpRegistry()
         stepUpRegistry.registerPrincipalPublicKey(reviewerActor.principalKeyId!!, reviewerKeyPair.public)
         val reviewerSession = sessionRegistry.issueSession(reviewerActor, entityId)
-        return EdgeContext(entityId, service, stepUpRegistry, reviewerSession)
+        return EdgeContext(entityId, service, sessionRegistry, stepUpRegistry, reviewerSession)
     }
 
     private fun csv(postingDate: String, voucherNo: String, amountKrw: Long = 500_000L): ByteArray = """
@@ -259,11 +305,11 @@ class WebWorkbenchClosedPeriodEdgeTest {
         return ctx.service.stage3ComputeIncumbentDiff(d.caseId, bytes, makerActor, nowUtc = atUtc.plusSeconds(2))
     }
 
-    private fun issueStepUpProof(
+    private fun issueStepUpToken(
         ctx: EdgeContext,
         view: ShadowWorkflowCaseView,
         decision: ReviewerDecisionKind,
-    ): WorkbenchStepUpProof {
+    ): String {
         val sha = view.diffSha256!!
         val ch = ctx.stepUpRegistry.issueChallenge(ctx.reviewerSession, view.caseId, sha, view.diffRevision, decision)
         val msg = ctx.stepUpRegistry.canonicalAssertionMessage(
@@ -279,7 +325,7 @@ class WebWorkbenchClosedPeriodEdgeTest {
             initSign(reviewerKeyPair.private)
             update(msg)
         }.sign()
-        val rawToken = ctx.stepUpRegistry.issueStepUp(
+        return ctx.stepUpRegistry.issueStepUp(
             ctx.reviewerSession,
             view.caseId,
             sha,
@@ -288,6 +334,15 @@ class WebWorkbenchClosedPeriodEdgeTest {
             ch.challengeNonce,
             Base64.getEncoder().encodeToString(sig),
         ).token
+    }
+
+    private fun issueStepUpProof(
+        ctx: EdgeContext,
+        view: ShadowWorkflowCaseView,
+        decision: ReviewerDecisionKind,
+    ): WorkbenchStepUpProof {
+        val sha = view.diffSha256!!
+        val rawToken = issueStepUpToken(ctx, view, decision)
         return ctx.stepUpRegistry.verifyAndConsume(rawToken, ctx.reviewerSession, view.caseId, sha, view.diffRevision, decision)
     }
 
@@ -308,30 +363,59 @@ class WebWorkbenchClosedPeriodEdgeTest {
         }
     }
 
-    private fun countWorkbenchEventsAndLegs(entityId: EntityId): Pair<Long, Long> {
+    private fun snapshotAllRows(entityId: EntityId): FullRowSnapshot {
+        fun queryRows(conn: java.sql.Connection, sql: String): List<String> {
+            val out = mutableListOf<String>()
+            conn.prepareStatement(sql).use { ps ->
+                ps.setString(1, entityId.value)
+                ps.executeQuery().use { rs ->
+                    while (rs.next()) out.add(rs.getString(1))
+                }
+            }
+            return out
+        }
+
         DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
-            val evs = conn.prepareStatement(
-                "SELECT COUNT(*) FROM public.event WHERE entity_id = ? AND record_type = 'fin.p2p_shadow_signed_sample'",
-            ).use { ps ->
-                ps.setString(1, entityId.value)
-                ps.executeQuery().use { rs -> rs.next(); rs.getLong(1) }
-            }
-            val legs = conn.prepareStatement("SELECT COUNT(*) FROM public.ledger_leg WHERE entity_id = ?").use { ps ->
-                ps.setString(1, entityId.value)
-                ps.executeQuery().use { rs -> rs.next(); rs.getLong(1) }
-            }
-            return evs to legs
+            conn.autoCommit = true
+            return FullRowSnapshot(
+                events = queryRows(
+                    conn,
+                    "SELECT row_to_json(t)::text FROM public.event t WHERE entity_id = ? ORDER BY recorded_seq ASC, event_id ASC",
+                ),
+                ledgerLegs = queryRows(
+                    conn,
+                    "SELECT row_to_json(t)::text FROM public.ledger_leg t WHERE entity_id = ? ORDER BY recorded_seq ASC, leg_id ASC",
+                ),
+                sealedActs = queryRows(
+                    conn,
+                    "SELECT row_to_json(t)::text FROM t3.sealed_act t WHERE entity_id = ? ORDER BY t3_seq ASC, act_id ASC",
+                ),
+                workbenchCases = queryRows(
+                    conn,
+                    "SELECT row_to_json(t)::text FROM web_workbench.shadow_workflow_case t WHERE entity_id = ? ORDER BY case_id ASC",
+                ),
+                workbenchAudits = queryRows(
+                    conn,
+                    "SELECT row_to_json(t)::text FROM web_workbench.shadow_stage_audit t WHERE entity_id = ? ORDER BY recorded_at_utc ASC, audit_id ASC",
+                ),
+            )
         }
     }
 
+    private fun encodeForm(params: Map<String, String>): String =
+        params.entries.joinToString("&") { (k, v) ->
+            "${URLEncoder.encode(k, StandardCharsets.UTF_8)}=${URLEncoder.encode(v, StandardCharsets.UTF_8)}"
+        }
+
     @Test
-    fun test01ClosingAndUnlistedPeriodsAndNonPostingDecisionsFailClosedWithZeroWrites() {
+    fun test01ExactErrorCodesHttp409FullRowImmutabilityAndNonPostingDecisionsOnClosedPeriods() {
         val ctx = createContext(
             entityCode = "FIRM1_WB_EDGE_STATES",
             seedPeriods = listOf(Triple("2026-01", "2026-01-01", "2026-01-31")),
         )
 
-        // 1. Unlisted period 2026-03 (partitions exist, no public.period row) rejected at Stage 1 with 0 cases.
+        // 1. Unlisted period 2026-03 (partitions exist, no public.period row) rejected at Stage 1 with exact error & 0 rows.
+        val beforeUnlisted = snapshotAllRows(ctx.entityId)
         val unlistedErr = assertFailsWith<WebWorkbenchError> {
             ctx.service.stage1UploadSourceDoc(
                 entityId = ctx.entityId,
@@ -343,14 +427,16 @@ class WebWorkbenchClosedPeriodEdgeTest {
         }
         assertEquals("ERR_WORKBENCH_PERIOD_NOT_OPEN", unlistedErr.code)
         assertEquals(409, unlistedErr.httpStatus)
-        assertTrue(ctx.service.listCases().isEmpty(), "Rejected unlisted-period upload must write 0 workbench cases")
+        assertEquals(beforeUnlisted, snapshotAllRows(ctx.entityId), "Rejected unlisted-period upload must write 0 rows")
 
         // 2. Stage 2026-01 cases while OPEN, then transition 2026-01 -> CLOSING.
         val closingCase = stageToDiff(ctx, "2026-01-12", "P2P-JAN-CLOSING", Instant.parse("2026-01-12T09:00:00Z"))
         val flagCase = stageToDiff(ctx, "2026-01-14", "P2P-JAN-FLAG", Instant.parse("2026-01-14T09:00:00Z"))
         val overrideCase = stageToDiff(ctx, "2026-01-16", "P2P-JAN-OVR", Instant.parse("2026-01-16T09:00:00Z"))
+        val httpCase = stageToDiff(ctx, "2026-01-18", "P2P-JAN-HTTP", Instant.parse("2026-01-18T09:00:00Z"))
 
         transitionPeriod(ctx.entityId, PeriodId("2026-01"), "CLOSING", Instant.parse("2026-01-31T23:00:00Z"))
+        val beforeClosingAttempt = snapshotAllRows(ctx.entityId)
 
         val closingErr = assertFailsWith<WebWorkbenchError> {
             ctx.service.stage4SubmitReviewerDecision(
@@ -366,9 +452,11 @@ class WebWorkbenchClosedPeriodEdgeTest {
         }
         assertEquals("ERR_WORKBENCH_PERIOD_CLOSING_LOCKED", closingErr.code)
         assertEquals(409, closingErr.httpStatus)
+        assertEquals(beforeClosingAttempt, snapshotAllRows(ctx.entityId), "CLOSING rejection must leave every row byte-identical")
 
-        // 3. Close 2026-01 -> CLOSED_CORRECTION_WINDOW; FLAG_EXCEPTION & ACCEPT_INCUMBENT_OVERRIDE must also fail closed.
+        // 3. Close 2026-01 -> CLOSED_CORRECTION_WINDOW; FLAG_EXCEPTION, ACCEPT_INCUMBENT_OVERRIDE & HTTP /review must fail with exact 409 code.
         transitionPeriod(ctx.entityId, PeriodId("2026-01"), "CLOSED_CORRECTION_WINDOW", Instant.parse("2026-02-01T01:00:00Z"))
+        val beforeClosedAttempts = snapshotAllRows(ctx.entityId)
 
         for ((targetCase, decision) in listOf(
             flagCase to ReviewerDecisionKind.FLAG_EXCEPTION,
@@ -393,102 +481,186 @@ class WebWorkbenchClosedPeriodEdgeTest {
             assertNull(reloaded.signedB1Ref)
             assertNull(reloaded.signedT3Ref)
         }
+        assertEquals(beforeClosedAttempts, snapshotAllRows(ctx.entityId), "CLOSED_CORRECTION_WINDOW rejections must leave every row byte-identical")
 
-        assertEquals(0L to 0L, countWorkbenchEventsAndLegs(ctx.entityId))
+        // 4. Verify exact HTTP 409 & error_code over /review for CLOSED_CORRECTION_WINDOW, then FILED_LOCKED.
+        val server = WebWorkbenchServer(
+            service = ctx.service,
+            sessionRegistry = ctx.sessionRegistry,
+            port = 0,
+            stepUpRegistry = ctx.stepUpRegistry,
+        )
+        try {
+            val port = server.start()
+            val baseUrl = "http://127.0.0.1:$port"
+            val http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build()
+
+            fun postReview(expectedCode: String, note: String) {
+                val token = issueStepUpToken(ctx, httpCase, ReviewerDecisionKind.ACCEPT_OS_DRAFT)
+                val params = linkedMapOf(
+                    "_csrf" to ctx.reviewerSession.csrfToken,
+                    "decision" to ReviewerDecisionKind.ACCEPT_OS_DRAFT.name,
+                    "rationale" to note,
+                    "step_up_token" to token,
+                    "diff_sha256" to httpCase.diffSha256!!,
+                    "diff_revision" to httpCase.diffRevision.toString(),
+                )
+                val req = HttpRequest.newBuilder(URI.create("$baseUrl/cases/${httpCase.caseId}/review"))
+                    .header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+                    .header("Cookie", "${WebWorkbenchServer.SESSION_COOKIE_NAME}=${ctx.reviewerSession.sessionId}")
+                    .header("Origin", baseUrl)
+                    .header("Sec-Fetch-Site", "same-origin")
+                    .header("Accept", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(encodeForm(params), StandardCharsets.UTF_8))
+                    .build()
+                val resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                assertEquals(409, resp.statusCode(), "Expected exact HTTP 409 for $expectedCode, got ${resp.statusCode()} body=${resp.body()}")
+                val body = CanonicalJson.mapper.readTree(resp.body())
+                assertEquals("REFUSED", body.path("status").asText())
+                assertEquals(expectedCode, body.path("error_code").asText())
+            }
+
+            postReview("ERR_WORKBENCH_CLOSED_PERIOD_LOCKED", "HTTP review during CLOSED_CORRECTION_WINDOW")
+            assertEquals(beforeClosedAttempts, snapshotAllRows(ctx.entityId), "HTTP CLOSED_CORRECTION_WINDOW rejection must leave every row byte-identical")
+
+            transitionPeriod(ctx.entityId, PeriodId("2026-01"), "FILED_LOCKED", Instant.parse("2026-02-10T00:00:00Z"))
+            val beforeFiledHttp = snapshotAllRows(ctx.entityId)
+
+            postReview("ERR_WORKBENCH_PERIOD_FILED_LOCKED", "HTTP review during FILED_LOCKED")
+            assertEquals(beforeFiledHttp, snapshotAllRows(ctx.entityId), "HTTP FILED_LOCKED rejection must leave every row byte-identical")
+        } finally {
+            server.close()
+        }
     }
 
+    /**
+     * Deterministic TOCTOU lock-coordination proof:
+     * Thread A starts `withEntityChainTx`, executes `transitionPeriodRow(CLOSED_CORRECTION_WINDOW)`, and holds the
+     * entity chain-head lock uncommitted while Thread B invokes `stage4SubmitReviewerDecision`.
+     * We verify via PostgreSQL `pg_stat_activity` that Thread B is actively blocked waiting on the advisory lock held
+     * by the in-progress close transaction, then release Thread A to commit. Thread B MUST wake up inside its own
+     * entity-chain transaction, observe `CLOSED_CORRECTION_WINDOW`, fail closed with `ERR_WORKBENCH_CLOSED_PERIOD_LOCKED`,
+     * and leave every persisted row byte-for-byte unchanged relative to the committed close state.
+     */
     @Test
-    fun test02ConcurrentPeriodCloseAndWorkbenchSigningSerializeWithoutToctouSlip() {
+    fun test02CoordinatedInProgressCloseBlocksSigningUntilCommitThenRejectsWithZeroMutation() {
+        val ctx = createContext(
+            entityCode = "FIRM1_WB_COORD_CLOSE",
+            seedPeriods = listOf(Triple("2026-01", "2026-01-01", "2026-01-31")),
+        )
+        val staged = stageToDiff(ctx, "2026-01-20", "P2P-COORD-1", Instant.parse("2026-01-20T09:00:00Z"))
+        val proof = issueStepUpProof(ctx, staged, ReviewerDecisionKind.ACCEPT_OS_DRAFT)
+        val beforeOverlap = snapshotAllRows(ctx.entityId)
+
+        val closeHoldingLock = CountDownLatch(1)
+        val releaseCloseCommit = CountDownLatch(1)
         val pool = Executors.newFixedThreadPool(2)
         try {
-            for (round in 1..6) {
-                val ctx = createContext(
-                    entityCode = "FIRM1_WB_RACE_$round",
-                    seedPeriods = listOf(Triple("2026-01", "2026-01-01", "2026-01-31")),
-                )
-                val staged = stageToDiff(ctx, "2026-01-20", "P2P-RACE-$round", Instant.parse("2026-01-20T09:00:00Z"))
-                val proof = issueStepUpProof(ctx, staged, ReviewerDecisionKind.ACCEPT_OS_DRAFT)
-
-                val ready = CountDownLatch(2)
-                val go = CountDownLatch(1)
-
-                val closeFuture = pool.submit(
-                    Callable {
-                        ready.countDown()
-                        go.await()
-                        transitionPeriod(
-                            entityId = ctx.entityId,
+            val closeFuture = pool.submit(
+                Callable {
+                    writeGate.withEntityChainTx(
+                        entityId = ctx.entityId,
+                        requestedNowUtc = Instant.parse("2026-02-01T00:00:00Z"),
+                    ) { tx ->
+                        tx.transitionPeriodRow(
+                            bookId = "STATUTORY",
                             period = PeriodId("2026-01"),
+                            startOn = LocalDate.of(2026, 1, 1),
+                            endOn = LocalDate.of(2026, 1, 31),
                             targetState = "CLOSED_CORRECTION_WINDOW",
-                            atUtc = Instant.parse("2026-02-01T00:00:00Z"),
+                            actor = reviewerActor,
+                            packId = "vendor.onboarding.v1",
+                            compartmentId = "FINANCE",
                         )
-                    },
-                )
-                val signFuture = pool.submit(
-                    Callable<Result<ShadowWorkflowCaseView>> {
-                        ready.countDown()
-                        go.await()
-                        runCatching {
-                            ctx.service.stage4SubmitReviewerDecision(
-                                caseId = staged.caseId,
-                                reviewerActor = reviewerActor,
-                                decision = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
-                                rationaleNote = "Race round $round",
-                                expectedDiffSha256 = staged.diffSha256!!,
-                                expectedDiffRevision = staged.diffRevision,
-                                stepUpProof = proof,
-                                nowUtc = Instant.parse("2026-02-01T00:00:01Z"),
-                            )
-                        }
-                    },
-                )
+                        closeHoldingLock.countDown()
+                        assertTrue(
+                            releaseCloseCommit.await(15, TimeUnit.SECONDS),
+                            "Timed out waiting for signing thread to encounter in-progress close lock",
+                        )
+                    }
+                },
+            )
 
-                ready.await()
-                go.countDown()
-                closeFuture.get()
-                val signResult = signFuture.get()
+            assertTrue(closeHoldingLock.await(10, TimeUnit.SECONDS), "Close transaction did not acquire entity chain lock in time")
 
-                DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { conn ->
-                    val closedAtSeq = conn.prepareStatement(
+            val signFuture = pool.submit(
+                Callable<Result<ShadowWorkflowCaseView>> {
+                    runCatching {
+                        ctx.service.stage4SubmitReviewerDecision(
+                            caseId = staged.caseId,
+                            reviewerActor = reviewerActor,
+                            decision = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
+                            rationaleNote = "Concurrent signing overlapping uncommitted period close",
+                            expectedDiffSha256 = staged.diffSha256!!,
+                            expectedDiffRevision = staged.diffRevision,
+                            stepUpProof = proof,
+                            nowUtc = Instant.parse("2026-02-01T00:00:01Z"),
+                        )
+                    }
+                },
+            )
+
+            // Wait until PostgreSQL confirms the signing backend is blocked waiting on the entity chain advisory lock.
+            val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            var observedLockWait = false
+            DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { obsConn ->
+                obsConn.autoCommit = true
+                while (!observedLockWait && System.nanoTime() < deadlineNanos) {
+                    obsConn.prepareStatement(
                         """
-                        SELECT closed_at_seq FROM public.period
-                        WHERE entity_id = ? AND book_id = 'STATUTORY' AND period_id = '2026-01' AND valid_to_seq IS NULL
+                        SELECT COUNT(*)
+                        FROM pg_stat_activity
+                        WHERE datname = ?
+                          AND state = 'active'
+                          AND wait_event_type = 'Lock'
+                          AND wait_event = 'advisory'
+                          AND query LIKE '%pg_advisory_xact_lock%'
                         """.trimIndent(),
                     ).use { ps ->
-                        ps.setString(1, ctx.entityId.value)
+                        ps.setString(1, testDbName)
                         ps.executeQuery().use { rs ->
-                            assertTrue(rs.next())
-                            rs.getLong(1)
-                        }
-                    }
-
-                    if (signResult.isSuccess) {
-                        val signedView = signResult.getOrThrow()
-                        val eventSeq = conn.prepareStatement(
-                            "SELECT recorded_seq FROM public.event WHERE entity_id = ? AND event_id = ?",
-                        ).use { ps ->
-                            ps.setString(1, ctx.entityId.value)
-                            ps.setObject(2, signedView.signedB1Ref)
-                            ps.executeQuery().use { rs ->
-                                assertTrue(rs.next())
-                                rs.getLong(1)
+                            if (rs.next() && rs.getInt(1) >= 1) {
+                                observedLockWait = true
                             }
                         }
-                        assertTrue(
-                            eventSeq < closedAtSeq,
-                            "Round $round: committed workbench event_seq=$eventSeq MUST strictly precede closed_at_seq=$closedAtSeq",
-                        )
-                    } else {
-                        val err = signResult.exceptionOrNull()
-                        assertTrue(
-                            err is WebWorkbenchError && err.code == "ERR_WORKBENCH_CLOSED_PERIOD_LOCKED",
-                            "Round $round: expected ERR_WORKBENCH_CLOSED_PERIOD_LOCKED, got $err",
-                        )
-                        assertEquals(0L to 0L, countWorkbenchEventsAndLegs(ctx.entityId))
+                    }
+                    if (!observedLockWait) {
+                        Thread.sleep(25)
                     }
                 }
             }
+
+            assertTrue(observedLockWait, "Expected signing transaction to block on PG advisory lock held by in-progress close")
+            assertFalse(signFuture.isDone, "Signing transaction must remain blocked until close transaction commits")
+
+            releaseCloseCommit.countDown()
+            closeFuture.get(15, TimeUnit.SECONDS)
+            val signResult = signFuture.get(15, TimeUnit.SECONDS)
+
+            assertTrue(signResult.isFailure, "Signing overlapping an in-progress close MUST fail once close commits")
+            val err = signResult.exceptionOrNull()
+            assertTrue(err is WebWorkbenchError, "Expected WebWorkbenchError, got $err")
+            assertEquals("ERR_WORKBENCH_CLOSED_PERIOD_LOCKED", err.code)
+            assertEquals(409, err.httpStatus)
+
+            val snap = snapshotAllRows(ctx.entityId)
+            assertTrue(
+                snap.events.none { it.contains("fin.p2p_shadow_signed_sample") },
+                "Rejected overlapping signing must commit 0 workbench events",
+            )
+            assertTrue(
+                snap.sealedActs.none { it.contains("fin.p2p_shadow_signed_sample") },
+                "Rejected overlapping signing must commit 0 workbench sealed acts",
+            )
+            assertEquals(beforeOverlap.ledgerLegs, snap.ledgerLegs, "Rejected overlapping signing must commit 0 ledger legs")
+            assertEquals(beforeOverlap.workbenchCases, snap.workbenchCases, "Rejected overlapping signing must leave shadow_workflow_case byte-identical")
+            assertEquals(beforeOverlap.workbenchAudits, snap.workbenchAudits, "Rejected overlapping signing must leave shadow_stage_audit byte-identical")
+            val reloaded = ctx.service.loadCaseOrThrow(staged.caseId)
+            assertEquals(WorkbenchStage.DIFF_READY, reloaded.stage)
+            assertNull(reloaded.signedB1Ref)
+            assertNull(reloaded.signedT3Ref)
         } finally {
+            releaseCloseCommit.countDown()
             pool.shutdownNow()
         }
     }
