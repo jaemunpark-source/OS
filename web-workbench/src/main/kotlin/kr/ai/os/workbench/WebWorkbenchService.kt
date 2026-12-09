@@ -307,6 +307,7 @@ class WebWorkbenchService(
                 httpStatus = 422,
             )
         }
+        val period = PeriodId(distinctPeriods.single())
 
         val normalizedDtos = ledger.lines.map { toLegDto(it) }
         val voucherCount = ledger.lines.map { it.postingDate.toString() to it.voucherNo }.distinct().size
@@ -326,6 +327,7 @@ class WebWorkbenchService(
                         httpStatus = 403,
                     )
                 }
+                assertStatutoryPeriodOpen(conn, entityId, period)
                 val makerPersonTok = makerActor.personTokenId!!
                 val makerPrincipalKey = verifiedMaker.principalKeyId
                 val makerSeat = verifiedMaker.seatId
@@ -770,6 +772,7 @@ class WebWorkbenchService(
             }
             val period = PeriodId(distinctPeriods.single())
             tx.assertPeriodProvisioned(period)
+            assertStatutoryPeriodOpenInTx(tx, scopeConfig.allowedEntityId, period)
 
             val canonicalReviewerActor = reviewerActor.copy(
                 seatId = reviewerSeat,
@@ -1396,6 +1399,70 @@ class WebWorkbenchService(
         )
         if (!ok) {
             throw Layer0Error("ERR_MODULE_NOT_LIVE", "Module 'P2P_AP_VOUCHER_SHADOW' entitlement verification failed")
+        }
+    }
+
+    private fun assertStatutoryPeriodOpenInTx(
+        tx: WriteGate.WriteGateTx,
+        entityId: EntityId,
+        period: PeriodId,
+    ) {
+        val state = tx.queryReadOnly(
+            sql = STATUTORY_PERIOD_STATE_SQL,
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, period.value)
+            },
+            mapper = { rs -> if (rs.next()) rs.getString(1) else null },
+        )
+        assertPeriodStateOpen(entityId, period, state)
+    }
+
+    private fun assertStatutoryPeriodOpen(
+        conn: java.sql.Connection,
+        entityId: EntityId,
+        period: PeriodId,
+    ) {
+        val state = conn.prepareStatement(STATUTORY_PERIOD_STATE_SQL).use { ps ->
+            ps.setString(1, entityId.value)
+            ps.setString(2, period.value)
+            ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+        }
+        assertPeriodStateOpen(entityId, period, state)
+    }
+
+    private fun assertPeriodStateOpen(
+        entityId: EntityId,
+        period: PeriodId,
+        state: String?,
+    ) {
+        when (state) {
+            "OPEN" -> return
+            "FILED_LOCKED" -> throw WebWorkbenchError(
+                "ERR_WORKBENCH_PERIOD_FILED_LOCKED",
+                "WR-01 hard-locked closed period '${period.value}' (entity=${entityId.value}, book=STATUTORY, state=FILED_LOCKED) forbids direct posting; post reversing/adjusting entry in the next OPEN period",
+                httpStatus = 409,
+            )
+            "CLOSED", "CLOSED_CORRECTION_WINDOW" -> throw WebWorkbenchError(
+                "ERR_WORKBENCH_CLOSED_PERIOD_LOCKED",
+                "WR-01 hard-locked closed period '${period.value}' (entity=${entityId.value}, book=STATUTORY, state=$state) forbids direct posting; post reversing/adjusting entry in the next OPEN period",
+                httpStatus = 409,
+            )
+            "CLOSING" -> throw WebWorkbenchError(
+                "ERR_WORKBENCH_PERIOD_CLOSING_LOCKED",
+                "WR-01 period '${period.value}' (entity=${entityId.value}, book=STATUTORY, state=CLOSING) forbids routine operational posting; post reversing/adjusting entry in the next OPEN period",
+                httpStatus = 409,
+            )
+            null -> throw WebWorkbenchError(
+                "ERR_WORKBENCH_PERIOD_NOT_OPEN",
+                "WR-01 period '${period.value}' (entity=${entityId.value}, book=STATUTORY) has no active OPEN row in public.period; direct posting refused",
+                httpStatus = 409,
+            )
+            else -> throw WebWorkbenchError(
+                "ERR_WORKBENCH_CLOSED_PERIOD_LOCKED",
+                "WR-01 period '${period.value}' (entity=${entityId.value}, book=STATUTORY, state=$state) is not OPEN; post reversing/adjusting entry in the next OPEN period",
+                httpStatus = 409,
+            )
         }
     }
 
@@ -2058,6 +2125,13 @@ class WebWorkbenchService(
 
     companion object {
         const val MAX_REVIEWER_NOTE_CHARS: Int = 512
+
+        private const val STATUTORY_PERIOD_STATE_SQL: String = """
+            SELECT state
+            FROM public.period
+            WHERE entity_id = ? AND book_id = 'STATUTORY' AND period_id = ? AND valid_to_seq IS NULL
+            ORDER BY valid_from_seq DESC LIMIT 1
+        """
 
         private const val CASE_SELECT_COLUMNS: String = """
             case_id, entity_id, workflow_code, source_format, source_file_name, source_sha256,
