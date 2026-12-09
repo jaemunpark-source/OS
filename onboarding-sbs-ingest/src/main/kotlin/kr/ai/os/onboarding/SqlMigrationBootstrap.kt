@@ -66,9 +66,10 @@ object SqlMigrationBootstrap {
     private val FORBIDDEN_PROD_MIGRATION_SQL = Regex("""\bDROP\s+SCHEMA\b""", RegexOption.IGNORE_CASE)
 
     /**
-     * G3-m01: Strips SQL line (`-- ...`) and block (`/* ... */`, including nested) comments while preserving
-     * single-quoted string literals so comment prose cannot trigger false positives and inline comments
-     * (`DROP /* x */ SCHEMA`) cannot evade destructive-DDL detection.
+     * G3-m01 & G4-m01: Strips SQL line (`-- ...`) and block (`/* ... */`, including nested) comments and masks
+     * single-quoted string literal contents (`'...'` -> `''`) so comment prose and benign string literals
+     * (`VALUES ('DROP SCHEMA')`) cannot trigger false positives while inline comments (`DROP /* x */ SCHEMA`)
+     * cannot evade destructive-DDL detection.
      */
     internal fun stripSqlComments(sql: String): String {
         val sb = StringBuilder(sql.length)
@@ -93,18 +94,19 @@ object SqlMigrationBootstrap {
                     }
                 }
                 inSingleQuote -> {
-                    sb.append(c)
                     if (c == '\'' && next == '\'') {
-                        sb.append(next)
                         i += 2
+                    } else if (c == '\'') {
+                        inSingleQuote = false
+                        sb.append('\'')
+                        i++
                     } else {
-                        if (c == '\'') inSingleQuote = false
                         i++
                     }
                 }
                 c == '\'' -> {
                     inSingleQuote = true
-                    sb.append(c)
+                    sb.append('\'')
                     i++
                 }
                 c == '-' && next == '-' -> {

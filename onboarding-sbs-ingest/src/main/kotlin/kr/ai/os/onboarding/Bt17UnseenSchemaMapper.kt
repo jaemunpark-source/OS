@@ -3,6 +3,7 @@ package kr.ai.os.onboarding
 import com.zaxxer.hikari.HikariDataSource
 import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.EntityId
+import java.math.BigInteger
 import java.sql.Timestamp
 import java.time.Instant
 import java.util.UUID
@@ -172,7 +173,10 @@ object Bt17UnseenSchemaMapper {
             Sw00InputFormat.XLSX -> {
                 val (rows, is1904) = Sw00ErpNormalizer.readXlsxAllRowsWithMetaInternal(artifact.scrubbedBytes, preferVendorAgnostic = true)
                 rows.map { (lineNo, cols) ->
-                    lineNo to cols.map { Sw00LocalPiiScrubber.foldFullWidthAscii(it).trim() }
+                    lineNo to cols.map {
+                        if (it == Sw00ErpNormalizer.UNCACHED_XLSX_FORMULA_SENTINEL) it
+                        else Sw00LocalPiiScrubber.foldFullWidthAscii(it).trim()
+                    }
                 } to is1904
             }
             Sw00InputFormat.XML -> throw OnboardingError(
@@ -238,12 +242,45 @@ object Bt17UnseenSchemaMapper {
         ),
     )
 
+    private val SAFE_ENGLISH_ACCOUNTING_HEADER_WORDS: Set<String> = setOf(
+        "date", "posting", "entry", "doc", "document", "voucher", "journal", "ledger", "trans", "transaction",
+        "ref", "reference", "key", "id", "no", "num", "number", "seq", "line", "row",
+        "account", "acct", "code", "name", "title", "label", "desc", "description", "memo", "note", "notes",
+        "remark", "remarks", "narrative", "comment", "text", "debit", "credit", "dr", "cr", "amount", "amt",
+        "value", "val", "sum", "total", "net", "gross", "balance", "bal", "krw", "won", "currency", "ccy",
+        "fx", "rate", "dc", "flag", "side", "dir", "direction", "type", "kind", "class", "category", "group",
+        "status", "state", "counterparty", "vendor", "supplier", "customer", "client", "partner", "bp", "party",
+        "merchant", "company", "entity", "branch", "plant", "dept", "department", "cost", "center", "centre",
+        "profit", "project", "unit", "item", "sku", "lot", "qty", "quantity", "price", "tax", "vat", "supply",
+        "invoice", "etax", "evidence", "proof", "receipt", "bank", "cash", "card", "pan", "time", "due", "paid",
+        "payment", "pay", "settle", "settlement", "subcontract", "deemed", "related", "board", "approved",
+        "approval", "amend", "reason", "period", "month", "year", "fiscal", "book", "erp", "profile", "source",
+        "target", "external", "internal", "short", "long", "custom", "col", "column", "field", "header",
+        "work", "order", "material", "labor", "overhead", "cogs", "scrap", "movement", "open", "close",
+        "closing", "opening", "audit", "batch", "file", "sheet", "page", "summary", "detail", "misc", "other",
+        "extra", "unknown", "unmapped", "owner", "manager", "staff", "user", "employee", "person", "contact",
+        "full", "first", "last", "biz", "business", "corp", "corporate", "reg", "registration", "vatgroup",
+        "transid", "refdate", "bpcode", "linememo", "profitcode", "shortname", "baseref", "recordkey",
+    )
+    private val LATIN_HEADER_PERSON_NAME_REGEX = Regex("""^[\p{L}&&[^가-힣]][\p{L}'’.\-&&[^가-힣]]*(?:[\s\u00A0]*,[\s\u00A0]+|[\s\u00A0]+)[\p{L}&&[^가-힣]][\p{L}'’.\-&&[^가-힣]]*(?:[\s\u00A0]+[\p{L}&&[^가-힣]][\p{L}'’.\-&&[^가-힣]]*){0,3}$""")
+
+    private fun looksLikeBareLatinPersonNameHeader(header: String): Boolean {
+        val folded = Sw00LocalPiiScrubber.foldFullWidthAscii(header).trim()
+        if (folded.isEmpty() || folded.startsWith("TOK_")) return false
+        if (!LATIN_HEADER_PERSON_NAME_REGEX.matches(folded)) return false
+        val tokens = folded.split(Regex("""[\s\u00A0,]+"""))
+            .map { it.trim('.', '\'', '-').lowercase() }
+            .filter { it.isNotEmpty() }
+        if (tokens.size < 2) return false
+        return tokens.none { it in SAFE_ENGLISH_ACCOUNTING_HEADER_WORDS }
+    }
+
     fun buildZeroPiiStructuralProbe(
         entityId: EntityId,
         inputFormat: Sw00InputFormat,
         hygienic: HygienicTabularData,
     ): Bt17SchemaProbe {
-        // M-09: Fail closed if any unredacted Class-0 PII (including bare personal names like 김철수) remains in headers.
+        // M-09 & G4-M05(b): Fail closed if any unredacted Class-0 PII (Korean OR bare Latin personal names like "John Doe") remains in headers.
         for ((colIdx, header) in hygienic.headers.withIndex()) {
             val leaks = Sw00LocalPiiScrubber.detectResidualPiiInText(
                 location = "BT17_HEADER[$colIdx]",
@@ -251,10 +288,11 @@ object Bt17UnseenSchemaMapper {
                 allowBareNameCheck = true,
                 isHeaderRow = true,
             )
-            if (leaks.isNotEmpty()) {
+            if (leaks.isNotEmpty() || looksLikeBareLatinPersonNameHeader(header)) {
+                val reasons = if (leaks.isNotEmpty()) leaks.take(3) else listOf("BT17_HEADER[$colIdx]:BARE_LATIN_PERSON_NAME")
                 throw OnboardingError(
                     "ERR_SW00_UNREDACTED_PII_LEAK",
-                    "BT-17 structural probe refused unredacted PII in column header #$colIdx: ${leaks.take(3)}",
+                    "BT-17 structural probe refused unredacted PII in column header #$colIdx: $reasons",
                 )
             }
         }
@@ -415,34 +453,37 @@ object Bt17UnseenSchemaMapper {
         for ((lineNo, cols) in hygienic.dataRows) {
             if (cols.all { it.isEmpty() }) continue
             val dateIdx = colMap["date"]
-            if (Sw00ErpNormalizer.isSubtotalOrPageBreakRowInternal(cols, dateIdx, hygienic.use1904Epoch)) {
+            val accountIdx = colMap["account_code"]
+            if (Sw00ErpNormalizer.isSubtotalOrPageBreakRowInternal(cols, dateIdx, hygienic.use1904Epoch, accountIdx)) {
                 skippedSubtotals++
                 continue
             }
 
             fun get(key: String): String {
                 val idx = colMap[key] ?: return ""
-                return cols.getOrNull(idx)?.trim() ?: ""
+                val v = cols.getOrNull(idx) ?: return ""
+                return if (v == Sw00ErpNormalizer.UNCACHED_XLSX_FORMULA_SENTINEL) v else v.trim()
             }
+            fun getText(key: String): String = get(key).let { if (it == Sw00ErpNormalizer.UNCACHED_XLSX_FORMULA_SENTINEL) "" else it }
 
             val postingDate = Sw00ErpNormalizer.parseFlexibleDate(get("date"), hygienic.use1904Epoch)
                 ?: throw OnboardingError("ERR_SW00_INVALID_DATE", "Invalid or missing posting date at line $lineNo")
             // CG4 Major #5: Reject blank voucher_no and blank account_code explicitly instead of inventing synthetic IDs.
-            val voucherNo = get("voucher_no")
+            val voucherNo = getText("voucher_no")
             if (voucherNo.isEmpty()) {
                 throw OnboardingError("ERR_BT17_MISSING_VOUCHER_NO", "Missing voucher_no at line $lineNo")
             }
-            val accountCode = get("account_code")
+            val accountCode = getText("account_code")
             if (accountCode.isEmpty()) {
                 throw OnboardingError("ERR_BT17_EMPTY_ACCOUNT_CODE", "Missing account_code at line $lineNo")
             }
-            val accountName = get("account_name").ifEmpty { accountCode }
-            val counterpartyCode = get("counterparty")
-            val memo = get("memo")
-            val costCenter = get("cost_center")
-            val evidenceType = get("evidence_type")
-            val taxInvoiceRef = get("tax_invoice_ref")
-            val bankTxRef = get("bank_tx_ref")
+            val accountName = getText("account_name").ifEmpty { accountCode }
+            val counterpartyCode = getText("counterparty")
+            val memo = getText("memo")
+            val costCenter = getText("cost_center")
+            val evidenceType = getText("evidence_type")
+            val taxInvoiceRef = getText("tax_invoice_ref")
+            val bankTxRef = getText("bank_tx_ref")
 
             val (debitKrw, creditKrw) = Sw00ErpNormalizer.resolveDebitCreditInternal(
                 debitRaw = get("debit"),
@@ -513,6 +554,21 @@ object Bt17UnseenSchemaMapper {
             throw OnboardingError(
                 "ERR_BT17_EMPTY_LEDGER",
                 "Frozen mapper '${mapper.discoveredProfileId.value}' produced 0 journal lines after stripping subtotals",
+            )
+        }
+        // G4-B07 & G4-M05(a): Fail closed if gross debit/credit turnover is identically zero (blocks spoofing
+        // imbalanced ledgers via all-zero column mappings even outside discoverFreezeAndMap, while allowing
+        // balanced +100k/-100k reversal-only ledgers whose net sum is 0 but gross magnitude > 0!).
+        var grossMagDr = BigInteger.ZERO
+        var grossMagCr = BigInteger.ZERO
+        for (l in lines) {
+            grossMagDr = grossMagDr.add(BigInteger.valueOf(l.debitKrw).abs())
+            grossMagCr = grossMagCr.add(BigInteger.valueOf(l.creditKrw).abs())
+        }
+        if (grossMagDr == BigInteger.ZERO && grossMagCr == BigInteger.ZERO) {
+            throw OnboardingError(
+                "ERR_BT17_ZERO_LEDGER_OR_UNMAPPED_AMOUNT_QUARANTINED",
+                "Frozen mapper '${mapper.discoveredProfileId.value}' produced zero gross debit/credit turnover across ${lines.size} lines",
             )
         }
         return Sw00NormalizedLedger(
@@ -725,31 +781,9 @@ class Bt17UnseenSchemaService(
                     "BT-17 unseen-schema tie-out failed (drift=$drift KRW, brokenVouchers=${brokenVouchers.size}, quarantineId=${receipt.quarantineId})",
                 )
             }
-            // G3-B07: Fail closed & quarantine when mapped debit & credit both sum to zero (blocks spoofing
-            // an imbalanced ledger by mapping debit/credit to two zero columns so drift trivially equals ₩0!).
-            val grossMagnitudeDr = ledger.lines.fold(0L) { acc, l -> addExactKrw(acc, absExactKrw(l.debitKrw, "bt17.grossDr"), "bt17.sumGrossDr") }
-            val grossMagnitudeCr = ledger.lines.fold(0L) { acc, l -> addExactKrw(acc, absExactKrw(l.creditKrw, "bt17.grossCr"), "bt17.sumGrossCr") }
-            if ((totalDebit == 0L && totalCredit == 0L) || (grossMagnitudeDr == 0L && grossMagnitudeCr == 0L)) {
-                val receipt = persistQuarantine(
-                    entityId = entityId,
-                    profileId = activeMapper.discoveredProfileId.value,
-                    headerFingerprintSha256 = activeMapper.headerFingerprintSha256,
-                    reasonCode = "ERR_BT17_ZERO_LEDGER_OR_UNMAPPED_AMOUNT_QUARANTINED",
-                    unmappedColumns = emptyList(),
-                    detail = mapOf(
-                        "total_debit_krw" to totalDebit,
-                        "total_credit_krw" to totalCredit,
-                        "gross_debit_krw" to grossMagnitudeDr,
-                        "gross_credit_krw" to grossMagnitudeCr,
-                        "line_count" to ledger.lines.size,
-                    ),
-                    nowUtc = nowUtc,
-                )
-                throw OnboardingError(
-                    "ERR_BT17_ZERO_LEDGER_OR_UNMAPPED_AMOUNT_QUARANTINED",
-                    "BT-17 quarantined zero-amount mapped ledger (totalDebit=$totalDebit, totalCredit=$totalCredit, quarantineId=${receipt.quarantineId})",
-                )
-            }
+            // G3-B07, G4-B07 & G4-M05(a): Zero-gross-turnover guard is already enforced inside applyFrozenMapperInternal
+            // (inside the quarantine try/catch above!), so all-zero column mappings quarantine cleanly while valid
+            // balanced +₩100k/-₩100k reversal-only ledgers (net=0, gross>0) succeed!
             return Triple(ledger, totalDebit, totalCredit)
         }
 

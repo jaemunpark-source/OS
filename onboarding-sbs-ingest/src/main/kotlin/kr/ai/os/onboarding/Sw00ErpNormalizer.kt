@@ -77,7 +77,11 @@ enum class CanonicalKoreanAccountClass {
 object KoreanAccountClassifier {
     private val CASH_BANK_NAMES = listOf("보통예금", "당좌예금", "현금", "예금", "제예금", "정기예금", "외화예금", "CASH", "BANK")
     private val AR_NAMES = listOf("외상매출금", "매출채권", "받을어음", "ACCOUNTS_RECEIVABLE", "AR_TRADE")
+    private val FINANCIAL_PRODUCT_NAMES = listOf(
+        "단기금융상품", "장기금융상품", "금융상품", "유가증권", "단기매매증권", "매도가능증권", "만기보유증권",
+    )
     private val INVENTORY_NAMES = listOf("재고자산", "원재료", "부재료", "재공품", "반제품", "제품", "상품", "저장품", "INVENTORY")
+    private val WHITESPACE_COLLAPSE_REGEX = Regex("""[\s\u00A0]+""")
     private val VAT_INPUT_NAMES = listOf("부가세대급금", "선급부가세", "VAT_INPUT")
     private val AP_NAMES = listOf("외상매입금", "매입채무", "지급어음", "ACCOUNTS_PAYABLE", "AP_TRADE")
     private val VAT_OUTPUT_NAMES = listOf("부가세예수금", "예수부가세", "VAT_OUTPUT")
@@ -95,7 +99,7 @@ object KoreanAccountClassifier {
     private val FIXED_ASSET_NAMES = listOf("기계장치", "유형자산", "고정자산", "차량운반구", "비품", "건물", "토지", "감가상각누계액")
 
     fun classify(accountCode: String, accountName: String): CanonicalKoreanAccountClass {
-        val nameNorm = CanonicalJson.normalizeNfc(accountName).trim().replace(" ", "").uppercase()
+        val nameNorm = CanonicalJson.normalizeNfc(accountName).trim().replace(WHITESPACE_COLLAPSE_REGEX, "").uppercase()
         val codeDigits = CanonicalJson.normalizeNfc(accountCode).trim().filter { it.isDigit() }
 
         // 1. Account-name dictionary takes precedence (so custom/non-standard COAs classify accurately).
@@ -111,6 +115,8 @@ object KoreanAccountClassifier {
                 REVENUE_NAMES.any { nameNorm.contains(it) } -> return CanonicalKoreanAccountClass.REVENUE
                 SGA_NAMES.any { nameNorm.contains(it) } -> return CanonicalKoreanAccountClass.SGA_EXPENSE
                 FIXED_ASSET_NAMES.any { nameNorm.contains(it) } -> return CanonicalKoreanAccountClass.FIXED_ASSET
+                // G4-M06(a): Exclude financial-product terms (`금융상품`, `단기금융상품`, `장기금융상품`, `유가증권`) BEFORE matching `상품` as INVENTORY!
+                FINANCIAL_PRODUCT_NAMES.any { nameNorm.contains(it) } -> return CanonicalKoreanAccountClass.OTHER
                 INVENTORY_NAMES.any { nameNorm.contains(it) } -> return CanonicalKoreanAccountClass.INVENTORY
             }
         }
@@ -201,6 +207,8 @@ object Sw00ErpNormalizer {
     private const val MAX_XLSX_COLS = 256
     private const val MAX_XLSX_ROWS = 200_000
     private const val MAX_XLSX_CELLS = 2_000_000
+    // G4-M06(c): Impossible-in-CSV/XML NUL-prefixed sentinel emitted exclusively by XLSX parser for uncached <f> cells without <v>/<is>.
+    internal const val UNCACHED_XLSX_FORMULA_SENTINEL: String = "\u0000UNCACHED_XLSX_FORMULA"
 
     private fun stripOuterCurrencyDecorations(s: String): String {
         var cur = s.trim()
@@ -226,6 +234,12 @@ object Sw00ErpNormalizer {
      * `Long.MIN_VALUE` / Int64 overflow (`ERR_AMOUNT_OVERFLOW`).
      */
     fun parseStrictIntegerKrw(raw: String, fieldName: String = "amount"): Long {
+        if (raw == UNCACHED_XLSX_FORMULA_SENTINEL) {
+            throw OnboardingError(
+                "ERR_SW00_UNCACHED_XLSX_FORMULA",
+                "Uncached XLSX formula cell without cached <v> value in $fieldName (cannot silently coerce to 0 KRW)",
+            )
+        }
         val folded = Sw00LocalPiiScrubber.foldFullWidthAscii(raw).trim()
         val unquoted = if (folded.startsWith("'") && folded.length > 1) {
             folded.substring(1).trim()
@@ -288,7 +302,15 @@ object Sw00ErpNormalizer {
     }
 
     fun parseFlexibleDate(raw: String, use1904Epoch: Boolean = false): LocalDate? {
-        val s = CanonicalJson.normalizeNfc(raw).trim()
+        if (raw == UNCACHED_XLSX_FORMULA_SENTINEL) {
+            throw OnboardingError(
+                "ERR_SW00_UNCACHED_XLSX_FORMULA",
+                "Uncached XLSX formula cell without cached <v> value in date column",
+            )
+        }
+        val rawNorm = CanonicalJson.normalizeNfc(raw).trim()
+        // G4-M02(c): Strip leading CSV/Excel formula-escape apostrophe before checking "-" or date syntax.
+        val s = if (rawNorm.startsWith("'") && rawNorm.length > 1) rawNorm.substring(1).trim() else rawNorm
         if (s.isEmpty() || s == "-") return null
         // Excel serial date (including `.0` / `.00` integer-formatted cells; honors <workbookPr date1904="1"/> per G3-M07(c)).
         val serialCandidate = s.replace(TRAILING_ZERO_DEC_REGEX, "")
@@ -328,7 +350,15 @@ object Sw00ErpNormalizer {
         fieldContext: String,
         use1904Epoch: Boolean = false,
     ): LocalDate? {
-        val s = CanonicalJson.normalizeNfc(raw).trim()
+        if (raw == UNCACHED_XLSX_FORMULA_SENTINEL) {
+            throw OnboardingError(
+                "ERR_SW00_UNCACHED_XLSX_FORMULA",
+                "Uncached XLSX formula cell without cached <v> value in $fieldContext",
+            )
+        }
+        val rawNorm = CanonicalJson.normalizeNfc(raw).trim()
+        // G4-M02(c): Strip leading Excel/CSV formula-escape apostrophe before checking missing-date marker "-".
+        val s = if (rawNorm.startsWith("'") && rawNorm.length > 1) rawNorm.substring(1).trim() else rawNorm
         if (s.isEmpty() || s == "-") return null
         return parseFlexibleDate(s, use1904Epoch = use1904Epoch)
             ?: throw OnboardingError(
@@ -473,10 +503,11 @@ object Sw00ErpNormalizer {
 
         for (i in (headerRowIdx + 1) until rawRows.size) {
             val (lineNo, cols) = rawRows[i]
-            val trimmedCols = cols.map { CanonicalJson.normalizeNfc(it).trim() }
+            val trimmedCols = cols.map { if (it == UNCACHED_XLSX_FORMULA_SENTINEL) it else CanonicalJson.normalizeNfc(it).trim() }
             if (trimmedCols.all { it.isEmpty() }) continue
             val dateColIdx = colMap["date"]
-            if (isSubtotalOrPageBreakRow(trimmedCols, dateColIdx, use1904Epoch)) {
+            val accountColIdx = colMap["account_code"]
+            if (isSubtotalOrPageBreakRow(trimmedCols, dateColIdx, use1904Epoch, accountColIdx)) {
                 skippedSubtotals++
                 continue
             }
@@ -485,18 +516,19 @@ object Sw00ErpNormalizer {
                 val idx = colMap[key] ?: return ""
                 return trimmedCols.getOrNull(idx) ?: ""
             }
+            fun getText(key: String): String = get(key).let { if (it == UNCACHED_XLSX_FORMULA_SENTINEL) "" else it }
 
             val postingDate = parseFlexibleDate(get("date"), use1904Epoch = use1904Epoch)
                 ?: throw OnboardingError("ERR_SW00_INVALID_DATE", "Invalid or missing posting date at line $lineNo")
-            val voucherNo = get("voucher_no").ifEmpty { "V-$lineNo" }
-            val accountCode = get("account_code")
-            val accountName = get("account_name").ifEmpty { accountCode }
-            val counterpartyCode = get("counterparty")
-            val memo = get("memo")
-            val costCenter = get("cost_center")
-            val evidenceType = get("evidence_type")
-            val taxInvoiceRef = get("tax_invoice_ref")
-            val bankTxRef = get("bank_tx_ref")
+            val voucherNo = getText("voucher_no").ifEmpty { "V-$lineNo" }
+            val accountCode = getText("account_code")
+            val accountName = getText("account_name").ifEmpty { accountCode }
+            val counterpartyCode = getText("counterparty")
+            val memo = getText("memo")
+            val costCenter = getText("cost_center")
+            val evidenceType = getText("evidence_type")
+            val taxInvoiceRef = getText("tax_invoice_ref")
+            val bankTxRef = getText("bank_tx_ref")
 
             val (debitKrw, creditKrw) = resolveDebitCredit(
                 debitRaw = get("debit"),
@@ -620,7 +652,10 @@ object Sw00ErpNormalizer {
                     ?: throw OnboardingError("ERR_SW00_INVALID_DATE", "Missing IssueDate in Hometax XML")
                 val supplyDate = parseOptionalDateStrict(childText(inv, "SupplyDate"), "Hometax SupplyDate@$issueId") ?: issueDate
                 val amendCode = childText(inv, "AmendmentStatusCode").ifEmpty { childText(inv, "AmendmentCode") }
-                val partyId = childText(inv, "InvoicerPartyID").ifEmpty { childText(inv, "PartyID") }
+                // G4-M06(b): Support standard NTS Hometax <InvoicerParty><ID> supplier BizNo structure!
+                val partyId = childText(inv, "InvoicerPartyID")
+                    .ifEmpty { nestedChildText(inv, "InvoicerParty", "ID") }
+                    .ifEmpty { childText(inv, "PartyID") }
                 val supplyAmt = parseStrictIntegerKrw(childText(inv, "ChargeTotalAmount").ifEmpty { "0" }, "ChargeTotalAmount")
                 val taxAmt = parseStrictIntegerKrw(childText(inv, "TaxTotalAmount").ifEmpty { "0" }, "TaxTotalAmount")
                 val grandRaw = childText(inv, "GrandTotalAmount")
@@ -910,12 +945,14 @@ object Sw00ErpNormalizer {
                 nextCol = colIdx + 1
                 if (colIdx > maxCol) maxCol = colIdx
                 val type = c.getAttribute("t")
+                var hasFormula = false
                 var vText: String? = null
                 var isText: String? = null
                 var ch = c.firstChild
                 while (ch != null) {
                     if (ch.nodeType == Node.ELEMENT_NODE) {
                         when (ch.localName ?: ch.nodeName) {
+                            "f" -> hasFormula = true
                             "v" -> vText = ch.textContent
                             "is" -> isText = ch.textContent
                         }
@@ -926,7 +963,9 @@ object Sw00ErpNormalizer {
                     // G2-m01: Trim <v> whitespace consistently with scrubber/air-lock (e.g. `<v> 0 </v>`).
                     type == "s" && vText != null -> vText.trim().toIntOrNull()?.let { sharedStrings.getOrNull(it) } ?: ""
                     type == "inlineStr" && isText != null -> CanonicalJson.normalizeNfc(isText)
-                    vText != null -> CanonicalJson.normalizeNfc(vText)
+                    vText != null && !(hasFormula && vText.isBlank() && type != "str") -> CanonicalJson.normalizeNfc(vText)
+                    // G4-M06(c): Emit sentinel for uncached <f> formula cells so monetary/date reads fail closed instead of coercing to 0 KRW!
+                    hasFormula -> UNCACHED_XLSX_FORMULA_SENTINEL
                     else -> ""
                 }
                 // G3-M07(a): Fail closed on duplicate XLSX cell coordinate `r` within the same row.
@@ -966,22 +1005,29 @@ object Sw00ErpNormalizer {
         cols: List<String>,
         dateColIdx: Int?,
         use1904Epoch: Boolean = false,
+        accountColIdx: Int? = null,
     ): Boolean {
-        val firstNonEmpty = cols.firstOrNull { it.isNotEmpty() }?.removePrefix("'")?.uppercase() ?: return true
+        val firstNonEmpty = cols.firstOrNull { it.isNotEmpty() && it != UNCACHED_XLSX_FORMULA_SENTINEL }
+            ?.removePrefix("'")?.uppercase() ?: return true
+        // M-11, G3-M07(d) & G4-B09: Check valid date BEFORE `---`/`===`, `PAGE `, and subtotal skipping!
+        // Never drop valid dated posting rows such as `---ADJ-001, 2026-11-15, 50100, ₩999,999`.
+        val dateRaw = dateColIdx?.let { cols.getOrNull(it) } ?: ""
+        val hasValidDate = dateColIdx != null &&
+            dateRaw != UNCACHED_XLSX_FORMULA_SENTINEL &&
+            parseFlexibleDate(dateRaw, use1904Epoch) != null
+        val hasSubtotalMarker = cols.any { cell ->
+            val u = cell.uppercase().replace(" ", "")
+            u in SUBTOTAL_TOKENS || u == "[소계]" || u == "[합계]" || u == "[월계]"
+        }
+        if (hasValidDate) {
+            // Only skip a dated summary row when account_code is explicitly blank AND row carries a subtotal token.
+            val accountBlank = accountColIdx != null &&
+                cols.getOrNull(accountColIdx).let { it.isNullOrBlank() || it == UNCACHED_XLSX_FORMULA_SENTINEL }
+            return accountBlank && hasSubtotalMarker
+        }
         if (firstNonEmpty.startsWith("---") || firstNonEmpty.startsWith("===")) return true
-        // M-11 & G3-M07(d): Preserve valid dated posting rows even if col 0/1 contains "PAGE 21", "페이지", or "TOTAL".
-        val hasValidDate = dateColIdx != null && parseFlexibleDate(cols.getOrNull(dateColIdx) ?: "", use1904Epoch) != null
-        if (hasValidDate) return false
         if (firstNonEmpty.startsWith("PAGE ") || firstNonEmpty.startsWith("페이지")) return true
-        val leadingSubtotal = cols.take(2).any { cell ->
-            val u = cell.uppercase().replace(" ", "")
-            u in SUBTOTAL_TOKENS || u == "[소계]" || u == "[합계]" || u == "[월계]"
-        }
-        if (leadingSubtotal) return true
-        return cols.any { cell ->
-            val u = cell.uppercase().replace(" ", "")
-            u in SUBTOTAL_TOKENS || u == "[소계]" || u == "[합계]" || u == "[월계]"
-        }
+        return hasSubtotalMarker
     }
 
     private fun buildColumnMap(headers: List<String>): Map<String, Int> {
@@ -1094,7 +1140,8 @@ object Sw00ErpNormalizer {
         cols: List<String>,
         dateColIdx: Int?,
         use1904Epoch: Boolean = false,
-    ): Boolean = isSubtotalOrPageBreakRow(cols, dateColIdx, use1904Epoch)
+        accountColIdx: Int? = null,
+    ): Boolean = isSubtotalOrPageBreakRow(cols, dateColIdx, use1904Epoch, accountColIdx)
 
     internal fun resolveDebitCreditInternal(
         debitRaw: String,
@@ -1109,6 +1156,16 @@ object Sw00ErpNormalizer {
 
     internal fun isInternalOrSystemAccountInternal(accountCode: String, accountName: String): Boolean =
         isInternalOrSystemAccount(accountCode, accountName)
+
+    private fun nestedChildText(parent: Element, wrapperTag: String, leafTag: String): String {
+        val wrappers = parent.getElementsByTagNameNS("*", wrapperTag)
+        for (i in 0 until wrappers.length) {
+            val w = wrappers.item(i) as? Element ?: continue
+            val txt = childText(w, leafTag)
+            if (txt.isNotEmpty()) return txt
+        }
+        return ""
+    }
 
     private fun childText(parent: Element, tagName: String): String {
         val nl = parent.getElementsByTagNameNS("*", tagName)

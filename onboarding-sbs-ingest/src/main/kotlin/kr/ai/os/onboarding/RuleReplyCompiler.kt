@@ -7,6 +7,7 @@ import kr.ai.os.core.EntityId
 import kr.ai.os.core.WriteGate
 import java.sql.Timestamp
 import java.time.Instant
+import java.util.Locale
 import java.util.UUID
 
 enum class RuleReplyActionKind {
@@ -36,17 +37,19 @@ data class RuleReplyPredicate(
         }
     }
 
-    // G3-M05: NFC-normalize predicate strings on construction & matching so NFD/NFC inputs never diverge from programSha256.
+    // G3-M05 & G4-M04(c): NFC-normalize and Locale.ROOT-lowercase predicate strings identically across
+    // matches() and canonicalSignature() so Unicode case-folding quirks ("ß" vs "SS") never yield identical
+    // programSha256 with divergent runtime matching!
     private val normAccountCode: String? = accountCodeEquals?.let { CanonicalJson.normalizeNfc(it) }
     private val normCounterparty: String? = counterpartyEquals?.let { CanonicalJson.normalizeNfc(it) }
-    private val normMemo: String? = memoContains?.let { CanonicalJson.normalizeNfc(it) }
-    private val normEvidenceType: String? = evidenceTypeEquals?.let { CanonicalJson.normalizeNfc(it) }
+    private val normMemoFolded: String? = memoContains?.let { foldPredicateCase(it) }
+    private val normEvidenceFolded: String? = evidenceTypeEquals?.let { foldPredicateCase(it) }
 
     fun matches(line: NormalizedJournalLine): Boolean {
         if (!normAccountCode.isNullOrBlank() && CanonicalJson.normalizeNfc(line.accountCode) != normAccountCode) return false
         if (!normCounterparty.isNullOrBlank() && CanonicalJson.normalizeNfc(line.counterpartyCode) != normCounterparty) return false
-        if (!normMemo.isNullOrBlank() && !CanonicalJson.normalizeNfc(line.memo).contains(normMemo, ignoreCase = true)) return false
-        if (!normEvidenceType.isNullOrBlank() && !CanonicalJson.normalizeNfc(line.evidenceType).equals(normEvidenceType, ignoreCase = true)) return false
+        if (!normMemoFolded.isNullOrBlank() && !foldPredicateCase(line.memo).contains(normMemoFolded)) return false
+        if (!normEvidenceFolded.isNullOrBlank() && foldPredicateCase(line.evidenceType) != normEvidenceFolded) return false
         return true
     }
 
@@ -54,10 +57,14 @@ data class RuleReplyPredicate(
         linkedMapOf(
             "account_code_equals" to (normAccountCode ?: ""),
             "counterparty_equals" to (normCounterparty ?: ""),
-            "memo_contains" to (normMemo ?: "").lowercase(),
-            "evidence_type_equals" to (normEvidenceType?.uppercase() ?: ""),
+            "memo_contains" to (normMemoFolded ?: ""),
+            "evidence_type_equals" to (normEvidenceFolded ?: ""),
         ),
     )
+
+    companion object {
+        private fun foldPredicateCase(s: String): String = CanonicalJson.normalizeNfc(s).lowercase(Locale.ROOT)
+    }
 }
 
 data class RatifiedRuleReply(
@@ -69,8 +76,9 @@ data class RatifiedRuleReply(
     val targetCounterpartyCode: String? = null,
     val targetCostCenter: String? = null,
     val targetEvidenceType: String? = null,
-    val vatAccountCode: String = "13500",
-    val vatAccountName: String = "부가세대급금",
+    // G4-M04(b): Null defaults direction-aware (debit -> 13500 부가세대급금, credit -> 25500 부가세예수금).
+    val vatAccountCode: String? = null,
+    val vatAccountName: String? = null,
     val ratifiedBySeatId: String,
     val ratifiedAtUtc: Instant,
     val managerReplyNoteKo: String,
@@ -170,8 +178,8 @@ object RuleReplyCompiler {
                     }
                 }
                 RuleReplyActionKind.SPLIT_GROSS_TO_NET_AND_VAT_10PCT -> {
-                    if (r.vatAccountCode.isBlank()) {
-                        throw OnboardingError("ERR_RULE_REPLY_MISSING_TARGET", "SPLIT_GROSS_TO_NET_AND_VAT_10PCT requires vatAccountCode ($rid)")
+                    if (r.vatAccountCode != null && r.vatAccountCode.isBlank()) {
+                        throw OnboardingError("ERR_RULE_REPLY_MISSING_TARGET", "SPLIT_GROSS_TO_NET_AND_VAT_10PCT requires non-blank vatAccountCode ($rid)")
                     }
                 }
             }
@@ -197,8 +205,8 @@ object RuleReplyCompiler {
                 "target_counterparty_code" to (r.targetCounterpartyCode ?: ""),
                 "target_cost_center" to (r.targetCostCenter ?: ""),
                 "target_evidence_type" to (r.targetEvidenceType ?: ""),
-                "vat_account_code" to r.vatAccountCode,
-                "vat_account_name" to r.vatAccountName,
+                "vat_account_code" to (r.vatAccountCode ?: ""),
+                "vat_account_name" to (r.vatAccountName ?: ""),
                 "ratified_by_seat_id" to r.ratifiedBySeatId,
                 "ratified_at_utc" to r.ratifiedAtUtc.toString(),
                 "manager_reply_note_ko" to r.managerReplyNoteKo,
@@ -263,13 +271,26 @@ object RuleReplyCompiler {
 
             val appliedIds = linkedSetOf<String>()
             val nextLines = mutableListOf<NormalizedJournalLine>()
-            // G3-M05: Detect whether the voucher already carries a VAT leg (13500/25500/VAT account class) before splitting.
-            val voucherAlreadyHasVatLeg = vLines.any { ln ->
-                val cls = KoreanAccountClassifier.classify(ln.accountCode, ln.accountName)
-                cls == CanonicalKoreanAccountClass.VAT_INPUT ||
+            // G3-M05 & G4-M04(a): Detect pre-existing OR dynamically in-batch reclassified VAT legs cleanly.
+            fun isVatAccount(code: String, name: String): Boolean {
+                val cls = KoreanAccountClassifier.classify(code, name)
+                val trimmedCode = code.trim()
+                return cls == CanonicalKoreanAccountClass.VAT_INPUT ||
                     cls == CanonicalKoreanAccountClass.VAT_OUTPUT ||
-                    ln.accountCode.trim() in setOf("13500", "1350", "25500", "2550")
+                    trimmedCode in setOf("13500", "1350", "25500", "2550")
             }
+            fun isVatInputAccount(code: String, name: String): Boolean {
+                val cls = KoreanAccountClassifier.classify(code, name)
+                val trimmedCode = code.trim()
+                return cls == CanonicalKoreanAccountClass.VAT_INPUT || trimmedCode in setOf("13500", "1350")
+            }
+            fun isVatOutputAccount(code: String, name: String): Boolean {
+                val cls = KoreanAccountClassifier.classify(code, name)
+                val trimmedCode = code.trim()
+                return cls == CanonicalKoreanAccountClass.VAT_OUTPUT || trimmedCode in setOf("25500", "2550")
+            }
+            val voucherInitiallyHadVatLeg = vLines.any { isVatAccount(it.accountCode, it.accountName) }
+            var voucherDidSplitVat = false
 
             for (origLine in vLines) {
                 var cur = origLine
@@ -279,9 +300,17 @@ object RuleReplyCompiler {
                     appliedIds.add(rule.ruleId)
                     when (rule.actionKind) {
                         RuleReplyActionKind.RECLASSIFY_ACCOUNT -> {
+                            val newCode = rule.targetAccountCode!!
+                            val newName = rule.targetAccountName?.ifBlank { newCode } ?: newCode
+                            if (voucherDidSplitVat && isVatAccount(newCode, newName)) {
+                                throw OnboardingError(
+                                    "ERR_RULE_REPLY_CANNOT_SPLIT_LINE",
+                                    "Voucher '$voucherNo' already split VAT in this batch; refusing in-batch reclassification to VAT account '$newCode' (rule=${rule.ruleId})",
+                                )
+                            }
                             cur = cur.copy(
-                                accountCode = rule.targetAccountCode!!,
-                                accountName = rule.targetAccountName?.ifBlank { rule.targetAccountCode } ?: rule.targetAccountCode,
+                                accountCode = newCode,
+                                accountName = newName,
                             )
                         }
                         RuleReplyActionKind.NORMALIZE_COUNTERPARTY -> {
@@ -300,12 +329,12 @@ object RuleReplyCompiler {
                                     "Line in voucher '$voucherNo' was already split by an earlier rule (rule=${rule.ruleId})",
                                 )
                             }
-                            // G3-M05: Refuse double-VAT split when voucher already has a VAT leg OR line already carries nonzero vatAmountKrw.
-                            val curClass = KoreanAccountClassifier.classify(cur.accountCode, cur.accountName)
-                            if (voucherAlreadyHasVatLeg ||
+                            // G3-M05 & G4-M04(a): Dynamically re-check VAT legs across already-emitted legs + current voucher!
+                            val emittedHasVatLeg = nextLines.any { isVatAccount(it.accountCode, it.accountName) }
+                            if (voucherInitiallyHadVatLeg ||
+                                emittedHasVatLeg ||
                                 (cur.vatAmountKrw != null && cur.vatAmountKrw != 0L) ||
-                                curClass == CanonicalKoreanAccountClass.VAT_INPUT ||
-                                curClass == CanonicalKoreanAccountClass.VAT_OUTPUT
+                                isVatAccount(cur.accountCode, cur.accountName)
                             ) {
                                 throw OnboardingError(
                                     "ERR_RULE_REPLY_CANNOT_SPLIT_LINE",
@@ -313,6 +342,15 @@ object RuleReplyCompiler {
                                 )
                             }
                             if (cur.debitKrw > 0L && cur.creditKrw == 0L) {
+                                val resolvedVatCode = rule.vatAccountCode ?: "13500"
+                                val resolvedVatName = rule.vatAccountName?.ifBlank { null }
+                                    ?: if (resolvedVatCode == "13500") "부가세대급금" else resolvedVatCode
+                                if (isVatOutputAccount(resolvedVatCode, resolvedVatName)) {
+                                    throw OnboardingError(
+                                        "ERR_RULE_REPLY_INVALID_VAT_DIRECTION",
+                                        "Debit-side VAT split in voucher '$voucherNo' cannot post to output-VAT account '$resolvedVatCode' (rule=${rule.ruleId})",
+                                    )
+                                }
                                 val gross = cur.debitKrw
                                 val vat = gross / 11L
                                 if (vat <= 0L) {
@@ -333,14 +371,25 @@ object RuleReplyCompiler {
                                 // M-03 & G2-M10: Copy emitted VAT leg from `cur` and clear supplyAmountKrw + vatAmountKrw
                                 // (VAT posting amount lives in debitKrw; never double line-level VAT metadata across both legs).
                                 splitEmittedVat = baseForVat.copy(
-                                    accountCode = rule.vatAccountCode,
-                                    accountName = rule.vatAccountName,
+                                    accountCode = resolvedVatCode,
+                                    accountName = resolvedVatName,
                                     debitKrw = vat,
                                     creditKrw = 0L,
                                     supplyAmountKrw = null,
                                     vatAmountKrw = null,
                                 )
+                                voucherDidSplitVat = true
                             } else if (cur.creditKrw > 0L && cur.debitKrw == 0L) {
+                                // G4-M04(b): Default credit-side VAT splits to output VAT (`25500 부가세예수금`) and reject input-VAT accounts!
+                                val resolvedVatCode = rule.vatAccountCode ?: "25500"
+                                val resolvedVatName = rule.vatAccountName?.ifBlank { null }
+                                    ?: if (resolvedVatCode == "25500") "부가세예수금" else resolvedVatCode
+                                if (isVatInputAccount(resolvedVatCode, resolvedVatName)) {
+                                    throw OnboardingError(
+                                        "ERR_RULE_REPLY_INVALID_VAT_DIRECTION",
+                                        "Credit-side VAT split in voucher '$voucherNo' cannot post to input-VAT account '$resolvedVatCode' (rule=${rule.ruleId})",
+                                    )
+                                }
                                 val gross = cur.creditKrw
                                 val vat = gross / 11L
                                 if (vat <= 0L) {
@@ -360,13 +409,14 @@ object RuleReplyCompiler {
                                 )
                                 // M-03 & G2-M10: Copy emitted VAT leg from `cur` and clear supplyAmountKrw + vatAmountKrw.
                                 splitEmittedVat = baseForVat.copy(
-                                    accountCode = rule.vatAccountCode,
-                                    accountName = rule.vatAccountName,
+                                    accountCode = resolvedVatCode,
+                                    accountName = resolvedVatName,
                                     debitKrw = 0L,
                                     creditKrw = vat,
                                     supplyAmountKrw = null,
                                     vatAmountKrw = null,
                                 )
+                                voucherDidSplitVat = true
                             } else {
                                 throw OnboardingError(
                                     "ERR_RULE_REPLY_CANNOT_SPLIT_LINE",
@@ -507,8 +557,8 @@ class RuleReplyBatchService(
                         "target_counterparty_code" to (r.targetCounterpartyCode ?: ""),
                         "target_cost_center" to (r.targetCostCenter ?: ""),
                         "target_evidence_type" to (r.targetEvidenceType ?: ""),
-                        "vat_account_code" to r.vatAccountCode,
-                        "vat_account_name" to r.vatAccountName,
+                        "vat_account_code" to (r.vatAccountCode ?: ""),
+                        "vat_account_name" to (r.vatAccountName ?: ""),
                         "ratified_by_seat_id" to r.ratifiedBySeatId,
                         "ratified_at_utc" to r.ratifiedAtUtc.toString(),
                         "manager_reply_note_ko" to r.managerReplyNoteKo,

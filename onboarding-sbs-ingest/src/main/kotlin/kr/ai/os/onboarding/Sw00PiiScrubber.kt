@@ -433,13 +433,15 @@ object Sw00LocalPiiScrubber {
     private val PHONE_REGEX = Regex(
         """(?<!\d)(?:(?:\+?82${PHONE_SEP}(?:\(0?1[016789]\)|0?1[016789])|(?:\(01[016789]\)|01[016789]))${PHONE_SEP}\d{3,4}${PHONE_SEP}\d{4})(?!\d)""",
     )
-    // G3-M01: Korean landline / VoIP phones (02, 031..033, 041..044, 051..055, 061..064, 070) with explicit separators.
+    // G3-M01 & G4-B04(c): Korean landline / VoIP phones (02, 031..033, 041..044, 051..055, 061..064, 070),
+    // allowing optional separator after parenthesized area code e.g. "(02)1234-5678" and "+82-(02)1234-5678".
+    private const val KR_LANDLINE_AREA_CORE = """(?:2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70)"""
     private val LANDLINE_PHONE_REGEX = Regex(
-        """(?<!\d)(?:(?:\+?82${REQUIRED_PHONE_SEP}(?:\(0?(?:2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70)\)|0?(?:2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70))|(?:\(0(?:2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70)\)|0(?:2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70)))${REQUIRED_PHONE_SEP}\d{3,4}${REQUIRED_PHONE_SEP}\d{4})(?!\d)""",
+        """(?<!\d)(?:(?:\+?82${REQUIRED_PHONE_SEP}(?:\(0?$KR_LANDLINE_AREA_CORE\)${PHONE_SEP}|0?$KR_LANDLINE_AREA_CORE${REQUIRED_PHONE_SEP}))|(?:\(0$KR_LANDLINE_AREA_CORE\)${PHONE_SEP}|0$KR_LANDLINE_AREA_CORE${REQUIRED_PHONE_SEP}))\d{3,4}${REQUIRED_PHONE_SEP}\d{4}(?!\d)""",
     )
-    // G3-M01: 16-digit payment card PAN (4-4-4-4 grouped or compact 16 digits; strictly Luhn + IIN verified).
+    // G3-M01 & G4-B04(c): 15/16/19-digit payment card PAN (4-4-4-4-3, 6-13, 4-4-4-4, 4-6-5 Amex, or compact 15/16/19 digits; Luhn + IIN verified).
     private val CARD_PAN_REGEX = Regex(
-        """(?<!\d)((?:\d{4}$PII_SEP){3}\d{4}|\d{16})(?!\d)""",
+        """(?<!\d)((?:\d{4}$PII_SEP){4}\d{3}|\d{6}$PII_SEP\d{13}|(?:\d{4}$PII_SEP){3}\d{4}|\d{4}$PII_SEP\d{6}$PII_SEP\d{5}|\d{19}|\d{16}|\d{15})(?!\d)""",
     )
 
     // Hyphenated, en/em-dash, or whitespace-separated Korean bank account numbers (11..15 digits, 3-4 groups or 2 groups).
@@ -465,7 +467,9 @@ object Sw00LocalPiiScrubber {
         """(?<!\d)(\d{11,15})(?:\.0+)?(?!\d)""",
     )
 
-    private val BIZ_NO_REGEX = Regex("""(?<!\d)(\d{3})$PII_SEP(\d{2})$PII_SEP(\d{5})(?!\d)""")
+    // G4-B04(c): Support hyphen, dash, whitespace, AND dotted Korean BizNos ("123.45.12344" — 3-2-5 digits never collides with 4-2-2 ISO dates).
+    private const val BIZ_NO_SEP = """(?:$PII_SEP|[\s\u00A0]*\.[\s\u00A0]*)"""
+    private val BIZ_NO_REGEX = Regex("""(?<!\d)(\d{3})$BIZ_NO_SEP(\d{2})$BIZ_NO_SEP(\d{5})(?!\d)""")
     private val BIZ_NO_COMPACT_REGEX = Regex("""(?<!\d)(\d{3})(\d{2})(\d{5})(?:\.0+)?(?!\d)""")
     private val BIZ_NO_LABELED_CUES = listOf("사업자", "bizno", "biz_no", "tax_id", "등록번호", "공급자", "거래처")
 
@@ -476,6 +480,10 @@ object Sw00LocalPiiScrubber {
         "전표번호", "승인번호", "세금계산서", "송장", "주문번호", "발주번호", "거래번호", "계산서번호",
         "invoice", "slip", "serial", "voucher", "order_no", "orderno", "issue_id", "issueid",
         "doc_no", "docno", "tx_id", "txid", "tax_invoice", "ref_no", "refno",
+    )
+    // G4-B03: Card/PAN column classification takes precedence over MONEY_COLUMN_KEYWORDS so "Credit Card Number" is NEVER treated as a money column!
+    private val CARD_PAN_COLUMN_KEYWORDS = listOf(
+        "card", "카드", "pan", "신용카드", "법인카드번호", "카드번호", "card_no", "cardno", "card_number", "cardnumber",
     )
     private val MONEY_COLUMN_KEYWORDS = listOf(
         "차변", "대변", "금액", "공급가액", "부가세", "세액", "잔액", "단가", "수량",
@@ -501,9 +509,30 @@ object Sw00LocalPiiScrubber {
         """[\p{L}\p{N}._%+-]+""" + "\u0040" + """[\p{L}\p{N}.-]+\.[\p{L}]{2,}""",
     )
 
-    private val ROLE_INLINE_NAME_REGEX = Regex(
-        """(대표자|담당자|작성자|승인자|결재자|기안자|지급자|수령인|수취인|입금자|출금자|신청자|요청자|사용자|예금주|성명|개인사업자|대표)\s*[:：(\s]?\s*([가-힣]{2,4})(?=(?:님|씨|과장|대리|부장|팀장|이사|대표)?[()\s,;/|·]|$)""",
+    // G4-B04(b): Expand ROLE_INLINE_NAME_REGEX to sentence punctuation (`.`, `,`, `;`, `)`) + honorifics/particles
+    // for 2..4-char names (`담당자: 이수. 담당자: 김하늘빛님.`) while excluding standalone corporate titles (`대표이사 결재 완료`).
+    private val ROLE_INLINE_NON_NAME_WORDS = setOf(
+        "이사", "사장", "회장", "부사장", "전무", "상무", "부장", "팀장", "과장", "대리", "주임", "사원",
+        "직원", "임원", "감사", "대표", "차장", "실장", "본부장", "지점장", "공장장", "법인", "개인",
+        "없음", "미정", "공란", "확인", "완료", "결재", "승인", "담당", "작성", "요청", "신청", "지급",
+        "정산", "처리", "변경", "삭제", "추가", "등록", "조회", "출력", "기타", "전체", "해당", "본인",
+        "직접", "외부", "내부", "회사", "부서", "거래", "계좌", "카드", "현금", "은행", "세무", "회계",
+        "재무", "인사", "총무", "영업", "생산", "구매", "개발", "관리", "운영", "기획", "법무", "물류",
+        "품질", "자금", "번호", "명단", "목록", "내역", "서명", "날인", "직인", "인감",
     )
+    private const val ROLE_INLINE_HONORIFICS = "님|씨|과장|대리|부장|팀장|이사|대표|주임|사원|차장|상무|전무"
+    private const val ROLE_INLINE_PARTICLES = "의|을|를|은|는|이|가|과|와|에|께|에게"
+    private val ROLE_INLINE_NAME_REGEX = Regex(
+        """(?<![가-힣])(대표이사|대표자|담당자|작성자|승인자|결재자|기안자|지급자|수령인|수취인|입금자|출금자|신청자|요청자|사용자|예금주|성명|개인사업자|대표)(\s*[:：(\s]?\s*)(?:([가-힣]{2,4}?)(?=(?:$ROLE_INLINE_HONORIFICS)(?:[^가-힣]|$))|([가-힣]{2,4})(?=(?:$ROLE_INLINE_PARTICLES)?(?:[^가-힣]|$)))""",
+    )
+    private fun extractRoleInlineNameCandidate(m: MatchResult): String? {
+        val cand = m.groupValues[3].ifEmpty { m.groupValues[4] }
+        if (cand.isEmpty()) return null
+        if (cand in ACCOUNTING_NOUN_PROTECTLIST || cand in ROLE_INLINE_NON_NAME_WORDS) return null
+        val fullTrim = m.value.trim()
+        if (fullTrim in ACCOUNTING_NOUN_PROTECTLIST) return null
+        return cand
+    }
 
     // High-coverage Korean surname family set (>99.5% of Korean population + all first syllables of KR_DOUBLE_SURNAMES: 독/동/사, G3-B05(e)).
     private const val KR_SURNAME_CLASS =
@@ -526,8 +555,9 @@ object Sw00LocalPiiScrubber {
     private val SPACED_KOREAN_NAME_2_2_REGEX = Regex(
         """(?<![가-힣])($KR_DOUBLE_SURNAMES_PATTERN)[\s\u00A0]+([가-힣]{2})(?=(?:님|씨|과장|대리|부장|팀장|이사|대표|주임|사원|차장|상무|전무|의|을|를|은|는|이|가|과|와|에|께|에게)?(?:[^가-힣]|$))""",
     )
+    // G4-B01: Wrap KR_DOUBLE_SURNAMES_PATTERN in a non-capturing group so ALL 12 double surnames bind to [가-힣]{2}!
     private val BARE_DOUBLE_SURNAME_4CHAR_NAME_REGEX = Regex(
-        """(?<![가-힣])($KR_DOUBLE_SURNAMES_PATTERN[가-힣]{2})(?=(?:의|을|를|은|는|이|가|과|와|에|께|에게|님|씨)?(?:[^가-힣]|$))""",
+        """(?<![가-힣])((?:$KR_DOUBLE_SURNAMES_PATTERN)[가-힣]{2})(?=(?:의|을|를|은|는|이|가|과|와|에|께|에게|님|씨)?(?:[^가-힣]|$))""",
     )
     private val HONORIFIC_KOREAN_NAME_REGEX = Regex(
         """(?<![가-힣])([$KR_SURNAME_CLASS][가-힣]{1,2})[\s\u00A0]*(?=님|씨|과장|대리|부장|팀장|이사|대표|주임|사원|차장|상무|전무|에게|께)""",
@@ -946,10 +976,10 @@ object Sw00LocalPiiScrubber {
         }
         assertZeroPiiInProfileId(c.discoveredProfileId)
 
-        // M-10: Authenticate scrubbedOutputSha256, certificateSha256, fingerprint seal, and verifier-held MAC
-        // STRICTLY BEFORE any ZIP decompression, XML DOM parse, or CSV/TSV parse!
+        // M-10 & G4-m03: Authenticate scrubbedOutputSha256 (constant-time), certificateSha256, fingerprint seal,
+        // and verifier-held MAC STRICTLY BEFORE any ZIP decompression, XML DOM parse, or CSV/TSV parse!
         val actualOutputSha = CanonicalJson.sha256Tagged(artifact.scrubbedBytes)
-        if (actualOutputSha != c.scrubbedOutputSha256) {
+        if (!constantTimeEquals(actualOutputSha, c.scrubbedOutputSha256)) {
             throw OnboardingError(
                 "ERR_SW00_CERT_TAMPER_DETECTED",
                 "Scrubbed artifact SHA-256 mismatch against ZeroPiiCertificate",
@@ -1302,7 +1332,7 @@ object Sw00LocalPiiScrubber {
     }
 
     internal fun isValidLuhn(digits: String): Boolean {
-        if (digits.length !in 15..16 || !digits.all { it.isDigit() }) return false
+        if (digits.length !in 15..19 || !digits.all { it.isDigit() }) return false
         var sum = 0
         var dbl = false
         for (i in digits.length - 1 downTo 0) {
@@ -1326,10 +1356,11 @@ object Sw00LocalPiiScrubber {
         isSerialColumn: Boolean,
     ): Boolean {
         val digits = matched.filter { it.isDigit() }
-        if (digits.length != 16) return false
+        // G4-B04(c): Support valid Luhn 15/16/19-digit PANs (Amex 15d, Visa/MC/UnionPay 16d/19d).
+        if (digits.length !in setOf(15, 16, 19)) return false
         if (digits[0] !in setOf('3', '4', '5', '6', '9')) return false
         if (!isValidLuhn(digits)) return false
-        val isGrouped = matched.length > 16
+        val isGrouped = matched.length > digits.length
         if (!isGrouped) {
             if (isMoneyColumn || isSerialColumn) return false
             if (hasImmediateSerialPrefix(fullText, matchStart)) return false
@@ -1452,7 +1483,11 @@ object Sw00LocalPiiScrubber {
             }
             when {
                 cpType == Character.SPACE_SEPARATOR.toInt() -> sb.append(' ')
-                cp in 0xFF10..0xFF19 -> sb.append((cp - 0xFF10 + '0'.code).toChar())
+                // G4-B04(a): Fold ALL Unicode Decimal Digit Number (Nd) code points (Arabic-Indic ٠-٩, Math Bold 𝟎-𝟗, fullwidth ０-９) to ASCII '0'..'9'.
+                cpType == Character.DECIMAL_DIGIT_NUMBER.toInt() -> {
+                    val d = Character.digit(cp, 10)
+                    if (d in 0..9) sb.append(('0'.code + d).toChar()) else sb.appendCodePoint(cp)
+                }
                 cp in 0xFF21..0xFF3A -> sb.append((cp - 0xFF21 + 'A'.code).toChar())
                 cp in 0xFF41..0xFF5A -> sb.append((cp - 0xFF41 + 'a'.code).toChar())
                 cp == 0xFF3F -> sb.append('_')
@@ -1649,7 +1684,7 @@ object Sw00LocalPiiScrubber {
     }
 
     private fun isLedgerOrLookupHeaderRow(row: List<String>): Boolean {
-        val trimmed = row.map { CanonicalJson.normalizeNfc(it).trim() }
+        val trimmed = row.map { foldFullWidthAscii(it).trim() }
         if (trimmed.count { it.isNotEmpty() } < 2) return false
         if (isBannerMetadataRow(trimmed)) return false
         val joined = trimmed.joinToString(" ").lowercase()
@@ -1661,7 +1696,7 @@ object Sw00LocalPiiScrubber {
         // Secondary lookup tables (vendor/bank/staff sheets) without ledger columns: require clean short column names.
         val hasPersonOrBankCol = trimmed.any { col ->
             col.length <= 20 && !col.contains(':') &&
-                (PERSON_COLUMN_KEYWORDS.any { col.lowercase().contains(it) } || BANK_COLUMN_KEYWORDS.any { col.lowercase().contains(it) })
+                (isPersonColumnName(col) || isBankColumnName(col))
         }
         return hasPersonOrBankCol && trimmed.count { it.isNotEmpty() && !it.contains(':') } >= 2
     }
@@ -2061,23 +2096,41 @@ object Sw00LocalPiiScrubber {
         val accountOrEvidenceCols: Set<String> = emptySet(),
     )
 
+    private fun isPersonColumnName(name: String): Boolean {
+        val lower = foldFullWidthAscii(name).trim().lowercase()
+        return PERSON_COLUMN_KEYWORDS.any { lower.contains(it) }
+    }
+
+    private fun isBankColumnName(name: String): Boolean {
+        val lower = foldFullWidthAscii(name).trim().lowercase()
+        return BANK_COLUMN_KEYWORDS.any { lower.contains(it) } && !isBankTxRefColumnName(lower)
+    }
+
+    private fun isCardColumnName(name: String): Boolean {
+        val lower = foldFullWidthAscii(name).trim().lowercase()
+        return CARD_PAN_COLUMN_KEYWORDS.any { lower.contains(it) }
+    }
+
     private fun isMoneyColumnName(name: String): Boolean {
-        val lower = name.lowercase()
+        // G4-B03 & G4-M02(b): Fold full-width headers first AND classify card/PAN columns BEFORE money columns
+        // so "Credit Card Number" is NEVER treated as a money column!
+        val lower = foldFullWidthAscii(name).trim().lowercase()
+        if (CARD_PAN_COLUMN_KEYWORDS.any { lower.contains(it) }) return false
         return MONEY_COLUMN_KEYWORDS.any { lower.contains(it) }
     }
 
     private fun isSerialColumnName(name: String): Boolean {
-        val lower = name.lowercase()
+        val lower = foldFullWidthAscii(name).trim().lowercase()
         return SERIAL_COLUMN_KEYWORDS.any { lower.contains(it) }
     }
 
     private fun isBankTxRefColumnName(name: String): Boolean {
-        val lower = name.lowercase()
+        val lower = foldFullWidthAscii(name).trim().lowercase()
         return BANK_TX_REF_COLUMN_KEYWORDS.any { lower.contains(it) }
     }
 
     private fun isAccountOrEvidenceColumnName(name: String): Boolean {
-        val lower = name.lowercase()
+        val lower = foldFullWidthAscii(name).trim().lowercase()
         return ACCOUNT_OR_EVIDENCE_COLUMN_KEYWORDS.any { lower.contains(it) }
     }
 
@@ -2107,10 +2160,10 @@ object Sw00LocalPiiScrubber {
         val headerIdx = findTabularHeaderRowIndex(parsedRows, includeSmallLookup = true)
         val headers = if (headerIdx >= 0) parsedRows[headerIdx] else emptyList()
         val personCols = headers.mapIndexedNotNull { idx, h ->
-            if (PERSON_COLUMN_KEYWORDS.any { h.lowercase().contains(it) }) idx else null
+            if (isPersonColumnName(h)) idx else null
         }.toSet()
         val bankCols = headers.mapIndexedNotNull { idx, h ->
-            if (BANK_COLUMN_KEYWORDS.any { h.lowercase().contains(it) } && !isBankTxRefColumnName(h)) idx else null
+            if (isBankColumnName(h)) idx else null
         }.toSet()
         val bankTxRefCols = headers.mapIndexedNotNull { idx, h ->
             if (isBankTxRefColumnName(h)) idx else null
@@ -2221,9 +2274,12 @@ object Sw00LocalPiiScrubber {
                 val cells = rowEl.getElementsByTagNameNS("*", "c")
                 val rowValues = linkedMapOf<String, String>()
                 val ordered = ArrayList<String>(cells.length)
+                var nextColIdx = 0
                 for (cIdx in 0 until cells.length) {
                     val c = cells.item(cIdx) as Element
-                    val colLetter = c.getAttribute("r").takeWhile { it.isLetter() }.ifEmpty { columnIndexToLetters(cIdx) }
+                    // G4-B02: Resolve sparse XLSX <c> cells omitting `r` using prevColIdx + 1 identically to Sw00ErpNormalizer!
+                    val (colLetter, updatedNext) = resolveXlsxCellColLetter(c, nextColIdx)
+                    nextColIdx = updatedNext
                     val txt = readCellDisplayText(c, sharedStrings)
                     if (txt.isNotEmpty()) rowValues[colLetter] = txt
                     ordered.add(txt)
@@ -2233,8 +2289,8 @@ object Sw00LocalPiiScrubber {
             }
             val headerRowIdx = findTabularHeaderRowIndex(rowOrderedLists, includeSmallLookup = true)
             val headerMap = if (headerRowIdx >= 0) rowMaps[headerRowIdx] else emptyMap()
-            val personCols = headerMap.filterValues { h -> PERSON_COLUMN_KEYWORDS.any { h.lowercase().contains(it) } }.keys
-            val bankCols = headerMap.filterValues { h -> BANK_COLUMN_KEYWORDS.any { h.lowercase().contains(it) } && !isBankTxRefColumnName(h) }.keys
+            val personCols = headerMap.filterValues { isPersonColumnName(it) }.keys
+            val bankCols = headerMap.filterValues { isBankColumnName(it) }.keys
             val bankTxRefCols = headerMap.filterValues { isBankTxRefColumnName(it) }.keys
             val moneyCols = headerMap.filterValues { isMoneyColumnName(it) }.keys
             val serialCols = headerMap.filterValues { isSerialColumnName(it) }.keys
@@ -2254,10 +2310,13 @@ object Sw00LocalPiiScrubber {
                 val isData = headerRowIdx >= 0 && rIdx > headerRowIdx
                 val rowEl = rows.item(rIdx) as Element
                 val cells = rowEl.getElementsByTagNameNS("*", "c")
+                var nextColIdx = 0
                 for (cIdx in 0 until cells.length) {
                     val c = cells.item(cIdx) as Element
+                    // G4-B02: Advance nextColIdx BEFORE skipping non-sharedString cells so sparse `<c t="s">` resolves identically!
+                    val (colLetter, updatedNext) = resolveXlsxCellColLetter(c, nextColIdx)
+                    nextColIdx = updatedNext
                     if (c.getAttribute("t") != "s") continue
-                    val colLetter = c.getAttribute("r").takeWhile { it.isLetter() }.ifEmpty { columnIndexToLetters(cIdx) }
                     val ssIdx = findChildElementText(c, "v")?.trim()?.toIntOrNull() ?: continue
                     if (isHeader) usedInHeader.add(ssIdx) else usedInNonHeader.add(ssIdx)
                     if (isData && colLetter in moneyCols) usedInMoney.add(ssIdx) else usedInNonMoney.add(ssIdx)
@@ -3108,9 +3167,10 @@ object Sw00LocalPiiScrubber {
         }
     }
 
-    // G3-B05(b): Support full Unicode letters (\p{L}, e.g. Élodie) and apostrophes (curly apostrophes normalized to ' by foldFullWidthAscii).
-    private val PERSON_NAME_ONLY_CHARS_REGEX = Regex("""^[\p{L}\s\u00A0.'-]+$""")
+    // G3-B05(b) & G4-M02(a): Support full Unicode letters (\p{L}, e.g. Élodie), commas ("Doe, John"), and apostrophes.
+    private val PERSON_NAME_ONLY_CHARS_REGEX = Regex("""^[\p{L}\s\u00A0.,'-]+$""")
     private val NON_HANGUL_LETTER_WORD_REGEX = Regex("""[\p{L}&&[^가-힣]][\p{L}.'\-&&[^가-힣]]{0,30}""")
+    private val COMMA_SPACE_GAP_REGEX = Regex("""^[\s\u00A0]*,[\s\u00A0]+$""")
 
     private fun isPersonXmlTag(tag: String): Boolean {
         val lower = tag.lowercase()
@@ -3153,7 +3213,22 @@ object Sw00LocalPiiScrubber {
         if (latinNames.isEmpty()) return null
         val alternation = latinNames.mapNotNull { name ->
             val parts = name.trim().split(WHITESPACE_SPLIT_REGEX).filter { it.isNotEmpty() }
-            if (parts.isEmpty()) null else parts.joinToString("""[\s\u00A0]+""") { Regex.escape(it) }
+            if (parts.isEmpty()) {
+                null
+            } else {
+                val sb = StringBuilder()
+                for (idx in parts.indices) {
+                    val part = parts[idx]
+                    if (idx > 0) sb.append("""[\s\u00A0]+""")
+                    if (part.endsWith(",") && part.length > 1) {
+                        sb.append(Regex.escape(part.dropLast(1)))
+                        sb.append("""[\s\u00A0]*,""")
+                    } else {
+                        sb.append(Regex.escape(part))
+                    }
+                }
+                sb.toString()
+            }
         }.joinToString("|")
         if (alternation.isEmpty()) return null
         return Regex("""(?iu)(?<![\p{L}\p{N}])(?:$alternation)(?![\p{L}\p{N}])""")
@@ -3254,10 +3329,19 @@ object Sw00LocalPiiScrubber {
             trimmed.any { it.isLetter() } &&
             trimmed !in ACCOUNTING_NOUN_PROTECTLIST
         ) {
-            // B-05: Harvest Latin and mixed-script personal names from declared person columns/tags.
-            val norm = trimmed.replace(Regex("""[\s\u00A0]+"""), " ").lowercase()
+            // B-05 & G4-M02(a): Harvest Latin & mixed-script personal names (including "Doe, John" -> "doe, john" + "john doe").
+            val norm = trimmed.replace(Regex("""[\s\u00A0]+"""), " ").replace(Regex("""\s*,\s*"""), ", ").lowercase()
             if (norm.length in 2..80) {
                 harvestedNames.add(norm)
+                if (norm.contains(", ")) {
+                    val commaParts = norm.split(", ").map { it.trim() }.filter { it.isNotEmpty() }
+                    if (commaParts.size == 2) {
+                        val flipped = "${commaParts[1]} ${commaParts[0]}"
+                        if (flipped.length in 2..80) harvestedNames.add(flipped)
+                        val spaced = "${commaParts[0]} ${commaParts[1]}"
+                        if (spaced.length in 2..80) harvestedNames.add(spaced)
+                    }
+                }
             }
         }
     }
@@ -3289,7 +3373,8 @@ object Sw00LocalPiiScrubber {
             }
         }
         for (m in ROLE_INLINE_NAME_REGEX.findAll(folded)) {
-            harvestPersonCandidate(m.groupValues[2], harvestedNames)
+            val cand = extractRoleInlineNameCandidate(m)
+            if (cand != null) harvestPersonCandidate(cand, harvestedNames)
         }
         for (m in SPACED_KOREAN_NAME_1_1_1_REGEX.findAll(folded)) {
             val compact = m.groupValues[1] + m.groupValues[2] + m.groupValues[3]
@@ -3498,11 +3583,12 @@ object Sw00LocalPiiScrubber {
             tokenize("EMAIL", m.value.lowercase(), localSalt)
         }
 
-        // 4b. 16-digit payment card PANs (Luhn + IIN verified — G3-M01).
+        // 4b. 15/16/19-digit payment card PANs (Luhn + IIN verified — G3-M01 & G4-B04(c)).
         val panSnap = text
         text = CARD_PAN_REGEX.replace(text) { m ->
-            if (isLikelyCardPan(m.value, panSnap, m.range.first, m.range.last + 1, isMoneyColumn, isSerialColumn)) {
-                val digits = m.value.filter { it.isDigit() }
+            val digits = m.value.filter { it.isDigit() }
+            val skipAsBank15 = digits.length == 15 && m.value.length == 15 && (isBankColumn || digits in harvestedBankDigits)
+            if (!skipAsBank15 && isLikelyCardPan(m.value, panSnap, m.range.first, m.range.last + 1, isMoneyColumn, isSerialColumn)) {
                 counts["CARD_PAN"] = (counts["CARD_PAN"] ?: 0) + 1
                 tokenize("CARD", digits, localSalt)
             } else {
@@ -3652,10 +3738,20 @@ object Sw00LocalPiiScrubber {
                 val normKey = if (BARE_KOREAN_NAME_REGEX.matches(compactPerson) && compactPerson !in ACCOUNTING_NOUN_PROTECTLIST) {
                     compactPerson
                 } else {
-                    trimmedPerson.replace(Regex("""[\s\u00A0]+"""), " ").lowercase()
+                    trimmedPerson.replace(Regex("""[\s\u00A0]+"""), " ").replace(Regex("""\s*,\s*"""), ", ").lowercase()
                 }
                 counts["PERSON_NAME"] = (counts["PERSON_NAME"] ?: 0) + 1
                 return tokenize("PERSON", normKey, localSalt)
+            }
+        }
+        // G4-B04(b): Directly scrub role-inline Korean names (2..4 chars with punctuation/honorifics) inside scrubSingleCell too!
+        text = ROLE_INLINE_NAME_REGEX.replace(text) { m ->
+            val cand = extractRoleInlineNameCandidate(m)
+            if (cand == null) {
+                m.value
+            } else {
+                counts["PERSON_NAME"] = (counts["PERSON_NAME"] ?: 0) + 1
+                "${m.groupValues[1]}${m.groupValues[2]}${tokenize("PERSON", cand, localSalt)}"
             }
         }
         text = SPACED_KOREAN_NAME_1_1_1_REGEX.replace(text) { m ->
@@ -3732,7 +3828,7 @@ object Sw00LocalPiiScrubber {
             val effectiveLatinRegex = harvestedLatinRegex ?: buildHarvestedLatinNameRegex(harvestedNames)
             if (effectiveLatinRegex != null) {
                 text = effectiveLatinRegex.replace(text) { m ->
-                    val normKey = m.value.trim().replace(WHITESPACE_SPLIT_REGEX, " ").lowercase()
+                    val normKey = m.value.trim().replace(WHITESPACE_SPLIT_REGEX, " ").replace(Regex("""\s*,\s*"""), ", ").lowercase()
                     counts["PERSON_NAME"] = (counts["PERSON_NAME"] ?: 0) + 1
                     tokenize("PERSON", normKey, localSalt)
                 }
@@ -3826,9 +3922,12 @@ object Sw00LocalPiiScrubber {
             val rowEl = rows.item(rIdx) as Element
             val cells = rowEl.getElementsByTagNameNS("*", "c")
             val rowValues = linkedMapOf<String, String>()
+            var nextColIdx = 0
             for (cIdx in 0 until cells.length) {
                 val c = cells.item(cIdx) as Element
-                val colLetter = c.getAttribute("r").takeWhile { it.isLetter() }.ifEmpty { columnIndexToLetters(cIdx) }
+                // G4-B02: Track prevColIdx + 1 for sparse XLSX <c> cells omitting `r`.
+                val (colLetter, updatedNext) = resolveXlsxCellColLetter(c, nextColIdx)
+                nextColIdx = updatedNext
                 val txt = readCellDisplayText(c, sharedStrings)
                 if (txt.isNotEmpty()) {
                     rowValues[colLetter] = txt
@@ -4227,9 +4326,12 @@ object Sw00LocalPiiScrubber {
             val isDataRow = hints.headerRowIdx >= 0 && rIdx > hints.headerRowIdx
             val rowEl = rows.item(rIdx) as Element
             val cells = rowEl.getElementsByTagNameNS("*", "c")
+            var nextColIdx = 0
             for (cIdx in 0 until cells.length) {
                 val c = cells.item(cIdx) as Element
-                val colLetter = c.getAttribute("r").takeWhile { it.isLetter() }.ifEmpty { columnIndexToLetters(cIdx) }
+                // G4-B02: Track prevColIdx + 1 for sparse XLSX <c> cells omitting `r`.
+                val (colLetter, updatedNext) = resolveXlsxCellColLetter(c, nextColIdx)
+                nextColIdx = updatedNext
                 val isBankCol = isDataRow && colLetter in hints.bankCols
                 val isBankTxRefCol = isDataRow && colLetter in hints.bankTxRefCols
                 val isPersonCol = isDataRow && colLetter in hints.personCols
@@ -4992,8 +5094,7 @@ object Sw00LocalPiiScrubber {
             }
         }
         for (m in ROLE_INLINE_NAME_REGEX.findAll(folded)) {
-            val candName = m.groupValues[2]
-            if (candName !in ACCOUNTING_NOUN_PROTECTLIST) {
+            if (extractRoleInlineNameCandidate(m) != null) {
                 leaks.add("$location:ROLE_INLINE_NAME")
                 break
             }
@@ -5153,22 +5254,27 @@ object Sw00LocalPiiScrubber {
                     break
                 }
             }
-            // G2-B06, G3-B05(b) & G3-M01(b): Match full harvested Unicode non-Hangul phrase lengths (up to 12 words / 80 chars)
-            // strictly within whitespace-contiguous word segments so non-whitespace separators (`ALPHA/2025/BETA`) NEVER false-match `Alpha Beta`!
+            // G2-B06, G3-B05(b), G3-M01(b) & G4-M02(a): Match full harvested Unicode non-Hangul phrase lengths
+            // (up to 12 words / 80 chars) across whitespace OR ", " separators (matching "Doe, John") while breaking on
+            // non-whitespace/non-comma delimiters (`ALPHA/2025/BETA` NEVER false-matches `Alpha Beta`!).
             val wordMatches = NON_HANGUL_LETTER_WORD_REGEX.findAll(folded).toList()
             if (wordMatches.isNotEmpty()) {
-                val segments = mutableListOf<MutableList<String>>()
-                var currentSeg = mutableListOf(wordMatches[0].value.lowercase())
+                val segments = mutableListOf<MutableList<Pair<String, String>>>()
+                var currentSeg = mutableListOf(wordMatches[0].value.lowercase() to "")
                 segments.add(currentSeg)
                 for (idx in 1 until wordMatches.size) {
                     val prev = wordMatches[idx - 1]
                     val curr = wordMatches[idx]
                     val gap = folded.substring(prev.range.last + 1, curr.range.first)
-                    if (gap.isNotEmpty() && gap.all { it.isWhitespace() || it == '\u00A0' }) {
-                        currentSeg.add(curr.value.lowercase())
-                    } else {
-                        currentSeg = mutableListOf(curr.value.lowercase())
-                        segments.add(currentSeg)
+                    when {
+                        gap.isNotEmpty() && gap.all { it.isWhitespace() || it == '\u00A0' } ->
+                            currentSeg.add(curr.value.lowercase() to " ")
+                        COMMA_SPACE_GAP_REGEX.matches(gap) ->
+                            currentSeg.add(curr.value.lowercase() to ", ")
+                        else -> {
+                            currentSeg = mutableListOf(curr.value.lowercase() to "")
+                            segments.add(currentSeg)
+                        }
                     }
                 }
                 latinFp@ for (seg in segments) {
@@ -5177,8 +5283,9 @@ object Sw00LocalPiiScrubber {
                         val phraseBuf = StringBuilder()
                         for (span in 1..maxSpan) {
                             if (i + span > seg.size) break
-                            if (span > 1) phraseBuf.append(' ')
-                            phraseBuf.append(seg[i + span - 1])
+                            val (word, sepBefore) = seg[i + span - 1]
+                            if (span > 1) phraseBuf.append(sepBefore)
+                            phraseBuf.append(word)
                             if (phraseBuf.length > 80) break
                             val phrase = phraseBuf.toString()
                             if (phrase.length >= 2 && computeLeakFingerprint(leakFingerprintKey, "NAME", phrase) in harvestedLeakFingerprints) {
@@ -5302,7 +5409,7 @@ object Sw00LocalPiiScrubber {
                 val headerIdx = findTabularHeaderRowIndex(rows, includeSmallLookup = true)
                 val headers = if (headerIdx >= 0) rows[headerIdx] else emptyList()
                 val personCols = headers.mapIndexedNotNull { idx, h ->
-                    if (PERSON_COLUMN_KEYWORDS.any { h.lowercase().contains(it) }) idx else null
+                    if (isPersonColumnName(h)) idx else null
                 }.toSet()
                 val moneyCols = headers.mapIndexedNotNull { idx, h -> if (isMoneyColumnName(h)) idx else null }.toSet()
                 val serialCols = headers.mapIndexedNotNull { idx, h -> if (isSerialColumnName(h)) idx else null }.toSet()
@@ -5441,9 +5548,12 @@ object Sw00LocalPiiScrubber {
                                 val isData = hints.headerRowIdx >= 0 && rIdx > hints.headerRowIdx
                                 val rowEl = wsRows.item(rIdx) as Element
                                 val cells = rowEl.getElementsByTagNameNS("*", "c")
+                                var nextColIdx = 0
                                 for (cIdx in 0 until cells.length) {
                                     val c = cells.item(cIdx) as Element
-                                    val colL = c.getAttribute("r").takeWhile { it.isLetter() }.ifEmpty { columnIndexToLetters(cIdx) }
+                                    // G4-B02: Track prevColIdx + 1 identically to Sw00ErpNormalizer for sparse XLSX `<c>` cells!
+                                    val (colL, updatedNext) = resolveXlsxCellColLetter(c, nextColIdx)
+                                    nextColIdx = updatedNext
                                     val isMoneyCell = isData && colL in hints.moneyCols
                                     val isSerialCell = isData && colL in hints.serialCols
                                     val isBankTxRefCell = isData && colL in hints.bankTxRefCols
@@ -5669,6 +5779,28 @@ object Sw00LocalPiiScrubber {
         val tEl = if (ns != null) doc.createElementNS(ns, "t") else doc.createElement("t")
         tEl.textContent = newText
         container.appendChild(tEl)
+    }
+
+    private fun columnLettersToIndex(letters: String): Int {
+        if (letters.isEmpty()) return 0
+        var acc = 0
+        for (ch in letters.uppercase()) {
+            if (ch !in 'A'..'Z') return 0
+            acc = acc * 26 + (ch - 'A' + 1)
+        }
+        return acc - 1
+    }
+
+    private fun resolveXlsxCellColLetter(c: Element, nextColIdx: Int): Pair<String, Int> {
+        val letters = c.getAttribute("r").takeWhile { it.isLetter() }.uppercase()
+        return if (letters.isNotEmpty() && letters.length <= 3 && letters.all { it in 'A'..'Z' }) {
+            val colIdx = columnLettersToIndex(letters)
+            letters to (colIdx + 1)
+        } else if (letters.isNotEmpty()) {
+            letters to (nextColIdx + 1)
+        } else {
+            columnIndexToLetters(nextColIdx) to (nextColIdx + 1)
+        }
     }
 
     private fun columnIndexToLetters(idx: Int): String {

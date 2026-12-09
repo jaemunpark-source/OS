@@ -91,15 +91,49 @@ BEGIN
                     NEW.workflow_code, NEW.amount_krw, NEW.scan_id
                     USING ERRCODE = '23514';
             END IF;
-            -- G3-M08(c): Also forbid nonzero monetary detail_json fields (*_krw / recoverable_krw / amount_krw) on RED/ABSTAIN scans!
-            IF NEW.detail_json IS NOT NULL AND jsonb_typeof(NEW.detail_json) = 'object' THEN
+            -- G3-M08(c) & G4-M01(a): Recursively inspect ALL nested JSONB objects & arrays for nonzero monetary
+            -- fields (*_krw / amount / recoverable / penalty / variance), including scientific & plus-signed strings!
+            IF NEW.detail_json IS NOT NULL THEN
+                WITH RECURSIVE walk(key_name, val) AS (
+                    SELECT NULL::TEXT, NEW.detail_json
+                    UNION ALL
+                    SELECT
+                        CASE
+                            WHEN jsonb_typeof(w.val) = 'object' THEN obj.k
+                            ELSE w.key_name
+                        END,
+                        CASE
+                            WHEN jsonb_typeof(w.val) = 'object' THEN obj.v
+                            ELSE arr.v
+                        END
+                    FROM walk w
+                    LEFT JOIN LATERAL jsonb_each(
+                        CASE WHEN jsonb_typeof(w.val) = 'object' THEN w.val ELSE '{}'::jsonb END
+                    ) AS obj(k, v) ON jsonb_typeof(w.val) = 'object'
+                    LEFT JOIN LATERAL jsonb_array_elements(
+                        CASE WHEN jsonb_typeof(w.val) = 'array' THEN w.val ELSE '[]'::jsonb END
+                    ) AS arr(v) ON jsonb_typeof(w.val) = 'array'
+                    WHERE (jsonb_typeof(w.val) = 'object' AND obj.k IS NOT NULL)
+                       OR (jsonb_typeof(w.val) = 'array' AND arr.v IS NOT NULL)
+                )
                 SELECT EXISTS (
                     SELECT 1
-                      FROM jsonb_each(NEW.detail_json) AS kv(k, v)
-                     WHERE (lower(kv.k) LIKE '%_krw' OR lower(kv.k) IN ('amount', 'recoverable', 'penalty', 'variance'))
+                      FROM walk
+                     WHERE key_name IS NOT NULL
                        AND (
-                           (jsonb_typeof(kv.v) = 'number' AND (kv.v::text)::numeric <> 0)
-                           OR (jsonb_typeof(kv.v) = 'string' AND trim(kv.v #>> '{}') ~ '^-?[0-9]+(\.[0-9]+)?$' AND (trim(kv.v #>> '{}'))::numeric <> 0)
+                           lower(key_name) LIKE '%_krw'
+                           OR lower(key_name) IN ('amount', 'recoverable', 'penalty', 'variance')
+                       )
+                       AND (
+                           (
+                               jsonb_typeof(val) = 'number'
+                               AND NOT (trim(val::text) ~ '^[+-]?(0+(\.0*)?|\.0+)([eE][+-]?[0-9]+)?$')
+                           )
+                           OR (
+                               jsonb_typeof(val) = 'string'
+                               AND trim(val #>> '{}') ~ '^[+-]?([0-9]+(\.[0-9]+)?|\.[0-9]+)([eE][+-]?[0-9]+)?$'
+                               AND NOT (trim(val #>> '{}') ~ '^[+-]?(0+(\.0*)?|\.0+)([eE][+-]?[0-9]+)?$')
+                           )
                        )
                 ) INTO v_has_nonzero_detail;
                 IF v_has_nonzero_detail THEN
@@ -132,8 +166,8 @@ BEGIN
             ADD COLUMN v005_unique_enforced BOOLEAN;
         ALTER TABLE onboarding.sbs_export_batch
             DISABLE TRIGGER trg_sbs_batch_immutable;
-        -- G3-M08(a): Only same-tenant legacy rows matching the outbox's owning entity_id may claim
-        -- v005_unique_enforced = TRUE, so a rogue legacy cross-tenant row can never permanently block the rightful owner.
+        -- G3-M08(a) & G4-M01(b): Only same-tenant, SBS_ERP_FILE-channel, canonically key-matched legacy rows may claim
+        -- v005_unique_enforced = TRUE, so rogue cross-tenant, wrong-channel, or mismatched-key legacy rows never block the rightful owner.
         WITH ranked AS (
             SELECT b.batch_id,
                    ROW_NUMBER() OVER (
@@ -144,6 +178,28 @@ BEGIN
               JOIN public.outbound_dispatch_outbox o
                 ON o.outbox_id = b.outbox_id
                AND o.entity_id = b.entity_id
+               AND o.target_channel = 'SBS_ERP_FILE'
+               AND (
+                   (o.linked_event_id IS NULL AND o.export_batch_key = b.batch_id)
+                   OR (
+                       o.linked_event_id IS NOT NULL
+                       AND o.export_batch_key IN (
+                           b.batch_id,
+                           b.batch_id || '-KEY',
+                           b.batch_id || '-OUTBOX',
+                           b.batch_id || '-OUTBOX-KEY'
+                       )
+                       AND EXISTS (
+                           SELECT 1
+                             FROM public.event e
+                            WHERE e.entity_id = b.entity_id
+                              AND e.event_id = o.linked_event_id
+                              AND regexp_replace(COALESCE(e.payload_json->>'manifest_sha256', ''), '^sha256:', '') <> ''
+                              AND regexp_replace(COALESCE(e.payload_json->>'manifest_sha256', ''), '^sha256:', '') =
+                                  regexp_replace(COALESCE(b.manifest_sha256, ''), '^sha256:', '')
+                       )
+                   )
+               )
              WHERE b.outbox_id IS NOT NULL
         )
         UPDATE onboarding.sbs_export_batch b

@@ -754,21 +754,31 @@ object PlantPayloadNormalizer {
     }
 
     private val KST_ZONE: ZoneId = ZoneId.of("Asia/Seoul")
+    private val DATETIME_WITH_SEP_REGEX = Regex("""^\d{4}-\d{2}-\d{2}[\sTt]\d{2}:\d{2}.*$""")
+    private val COMPACT_TZ_OFFSET_REGEX = Regex("""([+-]\d{2})(\d{2})$""")
 
     private fun parsePlantOccurredDateKst(raw: String, context: String): LocalDate {
         val s = CanonicalJson.normalizeNfc(raw).trim()
         if (s.isEmpty()) {
             throw OnboardingError("ERR_PLANT_INVALID_DATE", "Missing occurred_on/timestamp at $context")
         }
-        if (s.contains('T') || s.contains('t')) {
+        // G3-M04(b) & G4-M03(a): Parse BOTH 'T'-separated AND space-separated ISO-8601 offset timestamps
+        // (e.g. "2026-11-30 23:30:00Z" -> 2026-12-01 KST) into Asia/Seoul local date instead of dropping the offset!
+        if (s.contains('T') || s.contains('t') || DATETIME_WITH_SEP_REGEX.matches(s)) {
+            val withT = if (s.length > 10 && (s[10] == ' ' || s[10] == '\t' || s[10] == 't')) {
+                s.substring(0, 10) + "T" + s.substring(11).trimStart()
+            } else {
+                s
+            }
+            val isoNorm = COMPACT_TZ_OFFSET_REGEX.replace(withT, "$1:$2")
             return try {
-                OffsetDateTime.parse(s).atZoneSameInstant(KST_ZONE).toLocalDate()
+                OffsetDateTime.parse(isoNorm).atZoneSameInstant(KST_ZONE).toLocalDate()
             } catch (_: java.time.format.DateTimeParseException) {
                 try {
-                    Instant.parse(s).atZone(KST_ZONE).toLocalDate()
+                    Instant.parse(isoNorm).atZone(KST_ZONE).toLocalDate()
                 } catch (_: java.time.format.DateTimeParseException) {
                     try {
-                        LocalDateTime.parse(s).toLocalDate()
+                        LocalDateTime.parse(isoNorm).toLocalDate()
                     } catch (ex: java.time.format.DateTimeParseException) {
                         throw OnboardingError("ERR_PLANT_INVALID_DATE", "Invalid ISO-8601 timestamp '$raw' at $context: ${ex.message}")
                     }
@@ -823,8 +833,11 @@ object PlantPayloadNormalizer {
         val out = linkedMapOf<String, String>()
         var explicitScaleRaw: String? = null
         var qtyEmbeddedScaleRaw: String? = null
+        var scrapEmbeddedScaleRaw: String? = null
         val qtyAliasesSeen = mutableListOf<String>()
         val qtyAliasKeys = setOf("qty_minor", "good_qty_minor", "qty")
+        val scrapAliasKeys = setOf("scrap_qty_minor", "scrap_qty")
+        val krwCostKeys = setOf("material_cost_krw", "labor_cost_krw", "overhead_cost_krw", "total_cogs_krw")
 
         val fields = payload.fields()
         while (fields.hasNext()) {
@@ -871,6 +884,18 @@ object PlantPayloadNormalizer {
                     explicitScaleRaw = CanonicalJson.normalizeNfc(vNode.asText()).trim()
                 } else if (normKey in qtyAliasKeys) {
                     qtyEmbeddedScaleRaw = scaleClean
+                } else if (normKey in scrapAliasKeys) {
+                    // G4-M03(b): Capture embedded scale on wrapped scrap_qty_minor to enforce equality with effective unit_scale.
+                    scrapEmbeddedScaleRaw = scaleClean
+                } else if (normKey in krwCostKeys) {
+                    // G4-M03(b): KRW integer cost fields MUST have scale == 0 (never silently drop non-zero scale!).
+                    val costScale = Sw00ErpNormalizer.parseStrictIntegerKrw(scaleClean, "opcua.$normKey.scale")
+                    if (costScale != 0L) {
+                        throw OnboardingError(
+                            "ERR_PLANT_OPCUA_SCALE_CONFLICT",
+                            "OPC-UA KRW cost field '$normKey' must have scale=0, got '$scaleClean'",
+                        )
+                    }
                 }
                 vNode.asText()
             } else {
@@ -885,14 +910,22 @@ object PlantPayloadNormalizer {
             }
             out[normKey] = CanonicalJson.normalizeNfc(valueStr).trim()
         }
-        // CG4 Major #13(b) & G3-M04(a): Reject conflicting explicit `unit_scale` (plain or wrapped) vs embedded `qty.scale`.
-        if (explicitScaleRaw != null && qtyEmbeddedScaleRaw != null) {
-            val expInt = Sw00ErpNormalizer.parseStrictIntegerKrw(explicitScaleRaw, "opcua.explicit_unit_scale")
-            val embInt = Sw00ErpNormalizer.parseStrictIntegerKrw(qtyEmbeddedScaleRaw, "opcua.qty.scale")
-            if (expInt != embInt) {
+        // CG4 Major #13(b), G3-M04(a) & G4-M03(b): Reject conflicting explicit `unit_scale`, `qty.scale`, and `scrap_qty.scale`.
+        val expInt = explicitScaleRaw?.let { Sw00ErpNormalizer.parseStrictIntegerKrw(it, "opcua.explicit_unit_scale") }
+        val embInt = qtyEmbeddedScaleRaw?.let { Sw00ErpNormalizer.parseStrictIntegerKrw(it, "opcua.qty.scale") }
+        if (expInt != null && embInt != null && expInt != embInt) {
+            throw OnboardingError(
+                "ERR_PLANT_OPCUA_SCALE_CONFLICT",
+                "Conflicting OPC-UA scales: unit_scale='$explicitScaleRaw' vs qty.scale='$qtyEmbeddedScaleRaw'",
+            )
+        }
+        val effectiveScaleInt = expInt ?: embInt ?: 0L
+        if (scrapEmbeddedScaleRaw != null) {
+            val scrapScaleInt = Sw00ErpNormalizer.parseStrictIntegerKrw(scrapEmbeddedScaleRaw, "opcua.scrap_qty.scale")
+            if (scrapScaleInt != effectiveScaleInt) {
                 throw OnboardingError(
                     "ERR_PLANT_OPCUA_SCALE_CONFLICT",
-                    "Conflicting OPC-UA scales: unit_scale='$explicitScaleRaw' vs qty.scale='$qtyEmbeddedScaleRaw'",
+                    "Conflicting OPC-UA scrap_qty scale '$scrapEmbeddedScaleRaw' vs effective unit_scale='$effectiveScaleInt'",
                 )
             }
         }
@@ -904,8 +937,13 @@ object PlantPayloadNormalizer {
 
     private fun extractExactQtyAndScale(rec: JsonNode, lineNo: Int): Pair<Long, Short> {
         val qtyScaled = rec["qty_scaled"]
-        if (qtyScaled != null && !qtyScaled.isNull && !qtyScaled.isMissingNode) {
-            if (!qtyScaled.isObject) {
+        val hasQtyScaled = qtyScaled != null && !qtyScaled.isNull && !qtyScaled.isMissingNode
+        val qtyMinorNode = rec["qty_minor"]
+        val hasQtyMinor = qtyMinorNode != null && !qtyMinorNode.isNull && !qtyMinorNode.isMissingNode
+        val unitScaleNode = rec["unit_scale"]
+        val hasUnitScale = unitScaleNode != null && !unitScaleNode.isNull && !unitScaleNode.isMissingNode
+        if (hasQtyScaled) {
+            if (!qtyScaled!!.isObject) {
                 throw OnboardingError("ERR_PLANT_SCHEMA_INVALID", "qty_scaled must be a JSON object at record #$lineNo")
             }
             val vNode = qtyScaled["v"]
@@ -920,6 +958,28 @@ object PlantPayloadNormalizer {
                 parseStrictJsonLongNode(scaleNode, "qty_scaled.scale#$lineNo")
             }
             val s = parseStrictUnitScale(rawScale, "REST record #$lineNo qty_scaled")
+            // G4-M03(c): Reject conflicting REST qty_scaled vs qty_minor / unit_scale when both are supplied!
+            if (hasUnitScale) {
+                val explicitScale = parseStrictUnitScale(
+                    parseStrictJsonLongNode(unitScaleNode!!, "unit_scale#$lineNo"),
+                    "REST record #$lineNo unit_scale",
+                )
+                if (explicitScale != s) {
+                    throw OnboardingError(
+                        "ERR_PLANT_QTY_SCALE_CONFLICT",
+                        "Conflicting qty_scaled.scale=$s vs unit_scale=$explicitScale at REST record #$lineNo",
+                    )
+                }
+            }
+            if (hasQtyMinor) {
+                val explicitQty = parseStrictJsonLongNode(qtyMinorNode!!, "qty_minor#$lineNo")
+                if (explicitQty != v) {
+                    throw OnboardingError(
+                        "ERR_PLANT_QTY_SCALE_CONFLICT",
+                        "Conflicting qty_scaled.v=$v vs qty_minor=$explicitQty at REST record #$lineNo",
+                    )
+                }
+            }
             return v to s
         }
         val qty = extractOptionalLong(rec, "qty_minor", lineNo)
@@ -1021,8 +1081,14 @@ class PlantIngestService(
         request: PlantIngestRequest,
         workflowCode: String = "TX03B_PLANT_STANDARD_COSTING",
     ): PlantIngestResult {
+        // G4-B05: In Firm #1 shadow mode, plant ingest (TX-03b) is UNCONDITIONALLY DISABLED_VERIFIED
+        // regardless of caller-supplied workflowCode (cannot bypass via workflowCode = "P2P_AP_VOUCHER_SHADOW")!
         shadowScope?.let { scope ->
-            Bt05ShadowScopeGate.assertEntityAndWorkflowInScope(scope, listOf(request.entityId), workflowCode)
+            Bt05ShadowScopeGate.assertBranchNotDisabled(
+                scope = scope,
+                branch = DisabledBranchId.BT05_TX03B_PLANT_STANDARD_COSTING,
+                context = "plantIngest format=${request.inputFormat.name} workflow=$workflowCode",
+            )
         }
         val (transportMode, rows) = PlantPayloadNormalizer.normalize(request)
         val payloadSha = CanonicalJson.sha256Tagged(request.payloadBytes)

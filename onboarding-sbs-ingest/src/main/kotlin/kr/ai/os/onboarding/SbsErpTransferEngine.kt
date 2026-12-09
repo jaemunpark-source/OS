@@ -1010,14 +1010,15 @@ object SbsTransferProtocol {
 
         var hasAnyReversalRowsInLog = false
 
-        // CG4 Major #12: Deduplicate repeated identical export rows sharing the SAME erpVoucherNo so a single
-        // posted ERP voucher exported twice NEVER triggers a bogus contra-reversal; flag conflicting same-erpVoucherNo rows.
-        val seenByErpVoucherNo = linkedMapOf<String, Pair<String?, ErpPostingLogRow>>()
+        // CG4 Major #12 & G4-M07(a): Deduplicate repeated identical export rows sharing the SAME (postingDate, erpVoucherNo)
+        // so daily-resetting ERP voucher numbers (e.g. "0001" on Nov 1 & Nov 2) NEVER false-fail as conflicting duplicates!
+        val seenByErpVoucherNo = linkedMapOf<Pair<LocalDate, String>, Pair<String?, ErpPostingLogRow>>()
         for (row in erpPostingLog) {
             val tag = extractShortRefTag(row.externalRef) ?: extractShortRefTag(row.memo)
             val normErpNo = CanonicalJson.normalizeNfc(row.erpVoucherNo).trim()
             if (normErpNo.isNotEmpty()) {
-                val prev = seenByErpVoucherNo[normErpNo]
+                val erpNoKey = row.postingDate to normErpNo
+                val prev = seenByErpVoucherNo[erpNoKey]
                 if (prev != null) {
                     val (prevTag, prevRow) = prev
                     val identical = prevTag == tag &&
@@ -1040,7 +1041,7 @@ object SbsTransferProtocol {
                         continue
                     }
                 }
-                seenByErpVoucherNo[normErpNo] = tag to row
+                seenByErpVoucherNo[erpNoKey] = tag to row
             }
             if (tag == null) {
                 outOfBand.add(row.erpVoucherNo)
@@ -1923,6 +1924,29 @@ class SbsErpTransferService(
                         )
                     }
                     assertOutboxBoundToSbsBatch(revOutboxId, revChannel, revExportKey, revManifest.batchId, revLinkedEventId)
+                    // G4-M07(b): Enforce linked_event_id manifest_sha256 digest match on reversal outboxes identically to initial batches!
+                    if (revLinkedEventId != null) {
+                        val revLinkedRow = tx.queryReadOnly(
+                            sql = "SELECT payload_json->>'manifest_sha256' FROM public.event WHERE entity_id = ? AND event_id = ?",
+                            binder = { ps ->
+                                ps.setString(1, rawReport.entityId.value)
+                                ps.setObject(2, revLinkedEventId)
+                            },
+                            mapper = { rs -> if (rs.next()) Pair(true, rs.getString(1)) else null },
+                        ) ?: throw OnboardingError(
+                            "ERR_OUTBOX_LINKED_EVENT_MISSING",
+                            "Reversal outbox $revOutboxId references missing linked_event_id=$revLinkedEventId",
+                        )
+                        val revLinkedSha = revLinkedRow.second
+                        if (revLinkedSha.isNullOrBlank() ||
+                            revLinkedSha.removePrefix("sha256:") != revManifest.manifestSha256.removePrefix("sha256:")
+                        ) {
+                            throw OnboardingError(
+                                "ERR_BATCH_TAMPER_DETECTED",
+                                "Reversal outbox $revOutboxId linked event manifest_sha256='$revLinkedSha' missing or != '${revManifest.manifestSha256}'",
+                            )
+                        }
+                    }
                 }
             }
 
@@ -2107,16 +2131,41 @@ class SbsErpTransferService(
                 }
             }
 
-            // M-04: On alreadyFinalizedSameBatch stale replay, if reconciliation run is already persisted return it
-            // WITHOUT advancing mirror_sync_watermark to a newer nowUtc; if recovering from a pre-commit crash after
-            // outboxFinalize, stamp using the original receiptWatermarkUtc (never a newer caller-supplied nowUtc).
+            // G4-M07(c): Deterministic evidence digest for stale clean-reconcile replay detection on unbound batches.
+            val evidenceSha256 = CanonicalJson.sha256Tagged(
+                CanonicalJson.serialize(
+                    linkedMapOf(
+                        "batch_id" to rawReport.batchId,
+                        "status" to rawReport.status.name,
+                        "matched_count" to rawReport.matchedCount,
+                        "resolved_duplicate_count" to rawReport.resolvedDuplicateCount,
+                        "tb_verified" to rawReport.tbVerified,
+                        "reversal_batch_ids" to reversalManifests.map { it.batchId }.sorted(),
+                        "posting_log" to erpPostingLog.map { r ->
+                            linkedMapOf(
+                                "erp_no" to r.erpVoucherNo,
+                                "date" to r.postingDate.toString(),
+                                "status" to r.status.name,
+                                "dr" to r.debitKrw,
+                                "cr" to r.creditKrw,
+                                "lines" to r.lineCount,
+                                "ref" to r.externalRef,
+                            )
+                        },
+                    ),
+                ),
+            )
+
+            // M-04 & G4-M07(c): On alreadyFinalizedSameBatch stale replay OR unbound stale clean replay (latest run already
+            // RECONCILED_CLEAN with no new reversals, or exact evidence_sha256 already reconciled cleanly), return persisted
+            // reconciliation receipt WITHOUT re-advancing mirror_sync_watermark to a newer nowUtc!
             if (alreadyFinalizedSameBatch) {
                 val existingRun = tx.queryReadOnly(
                     sql = """
                         SELECT reconcile_id, watermark_stamped_utc
                         FROM onboarding.sbs_reconciliation_run
                         WHERE entity_id = ? AND batch_id = ? AND status = 'RECONCILED_CLEAN'
-                        ORDER BY created_at_utc DESC LIMIT 1
+                        ORDER BY created_at_utc DESC, reconcile_id DESC LIMIT 1
                     """.trimIndent(),
                     binder = { ps ->
                         ps.setString(1, rawReport.entityId.value)
@@ -2133,6 +2182,62 @@ class SbsErpTransferService(
                 if (existingRun != null) {
                     effectiveReconcileId = existingRun.first
                     stampedWatermarkUtc = existingRun.second ?: receiptWatermarkUtc
+                    return@withEntityChainTx
+                }
+            } else if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN && batchOutboxId == null) {
+                val matchingStaleEvidenceRun = tx.queryReadOnly(
+                    sql = """
+                        SELECT reconcile_id, watermark_stamped_utc
+                        FROM onboarding.sbs_reconciliation_run
+                        WHERE entity_id = ? AND batch_id = ? AND status = 'RECONCILED_CLEAN'
+                          AND report_json->>'evidence_sha256' = ?
+                        ORDER BY created_at_utc DESC, reconcile_id DESC LIMIT 1
+                    """.trimIndent(),
+                    binder = { ps ->
+                        ps.setString(1, rawReport.entityId.value)
+                        ps.setString(2, rawReport.batchId)
+                        ps.setString(3, evidenceSha256)
+                    },
+                    mapper = { rs ->
+                        if (rs.next()) {
+                            (rs.getObject("reconcile_id") as UUID) to rs.getTimestamp("watermark_stamped_utc")?.toInstant()
+                        } else {
+                            null
+                        }
+                    },
+                )
+                val latestRun = if (matchingStaleEvidenceRun == null) {
+                    tx.queryReadOnly(
+                        sql = """
+                            SELECT reconcile_id, status, resolved_duplicate_count, watermark_stamped_utc
+                            FROM onboarding.sbs_reconciliation_run
+                            WHERE entity_id = ? AND batch_id = ?
+                            ORDER BY created_at_utc DESC, reconcile_id DESC LIMIT 1
+                        """.trimIndent(),
+                        binder = { ps ->
+                            ps.setString(1, rawReport.entityId.value)
+                            ps.setString(2, rawReport.batchId)
+                        },
+                        mapper = { rs ->
+                            if (rs.next()) {
+                                val st = rs.getString("status")
+                                val resDup = rs.getInt("resolved_duplicate_count")
+                                if (st == "RECONCILED_CLEAN" && resDup == rawReport.resolvedDuplicateCount) {
+                                    (rs.getObject("reconcile_id") as UUID) to rs.getTimestamp("watermark_stamped_utc")?.toInstant()
+                                } else {
+                                    null
+                                }
+                            } else {
+                                null
+                            }
+                        },
+                    )
+                } else {
+                    matchingStaleEvidenceRun
+                }
+                if (latestRun != null) {
+                    effectiveReconcileId = latestRun.first
+                    stampedWatermarkUtc = latestRun.second
                     return@withEntityChainTx
                 }
             }
@@ -2155,6 +2260,7 @@ class SbsErpTransferService(
                     "reconcile_id" to effectiveReconcileId.toString(),
                     "batch_id" to rawReport.batchId,
                     "status" to rawReport.status.name,
+                    "evidence_sha256" to evidenceSha256,
                     "matched_count" to rawReport.matchedCount,
                     "missing_tags" to rawReport.missingShortRefTags,
                     "unresolved_duplicate_tags" to rawReport.unresolvedDuplicateTags,

@@ -141,6 +141,9 @@ object Bt05ShadowScopeGate {
     private val TIFF_LE_MAGIC = byteArrayOf(0x49, 0x49, 0x2A, 0x00)
     private val TIFF_BE_MAGIC = byteArrayOf(0x4D, 0x4D, 0x00, 0x2A)
 
+    private val WHITESPACE_COLLAPSE_REGEX = Regex("""[\s\u00A0]+""")
+    private val SAFE_EXT_REGEX = Regex("""^[a-z0-9]{1,12}$""")
+
     private val FIXED_ASSET_KEYWORDS = listOf(
         "고정자산", "유형자산", "감가상각", "취득원가", "기계장치", "차량운반구", "비품", "FIXED_ASSET", "DEPRECIATION",
     )
@@ -227,11 +230,14 @@ object Bt05ShadowScopeGate {
         assertEntityAndWorkflowInScope(scope, listOf(entityId), workflowCode)
         val cleanName = CanonicalJson.normalizeNfc(fileName.trim())
         val ext = cleanName.substringAfterLast('.', "").lowercase()
+        // G4-m02: Never echo raw unverified fileName (which may contain Class-0 PII before air-lock) into refusal messages.
+        val safeExtLabel = if (SAFE_EXT_REGEX.matches(ext)) ".$ext" else "<redacted>"
+        val safeFileRef = "ext=$safeExtLabel,name_sha=${CanonicalJson.sha256Tagged(cleanName).removePrefix("sha256:").take(12)},len=${cleanName.length}"
         if (ext in IMAGE_OR_PDF_EXTS || hasImageOrPdfMagic(contentBytes)) {
             assertBranchNotDisabled(
                 scope,
                 DisabledBranchId.BT02_OCR_IMAGE_PDF_INTAKE,
-                "file='$cleanName'",
+                safeFileRef,
             )
         }
         val detectedFormat = when (ext) {
@@ -241,13 +247,13 @@ object Bt05ShadowScopeGate {
             "xml" -> Sw00InputFormat.XML
             else -> throw OnboardingError(
                 "ERR_BT05_SCOPE_FORMAT_MISMATCH",
-                "Unsupported file extension '.$ext' for Firm #1 flat export scope (pinned to ${scope.allowedFormat})",
+                "Unsupported file extension '$safeExtLabel' for Firm #1 flat export scope (pinned to ${scope.allowedFormat}, $safeFileRef)",
             )
         }
         if (detectedFormat != scope.allowedFormat) {
             throw OnboardingError(
                 "ERR_BT05_SCOPE_FORMAT_MISMATCH",
-                "Firm #1 shadow scope is pinned to 1 format (${scope.allowedFormat}); rejected $detectedFormat ('$cleanName')",
+                "Firm #1 shadow scope is pinned to 1 format (${scope.allowedFormat}); rejected $detectedFormat ($safeFileRef)",
             )
         }
         return detectedFormat
@@ -263,29 +269,38 @@ object Bt05ShadowScopeGate {
         for (line in lines) {
             val code = CanonicalJson.normalizeNfc(line.accountCode).trim()
             val text = CanonicalJson.normalizeNfc("${line.accountName} ${line.memo} ${line.evidenceType}").uppercase()
+            // G4-B06: Also match whitespace-collapsed accountName & evidenceType so spaced Korean labels
+            // (e.g. `89990 / 급 여`, `89991 / 감가 상각비`) cannot bypass BT-05 disabled-branch refusal.
+            val compactAccount = CanonicalJson.normalizeNfc(line.accountName).replace(WHITESPACE_COLLAPSE_REGEX, "").uppercase()
+            val compactEvidence = CanonicalJson.normalizeNfc(line.evidenceType).replace(WHITESPACE_COLLAPSE_REGEX, "").uppercase()
+            fun matchesDisabledKeywords(keywords: List<String>): Boolean = keywords.any { kw ->
+                val kwUp = kw.uppercase()
+                val kwCompact = kwUp.replace(WHITESPACE_COLLAPSE_REGEX, "")
+                text.contains(kwUp) || compactAccount.contains(kwCompact) || compactEvidence.contains(kwCompact)
+            }
 
-            if (isFixedAssetAccountCode(code) || FIXED_ASSET_KEYWORDS.any { text.contains(it.uppercase()) }) {
+            if (isFixedAssetAccountCode(code) || matchesDisabledKeywords(FIXED_ASSET_KEYWORDS)) {
                 assertBranchNotDisabled(
                     scope,
                     DisabledBranchId.BT05_FIXED_ASSETS_20XX_8180,
                     "voucher=${line.voucherNo} account=$code",
                 )
             }
-            if (isHr03PayrollAccountCode(code) || PAYROLL_KEYWORDS.any { text.contains(it.uppercase()) }) {
+            if (isHr03PayrollAccountCode(code) || matchesDisabledKeywords(PAYROLL_KEYWORDS)) {
                 assertBranchNotDisabled(
                     scope,
                     DisabledBranchId.BT05_HR03_PAYROLL,
                     "voucher=${line.voucherNo} account=$code",
                 )
             }
-            if (CONSOLIDATION_KEYWORDS.any { text.contains(it.uppercase()) }) {
+            if (matchesDisabledKeywords(CONSOLIDATION_KEYWORDS)) {
                 assertBranchNotDisabled(
                     scope,
                     DisabledBranchId.BT05_MULTI_ENTITY_CONSOLIDATION,
                     "voucher=${line.voucherNo}",
                 )
             }
-            if (TX03B_KEYWORDS.any { text.contains(it.uppercase()) }) {
+            if (matchesDisabledKeywords(TX03B_KEYWORDS)) {
                 assertBranchNotDisabled(
                     scope,
                     DisabledBranchId.BT05_TX03B_PLANT_STANDARD_COSTING,
