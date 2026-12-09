@@ -3,7 +3,8 @@
 
 Uses local flat-rate subscription CLIs (`codex exec --sandbox read-only
 --ephemeral --ignore-user-config --ignore-rules --output-schema` in a
-read-only worktree checkout, or `claude -p --allowedTools Read,Glob,Grep,Bash`)
+read-only worktree checkout, or `claude -p --safe-mode --restricted
+--strict-mcp-config --setting-sources "" --tools Read,Glob,Grep`)
 with metered API keys and controller secrets stripped from the subprocess
 environment. Derives changed files and patch atomically from one pinned
 `{base_sha}...{head_sha}` compare snapshot, supports incremental Round-2+
@@ -335,10 +336,33 @@ def fetch_pr_context(repo: str, pr_number: int) -> dict[str, Any]:
     }
 
 
+def _escape_html_comment_markers(text: str) -> str:
+    return text.replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+
+
+def is_generated_review_comment(comment: dict[str, Any]) -> bool:
+    """Return True for automated review or bot comments that cannot authorize owner tradeoffs."""
+    user = comment.get("user") or {}
+    user_type = str(user.get("type") or "").strip().lower()
+    login = str(user.get("login") or "").strip().lower()
+    body = str(comment.get("body") or "")
+    if user_type == "bot" or login.endswith("[bot]"):
+        return True
+    lowered = body.lower()
+    return (
+        REVIEW_COMMENT_MARKER.lower() in lowered
+        or bool(REVIEWED_BASE_RX.search(body))
+        or bool(REVIEWED_HEAD_RX.search(body))
+        or "<!-- reviewed-pair:" in lowered
+    )
+
+
 def parse_accepted_tradeoffs(text: str) -> tuple[str, ...]:
-    """Extract founder-approved Accepted Tradeoffs ledger entries from PR body or comments."""
+    """Extract founder-approved Accepted Tradeoffs ledger entries from dedicated owner comments."""
+    if not text or REVIEW_COMMENT_MARKER.lower() in text.lower():
+        return ()
     items: list[str] = []
-    for match in ACCEPTED_TRADEOFFS_RX.finditer(text or ""):
+    for match in ACCEPTED_TRADEOFFS_RX.finditer(text):
         raw = match.group(1)
         for line in raw.splitlines():
             cleaned = line.strip().lstrip("-*•").strip()
@@ -419,9 +443,10 @@ def fetch_prior_review_context(
     tradeoffs: list[str] = []
     for c in comments:
         author = str(((c.get("user") or {}).get("login")) or "").strip().lower()
+        if author not in trusted_tradeoff_authors or is_generated_review_comment(c):
+            continue
         body = str(c.get("body") or "")
-        if author in trusted_tradeoff_authors:
-            tradeoffs.extend(parse_accepted_tradeoffs(body))
+        tradeoffs.extend(parse_accepted_tradeoffs(body))
     for c in reversed(comments):
         author = str(((c.get("user") or {}).get("login")) or "").strip().lower()
         if author not in trusted_review_authors:
@@ -764,12 +789,25 @@ def invoke_reviewer_cli(
             return parse_verdict_json(raw_answer, "codex"), combined
 
         if reviewer == "claude":
-            cmd = ["claude", "-p", "--output-format", "text"]
-            if sandbox_enabled:
-                # Strictly read-only file inspection tools (never Bash without an OS-level sandbox)
-                cmd.extend(["--allowedTools", "Read,Glob,Grep"])
-            else:
-                cmd.extend(["--tools", ""])
+            # Use --safe-mode + --restricted + --strict-mcp-config + --setting-sources "" instead of --bare:
+            # Claude Code's --bare disables OAuth/keychain auth and requires ANTHROPIC_API_KEY, breaking $0 subscription mode.
+            cmd = [
+                "claude",
+                "-p",
+                "--output-format",
+                "text",
+                "--safe-mode",
+                "--restricted",
+                "--strict-mcp-config",
+                "--setting-sources",
+                "",
+                "--disable-slash-commands",
+                "--no-session-persistence",
+                "--permission-prompts",
+                "none",
+                "--tools",
+                "Read,Glob,Grep" if sandbox_enabled else "",
+            ]
             proc = run_cmd(cmd, cwd=run_cwd, timeout=timeout, stdin_text=prompt, env=clean_env)
             combined = f"{proc.stdout}\n{proc.stderr}"
             if proc.returncode != 0:
@@ -871,35 +909,36 @@ def format_pr_comment(
         f"<!-- review-mode: {verdict.review_mode} -->",
         f"## Second-Model Clean-Room Review: **`{verdict.verdict}`** (`{len(verdict.blockers)}B / {len(verdict.majors)}M / {len(verdict.minors)}m`)",
         f"- **Pinned Range:** `{pair_tag}` · **Reviewer:** `{verdict.reviewer_engine}` (`{verdict.chunks_reviewed}` diff chunk(s), mode=`{verdict.review_mode}`, round=`{verdict.review_round}`) · **Zone:** `{zone.zone}`",
-        f"- **Plain-English Summary:** {verdict.plain_english_summary}",
+        f"- **Plain-English Summary:** {_escape_html_comment_markers(verdict.plain_english_summary)}",
     ]
     if escalation_note:
-        lines.append(f"- **ESCALATE_AND_SPLIT:** {escalation_note}")
+        lines.append(f"- **ESCALATE_AND_SPLIT:** {_escape_html_comment_markers(escalation_note)}")
+    safe_reasons = ", ".join(_escape_html_comment_markers(r) for r in zone.reasons[:6])
     if zone.zone == "RED":
         lines.append(
-            f"- **Red-Zone Gate:** Manual founder review/merge required (`{', '.join(zone.reasons[:6])}`)."
+            f"- **Red-Zone Gate:** Manual founder review/merge required (`{safe_reasons}`)."
         )
     elif zone.zone == "ARENA":
         lines.append(
             "- **Frontier Arena Gate:** Auto-merge blocked — must win a `bakeoff_runner.py` tournament "
-            f"strictly beating the naive baseline and passing stub-swap (`{', '.join(zone.reasons[:6])}`)."
+            f"strictly beating the naive baseline and passing stub-swap (`{safe_reasons}`)."
         )
     if verdict.behavior_changes:
         lines.append("\n### Observable Behavior Changes")
         for b in verdict.behavior_changes:
-            lines.append(f"- {b}")
+            lines.append(f"- {_escape_html_comment_markers(b)}")
     if verdict.blockers:
         lines.append("\n### Blockers (Must Fix Before Merge)")
         for b in verdict.blockers:
-            lines.append(f"- **BLOCKER:** {b}")
+            lines.append(f"- **BLOCKER:** {_escape_html_comment_markers(b)}")
     if verdict.majors:
         lines.append("\n### Majors (Must Fix Before Merge)")
         for m in verdict.majors:
-            lines.append(f"- **MAJOR:** {m}")
+            lines.append(f"- **MAJOR:** {_escape_html_comment_markers(m)}")
     if verdict.minors:
         lines.append("\n### Minors (Optional — Non-Blocking Polish)")
         for mi in verdict.minors:
-            lines.append(f"- {mi}")
+            lines.append(f"- {_escape_html_comment_markers(mi)}")
     return "\n".join(lines)
 
 

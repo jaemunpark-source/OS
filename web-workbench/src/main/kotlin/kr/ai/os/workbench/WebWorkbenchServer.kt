@@ -709,6 +709,7 @@ class WebWorkbenchServer(
     }
     private val timeoutCloseCount = AtomicLong(0L)
     private val earlyErrorDrainAbortCount = AtomicLong(0L)
+    private val currentRequestBodyConsumed = ThreadLocal<Boolean>()
 
     init {
         require(bodyReadTimeoutMs > 0L) { "bodyReadTimeoutMs must be > 0 (got $bodyReadTimeoutMs)" }
@@ -1381,6 +1382,7 @@ class WebWorkbenchServer(
     private fun handleSafely(ex: HttpExchange, handler: (HttpExchange, AuthenticatedRequest, AtomicBoolean) -> Unit) {
         var authedSession: WorkbenchSession? = null
         val requestTimedOut = AtomicBoolean(false)
+        currentRequestBodyConsumed.set(false)
         try {
             val auth = authenticateRequest(ex)
             authedSession = auth.session
@@ -1438,6 +1440,7 @@ class WebWorkbenchServer(
                 ),
             )
         } finally {
+            currentRequestBodyConsumed.remove()
             closeExchangeBounded(ex, requestTimedOut.get())
         }
     }
@@ -1446,25 +1449,65 @@ class WebWorkbenchServer(
      * PR28-M01: Guard `ex.close()` against unread-body drain blocking if `ServerConfig` was initialized
      * with a non-zero `drainAmount` before [WebWorkbenchServer] configured `sun.net.httpserver.drainAmount=0`.
      */
-    private fun drainBufferedRequestBytesNonBlocking(ex: HttpExchange): Boolean {
-        // Non-blocking drain of small already-buffered bodies (<=64 KiB) BEFORE sending/closing early 4xx
-        // responses avoids kernel TCP RST with sun.net.httpserver.drainAmount=0 while staying 0ms slowloris-safe.
+    private fun drainRequestBodyBounded(ex: HttpExchange): Boolean {
+        if (currentRequestBodyConsumed.get() == true) {
+            return true
+        }
+        val declaredLen = ex.requestHeaders.getFirst("Content-Length")?.trim()?.toLongOrNull()
+        val isChunked = !ex.requestHeaders.getFirst("Transfer-Encoding").isNullOrBlank()
+        if ((declaredLen == null || declaredLen <= 0L) && !isChunked) {
+            return true
+        }
+        // OpenJDK sun.net.httpserver buffers only 8 KiB in user space, so available() stops early while
+        // 16-64 KiB rejected uploads remain in the kernel receive queue and trigger TCP RST on close.
+        // Drain up to 64 KiB within a 50 ms watchdog AFTER flushing the 4xx response so rejected uploads
+        // close cleanly with TCP FIN while slowloris floods still receive immediate 4xx and disconnect fast.
+        val timeoutMs = minOf(bodyReadTimeoutMs, EARLY_ERROR_DRAIN_TIMEOUT_MS)
+        val workerThread = Thread.currentThread()
+        val drainLock = Any()
+        val drainingActive = AtomicBoolean(true)
+        val drainTimedOut = AtomicBoolean(false)
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        val watchdog = timeoutScheduler.schedule(
+            {
+                synchronized(drainLock) {
+                    if (drainingActive.get() && drainTimedOut.compareAndSet(false, true)) {
+                        workerThread.interrupt()
+                    }
+                }
+            },
+            timeoutMs,
+            TimeUnit.MILLISECONDS,
+        )
         return try {
             val stream = ex.requestBody
-            var remaining = EARLY_ERROR_NONBLOCKING_DRAIN_BYTES
-            val scratch = ByteArray(4096)
-            while (remaining > 0) {
-                val avail = stream.available()
-                if (avail <= 0) break
-                val toRead = minOf(avail, remaining, scratch.size)
+            var remaining = EARLY_ERROR_DRAIN_MAX_BYTES
+            val scratch = ByteArray(8192)
+            while (remaining > 0 && !drainTimedOut.get() && System.nanoTime() < deadlineNanos) {
+                val toRead = minOf(remaining, scratch.size)
                 val n = stream.read(scratch, 0, toRead)
-                if (n <= 0) break
+                if (n < 0) return true
+                if (n == 0) break
                 remaining -= n
             }
-            true
+            if (remaining == 0 && declaredLen != null && declaredLen <= EARLY_ERROR_DRAIN_MAX_BYTES.toLong() && !drainTimedOut.get()) {
+                stream.read(scratch, 0, 1)
+            }
+            if (drainTimedOut.get() || (remaining > 0 && System.nanoTime() >= deadlineNanos)) {
+                earlyErrorDrainAbortCount.incrementAndGet()
+                false
+            } else {
+                true
+            }
         } catch (_: IOException) {
             earlyErrorDrainAbortCount.incrementAndGet()
             false
+        } finally {
+            synchronized(drainLock) {
+                drainingActive.set(false)
+                watchdog.cancel(false)
+                Thread.interrupted()
+            }
         }
     }
 
@@ -1581,6 +1624,7 @@ class WebWorkbenchServer(
                 }
                 out.write(buf, 0, n)
             }
+            currentRequestBodyConsumed.set(true)
             stream.close()
         } finally {
             synchronized(timeoutLock) {
@@ -1606,31 +1650,31 @@ class WebWorkbenchServer(
     }
 
     private fun sendHtml(ex: HttpExchange, status: Int, html: String) {
-        val bytes = html.toByteArray(StandardCharsets.UTF_8)
-        addSecurityHeaders(ex)
-        if (status >= 400) {
-            if (status in 400..499) {
-                drainBufferedRequestBytesNonBlocking(ex)
-            }
-            ex.responseHeaders.set("Connection", "close")
-        }
-        ex.responseHeaders.set("Content-Type", "text/html; charset=utf-8")
-        ex.sendResponseHeaders(status, bytes.size.toLong())
-        ex.responseBody.use { it.write(bytes) }
+        sendResponseBytes(ex, status, "text/html; charset=utf-8", html.toByteArray(StandardCharsets.UTF_8))
     }
 
     private fun sendJson(ex: HttpExchange, status: Int, payload: Map<String, Any?>) {
-        val bytes = CanonicalJson.serialize(payload).toByteArray(StandardCharsets.UTF_8)
+        sendResponseBytes(ex, status, "application/json; charset=utf-8", CanonicalJson.serialize(payload).toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun sendResponseBytes(ex: HttpExchange, status: Int, contentType: String, bytes: ByteArray) {
         addSecurityHeaders(ex)
         if (status >= 400) {
-            if (status in 400..499) {
-                drainBufferedRequestBytesNonBlocking(ex)
-            }
             ex.responseHeaders.set("Connection", "close")
         }
-        ex.responseHeaders.set("Content-Type", "application/json; charset=utf-8")
+        ex.responseHeaders.set("Content-Type", contentType)
         ex.sendResponseHeaders(status, bytes.size.toLong())
-        ex.responseBody.use { it.write(bytes) }
+        val respOut = ex.responseBody
+        respOut.write(bytes)
+        respOut.flush()
+        val drainClean = if (status in 400..499) {
+            drainRequestBodyBounded(ex)
+        } else {
+            true
+        }
+        if (drainClean) {
+            respOut.close()
+        }
     }
 
     private fun sendRedirect(ex: HttpExchange, location: String) {
@@ -1669,7 +1713,8 @@ class WebWorkbenchServer(
         const val MAX_FORM_BODY_BYTES: Long = 1L * 1024L * 1024L
         const val DEFAULT_BODY_READ_TIMEOUT_MS: Long = 10_000L
         private const val EARLY_ERROR_CLOSE_GUARD_MS: Long = 250L
-        private const val EARLY_ERROR_NONBLOCKING_DRAIN_BYTES: Int = 64 * 1024
+        private const val EARLY_ERROR_DRAIN_MAX_BYTES: Int = 64 * 1024
+        private const val EARLY_ERROR_DRAIN_TIMEOUT_MS: Long = 50L
         private val ALLOWED_LOOPBACK_HOSTS: Set<String> = setOf("127.0.0.1", "localhost")
 
         init {

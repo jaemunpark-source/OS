@@ -2895,4 +2895,91 @@ class Cg4WebWorkbenchHardeningTest {
             assertEquals(0, legCount, "PR28-R2-M03: $targetDecision must commit 0 statutory ledger legs")
         }
     }
+
+    @Test
+    fun testRejectedLargeUploadsAbove8KiBCloseWithCleanTcpFinNotRst() {
+        val port = server.boundPort()
+
+        fun sendRejectedUploadAndVerifyCleanFin(bodyBytes: ByteArray): Triple<Int, String, String> {
+            Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 5_000
+                val rawHead = buildString {
+                    append("POST /cases/upload HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    append("Accept: application/json\r\n")
+                    append("Content-Type: application/x-www-form-urlencoded; charset=utf-8\r\n")
+                    append("Content-Length: ${bodyBytes.size}\r\n")
+                    append("Cookie: ${WebWorkbenchServer.SESSION_COOKIE_NAME}=${makerSession.sessionId}\r\n")
+                    append("Origin: http://localhost:$port\r\n")
+                    append("Sec-Fetch-Site: same-origin\r\n")
+                    append("Connection: close\r\n")
+                    append("\r\n")
+                }.toByteArray(StandardCharsets.UTF_8)
+                val fullPacket = ByteArray(rawHead.size + bodyBytes.size)
+                System.arraycopy(rawHead, 0, fullPacket, 0, rawHead.size)
+                System.arraycopy(bodyBytes, 0, fullPacket, rawHead.size, bodyBytes.size)
+                val out = sock.getOutputStream()
+                out.write(fullPacket)
+                out.flush()
+
+                val input = sock.getInputStream()
+                val headerBuf = java.io.ByteArrayOutputStream()
+                var matchState = 0
+                while (true) {
+                    val b = input.read()
+                    if (b < 0) break
+                    headerBuf.write(b)
+                    matchState = when {
+                        matchState == 0 && b == '\r'.code -> 1
+                        matchState == 1 && b == '\n'.code -> 2
+                        matchState == 2 && b == '\r'.code -> 3
+                        matchState == 3 && b == '\n'.code -> 4
+                        b == '\r'.code -> 1
+                        else -> 0
+                    }
+                    if (matchState == 4) break
+                }
+                assertTrue(matchState == 4, "Expected complete HTTP header terminator CRLFCRLF for ${bodyBytes.size}B rejected upload")
+                val headers = headerBuf.toString(StandardCharsets.UTF_8).removeSuffix("\r\n\r\n")
+                val status = headers.lineSequence().first().split(" ")[1].toInt()
+                val contentLen = assertNotNull(
+                    headers.lineSequence()
+                        .drop(1)
+                        .firstOrNull { it.lowercase().startsWith("content-length:") }
+                        ?.substringAfter(':')
+                        ?.trim()
+                        ?.toIntOrNull(),
+                    "Expected Content-Length header on HTTP response: $headers",
+                )
+                val buf = ByteArray(contentLen)
+                var off = 0
+                while (off < contentLen) {
+                    val n = input.read(buf, off, contentLen - off)
+                    assertTrue(n >= 0, "Premature EOF before Content-Length ($off/$contentLen) for ${bodyBytes.size}B upload")
+                    off += n
+                }
+                assertEquals(
+                    -1,
+                    input.read(),
+                    "Expected clean TCP FIN EOF (not TCP RST) after Content-Length body on ${bodyBytes.size}B rejected upload",
+                )
+                return Triple(status, headers, buf.toString(StandardCharsets.UTF_8))
+            }
+        }
+
+        val payloadSizes = listOf(512, 24 * 1024, 48 * 1024, 64 * 1024)
+        for (iteration in 1..10) {
+            for (size in payloadSizes) {
+                val payload = ByteArray(size) { ('a'.code + ((it + iteration) % 26)).toByte() }
+                val (status, headers, body) = sendRejectedUploadAndVerifyCleanFin(payload)
+                assertEquals(403, status, "iter=$iteration size=$size expected 403")
+                assertTrue(headers.lowercase().contains("connection: close"), "iter=$iteration size=$size expected Connection: close")
+                assertEquals(
+                    "ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH",
+                    CanonicalJson.mapper.readTree(body).path("error_code").asText(),
+                    "iter=$iteration size=$size expected ERR_WORKBENCH_CSRF_ORIGIN_MISMATCH",
+                )
+            }
+        }
+    }
 }

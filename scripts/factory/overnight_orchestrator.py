@@ -551,16 +551,227 @@ def has_executable_test_assertion(kotlin_source: str) -> bool:
     return False
 
 
+ASSERTION_FAILURE_TYPES = frozenset(
+    {
+        "java.lang.AssertionError",
+        "org.opentest4j.AssertionFailedError",
+        "org.opentest4j.MultipleFailuresError",
+        "junit.framework.AssertionFailedError",
+        "junit.framework.ComparisonFailure",
+        "org.junit.ComparisonFailure",
+    }
+)
+ASSERTION_FAILURE_SIMPLE_NAMES = frozenset(
+    {
+        "AssertionError",
+        "AssertionFailedError",
+        "MultipleFailuresError",
+        "ComparisonFailure",
+    }
+)
+TOP_LEVEL_CLASS_RX = re.compile(
+    r"(?:^|[\n;])[ \t]*"
+    r"(?:(?:public|private|internal|protected|open|final|abstract|sealed|data|value|expect|actual)[ \t\n]+)*"
+    r"class[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+
+
+def mask_kotlin_comments_and_strings(src: str) -> str:
+    """Replace Kotlin comments, strings (incl. raw strings), and char literals with spaces while preserving newlines."""
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    template_stack: list[tuple[str, int]] = []
+    mode = "CODE"
+    block_depth = 0
+
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+
+        if mode == "CODE":
+            if ch == "/" and nxt == "/":
+                mode = "LINE_COMMENT"
+                out.append("  ")
+                i += 2
+                continue
+            if ch == "/" and nxt == "*":
+                mode = "BLOCK_COMMENT"
+                block_depth = 1
+                out.append("  ")
+                i += 2
+                continue
+            if src.startswith('"""', i):
+                mode = "RAW_STRING"
+                out.append("   ")
+                i += 3
+                continue
+            if ch == '"':
+                mode = "STRING"
+                out.append(" ")
+                i += 1
+                continue
+            if ch == "'":
+                mode = "CHAR"
+                out.append(" ")
+                i += 1
+                continue
+            if template_stack:
+                if ch == "{":
+                    parent_mode, depth = template_stack[-1]
+                    template_stack[-1] = (parent_mode, depth + 1)
+                    out.append(" ")
+                    i += 1
+                    continue
+                if ch == "}":
+                    parent_mode, depth = template_stack[-1]
+                    if depth == 0:
+                        template_stack.pop()
+                        mode = parent_mode
+                    else:
+                        template_stack[-1] = (parent_mode, depth - 1)
+                    out.append(" ")
+                    i += 1
+                    continue
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+        elif mode == "LINE_COMMENT":
+            if ch == "\n":
+                out.append("\n")
+                mode = "CODE"
+            else:
+                out.append(" ")
+            i += 1
+        elif mode == "BLOCK_COMMENT":
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+                if block_depth == 0:
+                    mode = "CODE"
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+        elif mode == "STRING":
+            if ch == "\\" and i + 1 < n:
+                out.append(" ")
+                out.append("\n" if nxt == "\n" else " ")
+                i += 2
+            elif ch == "$" and nxt == "{":
+                template_stack.append(("STRING", 0))
+                mode = "CODE"
+                out.append("  ")
+                i += 2
+            elif ch == '"':
+                out.append(" ")
+                mode = "CODE"
+                i += 1
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+        elif mode == "RAW_STRING":
+            if ch == "$" and nxt == "{":
+                template_stack.append(("RAW_STRING", 0))
+                mode = "CODE"
+                out.append("  ")
+                i += 2
+            elif src.startswith('"""', i):
+                j = i
+                while j < n and src[j] == '"':
+                    j += 1
+                out.append(" " * (j - i))
+                i = j
+                mode = "CODE"
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+        elif mode == "CHAR":
+            if ch == "\\" and i + 1 < n:
+                out.append(" ")
+                out.append("\n" if nxt == "\n" else " ")
+                i += 2
+            elif ch == "'" or ch == "\n":
+                out.append("\n" if ch == "\n" else " ")
+                mode = "CODE"
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+
+    return "".join(out)
+
+
+def mask_kotlin_brace_bodies(masked: str) -> str:
+    """Replace `{ ... }` blocks with spaces (preserving newlines) so only top-level declarations remain."""
+    out: list[str] = []
+    depth = 0
+    for ch in masked:
+        if ch == "{":
+            depth += 1
+            out.append(" ")
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+            out.append(" ")
+        elif depth > 0:
+            out.append("\n" if ch == "\n" else " ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _strip_top_level_annotations(top_level: str) -> str:
+    """Mask top-level `@Annotation(...)` tokens with spaces (preserving newlines) for anchored class matching."""
+    out: list[str] = []
+    n = len(top_level)
+    i = 0
+    while i < n:
+        if top_level[i] == "@" and i + 1 < n and (top_level[i + 1].isalpha() or top_level[i + 1] == "_"):
+            j = i + 1
+            while j < n and (top_level[j].isalnum() or top_level[j] in "_.:"):
+                j += 1
+            if j < n and top_level[j] == "(":
+                pdepth = 1
+                j += 1
+                while j < n and pdepth > 0:
+                    if top_level[j] == "(":
+                        pdepth += 1
+                    elif top_level[j] == ")":
+                        pdepth -= 1
+                    j += 1
+            for k in range(i, j):
+                out.append("\n" if top_level[k] == "\n" else " ")
+            i = j
+            continue
+        out.append(top_level[i])
+        i += 1
+    return "".join(out)
+
+
+def extract_top_level_kotlin_classes(top_level: str) -> list[str]:
+    """Return top-level Kotlin class declaration names in declaration order."""
+    cleaned = _strip_top_level_annotations(top_level)
+    return TOP_LEVEL_CLASS_RX.findall(cleaned)
+
+
 def extract_kotlin_fqcn(kotlin_path: Path) -> str:
-    """Resolve package + test class name matching `kotlin_path.stem` (avoiding helper classes above it)."""
-    src = strip_kotlin_comments(kotlin_path.read_text(encoding="utf-8"))
-    pkg_m = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)", src, re.MULTILINE)
+    """Resolve package + top-level test class matching `kotlin_path.stem`, preserving single-class fallback."""
+    src = kotlin_path.read_text(encoding="utf-8")
+    top_level = mask_kotlin_brace_bodies(mask_kotlin_comments_and_strings(src))
+    pkg_m = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)", top_level, re.MULTILINE)
+    top_classes = extract_top_level_kotlin_classes(top_level)
     stem = kotlin_path.stem
-    stem_m = re.search(rf"\bclass\s+{re.escape(stem)}\b", src)
-    if stem_m:
+    if stem in top_classes:
         cls_name = stem
     else:
-        acc_matches = re.findall(r"\bclass\s+([A-Za-z0-9_]*AcceptanceLockedTest)\b", src)
+        acc_matches = [c for c in top_classes if c.endswith("AcceptanceLockedTest")]
         if len(acc_matches) == 1:
             cls_name = acc_matches[0]
         else:
@@ -569,6 +780,23 @@ def extract_kotlin_fqcn(kotlin_path: Path) -> str:
                 f"(expected class '{stem}')"
             )
     return f"{pkg_m.group(1)}.{cls_name}" if pkg_m else cls_name
+
+
+def is_assertion_failure(failure_type: str, failure_message: str = "", failure_body: str = "") -> bool:
+    """Return True only when Gradle/TestNG XML `<failure>` records a behavioral assertion failure."""
+    if (
+        "ConfigInvoker.invokeConfigurationMethod" in failure_body
+        or "Invoker.invokeConfigurationMethod" in failure_body
+    ):
+        return False
+    ftype = failure_type.strip()
+    if ftype:
+        simple = ftype.rsplit(".", 1)[-1]
+        return ftype in ASSERTION_FAILURE_TYPES or simple in ASSERTION_FAILURE_SIMPLE_NAMES
+    for text in (failure_message.strip(), failure_body.strip()):
+        if any(text == t or text.startswith(f"{t}:") for t in ASSERTION_FAILURE_TYPES):
+            return True
+    return False
 
 
 def parse_junit_xml_cases(xml_path: Path) -> tuple[tuple[int, int, int, int], list[dict[str, Any]]]:
@@ -584,11 +812,15 @@ def parse_junit_xml_cases(xml_path: Path) -> tuple[tuple[int, int, int, int], li
     )
     cases: list[dict[str, Any]] = []
     for tc in root.findall("testcase"):
+        failure_el = tc.find("failure")
         cases.append(
             {
                 "name": str(tc.attrib.get("name") or ""),
                 "classname": str(tc.attrib.get("classname") or ""),
-                "failed": tc.find("failure") is not None,
+                "failed": failure_el is not None,
+                "failure_type": str(failure_el.attrib.get("type") or "") if failure_el is not None else "",
+                "failure_message": str(failure_el.attrib.get("message") or "") if failure_el is not None else "",
+                "failure_body": str(failure_el.text or "") if failure_el is not None else "",
                 "errored": tc.find("error") is not None,
                 "skipped": tc.find("skipped") is not None,
             }
@@ -643,14 +875,25 @@ def verify_acceptance_test_fails_red_before_green(
             raise RuntimeError(
                 f"RED_BEFORE_GREEN_NO_CASES_EXECUTED:{rel} (tests={tests}, cases={len(cases)})"
             )
-        if skipped > 0 or any(c["skipped"] for c in cases):
-            raise RuntimeError(
-                f"RED_BEFORE_GREEN_SKIPPED_CASES:{rel} (skipped={skipped}); skipped tests cannot prove red-before-green."
-            )
         if errors > 0 or any(c["errored"] for c in cases):
             raise RuntimeError(
                 f"RED_BEFORE_GREEN_SETUP_OR_RUNTIME_ERROR:{rel} (errors={errors}); "
                 "setup/runtime errors cannot prove behavioral failure."
+            )
+        non_assertion = [
+            f"{c['name']}({c['failure_type'] or 'missing-type'})"
+            for c in cases
+            if c["failed"]
+            and not is_assertion_failure(c["failure_type"], c["failure_message"], c["failure_body"])
+        ]
+        if non_assertion:
+            raise RuntimeError(
+                f"RED_BEFORE_GREEN_SETUP_OR_RUNTIME_ERROR:{rel} had non-assertion <failure> case(s): "
+                f"{', '.join(non_assertion)}; setup/runtime exceptions cannot prove behavioral failure."
+            )
+        if skipped > 0 or any(c["skipped"] for c in cases):
+            raise RuntimeError(
+                f"RED_BEFORE_GREEN_SKIPPED_CASES:{rel} (skipped={skipped}); skipped tests cannot prove red-before-green."
             )
         non_failing = [c["name"] for c in cases if not c["failed"]]
         if non_failing or failures != len(cases):
