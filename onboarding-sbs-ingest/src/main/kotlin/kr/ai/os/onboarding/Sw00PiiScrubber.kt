@@ -488,9 +488,11 @@ object Sw00LocalPiiScrubber {
         "card", "카드", "신용카드", "법인카드번호", "카드번호", "card_no", "cardno", "card_number", "cardnumber",
     )
     private val CARD_PAN_WORD_REGEX = Regex("""(?<![a-z0-9])pan(?![a-z0-9])""")
+    // R41-B01: Exclude "debit" so "Debit Card" / "Debit Card Reference" / "Debit Card ID" stay card columns
+    // while "Debit Card Amount" still matches "amount" and "Company Debit Amount" stays money (word-bounded PAN).
     private val EXPLICIT_AMOUNT_ONLY_KEYWORDS = listOf(
         "차변", "대변", "금액", "공급가액", "부가세", "세액", "잔액", "단가", "수량",
-        "debit", "amount", "supply", "vat", "balance", "qty", "cost", "price", "total",
+        "amount", "supply", "vat", "balance", "qty", "cost", "price", "total",
     )
     private val EXPLICIT_CARD_ID_CUES = listOf("번호", "no", "num", "number", "pan", "invoice")
     private val MONEY_COLUMN_KEYWORDS = listOf(
@@ -529,7 +531,8 @@ object Sw00LocalPiiScrubber {
         "품질", "자금", "번호", "명단", "목록", "내역", "서명", "날인", "직인", "인감",
     )
     private const val ROLE_INLINE_HONORIFICS = "님|씨|과장|대리|부장|팀장|이사|대표|주임|사원|차장|상무|전무"
-    private const val ROLE_INLINE_PARTICLES = "의|을|를|은|는|이|가|과|와|에|께|에게"
+    // R41-m01: Include 께서/에게서 ahead of 께 so "담당자: 김하늘빛님께서 승인" redacts cleanly.
+    private const val ROLE_INLINE_PARTICLES = "께서|에게서|에게|의|을|를|은|는|이|가|과|와|에|께"
     // D4-B02: Allow optional particle AFTER honorific (e.g. "담당자: 김하늘빛님께 전달") while preserving zero false positives on corporate titles.
     private val ROLE_INLINE_NAME_REGEX = Regex(
         """(?<![가-힣])(대표이사|대표자|담당자|작성자|승인자|결재자|기안자|지급자|수령인|수취인|입금자|출금자|신청자|요청자|사용자|예금주|성명|개인사업자|대표)(\s*[:：(\s]?\s*)(?:([가-힣]{2,4}?)(?=(?:$ROLE_INLINE_HONORIFICS)(?:$ROLE_INLINE_PARTICLES)?(?:[^가-힣]|$))|([가-힣]{2,4})(?=(?:$ROLE_INLINE_PARTICLES)?(?:[^가-힣]|$)))""",

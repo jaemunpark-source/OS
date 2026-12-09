@@ -268,6 +268,15 @@ object Bt17UnseenSchemaMapper {
         "shift", "machine", "equipment", "part", "component", "raw", "finished", "goods", "merchandise", "stock",
         "revenue", "expense", "inventory", "asset", "fixed", "payroll", "salary", "withholding", "product", "serial",
         "count", "percent", "ratio", "index", "exchange", "uom", "weight", "volume",
+        // R41-M02: Core ERP accounting/finance modifiers (e.g. "Accounting Period", "Payable Amount", "Effective Date").
+        "accounting", "payable", "receivable", "taxable", "deductible", "effective", "financial", "operating",
+        "reporting", "billing", "trading", "subsidiary", "consolidated", "allocated", "applied", "reconciled",
+        "entered", "reversed", "adjusted", "accrued", "unrealized", "realized", "withheld", "statutory",
+        "regulatory", "local", "functional", "foreign", "domestic", "export", "import", "calendar",
+        "monthly", "quarterly", "annual", "prior", "current", "ending", "beginning", "carryover", "carryforward",
+        "amortized", "depreciated", "accumulated", "standard", "actual", "budget", "forecast", "variance",
+        "margin", "loss", "income", "capital", "equity", "liability", "check", "wire", "transfer", "remittance",
+        "output", "input", "tariff", "handling", "packaging", "direct", "indirect", "variable", "subtotal", "grand",
         "transid", "refdate", "bpcode", "linememo", "profitcode", "shortname", "baseref", "recordkey",
     )
     private val LATIN_HEADER_PERSON_NAME_REGEX = Regex("""^[\p{L}&&[^가-힣]][\p{L}'’.\-&&[^가-힣]]*(?:[\s\u00A0]*,[\s\u00A0]+|[\s\u00A0]+)[\p{L}&&[^가-힣]][\p{L}'’.\-&&[^가-힣]]*(?:[\s\u00A0]+[\p{L}&&[^가-힣]][\p{L}'’.\-&&[^가-힣]]*){0,3}$""")

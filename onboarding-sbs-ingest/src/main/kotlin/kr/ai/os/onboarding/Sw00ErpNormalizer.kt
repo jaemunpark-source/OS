@@ -1010,13 +1010,24 @@ object Sw00ErpNormalizer {
         use1904Epoch: Boolean = false,
         accountColIdx: Int? = null,
     ): Boolean {
-        // D4-M02(4): Never silently drop a row with an uncached XLSX formula in the date column OR in any cell
-        // alongside a non-blank account_code (forces ERR_SW00_UNCACHED_XLSX_FORMULA instead of silent skip!).
+        // D4-M02(4) & R41-M03: Never silently drop a row with an uncached XLSX formula in the date column OR in any cell
+        // alongside a real posting account_code — while cleanly skipping undated summary rows whose account cell is
+        // blank OR a subtotal token (e.g., AccountCode="TOTAL" with Notes=<f>COUNTA(...)</f>)!
         val dateRaw = dateColIdx?.let { cols.getOrNull(it) } ?: ""
         if (dateRaw == UNCACHED_XLSX_FORMULA_SENTINEL) return false
+        val hasSubtotalMarker = cols.any { cell ->
+            val u = cell.uppercase().replace(" ", "")
+            u in SUBTOTAL_TOKENS || u == "[소계]" || u == "[합계]" || u == "[월계]"
+        }
+        val accountCell = accountColIdx?.let { cols.getOrNull(it) } ?: ""
+        val accountUpperCompact = accountCell.uppercase().replace(" ", "")
+        val accountIsSubtotalToken = accountUpperCompact in SUBTOTAL_TOKENS ||
+            accountUpperCompact == "[소계]" || accountUpperCompact == "[합계]" || accountUpperCompact == "[월계]"
         val accountBlank = accountColIdx != null &&
-            cols.getOrNull(accountColIdx).let { it.isNullOrBlank() || it == UNCACHED_XLSX_FORMULA_SENTINEL }
-        if (accountColIdx != null && !accountBlank && cols.any { it == UNCACHED_XLSX_FORMULA_SENTINEL }) {
+            (accountCell.isBlank() || accountCell == UNCACHED_XLSX_FORMULA_SENTINEL || accountIsSubtotalToken)
+        if (accountColIdx != null && !accountBlank && !(dateRaw.isBlank() && hasSubtotalMarker) &&
+            cols.any { it == UNCACHED_XLSX_FORMULA_SENTINEL }
+        ) {
             return false
         }
         val firstNonEmpty = cols.firstOrNull { it.isNotEmpty() && it != UNCACHED_XLSX_FORMULA_SENTINEL }
@@ -1025,12 +1036,8 @@ object Sw00ErpNormalizer {
         // Never drop valid dated posting rows such as `---ADJ-001, 2026-11-15, 50100, ₩999,999`.
         val hasValidDate = dateColIdx != null &&
             parseFlexibleDate(dateRaw, use1904Epoch) != null
-        val hasSubtotalMarker = cols.any { cell ->
-            val u = cell.uppercase().replace(" ", "")
-            u in SUBTOTAL_TOKENS || u == "[소계]" || u == "[합계]" || u == "[월계]"
-        }
         if (hasValidDate) {
-            // Only skip a dated summary row when account_code is explicitly blank AND row carries a subtotal token.
+            // Only skip a dated summary row when account_code is explicitly blank (or subtotal label) AND row carries a subtotal token.
             return accountBlank && hasSubtotalMarker
         }
         if (firstNonEmpty.startsWith("---") || firstNonEmpty.startsWith("===")) return true

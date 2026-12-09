@@ -66,7 +66,10 @@ object SqlMigrationBootstrap {
     private val FORBIDDEN_PROD_MIGRATION_SQL = Regex("""\bDROP\s+SCHEMA\b""", RegexOption.IGNORE_CASE)
 
     private val DOLLAR_TAG_REGEX = Regex("""^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$""")
-    private val LAST_SQL_WORD_REGEX = Regex("""([A-Za-z_][A-Za-z0-9_]*)\s*$""")
+    // R41-M01(b): Recognize DO/AS/LANGUAGE executable dollar-quote headers regardless of quoted ('plpgsql' -> '') or unquoted language name!
+    private val EXEC_DOLLAR_HEADER_REGEX = Regex(
+        """(?i)(?:\bDO\s+(?:LANGUAGE\s+(?:''|"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)\s+)?|\bAS\s+|\bLANGUAGE\s+(?:''|"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)\s+)$""",
+    )
 
     /**
      * G3-m01, G4-m01 & D4-M04: Strips SQL line (`-- ...`) and block (`/* ... */`, including nested) comments and masks
@@ -136,7 +139,9 @@ object SqlMigrationBootstrap {
                     i++
                 }
                 c == '$' -> {
-                    val tagMatch = DOLLAR_TAG_REGEX.find(sql.substring(i))
+                    // R41-M01(a): Require identifier boundary before opening $tag$ so `SELECT 1 AS x$$;` never starts a dollar-quoted literal!
+                    val hasDollarBoundary = i == 0 || (!sql[i - 1].isLetterOrDigit() && sql[i - 1] != '_' && sql[i - 1] != '$')
+                    val tagMatch = if (hasDollarBoundary) DOLLAR_TAG_REGEX.find(sql.substring(i)) else null
                     if (tagMatch != null) {
                         val tag = tagMatch.value
                         if (execDollarTag != null) {
@@ -152,9 +157,8 @@ object SqlMigrationBootstrap {
                                 maskedDollarTag = tag
                             }
                         } else {
-                            val prevWord = LAST_SQL_WORD_REGEX.find(sb.toString())?.groupValues?.get(1)?.uppercase()
-                            // Preserve DO/AS PL/pgSQL executable bodies for DDL scanning; mask plain string literals ($tag$...$tag$).
-                            if (prevWord == "DO" || prevWord == "AS" || prevWord == "PLPGSQL") {
+                            // R41-M01(b): Preserve DO/AS/LANGUAGE executable bodies for DDL scanning; mask plain string literals ($tag$...$tag$).
+                            if (EXEC_DOLLAR_HEADER_REGEX.containsMatchIn(sb.toString())) {
                                 sb.append(tag)
                                 i += tag.length
                                 execDollarTag = tag

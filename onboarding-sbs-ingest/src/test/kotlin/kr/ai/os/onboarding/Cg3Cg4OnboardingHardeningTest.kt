@@ -6367,4 +6367,197 @@ class Cg3Cg4OnboardingHardeningTest {
         val safeScan = nonShadowSvc.executeAndPersistScan(d4m03Art, actor = cfoActorA, frozenMapper = callerMutatedMapper, nowUtc = fixedNow)
         assertEquals(500_000L, safeScan.financialBridge.totalDebitKrw, "D4-m03: Service must execute DB-loaded column_map_json (₩500k), ignoring caller's tampered map!")
     }
+
+    @Test
+    fun test19Round42MicroFixAll5LiveRepros() {
+        val testKey = ByteArray(32) { (0xC3 + it).toByte() }
+        val localSalt = "r42-microfix-customer-local-salt-2026"
+
+        // =========================================================================
+        // R41-B01: "Debit Card", "Debit Card Reference", "Debit Card ID" scrub & block raw PAN 4111111111111111,
+        // while "Debit Card Amount" & "Company Debit Amount" remain money columns and "Credit Card Invoice Number" scrubs PANs!
+        // =========================================================================
+        val debitCardCsv = """
+            PostingDate,VoucherNo,AccountCode,Debit Card,Debit Card Reference,Debit Card ID,Debit Card Amount,Company Debit Amount,Credit Card Invoice Number,Credit Amount
+            2026-11-15,V-R41-1,50100,4111111111111111,4532015112830366,5425233430109903,12345678901,12345678901,4111111111111111,0
+            2026-11-15,V-R41-1,25100,,,,0,0,,12345678901
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val debitCardArt = Sw00LocalPiiScrubber.scrubOffline(
+            Sw00IntakeDescriptor("r41_b01_debit_card.csv", debitCardCsv),
+            localSalt,
+            entityA,
+            verifierKey = testKey,
+        )
+        val debitCardScrubbed = String(debitCardArt.scrubbedBytes, StandardCharsets.UTF_8)
+        assertFalse(debitCardScrubbed.contains("4111111111111111"), "R41-B01: 'Debit Card' & 'Credit Card Invoice Number' PAN must be redacted")
+        assertFalse(debitCardScrubbed.contains("4532015112830366"), "R41-B01: 'Debit Card Reference' PAN must be redacted")
+        assertFalse(debitCardScrubbed.contains("5425233430109903"), "R41-B01: 'Debit Card ID' PAN must be redacted")
+        // Both "Debit Card Amount" and "Company Debit Amount" must keep 12345678901 intact (appear twice on row 2 + once in credit):
+        assertEquals(3, Regex("12345678901").findAll(debitCardScrubbed).count(), "R41-B01: 'Debit Card Amount' and 'Company Debit Amount' must keep money amounts untouched")
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(debitCardArt, verifierKey = testKey)
+
+        // Air-lock must ALSO fail closed if raw PAN is forged into "Debit Card" / "Debit Card Reference" / "Debit Card ID":
+        val forgedDebitCard = Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(
+            artifact = debitCardArt.copy(scrubbedBytes = debitCardCsv),
+            verifierKey = testKey,
+        )
+        assertEquals(
+            "ERR_SW00_UNREDACTED_PII_LEAK",
+            assertFailsWith<OnboardingError> { Sw00LocalPiiScrubber.assertAirLockZeroPii(forgedDebitCard, verifierKey = testKey) }.code,
+            "R41-B01: Air-lock must reject unredacted PAN in 'Debit Card' columns",
+        )
+
+        // =========================================================================
+        // R41-M01: SqlMigrationBootstrap.stripSqlComments identifier boundary before $tag$ (`x$$;`)
+        // AND DO LANGUAGE 'plpgsql' / "plpgsql" / sql $$ ... $$ detection!
+        // =========================================================================
+        val dropRegex = Regex("""\bDROP\s+SCHEMA\b""", RegexOption.IGNORE_CASE)
+        val identDollarSql = "SELECT 1 AS x\$\$; DROP SCHEMA onboarding;"
+        assertTrue(
+            dropRegex.containsMatchIn(SqlMigrationBootstrap.stripSqlComments(identDollarSql)),
+            "R41-M01(a): `SELECT 1 AS x\$\$;` must NOT start a dollar-quoted literal hiding DROP SCHEMA",
+        )
+        val doSingleQuotedLangSql = "DO LANGUAGE 'plpgsql' \$\$ BEGIN DROP SCHEMA onboarding; END \$\$;"
+        assertTrue(
+            dropRegex.containsMatchIn(SqlMigrationBootstrap.stripSqlComments(doSingleQuotedLangSql)),
+            "R41-M01(b): `DO LANGUAGE 'plpgsql' \$\$ ... \$\$` must expose DROP SCHEMA",
+        )
+        val doDoubleQuotedLangSql = """DO LANGUAGE "plpgsql" $$ BEGIN DROP SCHEMA onboarding; END $$;"""
+        assertTrue(
+            dropRegex.containsMatchIn(SqlMigrationBootstrap.stripSqlComments(doDoubleQuotedLangSql)),
+            "R41-M01(b): `DO LANGUAGE \"plpgsql\" \$\$ ... \$\$` must expose DROP SCHEMA",
+        )
+        val doSqlLangSql = "DO LANGUAGE sql \$\$ DROP SCHEMA onboarding; \$\$;"
+        assertTrue(
+            dropRegex.containsMatchIn(SqlMigrationBootstrap.stripSqlComments(doSqlLangSql)),
+            "R41-M01(b): `DO LANGUAGE sql \$\$ ... \$\$` must expose DROP SCHEMA",
+        )
+        val benignDollarMsgSql = "SELECT \$msg\$Never run DROP SCHEMA\$msg\$;"
+        assertFalse(
+            dropRegex.containsMatchIn(SqlMigrationBootstrap.stripSqlComments(benignDollarMsgSql)),
+            "R41-M01: Benign dollar-quoted string literal must NOT false-trip DROP SCHEMA",
+        )
+
+        // =========================================================================
+        // R41-M02: Core ERP accounting headers ("Accounting Period", "Accounting Date", "Payable Amount",
+        // "Receivable Balance", "Taxable Amount", "Effective Date", "Financial Year", "Warehouse Location")
+        // ALL pass buildZeroPiiStructuralProbe, while "Mark Price" & "John Doe" STILL reject!
+        // =========================================================================
+        val erpHeadersCsv = """
+            Accounting Period,Accounting Date,Effective Date,Financial Year,Voucher No,Account Code,Payable Amount,Receivable Balance,Taxable Amount,Warehouse Location
+            2026-11,2026-11-15,2026-11-15,2026,V-1,50100,100000,0,100000,SEOUL-W1
+            2026-11,2026-11-15,2026-11-15,2026,V-1,25100,0,100000,0,SEOUL-W1
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val erpHeadersArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("r41_m02_headers.csv", erpHeadersCsv), localSalt, entityA, verifierKey = testKey)
+        val erpHeadersHyg = Bt17UnseenSchemaMapper.extractHygienicTabularData(erpHeadersArt, verifierKey = testKey)
+        val erpProbe = Bt17UnseenSchemaMapper.buildZeroPiiStructuralProbe(entityA, Sw00InputFormat.CSV, erpHeadersHyg)
+        assertEquals(10, erpProbe.columns.size, "R41-M02: Standard ERP accounting headers must pass buildZeroPiiStructuralProbe")
+
+        for (badHeader in listOf("Mark Price", "John Doe")) {
+            val badHeaderCsv = """
+                Accounting Date,Voucher No,Account Code,$badHeader,Payable Amount,Receivable Balance
+                2026-11-15,V-1,50100,NOTE,100000,0
+                2026-11-15,V-1,25100,NOTE,0,100000
+            """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+            val badHeaderArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("r41_m02_bad.csv", badHeaderCsv), localSalt, entityA, verifierKey = testKey)
+            val badHeaderHyg = Bt17UnseenSchemaMapper.extractHygienicTabularData(badHeaderArt, verifierKey = testKey)
+            assertEquals(
+                "ERR_SW00_UNREDACTED_PII_LEAK",
+                assertFailsWith<OnboardingError> {
+                    Bt17UnseenSchemaMapper.buildZeroPiiStructuralProbe(entityA, Sw00InputFormat.CSV, badHeaderHyg)
+                }.code,
+                "R41-M02: Personal name header '$badHeader' must STILL be rejected",
+            )
+        }
+
+        // =========================================================================
+        // R41-M03: Undated summary row (`RefDate=""`, `TransId=""`, `AccountCode="TOTAL"`, `Notes=<f>COUNTA(B2:B3)</f>`)
+        // is cleanly skipped, while `---ADJ-001` with uncached `<f>` date STILL fails closed!
+        // =========================================================================
+        fun buildR41Xlsx(rowsXml: String): ByteArray = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                fun put(name: String, content: String) {
+                    zos.putNextEntry(ZipEntry(name)); zos.write(content.toByteArray(StandardCharsets.UTF_8)); zos.closeEntry()
+                }
+                put("[Content_Types].xml", """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>""")
+                put("xl/workbook.xml", """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Sheet1" sheetId="1"/></sheets></workbook>""")
+                put(
+                    "xl/worksheets/sheet1.xml",
+                    """<?xml version="1.0" encoding="UTF-8"?>
+                    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                      <sheetData>
+                        <row r="1">
+                          <c r="A1" t="str"><v>RefDate</v></c>
+                          <c r="B1" t="str"><v>TransId</v></c>
+                          <c r="C1" t="str"><v>AccountCode</v></c>
+                          <c r="D1" t="str"><v>Debit</v></c>
+                          <c r="E1" t="str"><v>Credit</v></c>
+                          <c r="F1" t="str"><v>Notes</v></c>
+                        </row>
+                        $rowsXml
+                      </sheetData>
+                    </worksheet>""".trimIndent(),
+                )
+            }
+            baos.toByteArray()
+        }
+        val undatedTotalFormulaXlsx = buildR41Xlsx(
+            """
+            <row r="2"><c r="A2" t="str"><v>2026-11-15</v></c><c r="B2" t="str"><v>V-1</v></c><c r="C2" t="str"><v>50100</v></c><c r="D2"><v>100000</v></c><c r="E2"><v>0</v></c><c r="F2" t="str"><v>dr</v></c></row>
+            <row r="3"><c r="A3" t="str"><v>2026-11-15</v></c><c r="B3" t="str"><v>V-1</v></c><c r="C3" t="str"><v>25100</v></c><c r="D3"><v>0</v></c><c r="E3"><v>100000</v></c><c r="F3" t="str"><v>cr</v></c></row>
+            <row r="4"><c r="A4" t="str"><v/></c><c r="B4" t="str"><v/></c><c r="C4" t="str"><v>TOTAL</v></c><c r="D4"><v>100000</v></c><c r="E4"><v>100000</v></c><c r="F4"><f>COUNTA(B2:B3)</f></c></row>
+            """.trimIndent(),
+        )
+        val undatedTotalArt = Sw00LocalPiiScrubber.scrubOffline(
+            Sw00IntakeDescriptor("r41_m03_total_formula.xlsx", undatedTotalFormulaXlsx),
+            localSalt,
+            entityA,
+            verifierKey = testKey,
+        )
+        val undatedTotalLedger = Sw00ErpNormalizer.normalizeScrubbedArtifact(undatedTotalArt, verifierKey = testKey)
+        assertEquals(2, undatedTotalLedger.lines.size, "R41-M03(a): Undated TOTAL summary row with formula in Notes must be skipped cleanly")
+        assertEquals(1, undatedTotalLedger.skippedSubtotalLines)
+
+        val adjUncachedDateXlsx = buildR41Xlsx(
+            """<row r="2"><c r="A2"><f>TODAY()</f></c><c r="B2" t="str"><v>---ADJ-001</v></c><c r="C2" t="str"><v>50100</v></c><c r="D2"><v>999999</v></c><c r="E2"><v>0</v></c><c r="F2" t="str"><v>adj</v></c></row>""",
+        )
+        val adjUncachedDateArt = Sw00LocalPiiScrubber.scrubOffline(
+            Sw00IntakeDescriptor("r41_m03_adj_fdate.xlsx", adjUncachedDateXlsx),
+            localSalt,
+            entityA,
+            verifierKey = testKey,
+        )
+        assertEquals(
+            "ERR_SW00_UNCACHED_XLSX_FORMULA",
+            assertFailsWith<OnboardingError> { Sw00ErpNormalizer.normalizeScrubbedArtifact(adjUncachedDateArt, verifierKey = testKey) }.code,
+            "R41-M03(b): '---ADJ-001' with uncached <f> date must STILL fail closed",
+        )
+
+        // =========================================================================
+        // R41-m01: "담당자: 김하늘빛님께서 승인" redacts & catches cleanly while "대표이사 결재 완료" stays 0 FP!
+        // =========================================================================
+        val honorificSubjectCsv = """
+            전표일자,전표번호,계정코드,계정과목,차변금액,대변금액,적요
+            2026-11-15,V-R41-M01,50100,상품매입,100000,0,담당자: 김하늘빛님께서 승인 / 대표이사 결재 완료
+            2026-11-15,V-R41-M01,25100,외상매입금,0,100000,정상 대변
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val honorificSubjectArt = Sw00LocalPiiScrubber.scrubOffline(
+            Sw00IntakeDescriptor("r41_m01_honorific.csv", honorificSubjectCsv),
+            localSalt,
+            entityA,
+            verifierKey = testKey,
+        )
+        val honorificSubjectScrubbed = String(honorificSubjectArt.scrubbedBytes, StandardCharsets.UTF_8)
+        assertFalse(honorificSubjectScrubbed.contains("김하늘빛"), "R41-m01: '담당자: 김하늘빛님께서 승인' must redact '김하늘빛'")
+        assertTrue(honorificSubjectScrubbed.contains("대표이사 결재 완료"), "R41-m01: '대표이사 결재 완료' must have 0 false positives")
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(honorificSubjectArt, verifierKey = testKey)
+        assertTrue(
+            Sw00LocalPiiScrubber.detectResidualPiiInText("MEMO", "담당자: 김하늘빛님께서 승인").isNotEmpty(),
+            "R41-m01: Air-lock detector must flag unredacted '담당자: 김하늘빛님께서 승인'",
+        )
+        assertTrue(
+            Sw00LocalPiiScrubber.detectResidualPiiInText("MEMO", "대표이사 결재 완료").isEmpty(),
+            "R41-m01: Air-lock detector must produce 0 FP on '대표이사 결재 완료'",
+        )
+    }
 }
