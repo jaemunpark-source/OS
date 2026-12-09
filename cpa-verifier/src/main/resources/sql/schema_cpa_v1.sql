@@ -22,9 +22,65 @@ ALTER ROLE l0_auditor_readonly SET default_transaction_read_only = on;
 CREATE SCHEMA IF NOT EXISTS audit_ro;
 
 -- ============================================================================
+-- TRUSTED DB-BOUNDARY AUDITOR ENTITY AUTHORIZATION TABLE & CONTEXT SETTER
+-- Enforces per-principal entity grants at the PostgreSQL boundary so ordinary
+-- SQL `SET app.current_entity_id = '<other_entity>'` can NEVER authorize reads
+-- for an ungranted legal entity.
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS audit_ro.auditor_entity_grant (
+    role_name TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    granted_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    revoked_at_utc TIMESTAMPTZ,
+    PRIMARY KEY (role_name, entity_id)
+);
+
+ALTER TABLE audit_ro.auditor_entity_grant ENABLE ROW LEVEL SECURITY;
+ALTER TABLE audit_ro.auditor_entity_grant FORCE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS pol_auditor_entity_grant_self_select ON audit_ro.auditor_entity_grant;
+CREATE POLICY pol_auditor_entity_grant_self_select ON audit_ro.auditor_entity_grant
+    FOR SELECT
+    USING (role_name = current_user AND role_name = session_user);
+
+CREATE OR REPLACE FUNCTION audit_ro.fn_set_auditor_entity_context(p_entity_id TEXT)
+RETURNS TEXT
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, audit_ro
+AS $$
+DECLARE
+    v_caller TEXT := session_user;
+    v_eid TEXT := NULLIF(p_entity_id, '');
+BEGIN
+    IF v_eid IS NULL THEN
+        PERFORM pg_catalog.set_config('app.current_entity_id', '', true);
+        RETURN '';
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM audit_ro.auditor_entity_grant g
+        WHERE g.role_name = v_caller
+          AND g.entity_id = v_eid
+          AND g.active = TRUE
+    ) THEN
+        RAISE EXCEPTION 'ERR_AUDITOR_ENTITY_NOT_GRANTED: role % is not authorized for entity %', v_caller, v_eid
+            USING ERRCODE = '42501';
+    END IF;
+
+    PERFORM pg_catalog.set_config('app.current_entity_id', v_eid, true);
+    RETURN v_eid;
+END;
+$$;
+
+-- ============================================================================
 -- SECURITY-BARRIER ZERO-PII STATUTORY AUDIT VIEWS (relkind = 'v')
 -- All views run with view-owner privileges and security_barrier = true so
--- compartment & HR Class-0 PII predicates evaluate BEFORE any caller filters.
+-- entity-grant, compartment & HR Class-0 PII predicates evaluate BEFORE any
+-- caller filters.
 -- ============================================================================
 
 CREATE OR REPLACE VIEW audit_ro.v_statutory_events
@@ -74,6 +130,14 @@ SELECT
     e.authority_act_id
 FROM public.event e
 WHERE e.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = e.entity_id
+        AND _aeg.active = TRUE
+  )
   AND lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
   AND e.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND NOT (e.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
@@ -148,6 +212,14 @@ JOIN public.event e
  AND e.attributed_period = l.attributed_period
  AND e.event_id = l.event_id
 WHERE l.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = l.entity_id
+        AND _aeg.active = TRUE
+  )
   AND l.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
   AND e.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
@@ -189,6 +261,14 @@ JOIN public.event e
  AND e.attributed_period = g.attributed_period
  AND e.event_id = g.event_id
 WHERE g.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = g.entity_id
+        AND _aeg.active = TRUE
+  )
   AND lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
   AND e.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND NOT (e.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
@@ -251,6 +331,14 @@ JOIN public.event e
  AND e.attributed_period = a.attributed_period
  AND e.event_id = a.event_id
 WHERE a.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = a.entity_id
+        AND _aeg.active = TRUE
+  )
   AND lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
   AND e.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND NOT (e.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
@@ -312,6 +400,14 @@ JOIN public.event e
  AND e.attributed_period = r.attributed_period
  AND e.event_id = r.event_id
 WHERE r.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = r.entity_id
+        AND _aeg.active = TRUE
+  )
   AND r.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND lower(e.chain_id) NOT LIKE 'hr_%' AND lower(e.chain_id) NOT LIKE 'class0_hr%'
   AND e.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
@@ -349,6 +445,14 @@ JOIN t3.sealed_act a
   ON a.act_id = eo.authority_act_id
  AND a.entity_id = eo.entity_id
 WHERE eo.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = eo.entity_id
+        AND _aeg.active = TRUE
+  )
   AND lower(a.chain_id) NOT LIKE 'hr_%' AND lower(a.chain_id) NOT LIKE 'class0_hr%'
   AND eo.compartment_id NOT IN ('HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL')
   AND NOT (eo.security_fence_tags && ARRAY['CLASS0_HR_PII', 'HR_CLASS0_PII', 'PII_RESTRICTED'])
@@ -384,6 +488,14 @@ SELECT
     h.fork_halted
 FROM t3.entity_chain_head h
 WHERE h.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = h.entity_id
+        AND _aeg.active = TRUE
+  )
   AND lower(h.chain_id) NOT LIKE 'hr_%' AND lower(h.chain_id) NOT LIKE 'class0_hr%';
 
 CREATE OR REPLACE VIEW audit_ro.v_t3_sealed_acts
@@ -426,6 +538,14 @@ SELECT
     a.shipped_external
 FROM t3.sealed_act a
 WHERE a.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = a.entity_id
+        AND _aeg.active = TRUE
+  )
   AND lower(a.chain_id) NOT LIKE 'hr_%' AND lower(a.chain_id) NOT LIKE 'class0_hr%'
   AND (
       a.act_kind NOT IN ('SYS:PERSON_PII_ERASURE', 'SIGN:PERSON_PII_ERASURE', 'SYS:ERASE_PERSON_PII')
@@ -464,7 +584,15 @@ SELECT
     external_reg_ids_json, iana_timezone, fiscal_year_end_mmdd, subledger_modes_json,
     required_packs, attributes_json, valid_from_seq, valid_to_seq
 FROM public.t1_legal_entity
-WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = public.t1_legal_entity.entity_id
+        AND _aeg.active = TRUE
+  );
 
 CREATE OR REPLACE VIEW audit_ro.v_t1_counterparty
 WITH (security_barrier = true) AS
@@ -473,7 +601,15 @@ SELECT
     alias_names, party_roles, bank_master_ref, attributes_json,
     valid_from_seq, valid_to_seq
 FROM public.t1_counterparty
-WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = public.t1_counterparty.entity_id
+        AND _aeg.active = TRUE
+  );
 
 CREATE OR REPLACE VIEW audit_ro.v_t1_item
 WITH (security_barrier = true) AS
@@ -481,7 +617,15 @@ SELECT
     row_id, item_id, entity_id, sku_code, alias_skus, unit_of_measure,
     unit_scale, default_fence_tags, attributes_json, valid_from_seq, valid_to_seq
 FROM public.t1_item
-WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = public.t1_item.entity_id
+        AND _aeg.active = TRUE
+  );
 
 CREATE OR REPLACE VIEW audit_ro.v_t1_book
 WITH (security_barrier = true) AS
@@ -489,7 +633,15 @@ SELECT
     row_id, entity_id, book_id, book_kind, base_book_id, currency_code,
     valid_from_seq, valid_to_seq
 FROM public.t1_book
-WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = public.t1_book.entity_id
+        AND _aeg.active = TRUE
+  );
 
 CREATE OR REPLACE VIEW audit_ro.v_periods
 WITH (security_barrier = true) AS
@@ -499,7 +651,15 @@ SELECT
     acts_merkle_root_sha256, ers_archive_root_sha256, closed_at_seq,
     valid_from_seq, valid_to_seq
 FROM public.period
-WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = public.period.entity_id
+        AND _aeg.active = TRUE
+  );
 
 CREATE OR REPLACE VIEW audit_ro.v_t1_org_seats
 WITH (security_barrier = true) AS
@@ -508,7 +668,15 @@ SELECT
     compartment_ids, role_tags, quorum_fn_id, external_privilege_tags,
     status, valid_from_seq, valid_to_seq
 FROM public.t1_org_seat
-WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = public.t1_org_seat.entity_id
+        AND _aeg.active = TRUE
+  );
 
 CREATE OR REPLACE VIEW audit_ro.v_t1_seat_holdings
 WITH (security_barrier = true) AS
@@ -516,7 +684,15 @@ SELECT
     row_id, holding_id, entity_id, seat_id, person_token_id, principal_key_id,
     holding_type, effective_from_utc, valid_to_utc, valid_from_seq, valid_to_seq
 FROM public.t1_seat_holding
-WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = public.t1_seat_holding.entity_id
+        AND _aeg.active = TRUE
+  );
 
 CREATE OR REPLACE VIEW audit_ro.v_t1_entity_pack_pins
 WITH (security_barrier = true) AS
@@ -525,7 +701,15 @@ SELECT
     ir_ast_json, smt_proof_receipt_json, source_artifact_evidence_id,
     status, valid_from_seq, valid_to_seq
 FROM public.t1_entity_pack_pin
-WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = public.t1_entity_pack_pin.entity_id
+        AND _aeg.active = TRUE
+  );
 
 CREATE OR REPLACE VIEW audit_ro.v_b3a_policy_rules
 WITH (security_barrier = true) AS
@@ -538,6 +722,14 @@ SELECT
     predicate_json, effect_json, phase_rank, valid_from_seq, valid_to_seq
 FROM public.b3a_policy_rule
 WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = public.b3a_policy_rule.entity_id
+        AND _aeg.active = TRUE
+  )
   AND NOT (compartment_ids && ARRAY['HR_CLASS0_PII', 'CLASS0_HR_PII', 'HR_CONFIDENTIAL', 'HR_PAYROLL']);
 
 CREATE OR REPLACE VIEW audit_ro.v_b3a_authority_matrix
@@ -547,7 +739,15 @@ SELECT
     max_amount_minor, max_24h_amount_minor, currency_code, minor_unit_scale,
     valid_from_seq, valid_to_seq
 FROM public.b3a_authority_matrix
-WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
+WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = public.b3a_authority_matrix.entity_id
+        AND _aeg.active = TRUE
+  );
 
 -- ============================================================================
 -- PII GOVERNANCE ZERO-PII / ZERO-DEK-MATERIAL SECURITY-BARRIER VIEWS
@@ -574,6 +774,14 @@ SELECT
     d.created_at_utc
 FROM pii_vault.dek d
 WHERE d.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = d.entity_id
+        AND _aeg.active = TRUE
+  )
   AND d.vault_state = 'ACTIVE'
   AND d.wrapped_by_epoch_key_b64 IS NOT NULL
   AND (
@@ -673,6 +881,14 @@ INNER JOIN t3.sealed_act a
   ON a.act_id = c.authority_act_id
  AND a.entity_id = c.entity_id
 WHERE c.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = c.entity_id
+        AND _aeg.active = TRUE
+  )
   AND lower(a.chain_id) NOT LIKE 'hr_%'
   AND lower(a.chain_id) NOT LIKE 'class0_hr%'
   AND (
@@ -721,6 +937,14 @@ SELECT
     h.created_at_utc
 FROM pii_vault.legal_hold h
 WHERE h.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = h.entity_id
+        AND _aeg.active = TRUE
+  )
   AND NOT EXISTS (
     SELECT 1
     FROM public.event e
@@ -841,7 +1065,15 @@ SELECT
     l.accessed_at_utc,
     l.entry_sha256
 FROM pii_vault.read_access_log l
-WHERE l.entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
+WHERE l.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+  AND EXISTS (
+      SELECT 1
+      FROM audit_ro.auditor_entity_grant _aeg
+      WHERE _aeg.role_name = current_user
+        AND _aeg.role_name = session_user
+        AND _aeg.entity_id = l.entity_id
+        AND _aeg.active = TRUE
+  );
 
 -- ============================================================================
 -- LEAST-PRIVILEGE ROLE WALLS & DOS HARDENING (m-01 TEMP, m-02 advisory locks)
@@ -861,6 +1093,9 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public, t3, pii_vault FROM l0_auditor_read
 GRANT USAGE ON SCHEMA audit_ro TO l0_auditor_readonly;
 REVOKE CREATE ON SCHEMA audit_ro FROM l0_auditor_readonly;
 GRANT SELECT ON ALL TABLES IN SCHEMA audit_ro TO l0_auditor_readonly;
+REVOKE ALL ON TABLE audit_ro.auditor_entity_grant FROM PUBLIC, l0_auditor_readonly;
+REVOKE ALL ON FUNCTION audit_ro.fn_set_auditor_entity_context(TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION audit_ro.fn_set_auditor_entity_context(TEXT) TO l0_auditor_readonly;
 
 DO $$
 DECLARE
