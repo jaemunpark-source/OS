@@ -12,11 +12,14 @@ import kr.ai.os.core.MinorAmount
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.PgConfig
 import kr.ai.os.core.PiiVault
+import kr.ai.os.core.SettlementAllocInput
 import kr.ai.os.core.SubmitBundle
 import kr.ai.os.core.WriteGate
 import org.testng.annotations.AfterClass
 import org.testng.annotations.BeforeClass
 import org.testng.annotations.Test
+import java.nio.file.Files
+import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.SQLException
@@ -25,6 +28,7 @@ import java.time.LocalDate
 import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class AuditorEntityContextScopeTest {
@@ -36,6 +40,7 @@ class AuditorEntityContextScopeTest {
     private lateinit var auditorPool: HikariDataSource
     private lateinit var tenantAPool: HikariDataSource
     private lateinit var tenantBPool: HikariDataSource
+    private lateinit var workDir: Path
 
     private val tenantA = EntityId("ENT_SCOPE_TENANT_A")
     private val tenantB = EntityId("ENT_SCOPE_TENANT_B")
@@ -49,6 +54,7 @@ class AuditorEntityContextScopeTest {
     fun setUp() {
         baseCfg = PgConfig()
         cpaCfg = CpaAuditorPgConfig(base = baseCfg)
+        workDir = Files.createTempDirectory("cpa_scope_test_")
 
         DatabasePool.bootstrapSchemaAndRoles(baseCfg, resetSchemas = true)
         DatabasePool.preProvisionPeriods(baseCfg, listOf(periodId))
@@ -58,10 +64,10 @@ class AuditorEntityContextScopeTest {
 
         writerPool = DatabasePool.createPool(baseCfg, baseCfg.writerRole, baseCfg.writerPassword, "scope-writer", maxPoolSize = 4)
 
-        // Seed Tenant A, Tenant B, and special-char entity using WriteGate for statutory events/legs/seals/evidence.
-        seedTenantViaWriteGate(tenantA, "Tenant A Corp", "111-81-10001")
-        seedTenantViaWriteGate(tenantB, "Tenant B Corp", "222-82-20002")
-        seedTenantViaWriteGate(specialCharEntity, "Special Char Corp", "333-83-30003")
+        // Seed Tenant A, Tenant B, and special-char entity across ALL 22 audit_ro views via WriteGate + PiiVault (zero direct t3.* inserts).
+        seedCompleteTenantViaWriteGate(tenantA, "Tenant A Corp", "111-81-10001")
+        seedCompleteTenantViaWriteGate(tenantB, "Tenant B Corp", "222-82-20002")
+        seedCompleteTenantViaWriteGate(specialCharEntity, "Special Char Corp", "333-83-30003")
 
         // Grant canonical l0_auditor_readonly access ONLY to Tenant A (never Tenant B) and specialCharEntity.
         CpaAuditSchemaBootstrap.grantAuditorEntityAccess(cpaCfg, tenantA)
@@ -92,21 +98,30 @@ class AuditorEntityContextScopeTest {
         if (::tenantAPool.isInitialized) tenantAPool.close()
         if (::auditorPool.isInitialized) auditorPool.close()
         if (::writerPool.isInitialized) writerPool.close()
+        if (::workDir.isInitialized) workDir.toFile().deleteRecursively()
     }
 
     @Test
-    fun test01DirectSqlSetCannotBypassDbEntityGrantAcrossAll22AuditRoViews() {
+    fun test01All22ViewsAuthorizedVisibilityAndDirectSqlSetCannotBypassDbEntityGrant() {
         val views = listAuditRoViews()
         assertEquals(22, views.size, "Expected exact 22 audit_ro views, got $views")
 
-        // Confirm Tenant B actually has live rows visible to Tenant B's authorized auditor
-        // (proving 0 rows seen by Tenant A / ungranted auditor is denied access, not missing data).
+        // Confirm ALL 22 / 22 views return >= 1 authorized row for Tenant B's own auditor (proving 0 rows seen by
+        // ungranted Tenant A auditors on every single view is denied access, never an unseeded empty view).
         tenantBPool.connection.use { bConn ->
             CpaAuditSchemaBootstrap.withAuditorEntityContext(bConn, tenantB, expectedRole = roleTenantB) {
-                assertEquals(1, queryCount(bConn, "SELECT COUNT(*) FROM audit_ro.v_t1_counterparty"))
-                assertEquals(1, queryCount(bConn, "SELECT COUNT(*) FROM audit_ro.v_statutory_events"))
-                assertEquals(2, queryCount(bConn, "SELECT COUNT(*) FROM audit_ro.v_statutory_ledger_legs"))
-                assertEquals(1, queryCount(bConn, "SELECT COUNT(*) FROM audit_ro.v_statutory_evidence_manifest"))
+                for (viewName in views) {
+                    val observed = queryStringList(bConn, "SELECT entity_id FROM audit_ro.$viewName")
+                    assertTrue(
+                        observed.isNotEmpty(),
+                        "Expected >= 1 authorized Tenant B row in audit_ro.$viewName before cross-entity denial check",
+                    )
+                    assertEquals(
+                        setOf(tenantB.value),
+                        observed.toSet(),
+                        "Tenant B auditor must see ONLY Tenant B rows in audit_ro.$viewName, got $observed",
+                    )
+                }
                 assertEquals(listOf("Tenant B Corp"), queryNames(bConn))
             }
         }
@@ -145,8 +160,9 @@ class AuditorEntityContextScopeTest {
                     aConn.createStatement().use { st ->
                         st.execute("SET app.current_entity_id = '${tenantB.value}'")
                     }
-                    assertEquals(0, queryCount(aConn, "SELECT COUNT(*) FROM audit_ro.v_t1_counterparty"))
-                    assertEquals(0, queryCount(aConn, "SELECT COUNT(*) FROM audit_ro.v_statutory_events"))
+                    for (viewName in views) {
+                        assertEquals(0, queryCount(aConn, "SELECT COUNT(*) FROM audit_ro.$viewName"))
+                    }
                 } finally {
                     aConn.createStatement().use { st -> st.execute("RESET app.current_entity_id") }
                 }
@@ -171,31 +187,154 @@ class AuditorEntityContextScopeTest {
             }
             assertEquals("42501", sqlEx.sqlState)
         }
+    }
 
-        // Revoking Tenant A grant immediately drops all 22 views to 0 rows even if SET app.current_entity_id = Tenant A.
-        CpaAuditSchemaBootstrap.revokeAuditorEntityAccess(cpaCfg, tenantA, roleName = roleTenantA)
-        try {
-            tenantAPool.connection.use { aConn ->
-                aConn.autoCommit = false
-                try {
-                    aConn.createStatement().use { st ->
-                        st.execute("SET LOCAL app.current_entity_id = '${tenantA.value}'")
-                    }
-                    for (viewName in views) {
-                        assertEquals(0, queryCount(aConn, "SELECT COUNT(*) FROM audit_ro.$viewName"))
-                    }
-                } finally {
-                    aConn.rollback()
-                    aConn.autoCommit = true
+    @Test
+    fun test02RevocationTerminatesRepeatableReadSnapshotAndDedicatedAuditorExportsWork() {
+        val views = listAuditRoViews()
+
+        // 1. Dedicated provisioned auditor login succeeds on BOTH Sw01BundleExporter and Tx05aPbcPackager via CpaAuditorPgConfig.
+        tenantBPool.connection.use { bConn ->
+            val sw01Dir = workDir.resolve("scoped_b_sw01")
+            val pbcDir = workDir.resolve("scoped_b_pbc")
+            val sw01Summary = Sw01BundleExporter.exportBundle(bConn, tenantBCfg, tenantB, 2025, sw01Dir)
+            assertEquals(tenantB.value, sw01Summary.entityId)
+            assertTrue((sw01Summary.statutoryCounts["events"] ?: 0) >= 1)
+            val pbcReport = Tx05aPbcPackager.generatePackage(bConn, tenantBCfg, tenantB, 2025, pbcDir)
+            assertEquals(tenantB.value, pbcReport.entityId)
+            assertTrue(pbcReport.allTieOutsZero())
+        }
+
+        // 2. Active tx with matching app.current_entity_id for an UNGRANTED entity MUST fail BEFORE callback / directory creation.
+        val forbiddenExportDir = workDir.resolve("must_not_be_created_ungranted")
+        tenantAPool.connection.use { aConn ->
+            aConn.autoCommit = false
+            try {
+                aConn.createStatement().use { it.execute("SET LOCAL app.current_entity_id = '${tenantB.value}'") }
+                val errSw01 = assertFailsWith<CpaVerifierError> {
+                    Sw01BundleExporter.exportBundle(aConn, tenantACfg, tenantB, 2025, forbiddenExportDir)
                 }
+                assertEquals("ERR_AUDITOR_ENTITY_NOT_GRANTED", errSw01.code)
+                assertFalse(Files.exists(forbiddenExportDir), "Export directory must NOT be created for ungranted entity")
+            } finally {
+                aConn.rollback()
+                aConn.autoCommit = true
             }
-        } finally {
-            CpaAuditSchemaBootstrap.grantAuditorEntityAccess(cpaCfg, tenantA, roleName = roleTenantA)
+        }
+
+        // 3. Revocation terminates pre-existing REPEATABLE READ sessions so stale snapshots cannot read revoked grants.
+        DriverManager.getConnection(baseCfg.jdbcUrl(), tenantACfg.auditorRole, tenantACfg.auditorPassword).use { rrConn ->
+            rrConn.autoCommit = false
+            rrConn.createStatement().use { st ->
+                st.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                st.execute("SET LOCAL app.current_entity_id = '${tenantA.value}'")
+            }
+            // Establish REPEATABLE READ snapshot prior to revocation.
+            assertEquals(1, queryCount(rrConn, "SELECT COUNT(*) FROM audit_ro.v_t1_counterparty"))
+
+            // Revoke Tenant A access for roleTenantA -> commits revocation AND terminates active backends.
+            CpaAuditSchemaBootstrap.revokeAuditorEntityAccess(cpaCfg, tenantA, roleName = roleTenantA)
+            try {
+                // Issuing a fresh query on the pre-revocation REPEATABLE READ connection MUST fail (terminated session).
+                assertFailsWith<SQLException>("Pre-revocation REPEATABLE READ session must be terminated on revoke") {
+                    queryCount(rrConn, "SELECT COUNT(*) FROM audit_ro.v_statutory_events")
+                }
+
+                // Fresh connection for roleTenantA also sees 0 rows across all 22 views after SET LOCAL.
+                DriverManager.getConnection(baseCfg.jdbcUrl(), tenantACfg.auditorRole, tenantACfg.auditorPassword).use { freshConn ->
+                    freshConn.autoCommit = false
+                    try {
+                        freshConn.createStatement().use { it.execute("SET LOCAL app.current_entity_id = '${tenantA.value}'") }
+                        for (viewName in views) {
+                            assertEquals(0, queryCount(freshConn, "SELECT COUNT(*) FROM audit_ro.$viewName"))
+                        }
+                    } finally {
+                        freshConn.rollback()
+                    }
+                }
+            } finally {
+                CpaAuditSchemaBootstrap.grantAuditorEntityAccess(cpaCfg, tenantA, roleName = roleTenantA)
+            }
         }
     }
 
     @Test
-    fun test02BoundContextSetterIsImmuneToBackslashQuoteInjectionAndCleansUpState() {
+    fun test03ReprovisioningReplacesGrantsHandlesDollarQuotesAndRejectsElevatedRoles() {
+        // 1. Reject pre-existing role with elevated attribute (BYPASSRLS) before assigning credentials.
+        val elevatedRole = "l0_auditor_elevated_probe"
+        val memberRole = "l0_auditor_member_probe"
+        DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { adminConn ->
+            adminConn.autoCommit = true
+            adminConn.createStatement().use { st ->
+                st.execute("DROP ROLE IF EXISTS $elevatedRole")
+                st.execute("CREATE ROLE $elevatedRole LOGIN BYPASSRLS")
+                st.execute("DROP ROLE IF EXISTS $memberRole")
+                st.execute("CREATE ROLE $memberRole LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS")
+                st.execute("GRANT l0_core_writer TO $memberRole")
+            }
+        }
+        try {
+            val elevatedErr = assertFailsWith<CpaVerifierError> {
+                CpaAuditSchemaBootstrap.provisionScopedAuditorRole(cpaCfg, elevatedRole, "safe_pw_1", listOf(tenantA))
+            }
+            assertEquals("ERR_ELEVATED_AUDITOR_ROLE", elevatedErr.code)
+
+            val memberErr = assertFailsWith<CpaVerifierError> {
+                CpaAuditSchemaBootstrap.provisionScopedAuditorRole(cpaCfg, memberRole, "safe_pw_2", listOf(tenantA))
+            }
+            assertEquals("ERR_ELEVATED_AUDITOR_ROLE", memberErr.code)
+        } finally {
+            DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { adminConn ->
+                adminConn.autoCommit = true
+                adminConn.createStatement().use { st ->
+                    st.execute("DROP ROLE IF EXISTS $elevatedRole")
+                    st.execute("DROP ROLE IF EXISTS $memberRole")
+                }
+            }
+        }
+
+        // 2. Provisioning with a password containing $$ + single quote + backslash succeeds AND reprovisioning atomically replaces grants.
+        val rotateRole = "l0_auditor_rotate_probe"
+        val dollarQuotePassword = "pw\$\$quote'slash\\ok_1"
+        val rotatedPassword = "pw\$\$rotated'slash\\ok_2"
+        val cfg1 = CpaAuditSchemaBootstrap.provisionScopedAuditorRole(cpaCfg, rotateRole, dollarQuotePassword, listOf(tenantA))
+        DriverManager.getConnection(baseCfg.jdbcUrl(), cfg1.auditorRole, cfg1.auditorPassword).use { conn1 ->
+            val names = CpaAuditSchemaBootstrap.withAuditorEntityContext(conn1, tenantA, expectedRole = rotateRole) {
+                queryNames(conn1)
+            }
+            assertEquals(listOf("Tenant A Corp"), names)
+        }
+
+        // Reprovision rotateRole for tenantB ONLY -> tenantA grant MUST be atomically revoked!
+        val cfg2 = CpaAuditSchemaBootstrap.provisionScopedAuditorRole(cpaCfg, rotateRole, rotatedPassword, listOf(tenantB))
+        DriverManager.getConnection(baseCfg.jdbcUrl(), cfg2.auditorRole, cfg2.auditorPassword).use { conn2 ->
+            // Tenant B is now authorized.
+            val namesB = CpaAuditSchemaBootstrap.withAuditorEntityContext(conn2, tenantB, expectedRole = rotateRole) {
+                queryNames(conn2)
+            }
+            assertEquals(listOf("Tenant B Corp"), namesB)
+
+            // Tenant A MUST be denied (both via fn_set_auditor_entity_context and direct SET LOCAL).
+            val deniedA = assertFailsWith<CpaVerifierError> {
+                CpaAuditSchemaBootstrap.withAuditorEntityContext(conn2, tenantA, expectedRole = rotateRole) {
+                    queryNames(conn2)
+                }
+            }
+            assertEquals("ERR_AUDITOR_ENTITY_NOT_GRANTED", deniedA.code)
+
+            conn2.autoCommit = false
+            try {
+                conn2.createStatement().use { it.execute("SET LOCAL app.current_entity_id = '${tenantA.value}'") }
+                assertEquals(0, queryCount(conn2, "SELECT COUNT(*) FROM audit_ro.v_t1_counterparty"))
+            } finally {
+                conn2.rollback()
+                conn2.autoCommit = true
+            }
+        }
+    }
+
+    @Test
+    fun test04BoundContextSetterIsImmuneToBackslashQuoteInjectionAndCleansUpState() {
         // 1. Granted entity containing both single quote and backslash succeeds cleanly via bound parameter (zero SQL interpolation).
         auditorPool.connection.use { aConn ->
             val names = CpaAuditSchemaBootstrap.withAuditorEntityContext(aConn, specialCharEntity) {
@@ -259,7 +398,7 @@ class AuditorEntityContextScopeTest {
     }
 
     @Test
-    fun test03ColumnAndTablePrivilegesZeroWriteGrantsAndIsolated42501BaseTableDenials() {
+    fun test05ColumnAndTablePrivilegesZeroWriteGrantsAndIsolated42501BaseTableDenials() {
         // Catalog audit: ZERO table-level OR column-level INSERT/UPDATE/DELETE/TRUNCATE grants for any read-only role.
         DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { adminConn ->
             val writeTableGrants = adminConn.prepareStatement(
@@ -317,34 +456,44 @@ class AuditorEntityContextScopeTest {
                 }
             }
 
-            // Self-grant mutation probe against audit_ro.auditor_entity_grant must fail closed.
-            CpaAuditSchemaBootstrap.withAuditorEntityContext(aConn, tenantA) {
-                val ex = assertFailsWith<SQLException>("Expected self-grant INSERT blocked") {
+            // Self-grant mutation probe against audit_ro.auditor_entity_grant in an explicitly READ WRITE tx must fail with 42501.
+            aConn.autoCommit = false
+            try {
+                aConn.createStatement().use { it.execute("SET TRANSACTION READ WRITE") }
+                aConn.prepareStatement("SELECT audit_ro.fn_set_auditor_entity_context(?)").use { ps ->
+                    ps.setString(1, tenantA.value)
+                    ps.executeQuery().use { rs -> rs.next() }
+                }
+                val ex = assertFailsWith<SQLException>("Expected self-grant INSERT blocked with 42501") {
                     aConn.createStatement().use {
                         it.execute("INSERT INTO audit_ro.auditor_entity_grant (role_name, entity_id) VALUES ('l0_auditor_readonly', '${tenantB.value}')")
                     }
                 }
-                assertTrue(ex.sqlState in setOf("42501", "25006"), "Got ${ex.sqlState}: ${ex.message}")
+                assertEquals("42501", ex.sqlState, "Expected permission denied 42501 in READ WRITE tx, got ${ex.sqlState}: ${ex.message}")
+            } finally {
+                aConn.rollback()
+                aConn.autoCommit = true
             }
         }
     }
 
-    private fun seedTenantViaWriteGate(entityId: EntityId, counterpartyName: String, bizRegNo: String) {
+    private fun seedCompleteTenantViaWriteGate(entityId: EntityId, counterpartyName: String, bizRegNo: String) {
+        val tag = Math.abs(entityId.value.hashCode())
         val actor = ActorRef(
             actorKind = ActorKind.HUMAN,
-            actorId = "human:cfo_${entityId.value.hashCode()}",
+            actorId = "human:cfo_$tag",
             seatId = "SEAT_CFO",
-            personTokenId = "pers_cfo_${entityId.value.hashCode()}",
-            principalKeyId = "pkey_cfo_${entityId.value.hashCode()}",
+            personTokenId = "pers_cfo_$tag",
+            principalKeyId = "pkey_cfo_$tag",
             hw2faVerified = true,
         )
+        val writeGate = WriteGate(writerPool)
         val blobKeyTok: String
+        val shredBlobKeyTok: String
+
+        // Seed T1/B3a static master catalogs (ZERO direct writes to t3.*, public.event, public.ledger_leg, or pii_vault.*).
         writerPool.connection.use { conn ->
             conn.autoCommit = false
-            conn.prepareStatement("INSERT INTO t3.entity_chain_head (entity_id, chain_id) VALUES (?, 'default') ON CONFLICT DO NOTHING").use { ps ->
-                ps.setString(1, entityId.value)
-                ps.executeUpdate()
-            }
             conn.prepareStatement(
                 "INSERT INTO public.t1_legal_entity (row_id, entity_id, jurisdiction_code, functional_currency, external_reg_ids_json, required_packs, valid_from_seq) VALUES (?, ?, 'KR', 'KRW', ?::jsonb, ARRAY['sys.core'], 0)",
             ).use { ps ->
@@ -357,7 +506,7 @@ class AuditorEntityContextScopeTest {
                 """
                 INSERT INTO public.t1_counterparty
                   (row_id, party_id, entity_id, external_reg_ids_json, canonical_name, alias_names, party_roles, attributes_json, valid_from_seq)
-                VALUES (?, 'CP_01', ?, ?::jsonb, ?, ARRAY['ALIAS_01'], ARRAY['VENDOR'], '{}'::jsonb, 0)
+                VALUES (?, 'CP_01', ?, ?::jsonb, ?, ARRAY['ALIAS_01'], ARRAY['VENDOR'], '{"is_related_party":false,"relationship_kind":"THIRD_PARTY"}'::jsonb, 0)
                 """.trimIndent(),
             ).use { ps ->
                 ps.setObject(1, UUID.randomUUID())
@@ -367,7 +516,33 @@ class AuditorEntityContextScopeTest {
                 ps.executeUpdate()
             }
             conn.prepareStatement(
-                "INSERT INTO public.t1_org_seat (row_id, seat_id, entity_id, seat_code, seat_kind, compartment_ids, role_tags, status, valid_from_seq) VALUES (?, ?, ?, 'CFO', 'INDIVIDUAL_SEAT', ARRAY['FINANCE'], ARRAY['CFO'], 'ACTIVE', 0)",
+                """
+                INSERT INTO public.t1_item
+                  (row_id, item_id, entity_id, sku_code, unit_of_measure, unit_scale, attributes_json, valid_from_seq)
+                VALUES (?, 'SKU_01', ?, 'SKU-CODE-01', 'EA', 0, '{"inventory_account":"1140","cogs_account":"5010","valuation_method":"PERIODIC_AVG"}'::jsonb, 0)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, entityId.value)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO public.t1_book (row_id, entity_id, book_id, book_kind, currency_code, valid_from_seq) VALUES (?, ?, 'STATUTORY', 'STATUTORY', 'KRW', 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, entityId.value)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO public.period (row_id, entity_id, book_id, period_id, start_on, end_on, state, valid_from_seq) VALUES (?, ?, 'STATUTORY', ?, DATE '2025-06-01', DATE '2025-06-30', 'OPEN', 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, entityId.value)
+                ps.setString(3, periodId.value)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO public.t1_org_seat (row_id, seat_id, entity_id, seat_code, seat_kind, compartment_ids, role_tags, status, valid_from_seq) VALUES (?, ?, ?, 'CFO', 'INDIVIDUAL_SEAT', ARRAY['FINANCE','PRIVACY'], ARRAY['CFO'], 'ACTIVE', 0)",
             ).use { ps ->
                 ps.setObject(1, UUID.randomUUID())
                 ps.setString(2, actor.seatId!!)
@@ -388,11 +563,33 @@ class AuditorEntityContextScopeTest {
                 "INSERT INTO public.t1_seat_holding (row_id, holding_id, entity_id, seat_id, person_token_id, principal_key_id, holding_type, effective_from_utc, valid_from_seq) VALUES (?, ?, ?, ?, ?, ?, 'PRIMARY', '2025-01-01T00:00:00Z', 0)",
             ).use { ps ->
                 ps.setObject(1, UUID.randomUUID())
-                ps.setString(2, "hold_${entityId.value.hashCode()}")
+                ps.setString(2, "hold_$tag")
                 ps.setString(3, entityId.value)
                 ps.setString(4, actor.seatId!!)
                 ps.setString(5, actor.personTokenId!!)
                 ps.setString(6, actor.principalKeyId!!)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO public.t1_entity_pack_pin (row_id, entity_id, pack_id, pack_semver, manifest_sha256, ir_ast_json, status, valid_from_seq) VALUES (?, ?, 'sys.core', '1.0.0', ?, '{}'::jsonb, 'ACTIVE', 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, entityId.value)
+                ps.setString(3, CanonicalJson.sha256Tagged("pin:${entityId.value}"))
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                """
+                INSERT INTO public.b3a_policy_rule
+                  (row_id, rule_id, entity_id, tier, law_or_crutch_tag, hardness, lifecycle_state, ratification_channel,
+                   compartment_ids, write_gate_lane, effective_occurred_from, predicate_json, effect_json, phase_rank, valid_from_seq)
+                VALUES (?, ?, ?, 'TIER_2_SECURITY_FENCE', 'LAW', 'POLICY_HARD', 'ACTIVE', 'FORMAL_POLICY_APPROVAL',
+                        ARRAY['FINANCE'], 'COMMIT_5A', DATE '2025-01-01', '{}'::jsonb, '{}'::jsonb, 10, 0)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, "rule_$tag")
+                ps.setString(3, entityId.value)
                 ps.executeUpdate()
             }
             conn.prepareStatement(
@@ -418,10 +615,12 @@ class AuditorEntityContextScopeTest {
                 ps.executeUpdate()
             }
             blobKeyTok = PiiVault.registerBlobKey(conn, entityId).first
+            shredBlobKeyTok = PiiVault.registerBlobKey(conn, entityId).first
             conn.commit()
         }
 
-        val submitRes = WriteGate(writerPool).submit(
+        // Commit balanced statutory event, legs, evidence, active field DEK, record link, and settlement alloc strictly via WriteGate!
+        val ev1 = writeGate.submit(
             SubmitBundle(
                 entityId = entityId,
                 actor = actor,
@@ -431,7 +630,8 @@ class AuditorEntityContextScopeTest {
                 occurredOn = LocalDate.of(2025, 6, 15),
                 attributedPeriod = periodId,
                 compartmentId = "FINANCE",
-                payload = mapOf("memo" to "scoped-audit-proof"),
+                payload = mapOf("item_id" to "SKU_01", "memo" to "scoped-audit-proof"),
+                freeTextSlots = mapOf("memo_slot" to "Statutory voucher note for ${entityId.value}"),
                 legs = listOf(
                     LedgerLegInput(compartmentId = "FINANCE", accountOrBinId = "1140", amount = MinorAmount(500_000L), partyId = "CP_01"),
                     LedgerLegInput(compartmentId = "FINANCE", accountOrBinId = "2510", amount = MinorAmount(-500_000L), partyId = "CP_01"),
@@ -443,14 +643,96 @@ class AuditorEntityContextScopeTest {
                         sourceChannel = "TAX_FEED",
                         plaintextSha256 = CanonicalJson.sha256Tagged("plain:${entityId.value}"),
                         ciphertextSha256 = CanonicalJson.sha256Tagged("cipher:${entityId.value}"),
-                        storageUri = "s3://synthetic-worm/${entityId.value.hashCode()}.xml",
+                        storageUri = "s3://synthetic-worm/$tag.xml",
                         encryptionKeyTokenId = blobKeyTok,
                     ),
                 ),
                 nowUtc = Instant.parse("2025-06-15T09:00:00Z"),
             ),
         )
-        assertEquals("COMMITTED", submitRes.outcome)
+        assertEquals("COMMITTED", ev1.outcome)
+        val committedEventId = requireNotNull(ev1.eventId)
+        val committedActId = ev1.t3ActId
+
+        writeGate.withEntityChainTx(entityId) { tx ->
+            val seq = tx.currentRecordedSeq()
+            tx.insertRecordLink(
+                recordedSeq = seq,
+                occurredOn = LocalDate.of(2025, 6, 15),
+                attributedPeriod = periodId,
+                eventId = committedEventId,
+                fromRecordType = "ap.inventory_purchase",
+                fromRecordId = UUID.randomUUID(),
+                toRecordType = "po.order",
+                toRecordId = UUID.randomUUID(),
+                linkKind = "SUPPORTS",
+                compartmentId = "FINANCE",
+                authorityActId = committedActId,
+            )
+            val legs = tx.queryReadOnly(
+                "SELECT leg_id, event_id FROM public.ledger_leg WHERE entity_id = ? ORDER BY functional_amount DESC",
+                { ps -> ps.setString(1, entityId.value) },
+            ) { rs ->
+                buildList {
+                    while (rs.next()) add((rs.getObject(1) as UUID) to (rs.getObject(2) as UUID))
+                }
+            }
+            tx.insertSettlementAlloc(
+                recordedSeq = seq,
+                occurredOn = LocalDate.of(2025, 6, 15),
+                attributedPeriod = periodId,
+                eventId = committedEventId,
+                alloc = SettlementAllocInput(
+                    settlingLegPeriod = periodId.value,
+                    settlingLegId = legs.last().first,
+                    settledLegPeriod = periodId.value,
+                    settledLegId = legs.first().first,
+                    unitCode = "KRW",
+                    unitScale = 0,
+                    allocatedTxnAmount = 500_000L,
+                    allocatedFunctionalAmount = 500_000L,
+                ),
+                authorityActId = committedActId,
+            )
+        }
+
+        // Seed deletion certificate via WriteGate.shredBlobKey, plus legal hold, read-access log, and lot_genealogy row.
+        writeGate.shredBlobKey(
+            entityId = entityId,
+            keyTokenId = shredBlobKeyTok,
+            legalBasis = "STATUTORY_RETENTION_END",
+            actor = actor,
+            attributedPeriod = periodId,
+        )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            PiiVault.placeLegalHold(conn, entityId, "EVENT", committedEventId.toString(), "AUDIT_SAMPLE_HOLD")
+            PiiVault.recordReadAccess(
+                conn = conn,
+                entityId = entityId,
+                actor = actor,
+                targetKind = "FIELD_ENVELOPE",
+                targetIds = listOf(committedEventId.toString()),
+                piiVaultRefs = emptyList(),
+                accessAction = "VIEW",
+                nowUtc = Instant.parse("2025-06-15T10:00:00Z"),
+            )
+            conn.prepareStatement(
+                """
+                INSERT INTO public.lot_genealogy
+                  (edge_id, entity_id, recorded_seq, occurred_on, attributed_period, event_id,
+                   consumed_item_id, consumed_lot_id, produced_item_id, produced_lot_id, consumed_qty, produced_qty)
+                VALUES (?, ?, 1, DATE '2025-06-15', ?, ?, 'SKU_01', 'LOT_IN_1', 'SKU_01', 'LOT_OUT_1', 10, 10)
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, entityId.value)
+                ps.setString(3, periodId.value)
+                ps.setObject(4, committedEventId)
+                ps.executeUpdate()
+            }
+            conn.commit()
+        }
     }
 
     private fun listAuditRoViews(): Set<String> =
@@ -469,6 +751,13 @@ class AuditorEntityContextScopeTest {
             st.executeQuery(sql).use { rs ->
                 rs.next()
                 rs.getInt(1)
+            }
+        }
+
+    private fun queryStringList(conn: Connection, sql: String): List<String> =
+        conn.createStatement().use { st ->
+            st.executeQuery(sql).use { rs ->
+                buildList { while (rs.next()) add(rs.getString(1)) }
             }
         }
 
