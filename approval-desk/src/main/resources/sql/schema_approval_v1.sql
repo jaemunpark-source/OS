@@ -123,9 +123,98 @@ CREATE INDEX IF NOT EXISTS idx_exec_plan_parent_mandate
     ON approval_desk.execution_plan (entity_id, parent_mandate_id)
     WHERE parent_mandate_id IS NOT NULL AND status = 'ACTIVE_COMMITTED';
 
+CREATE OR REPLACE FUNCTION approval_desk.fn_guard_execution_plan() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.staged_proposal_id IS NOT NULL THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM public.staged_proposal sp
+            WHERE sp.proposal_id = NEW.staged_proposal_id
+              AND sp.entity_id = NEW.entity_id
+        ) THEN
+            RAISE EXCEPTION 'ERR_EXEC_PLAN_CROSS_TENANT_PROPOSAL: staged_proposal_id does not belong to entity_id %', NEW.entity_id
+                USING ERRCODE = '23503';
+        END IF;
+    END IF;
+    IF NEW.approval_act_id IS NOT NULL THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM t3.sealed_act sa
+            WHERE sa.act_id = NEW.approval_act_id
+              AND sa.entity_id = NEW.entity_id
+        ) THEN
+            RAISE EXCEPTION 'ERR_EXEC_PLAN_CROSS_TENANT_ACT: approval_act_id does not belong to entity_id %', NEW.entity_id
+                USING ERRCODE = '23503';
+        END IF;
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+        IF OLD.status IN ('HALTED_INTERRUPT', 'EXHAUSTED', 'REJECTED', 'EXPIRED') THEN
+            RAISE EXCEPTION 'ERR_EXEC_PLAN_TERMINAL_IMMUTABLE: cannot mutate execution_plan in terminal state %', OLD.status
+                USING ERRCODE = '22000';
+        END IF;
+        IF NEW.entity_id IS DISTINCT FROM OLD.entity_id
+           OR NEW.staged_proposal_id IS DISTINCT FROM OLD.staged_proposal_id
+           OR NEW.plan_tier IS DISTINCT FROM OLD.plan_tier
+           OR NEW.plan_title_ko IS DISTINCT FROM OLD.plan_title_ko
+           OR NEW.parent_mandate_id IS DISTINCT FROM OLD.parent_mandate_id
+           OR NEW.aggregate_cap_minor IS DISTINCT FROM OLD.aggregate_cap_minor
+           OR NEW.currency_code IS DISTINCT FROM OLD.currency_code
+           OR NEW.minor_unit_scale IS DISTINCT FROM OLD.minor_unit_scale
+           OR NEW.allowed_steps_json IS DISTINCT FROM OLD.allowed_steps_json
+           OR NEW.interrupt_triggers IS DISTINCT FROM OLD.interrupt_triggers
+           OR NEW.valid_from_utc IS DISTINCT FROM OLD.valid_from_utc
+           OR NEW.valid_to_utc IS DISTINCT FROM OLD.valid_to_utc
+           OR NEW.created_at_utc IS DISTINCT FROM OLD.created_at_utc THEN
+            RAISE EXCEPTION 'ERR_EXEC_PLAN_IMMUTABLE_FIELDS: cannot mutate immutable execution_plan header fields'
+                USING ERRCODE = '22000';
+        END IF;
+        IF NEW.consumed_minor < OLD.consumed_minor THEN
+            RAISE EXCEPTION 'ERR_EXEC_PLAN_CONSUMED_MONOTONIC: consumed_minor cannot decrease'
+                USING ERRCODE = '22000';
+        END IF;
+        IF OLD.approval_act_id IS NOT NULL AND NEW.approval_act_id IS DISTINCT FROM OLD.approval_act_id THEN
+            RAISE EXCEPTION 'ERR_EXEC_PLAN_ACT_IMMUTABLE: approval_act_id is immutable once bound'
+                USING ERRCODE = '22000';
+        END IF;
+        IF OLD.committed_event_id IS NOT NULL AND NEW.committed_event_id IS DISTINCT FROM OLD.committed_event_id THEN
+            RAISE EXCEPTION 'ERR_EXEC_PLAN_EVENT_IMMUTABLE: committed_event_id is immutable once bound'
+                USING ERRCODE = '22000';
+        END IF;
+        IF OLD.status = 'ACTIVE_COMMITTED' AND NEW.status = 'PENDING_APPROVAL' THEN
+            RAISE EXCEPTION 'ERR_EXEC_PLAN_STATE_REGRESSION: cannot revert ACTIVE_COMMITTED to PENDING_APPROVAL'
+                USING ERRCODE = '22000';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_exec_plan_guard ON approval_desk.execution_plan;
+CREATE TRIGGER trg_exec_plan_guard
+    BEFORE INSERT OR UPDATE ON approval_desk.execution_plan
+    FOR EACH ROW EXECUTE FUNCTION approval_desk.fn_guard_execution_plan();
+DROP TRIGGER IF EXISTS trg_exec_plan_no_delete ON approval_desk.execution_plan;
+CREATE TRIGGER trg_exec_plan_no_delete
+    BEFORE DELETE ON approval_desk.execution_plan
+    FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
+
 -- B-02: Duplicate memory tables consolidated strictly into :memory-engine (`core_memory.card_5t_dispute`, `core_memory.b3b_playbook_card`).
-DROP TABLE IF EXISTS approval_desk.truth_conflict_log;
-DROP TABLE IF EXISTS approval_desk.team_precedent_card;
+-- Safe migration assertion: never drop a legacy table that still holds unmigrated rows.
+DO $$
+DECLARE
+    v_legacy_tbl TEXT;
+    v_row_cnt BIGINT;
+BEGIN
+    FOREACH v_legacy_tbl IN ARRAY ARRAY['truth_conflict_log', 'team_precedent_card'] LOOP
+        IF to_regclass(format('approval_desk.%I', v_legacy_tbl)) IS NOT NULL THEN
+            EXECUTE format('SELECT COUNT(*) FROM approval_desk.%I', v_legacy_tbl) INTO v_row_cnt;
+            IF v_row_cnt > 0 THEN
+                RAISE EXCEPTION 'ERR_LEGACY_TABLE_NOT_MIGRATED: approval_desk.% contains % unmigrated row(s); migrate into :memory-engine before drop',
+                    v_legacy_tbl, v_row_cnt USING ERRCODE = '22000';
+            END IF;
+            EXECUTE format('DROP TABLE approval_desk.%I', v_legacy_tbl);
+        END IF;
+    END LOOP;
+END
+$$;
 
 -- ============================================================================
 -- 4. B-04 Shadow-Year Policy, Lane 5A Dry-Run Log, BT-03 Diff Reviews, B-05 Caps & M-07 COA Catalog
@@ -137,6 +226,7 @@ CREATE TABLE IF NOT EXISTS approval_desk.entity_shadow_policy (
     bt03_diff_review_enabled BOOLEAN NOT NULL DEFAULT TRUE,
     application_frozen BOOLEAN NOT NULL DEFAULT FALSE,
     freeze_reason_code TEXT,
+    freeze_generation BIGINT NOT NULL DEFAULT 0 CHECK (freeze_generation >= 0),
     disabled_branches TEXT[] NOT NULL DEFAULT ARRAY[
         'fixed_assets_ledger_and_depreciation_20xx_8180',
         'multi_entity_rollup_consolidation',
@@ -145,10 +235,85 @@ CREATE TABLE IF NOT EXISTS approval_desk.entity_shadow_policy (
         'live_popbill_etax_issuance_keys'
     ]::TEXT[],
     coa_pack_id TEXT,
-    updated_at_utc TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT chk_shadow_policy_mandatory_disabled_branches CHECK (
+        disabled_branches @> ARRAY[
+            'fixed_assets_ledger_and_depreciation_20xx_8180',
+            'multi_entity_rollup_consolidation',
+            'employee_wage_payroll_hr03',
+            'multi_stage_plant_standard_costing_tx03b',
+            'live_popbill_etax_issuance_keys'
+        ]::TEXT[]
+    )
 );
 ALTER TABLE approval_desk.entity_shadow_policy
     ADD COLUMN IF NOT EXISTS coa_pack_id TEXT;
+ALTER TABLE approval_desk.entity_shadow_policy
+    ADD COLUMN IF NOT EXISTS freeze_generation BIGINT NOT NULL DEFAULT 0;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'chk_shadow_policy_mandatory_disabled_branches'
+          AND conrelid = 'approval_desk.entity_shadow_policy'::regclass
+    ) THEN
+        ALTER TABLE approval_desk.entity_shadow_policy
+            ADD CONSTRAINT chk_shadow_policy_mandatory_disabled_branches CHECK (
+                disabled_branches @> ARRAY[
+                    'fixed_assets_ledger_and_depreciation_20xx_8180',
+                    'multi_entity_rollup_consolidation',
+                    'employee_wage_payroll_hr03',
+                    'multi_stage_plant_standard_costing_tx03b',
+                    'live_popbill_etax_issuance_keys'
+                ]::TEXT[]
+            );
+    END IF;
+END
+$$;
+CREATE OR REPLACE FUNCTION approval_desk.fn_guard_entity_shadow_policy() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.coa_pack_id IS NOT NULL AND btrim(NEW.coa_pack_id) <> '' THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM approval_desk.pack_coa_classification p
+            WHERE p.pack_id = btrim(NEW.coa_pack_id)
+        ) THEN
+            RAISE EXCEPTION 'ERR_SHADOW_POLICY_UNKNOWN_COA_PACK: coa_pack_id % not registered in pack_coa_classification', NEW.coa_pack_id
+                USING ERRCODE = '23503';
+        END IF;
+    END IF;
+    IF NEW.freeze_generation < 0 THEN
+        RAISE EXCEPTION 'ERR_FREEZE_GENERATION_NEGATIVE: freeze_generation must be >= 0'
+            USING ERRCODE = '22000';
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+        IF NEW.freeze_generation < OLD.freeze_generation THEN
+            RAISE EXCEPTION 'ERR_FREEZE_GENERATION_MONOTONIC: freeze_generation cannot decrease'
+                USING ERRCODE = '22000';
+        END IF;
+        IF NEW.application_frozen = TRUE
+           AND (OLD.application_frozen = FALSE OR NEW.freeze_reason_code IS DISTINCT FROM OLD.freeze_reason_code)
+           AND NEW.freeze_generation <= OLD.freeze_generation THEN
+            RAISE EXCEPTION 'ERR_FREEZE_GENERATION_MUST_INCREMENT: activating or changing freeze must increment freeze_generation'
+                USING ERRCODE = '22000';
+        END IF;
+    ELSIF TG_OP = 'INSERT' THEN
+        IF NEW.application_frozen = TRUE AND NEW.freeze_generation < 1 THEN
+            RAISE EXCEPTION 'ERR_FREEZE_GENERATION_MUST_INCREMENT: initial frozen policy requires freeze_generation >= 1'
+                USING ERRCODE = '22000';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_shadow_policy_guard ON approval_desk.entity_shadow_policy;
+CREATE TRIGGER trg_shadow_policy_guard
+    BEFORE INSERT OR UPDATE ON approval_desk.entity_shadow_policy
+    FOR EACH ROW EXECUTE FUNCTION approval_desk.fn_guard_entity_shadow_policy();
+DROP TRIGGER IF EXISTS trg_shadow_policy_no_delete ON approval_desk.entity_shadow_policy;
+CREATE TRIGGER trg_shadow_policy_no_delete
+    BEFORE DELETE ON approval_desk.entity_shadow_policy
+    FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
 
 CREATE TABLE IF NOT EXISTS approval_desk.lane_5a_simulation_log (
     sim_id UUID PRIMARY KEY,
@@ -397,6 +562,48 @@ CREATE TRIGGER trg_a04_fallback_immutable
     BEFORE UPDATE OR DELETE ON approval_desk.a04_fallback_log
     FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
 
+-- Authoritative sealed replay & pre-dispatch cutoff certificates for A-04 C3 graduation (CG4-AD-B14).
+CREATE TABLE IF NOT EXISTS approval_desk.a04_replay_certificate (
+    cert_id UUID PRIMARY KEY,
+    entity_id TEXT NOT NULL,
+    module_id TEXT NOT NULL,
+    action_spec TEXT NOT NULL,
+    cert_kind TEXT NOT NULL CHECK (cert_kind IN ('R2D_UNDO_REPLAY', 'TWELVE_MONTH_REPLAY', 'PRE_DISPATCH_CUTOFF')),
+    certificate_sha256 TEXT NOT NULL CHECK (char_length(btrim(certificate_sha256)) >= 16),
+    mandate_id TEXT,
+    certified_by_seat_id TEXT NOT NULL CHECK (certified_by_seat_id !~* '^(AI_|AGENT_)'),
+    sealed_cert_ref UUID NOT NULL,
+    certified_at_utc TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_a04_replay_cert_lookup
+    ON approval_desk.a04_replay_certificate (entity_id, module_id, action_spec, cert_kind, certified_at_utc DESC);
+CREATE OR REPLACE FUNCTION approval_desk.fn_guard_a04_replay_cert() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM approval_desk.a04_module_catalog c WHERE c.module_id = NEW.module_id) THEN
+        RAISE EXCEPTION 'ERR_A04_CERT_UNKNOWN_MODULE: module_id % not in a04_module_catalog', NEW.module_id
+            USING ERRCODE = '23503';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM t3.sealed_act sa
+        WHERE sa.act_id = NEW.sealed_cert_ref
+          AND sa.entity_id = NEW.entity_id
+    ) THEN
+        RAISE EXCEPTION 'ERR_A04_CERT_CROSS_TENANT_ACT: sealed_cert_ref does not belong to entity_id %', NEW.entity_id
+            USING ERRCODE = '23503';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_a04_replay_cert_guard ON approval_desk.a04_replay_certificate;
+CREATE TRIGGER trg_a04_replay_cert_guard
+    BEFORE INSERT ON approval_desk.a04_replay_certificate
+    FOR EACH ROW EXECUTE FUNCTION approval_desk.fn_guard_a04_replay_cert();
+DROP TRIGGER IF EXISTS trg_a04_replay_cert_immutable ON approval_desk.a04_replay_certificate;
+CREATE TRIGGER trg_a04_replay_cert_immutable
+    BEFORE UPDATE OR DELETE ON approval_desk.a04_replay_certificate
+    FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
+
 -- ============================================================================
 -- 6. F-12 / CS-053 Object-Level Intervention Log (ZERO Person IDs / Surveillance)
 -- ============================================================================
@@ -418,6 +625,8 @@ CREATE TABLE IF NOT EXISTS approval_desk.object_intervention_log (
 );
 CREATE INDEX IF NOT EXISTS idx_obj_interv_m4
     ON approval_desk.object_intervention_log (entity_id, module_id, record_type, intervention_tag);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_obj_interv_idempotency
+    ON approval_desk.object_intervention_log (entity_id, event_id, intervention_tag, authority_act_id);
 DROP TRIGGER IF EXISTS trg_obj_interv_immutable ON approval_desk.object_intervention_log;
 CREATE TRIGGER trg_obj_interv_immutable
     BEFORE UPDATE OR DELETE ON approval_desk.object_intervention_log
@@ -450,6 +659,7 @@ CREATE TABLE IF NOT EXISTS approval_desk.board_398_resolution (
     resolution_id UUID PRIMARY KEY,
     entity_id TEXT NOT NULL,
     proposal_id UUID NOT NULL REFERENCES public.staged_proposal(proposal_id),
+    proposal_content_sha256 TEXT NOT NULL DEFAULT '',
     counterparty_id TEXT NOT NULL,
     exposure_minor BIGINT NOT NULL CHECK (exposure_minor > 0),
     currency_code TEXT NOT NULL DEFAULT 'KRW',
@@ -467,18 +677,144 @@ CREATE TABLE IF NOT EXISTS approval_desk.board_398_resolution (
         NOT (approving_person_tokens && recused_person_tokens)
         AND NOT (approving_principal_keys && recused_principal_keys)
     ),
-    -- 2/3 of total board directors (exact integer arithmetic: approvals * 3 >= total * 2).
+    -- 2/3 of total board directors (exact BIGINT arithmetic: approvals * 3 >= total * 2).
     CONSTRAINT chk_398_two_thirds_quorum CHECK (
         status <> 'APPROVED_QUORUM_MET'
         OR (
-            cardinality(approving_person_tokens) * 3 >= total_board_directors * 2
-            AND cardinality(approving_principal_keys) * 3 >= total_board_directors * 2
+            cardinality(approving_person_tokens)::BIGINT * 3 >= total_board_directors::BIGINT * 2
+            AND cardinality(approving_principal_keys)::BIGINT * 3 >= total_board_directors::BIGINT * 2
             AND final_act_id IS NOT NULL
         )
     )
 );
+ALTER TABLE approval_desk.board_398_resolution
+    ADD COLUMN IF NOT EXISTS proposal_content_sha256 TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_board398_entity_status
     ON approval_desk.board_398_resolution (entity_id, status, created_at_utc DESC);
+
+CREATE TABLE IF NOT EXISTS approval_desk.board_398_vote (
+    vote_id UUID PRIMARY KEY,
+    entity_id TEXT NOT NULL,
+    resolution_id UUID NOT NULL,
+    voter_seat_id TEXT NOT NULL CHECK (voter_seat_id !~* '^(AI_|AGENT_)'),
+    voter_person_token_id TEXT NOT NULL CHECK (voter_person_token_id !~* '^(AI_|AGENT_)'),
+    voter_principal_key_id TEXT NOT NULL CHECK (voter_principal_key_id !~* '^(AI_|AGENT_)'),
+    credential_id TEXT NOT NULL,
+    wysiwys_sha256 TEXT NOT NULL,
+    sealed_vote_ref UUID NOT NULL,
+    voted_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (entity_id, resolution_id, voter_seat_id),
+    UNIQUE (entity_id, resolution_id, voter_person_token_id),
+    UNIQUE (entity_id, resolution_id, voter_principal_key_id)
+);
+CREATE INDEX IF NOT EXISTS idx_board398_vote_res
+    ON approval_desk.board_398_vote (entity_id, resolution_id, voted_at_utc ASC);
+
+CREATE OR REPLACE FUNCTION approval_desk.fn_guard_board398_vote() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM approval_desk.board_398_resolution r
+        WHERE r.resolution_id = NEW.resolution_id
+          AND r.entity_id = NEW.entity_id
+          AND r.status = 'PENDING_BOARD_QUORUM'
+    ) THEN
+        RAISE EXCEPTION 'ERR_BOARD_398_VOTE_INVALID_RESOLUTION: resolution % is missing, cross-tenant, or not PENDING_BOARD_QUORUM', NEW.resolution_id
+            USING ERRCODE = '23503';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM t3.sealed_act sa
+        WHERE sa.act_id = NEW.sealed_vote_ref
+          AND sa.entity_id = NEW.entity_id
+    ) THEN
+        RAISE EXCEPTION 'ERR_BOARD_398_VOTE_CROSS_TENANT_ACT: sealed_vote_ref does not belong to entity_id %', NEW.entity_id
+            USING ERRCODE = '23503';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_board398_vote_guard ON approval_desk.board_398_vote;
+CREATE TRIGGER trg_board398_vote_guard
+    BEFORE INSERT ON approval_desk.board_398_vote
+    FOR EACH ROW EXECUTE FUNCTION approval_desk.fn_guard_board398_vote();
+DROP TRIGGER IF EXISTS trg_board398_vote_immutable ON approval_desk.board_398_vote;
+CREATE TRIGGER trg_board398_vote_immutable
+    BEFORE UPDATE OR DELETE ON approval_desk.board_398_vote
+    FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
+
+CREATE OR REPLACE FUNCTION approval_desk.fn_guard_board398_resolution() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_distinct_persons INTEGER;
+    v_distinct_keys INTEGER;
+    v_backed_votes INTEGER;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM public.staged_proposal sp
+        WHERE sp.proposal_id = NEW.proposal_id
+          AND sp.entity_id = NEW.entity_id
+    ) THEN
+        RAISE EXCEPTION 'ERR_BOARD_398_CROSS_TENANT_PROPOSAL: proposal_id does not belong to entity_id %', NEW.entity_id
+            USING ERRCODE = '23503';
+    END IF;
+    IF NEW.final_act_id IS NOT NULL THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM t3.sealed_act sa
+            WHERE sa.act_id = NEW.final_act_id
+              AND sa.entity_id = NEW.entity_id
+        ) THEN
+            RAISE EXCEPTION 'ERR_BOARD_398_CROSS_TENANT_ACT: final_act_id does not belong to entity_id %', NEW.entity_id
+                USING ERRCODE = '23503';
+        END IF;
+    END IF;
+    SELECT COUNT(DISTINCT p)::INTEGER INTO v_distinct_persons FROM unnest(NEW.approving_person_tokens) p;
+    SELECT COUNT(DISTINCT k)::INTEGER INTO v_distinct_keys FROM unnest(NEW.approving_principal_keys) k;
+    IF v_distinct_persons <> cardinality(NEW.approving_person_tokens)
+       OR v_distinct_keys <> cardinality(NEW.approving_principal_keys)
+       OR cardinality(NEW.approving_person_tokens) <> cardinality(NEW.approving_principal_keys) THEN
+        RAISE EXCEPTION 'ERR_BOARD_398_DUPLICATE_APPROVERS: approving_person_tokens and approving_principal_keys must contain distinct aligned entries'
+            USING ERRCODE = '22000';
+    END IF;
+    IF cardinality(NEW.approving_person_tokens) > 0 THEN
+        SELECT COUNT(*)::INTEGER INTO v_backed_votes
+        FROM approval_desk.board_398_vote v
+        WHERE v.entity_id = NEW.entity_id
+          AND v.resolution_id = NEW.resolution_id
+          AND v.voter_person_token_id = ANY(NEW.approving_person_tokens)
+          AND v.voter_principal_key_id = ANY(NEW.approving_principal_keys);
+        IF v_backed_votes < cardinality(NEW.approving_person_tokens) THEN
+            RAISE EXCEPTION 'ERR_BOARD_398_UNBACKED_APPROVERS: every approving director must be backed by an immutable board_398_vote row'
+                USING ERRCODE = '22000';
+        END IF;
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+        IF OLD.status IN ('APPROVED_QUORUM_MET', 'REJECTED') THEN
+            RAISE EXCEPTION 'ERR_BOARD_398_TERMINAL_IMMUTABLE: finalized board_398_resolution (%) cannot be modified', OLD.status
+                USING ERRCODE = '22000';
+        END IF;
+        IF NEW.entity_id IS DISTINCT FROM OLD.entity_id
+           OR NEW.proposal_id IS DISTINCT FROM OLD.proposal_id
+           OR NEW.proposal_content_sha256 IS DISTINCT FROM OLD.proposal_content_sha256
+           OR NEW.counterparty_id IS DISTINCT FROM OLD.counterparty_id
+           OR NEW.exposure_minor IS DISTINCT FROM OLD.exposure_minor
+           OR NEW.currency_code IS DISTINCT FROM OLD.currency_code
+           OR NEW.total_board_directors IS DISTINCT FROM OLD.total_board_directors
+           OR NEW.created_at_utc IS DISTINCT FROM OLD.created_at_utc THEN
+            RAISE EXCEPTION 'ERR_BOARD_398_HEADER_IMMUTABLE: board_398_resolution header fields cannot be modified'
+                USING ERRCODE = '22000';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_board398_guard ON approval_desk.board_398_resolution;
+CREATE TRIGGER trg_board398_guard
+    BEFORE INSERT OR UPDATE ON approval_desk.board_398_resolution
+    FOR EACH ROW EXECUTE FUNCTION approval_desk.fn_guard_board398_resolution();
+DROP TRIGGER IF EXISTS trg_board398_no_delete ON approval_desk.board_398_resolution;
+CREATE TRIGGER trg_board398_no_delete
+    BEFORE DELETE ON approval_desk.board_398_resolution
+    FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
 
 -- ============================================================================
 -- 8. FB-1.3 Rolling 24h-30d (Counterparty, Contract) Splitting Guard Ledger
@@ -523,6 +859,87 @@ CREATE TABLE IF NOT EXISTS approval_desk.t1_webauthn_passkey (
 );
 CREATE INDEX IF NOT EXISTS idx_webauthn_person
     ON approval_desk.t1_webauthn_passkey (entity_id, person_token_id, status);
+CREATE OR REPLACE FUNCTION approval_desk.fn_guard_webauthn_passkey() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.status = 'REVOKED' THEN
+        RAISE EXCEPTION 'ERR_WEBAUTHN_PASSKEY_REVOKED_IMMUTABLE: revoked passkey cannot be reactivated or mutated'
+            USING ERRCODE = '22000';
+    END IF;
+    IF NEW.entity_id IS DISTINCT FROM OLD.entity_id
+       OR NEW.credential_id IS DISTINCT FROM OLD.credential_id
+       OR NEW.person_token_id IS DISTINCT FROM OLD.person_token_id
+       OR NEW.principal_key_id IS DISTINCT FROM OLD.principal_key_id
+       OR NEW.rp_id IS DISTINCT FROM OLD.rp_id
+       OR NEW.public_key_spki_b64 IS DISTINCT FROM OLD.public_key_spki_b64
+       OR NEW.key_alg IS DISTINCT FROM OLD.key_alg
+       OR NEW.registered_at_utc IS DISTINCT FROM OLD.registered_at_utc THEN
+        RAISE EXCEPTION 'ERR_WEBAUTHN_PASSKEY_FIELDS_IMMUTABLE: passkey identity and public key material are immutable'
+            USING ERRCODE = '22000';
+    END IF;
+    IF NEW.sign_count < OLD.sign_count THEN
+        RAISE EXCEPTION 'ERR_WEBAUTHN_SIGN_COUNT_ROLLBACK: sign_count must be strictly monotonic'
+            USING ERRCODE = '22000';
+    END IF;
+    IF OLD.status = 'ACTIVE' AND NEW.status = 'ACTIVE' AND NEW.sign_count <= OLD.sign_count THEN
+        RAISE EXCEPTION 'ERR_WEBAUTHN_SIGN_COUNT_NOT_ADVANCED: active passkey update must advance sign_count'
+            USING ERRCODE = '22000';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_webauthn_passkey_guard ON approval_desk.t1_webauthn_passkey;
+CREATE TRIGGER trg_webauthn_passkey_guard
+    BEFORE UPDATE ON approval_desk.t1_webauthn_passkey
+    FOR EACH ROW EXECUTE FUNCTION approval_desk.fn_guard_webauthn_passkey();
+DROP TRIGGER IF EXISTS trg_webauthn_passkey_no_delete ON approval_desk.t1_webauthn_passkey;
+CREATE TRIGGER trg_webauthn_passkey_no_delete
+    BEFORE DELETE ON approval_desk.t1_webauthn_passkey
+    FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
+
+-- Single-use target-bound challenges for WebAuthn passkey self-enrollment proof-of-possession (CG4-AD-B02).
+CREATE TABLE IF NOT EXISTS approval_desk.webauthn_enrollment_challenge (
+    challenge_id UUID PRIMARY KEY,
+    entity_id TEXT NOT NULL,
+    person_token_id TEXT NOT NULL CHECK (person_token_id !~* '^(AI_|AGENT_)'),
+    principal_key_id TEXT NOT NULL CHECK (principal_key_id !~* '^(AI_|AGENT_)'),
+    rp_id TEXT NOT NULL,
+    challenge_b64 TEXT NOT NULL CHECK (char_length(btrim(challenge_b64)) >= 20),
+    expires_at_utc TIMESTAMPTZ NOT NULL,
+    consumed_at_utc TIMESTAMPTZ,
+    created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_webauthn_enroll_chal_lookup
+    ON approval_desk.webauthn_enrollment_challenge (entity_id, person_token_id, principal_key_id, expires_at_utc DESC);
+CREATE OR REPLACE FUNCTION approval_desk.fn_guard_webauthn_enroll_challenge() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.consumed_at_utc IS NOT NULL THEN
+        RAISE EXCEPTION 'ERR_WEBAUTHN_ENROLL_CHALLENGE_CONSUMED: enrollment challenge already consumed'
+            USING ERRCODE = '22000';
+    END IF;
+    IF NEW.entity_id IS DISTINCT FROM OLD.entity_id
+       OR NEW.person_token_id IS DISTINCT FROM OLD.person_token_id
+       OR NEW.principal_key_id IS DISTINCT FROM OLD.principal_key_id
+       OR NEW.rp_id IS DISTINCT FROM OLD.rp_id
+       OR NEW.challenge_b64 IS DISTINCT FROM OLD.challenge_b64
+       OR NEW.expires_at_utc IS DISTINCT FROM OLD.expires_at_utc
+       OR NEW.created_at_utc IS DISTINCT FROM OLD.created_at_utc
+       OR NEW.consumed_at_utc IS NULL THEN
+        RAISE EXCEPTION 'ERR_WEBAUTHN_ENROLL_CHALLENGE_IMMUTABLE: only consumed_at_utc NULL->timestamp transition is allowed'
+            USING ERRCODE = '22000';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_webauthn_enroll_chal_guard ON approval_desk.webauthn_enrollment_challenge;
+CREATE TRIGGER trg_webauthn_enroll_chal_guard
+    BEFORE UPDATE ON approval_desk.webauthn_enrollment_challenge
+    FOR EACH ROW EXECUTE FUNCTION approval_desk.fn_guard_webauthn_enroll_challenge();
+DROP TRIGGER IF EXISTS trg_webauthn_enroll_chal_no_delete ON approval_desk.webauthn_enrollment_challenge;
+CREATE TRIGGER trg_webauthn_enroll_chal_no_delete
+    BEFORE DELETE ON approval_desk.webauthn_enrollment_challenge
+    FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
 
 CREATE TABLE IF NOT EXISTS approval_desk.entity_sso_config (
     entity_id TEXT PRIMARY KEY,
@@ -554,6 +971,10 @@ CREATE TABLE IF NOT EXISTS approval_desk.sso_assertion_replay_guard (
     consumed_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (entity_id, protocol, assertion_id)
 );
+DROP TRIGGER IF EXISTS trg_sso_replay_immutable ON approval_desk.sso_assertion_replay_guard;
+CREATE TRIGGER trg_sso_replay_immutable
+    BEFORE UPDATE OR DELETE ON approval_desk.sso_assertion_replay_guard
+    FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
 
 CREATE TABLE IF NOT EXISTS approval_desk.recovery_quorum_request (
     request_id UUID PRIMARY KEY,
@@ -570,10 +991,16 @@ CREATE TABLE IF NOT EXISTS approval_desk.recovery_quorum_request (
     initiated_by_seat_id TEXT NOT NULL CHECK (initiated_by_seat_id !~* '^(AI_|AGENT_)'),
     new_holder_person_token_id TEXT CHECK (new_holder_person_token_id IS NULL OR new_holder_person_token_id !~* '^(AI_|AGENT_)'),
     new_holder_principal_key_id TEXT CHECK (new_holder_principal_key_id IS NULL OR new_holder_principal_key_id !~* '^(AI_|AGENT_)'),
+    quorum_valid_from_seq BIGINT NOT NULL DEFAULT 0,
+    quorum_roster_sha256 TEXT NOT NULL DEFAULT '',
+    target_freeze_generation BIGINT,
+    handover_effective_from_utc TIMESTAMPTZ,
+    target_passkey_spki_sha256 TEXT,
     executed_act_id UUID REFERENCES t3.sealed_act(act_id),
     cancelled_act_id UUID REFERENCES t3.sealed_act(act_id),
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (entity_id, request_id),
     CONSTRAINT chk_rec_timelock_bounds CHECK (
         state NOT IN ('TIMELOCK_ACTIVE', 'EXECUTED')
         OR (
@@ -602,6 +1029,18 @@ ALTER TABLE approval_desk.recovery_quorum_request
     ADD COLUMN IF NOT EXISTS new_holder_person_token_id TEXT;
 ALTER TABLE approval_desk.recovery_quorum_request
     ADD COLUMN IF NOT EXISTS new_holder_principal_key_id TEXT;
+ALTER TABLE approval_desk.recovery_quorum_request
+    ADD COLUMN IF NOT EXISTS quorum_valid_from_seq BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE approval_desk.recovery_quorum_request
+    ADD COLUMN IF NOT EXISTS quorum_roster_sha256 TEXT NOT NULL DEFAULT '';
+ALTER TABLE approval_desk.recovery_quorum_request
+    ADD COLUMN IF NOT EXISTS target_freeze_generation BIGINT;
+ALTER TABLE approval_desk.recovery_quorum_request
+    ADD COLUMN IF NOT EXISTS handover_effective_from_utc TIMESTAMPTZ;
+ALTER TABLE approval_desk.recovery_quorum_request
+    ADD COLUMN IF NOT EXISTS target_passkey_spki_sha256 TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_rec_req_entity_id
+    ON approval_desk.recovery_quorum_request (entity_id, request_id);
 DO $$
 BEGIN
     IF NOT EXISTS (
@@ -623,33 +1062,98 @@ BEGIN
                 )
             );
     END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE contype = 'u'
+          AND conrelid = 'approval_desk.recovery_quorum_request'::regclass
+          AND pg_get_constraintdef(oid) = 'UNIQUE (entity_id, request_id)'
+    ) THEN
+        ALTER TABLE approval_desk.recovery_quorum_request
+            ADD CONSTRAINT uq_rec_req_entity_request UNIQUE (entity_id, request_id);
+    END IF;
 END
 $$;
 CREATE OR REPLACE FUNCTION approval_desk.fn_forbid_recovery_target_mutation() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-    IF NEW.entity_id IS DISTINCT FROM OLD.entity_id
-       OR NEW.quorum_id IS DISTINCT FROM OLD.quorum_id
-       OR NEW.target_seat_id IS DISTINCT FROM OLD.target_seat_id
-       OR NEW.recovery_action IS DISTINCT FROM OLD.recovery_action
-       OR NEW.new_holder_person_token_id IS DISTINCT FROM OLD.new_holder_person_token_id
-       OR NEW.new_holder_principal_key_id IS DISTINCT FROM OLD.new_holder_principal_key_id THEN
-        RAISE EXCEPTION 'ERR_RECOVERY_TARGET_IMMUTABLE: recovery quorum target fields are immutable once opened'
-            USING ERRCODE = '22000';
+    IF NEW.executed_act_id IS NOT NULL THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM t3.sealed_act sa
+            WHERE sa.act_id = NEW.executed_act_id
+              AND sa.entity_id = NEW.entity_id
+        ) THEN
+            RAISE EXCEPTION 'ERR_RECOVERY_CROSS_TENANT_ACT: executed_act_id does not belong to entity_id %', NEW.entity_id
+                USING ERRCODE = '23503';
+        END IF;
+    END IF;
+    IF NEW.cancelled_act_id IS NOT NULL THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM t3.sealed_act sa
+            WHERE sa.act_id = NEW.cancelled_act_id
+              AND sa.entity_id = NEW.entity_id
+        ) THEN
+            RAISE EXCEPTION 'ERR_RECOVERY_CROSS_TENANT_ACT: cancelled_act_id does not belong to entity_id %', NEW.entity_id
+                USING ERRCODE = '23503';
+        END IF;
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+        IF OLD.state IN ('EXECUTED', 'CANCELLED') THEN
+            RAISE EXCEPTION 'ERR_RECOVERY_TERMINAL_IMMUTABLE: recovery request in terminal state % cannot be modified', OLD.state
+                USING ERRCODE = '22000';
+        END IF;
+        IF NEW.entity_id IS DISTINCT FROM OLD.entity_id
+           OR NEW.quorum_id IS DISTINCT FROM OLD.quorum_id
+           OR NEW.target_seat_id IS DISTINCT FROM OLD.target_seat_id
+           OR NEW.recovery_action IS DISTINCT FROM OLD.recovery_action
+           OR NEW.reason_code IS DISTINCT FROM OLD.reason_code
+           OR NEW.min_approvals IS DISTINCT FROM OLD.min_approvals
+           OR NEW.timelock_hours IS DISTINCT FROM OLD.timelock_hours
+           OR NEW.initiated_by_seat_id IS DISTINCT FROM OLD.initiated_by_seat_id
+           OR NEW.new_holder_person_token_id IS DISTINCT FROM OLD.new_holder_person_token_id
+           OR NEW.new_holder_principal_key_id IS DISTINCT FROM OLD.new_holder_principal_key_id
+           OR NEW.quorum_valid_from_seq IS DISTINCT FROM OLD.quorum_valid_from_seq
+           OR NEW.quorum_roster_sha256 IS DISTINCT FROM OLD.quorum_roster_sha256
+           OR NEW.target_freeze_generation IS DISTINCT FROM OLD.target_freeze_generation
+           OR NEW.handover_effective_from_utc IS DISTINCT FROM OLD.handover_effective_from_utc
+           OR NEW.target_passkey_spki_sha256 IS DISTINCT FROM OLD.target_passkey_spki_sha256
+           OR NEW.created_at_utc IS DISTINCT FROM OLD.created_at_utc THEN
+            RAISE EXCEPTION 'ERR_RECOVERY_TARGET_IMMUTABLE: recovery quorum header/policy fields are immutable once opened'
+                USING ERRCODE = '22000';
+        END IF;
+        IF OLD.quorum_reached_at_utc IS NOT NULL AND NEW.quorum_reached_at_utc IS DISTINCT FROM OLD.quorum_reached_at_utc THEN
+            RAISE EXCEPTION 'ERR_RECOVERY_TIMELOCK_IMMUTABLE: quorum_reached_at_utc cannot be modified once set'
+                USING ERRCODE = '22000';
+        END IF;
+        IF OLD.executable_after_utc IS NOT NULL AND NEW.executable_after_utc IS DISTINCT FROM OLD.executable_after_utc THEN
+            RAISE EXCEPTION 'ERR_RECOVERY_TIMELOCK_IMMUTABLE: executable_after_utc cannot be modified once set'
+                USING ERRCODE = '22000';
+        END IF;
+        IF OLD.state = 'PENDING_VOTES' AND NEW.state NOT IN ('PENDING_VOTES', 'TIMELOCK_ACTIVE', 'CANCELLED') THEN
+            RAISE EXCEPTION 'ERR_RECOVERY_INVALID_TRANSITION: PENDING_VOTES cannot transition directly to %', NEW.state
+                USING ERRCODE = '22000';
+        END IF;
+        IF OLD.state = 'TIMELOCK_ACTIVE' AND NEW.state NOT IN ('TIMELOCK_ACTIVE', 'EXECUTED', 'CANCELLED') THEN
+            RAISE EXCEPTION 'ERR_RECOVERY_INVALID_TRANSITION: TIMELOCK_ACTIVE cannot transition to %', NEW.state
+                USING ERRCODE = '22000';
+        END IF;
     END IF;
     RETURN NEW;
 END;
 $$;
 DROP TRIGGER IF EXISTS trg_rec_req_target_immutable ON approval_desk.recovery_quorum_request;
 CREATE TRIGGER trg_rec_req_target_immutable
-    BEFORE UPDATE ON approval_desk.recovery_quorum_request
+    BEFORE INSERT OR UPDATE ON approval_desk.recovery_quorum_request
     FOR EACH ROW EXECUTE FUNCTION approval_desk.fn_forbid_recovery_target_mutation();
+DROP TRIGGER IF EXISTS trg_rec_req_no_delete ON approval_desk.recovery_quorum_request;
+CREATE TRIGGER trg_rec_req_no_delete
+    BEFORE DELETE ON approval_desk.recovery_quorum_request
+    FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
 CREATE INDEX IF NOT EXISTS idx_rec_req_entity_state
     ON approval_desk.recovery_quorum_request (entity_id, state, created_at_utc DESC);
 
 CREATE TABLE IF NOT EXISTS approval_desk.recovery_quorum_vote (
     vote_id UUID PRIMARY KEY,
-    request_id UUID NOT NULL REFERENCES approval_desk.recovery_quorum_request(request_id),
+    request_id UUID NOT NULL,
     entity_id TEXT NOT NULL,
     voter_seat_id TEXT NOT NULL CHECK (voter_seat_id !~* '^(AI_|AGENT_)'),
     voter_person_token_id TEXT NOT NULL CHECK (voter_person_token_id !~* '^(AI_|AGENT_)'),
@@ -658,10 +1162,29 @@ CREATE TABLE IF NOT EXISTS approval_desk.recovery_quorum_vote (
     wysiwys_sha256 TEXT NOT NULL,
     vote_act_id UUID NOT NULL REFERENCES t3.sealed_act(act_id),
     voted_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    FOREIGN KEY (entity_id, request_id) REFERENCES approval_desk.recovery_quorum_request(entity_id, request_id),
     UNIQUE (request_id, voter_seat_id),
     UNIQUE (request_id, voter_person_token_id),
     UNIQUE (request_id, voter_principal_key_id)
 );
+CREATE OR REPLACE FUNCTION approval_desk.fn_guard_recovery_vote_tenant() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM t3.sealed_act sa
+        WHERE sa.act_id = NEW.vote_act_id
+          AND sa.entity_id = NEW.entity_id
+    ) THEN
+        RAISE EXCEPTION 'ERR_RECOVERY_VOTE_CROSS_TENANT_ACT: vote_act_id does not belong to entity_id %', NEW.entity_id
+            USING ERRCODE = '23503';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_rec_vote_tenant_act ON approval_desk.recovery_quorum_vote;
+CREATE TRIGGER trg_rec_vote_tenant_act
+    BEFORE INSERT ON approval_desk.recovery_quorum_vote
+    FOR EACH ROW EXECUTE FUNCTION approval_desk.fn_guard_recovery_vote_tenant();
 DROP TRIGGER IF EXISTS trg_rec_vote_immutable ON approval_desk.recovery_quorum_vote;
 CREATE TRIGGER trg_rec_vote_immutable
     BEFORE UPDATE OR DELETE ON approval_desk.recovery_quorum_vote
@@ -698,41 +1221,196 @@ CREATE TRIGGER trg_r2d_unwind_immutable
     BEFORE UPDATE OR DELETE ON approval_desk.r2d_unwind_packet
     FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
 
+-- Compensating noncash allocation link tracker (prevents double-negation across later endpoint unwinds; CG4-AD-B12).
+CREATE TABLE IF NOT EXISTS approval_desk.r2d_reversed_noncash_alloc (
+    entity_id TEXT NOT NULL,
+    source_alloc_key UUID NOT NULL,
+    unwind_ref UUID NOT NULL,
+    comp_alloc_key UUID,
+    recorded_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (entity_id, source_alloc_key)
+);
+CREATE OR REPLACE FUNCTION approval_desk.fn_guard_r2d_child_unwind_ref() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM approval_desk.r2d_unwind_packet p
+        WHERE p.unwind_id = NEW.unwind_ref
+          AND p.entity_id = NEW.entity_id
+    ) THEN
+        RAISE EXCEPTION 'ERR_R2D_CHILD_CROSS_TENANT_UNWIND: unwind_ref does not belong to entity_id %', NEW.entity_id
+            USING ERRCODE = '23503';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_r2d_rev_alloc_guard ON approval_desk.r2d_reversed_noncash_alloc;
+CREATE TRIGGER trg_r2d_rev_alloc_guard
+    BEFORE INSERT ON approval_desk.r2d_reversed_noncash_alloc
+    FOR EACH ROW EXECUTE FUNCTION approval_desk.fn_guard_r2d_child_unwind_ref();
+DROP TRIGGER IF EXISTS trg_r2d_rev_alloc_immutable ON approval_desk.r2d_reversed_noncash_alloc;
+CREATE TRIGGER trg_r2d_rev_alloc_immutable
+    BEFORE UPDATE OR DELETE ON approval_desk.r2d_reversed_noncash_alloc
+    FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
+
+-- Durable treasury/bank recall alert queue for post-CMS cash-crossed unwinds (Major #6).
+CREATE TABLE IF NOT EXISTS approval_desk.r2d_bank_recall_alert (
+    alert_id UUID PRIMARY KEY,
+    entity_id TEXT NOT NULL,
+    unwind_ref UUID NOT NULL,
+    root_ref UUID NOT NULL,
+    dispatched_refs UUID[] NOT NULL DEFAULT '{}',
+    urgency_tier TEXT NOT NULL CHECK (urgency_tier IN ('STATUTORY_DEADLINE', 'CASH_BLOCKING', 'ROUTINE')),
+    alert_status TEXT NOT NULL DEFAULT 'PENDING_TREASURY_ACTION' CHECK (alert_status IN ('PENDING_TREASURY_ACTION', 'ACKNOWLEDGED')),
+    created_at_utc TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_r2d_bank_recall_entity
+    ON approval_desk.r2d_bank_recall_alert (entity_id, created_at_utc DESC);
+DROP TRIGGER IF EXISTS trg_r2d_bank_recall_guard ON approval_desk.r2d_bank_recall_alert;
+CREATE TRIGGER trg_r2d_bank_recall_guard
+    BEFORE INSERT ON approval_desk.r2d_bank_recall_alert
+    FOR EACH ROW EXECUTE FUNCTION approval_desk.fn_guard_r2d_child_unwind_ref();
+DROP TRIGGER IF EXISTS trg_r2d_bank_recall_immutable ON approval_desk.r2d_bank_recall_alert;
+CREATE TRIGGER trg_r2d_bank_recall_immutable
+    BEFORE UPDATE OR DELETE ON approval_desk.r2d_bank_recall_alert
+    FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
+
+-- Idempotency deduplication registry for aggregate ignored-card counters (CG4-AD-B13).
+CREATE TABLE IF NOT EXISTS approval_desk.ignored_card_dedup_key (
+    entity_id TEXT NOT NULL,
+    dedup_key TEXT NOT NULL CHECK (char_length(btrim(dedup_key)) BETWEEN 1 AND 200),
+    date_kst DATE NOT NULL,
+    module_id TEXT NOT NULL,
+    urgency_tier TEXT NOT NULL CHECK (urgency_tier IN ('STATUTORY_DEADLINE', 'CASH_BLOCKING', 'ROUTINE')),
+    card_type TEXT NOT NULL CHECK (card_type IN (
+        'CARD_1_STANDARD', 'CARD_2_BATCH', 'CARD_3_PLAN_FIRST',
+        'CARD_4_OPTIONS_FIRST', 'CARD_5U_UNWIND', 'CARD_5O_SPOT_OVERRIDE', 'CARD_5T_TRUTH_CONFLICT'
+    )),
+    ignored_delta INTEGER NOT NULL CHECK (ignored_delta >= 0),
+    recorded_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (entity_id, dedup_key)
+);
+DROP TRIGGER IF EXISTS trg_ignored_dedup_immutable ON approval_desk.ignored_card_dedup_key;
+CREATE TRIGGER trg_ignored_dedup_immutable
+    BEFORE UPDATE OR DELETE ON approval_desk.ignored_card_dedup_key
+    FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
+
 -- ============================================================================
 -- 11. M4 Read-Only CFO Scoreboard (5 Fixed SQL Views — ZERO LLM Digits, ZERO Person IDs)
 -- ============================================================================
+
+-- CG4-AD-B09: DB-side verified CFO read-grant ledger + SECURITY DEFINER verifier.
+-- Direct queries from shared l0_pack_reader without a live verified CFO token + active seat holding return strictly 0 rows.
+CREATE TABLE IF NOT EXISTS approval_desk.m4_cfo_read_grant (
+    grant_id UUID PRIMARY KEY,
+    entity_id TEXT NOT NULL,
+    token_sha256 TEXT NOT NULL UNIQUE,
+    cfo_seat_id TEXT NOT NULL,
+    person_token_id TEXT,
+    agent_id TEXT,
+    verified_as_of_utc TIMESTAMPTZ NOT NULL,
+    expires_at_utc TIMESTAMPTZ NOT NULL,
+    created_at_utc TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+DROP TRIGGER IF EXISTS trg_m4_cfo_read_grant_immutable ON approval_desk.m4_cfo_read_grant;
+CREATE TRIGGER trg_m4_cfo_read_grant_immutable
+    BEFORE UPDATE OR DELETE ON approval_desk.m4_cfo_read_grant
+    FOR EACH ROW EXECUTE FUNCTION public.fn_forbid_mutation();
+
+CREATE OR REPLACE FUNCTION approval_desk.fn_m4_verified_cfo_entity() RETURNS TEXT
+LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, public, approval_desk AS $$
+DECLARE
+    v_ent TEXT := NULLIF(current_setting('app.current_entity_id', TRUE), '');
+    v_tok TEXT := NULLIF(current_setting('app.m4_cfo_read_token', TRUE), '');
+    v_hash TEXT;
+    v_grant RECORD;
+    v_seat_ok BOOLEAN := FALSE;
+BEGIN
+    IF v_ent IS NULL OR v_tok IS NULL THEN
+        RETURN NULL;
+    END IF;
+    v_hash := encode(sha256(convert_to(v_tok, 'UTF8')), 'hex');
+    SELECT g.cfo_seat_id, g.person_token_id, g.agent_id, g.verified_as_of_utc
+      INTO v_grant
+      FROM approval_desk.m4_cfo_read_grant g
+     WHERE g.entity_id = v_ent
+       AND g.token_sha256 = v_hash
+       AND g.expires_at_utc >= clock_timestamp()
+     LIMIT 1;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+    SELECT EXISTS (
+        SELECT 1
+          FROM public.t1_org_seat s
+          JOIN public.t1_seat_holding h
+            ON h.entity_id = s.entity_id
+           AND h.seat_id = s.seat_id
+           AND h.valid_to_seq IS NULL
+           AND h.effective_from_utc <= v_grant.verified_as_of_utc
+           AND (h.valid_to_utc IS NULL OR h.valid_to_utc >= v_grant.verified_as_of_utc)
+          JOIN public.t1_person_credential c
+            ON c.entity_id = h.entity_id
+           AND c.person_token_id = h.person_token_id
+           AND c.principal_key_id = h.principal_key_id
+           AND c.valid_to_seq IS NULL
+           AND c.status = 'ACTIVE'
+         WHERE s.entity_id = v_ent
+           AND s.seat_id = v_grant.cfo_seat_id
+           AND s.valid_to_seq IS NULL
+           AND s.status = 'ACTIVE'
+           AND (
+               s.seat_id = 'SEAT_CFO'
+               OR UPPER(s.seat_code) = 'CFO'
+               OR 'CFO' = ANY(s.role_tags)
+           )
+           AND (v_grant.person_token_id IS NULL OR h.person_token_id = v_grant.person_token_id)
+           AND (
+               v_grant.agent_id IS NULL
+               OR EXISTS (
+                   SELECT 1
+                     FROM public.t1_agent_identity a
+                    WHERE a.entity_id = v_ent
+                      AND a.agent_id = v_grant.agent_id
+                      AND a.sponsor_seat_id = s.seat_id
+                      AND a.valid_to_seq IS NULL
+                      AND a.status = 'ACTIVE'
+               )
+           )
+    ) INTO v_seat_ok;
+    IF NOT v_seat_ok THEN
+        RETURN NULL;
+    END IF;
+    RETURN v_ent;
+END;
+$$;
 
 -- View 1 (M-07): Realized margin and cash timeline driven by parameterized entity/pack COA account_class
 -- (6xx/7xx/9xx non-operating accounts are explicitly classified NON_OPERATING_* and never miscategorized as COGS).
 CREATE OR REPLACE VIEW approval_desk.v_m4_realized_margin_cash_timeline
 WITH (security_barrier = true) AS
-WITH classified_legs AS (
+WITH active_pack_legs AS (
     SELECT
         l.entity_id,
         l.book_id,
         l.attributed_period,
+        l.account_or_bin_id,
         l.functional_currency,
         l.functional_amount,
         l.is_cash_leg,
-        COALESCE(ec.account_class, pc.account_class, 'UNCLASSIFIED') AS account_class
-    FROM public.ledger_leg l
-    LEFT JOIN approval_desk.entity_coa_classification ec
-      ON ec.entity_id = l.entity_id
-     AND ec.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
-     AND ec.account_code = l.account_or_bin_id
-    LEFT JOIN approval_desk.entity_shadow_policy esp
-      ON esp.entity_id = l.entity_id
-     AND esp.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
-    LEFT JOIN LATERAL (
-        SELECT p.account_class
-        FROM approval_desk.pack_coa_classification p
-        WHERE p.pack_id = COALESCE(
-            NULLIF(btrim(esp.coa_pack_id), ''),
+        COALESCE(
+            CASE
+                WHEN NULLIF(btrim(esp.coa_pack_id), '') IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM approval_desk.pack_coa_classification pc0 WHERE pc0.pack_id = btrim(esp.coa_pack_id))
+                THEN btrim(esp.coa_pack_id)
+                ELSE NULL
+            END,
             (
                 SELECT pin.pack_id
                 FROM public.t1_entity_pack_pin pin
                 WHERE pin.entity_id = l.entity_id
-                  AND pin.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+                  AND pin.entity_id = approval_desk.fn_m4_verified_cfo_entity()
                   AND pin.valid_to_seq IS NULL
                   AND pin.status = 'ACTIVE'
                   AND EXISTS (
@@ -742,16 +1420,40 @@ WITH classified_legs AS (
                 LIMIT 1
             ),
             'kr_kgaap_default'
-        )
+        ) AS active_pack_id
+    FROM public.ledger_leg l
+    LEFT JOIN approval_desk.entity_shadow_policy esp
+      ON esp.entity_id = l.entity_id
+     AND esp.entity_id = approval_desk.fn_m4_verified_cfo_entity()
+    WHERE l.resource_class = 'CURRENCY'
+      AND l.entity_id = approval_desk.fn_m4_verified_cfo_entity()
+),
+classified_legs AS (
+    SELECT
+        rl.entity_id,
+        rl.book_id,
+        rl.attributed_period,
+        rl.functional_currency,
+        rl.functional_amount,
+        rl.is_cash_leg,
+        COALESCE(ec.account_class, pc.account_class, 'UNCLASSIFIED') AS account_class
+    FROM active_pack_legs rl
+    LEFT JOIN approval_desk.entity_coa_classification ec
+      ON ec.entity_id = rl.entity_id
+     AND ec.entity_id = approval_desk.fn_m4_verified_cfo_entity()
+     AND ec.account_code = rl.account_or_bin_id
+     AND ec.pack_id = rl.active_pack_id
+    LEFT JOIN LATERAL (
+        SELECT p.account_class
+        FROM approval_desk.pack_coa_classification p
+        WHERE p.pack_id = rl.active_pack_id
           AND (
-              (p.match_mode = 'EXACT' AND l.account_or_bin_id = p.account_pattern)
-              OR (p.match_mode = 'PREFIX' AND left(l.account_or_bin_id, char_length(p.account_pattern)) = p.account_pattern)
+              (p.match_mode = 'EXACT' AND rl.account_or_bin_id = p.account_pattern)
+              OR (p.match_mode = 'PREFIX' AND left(rl.account_or_bin_id, char_length(p.account_pattern)) = p.account_pattern)
           )
         ORDER BY CASE p.match_mode WHEN 'EXACT' THEN 0 ELSE 1 END ASC, char_length(p.account_pattern) DESC
         LIMIT 1
     ) pc ON ec.account_class IS NULL
-    WHERE l.resource_class = 'CURRENCY'
-      AND l.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
 ),
 monthly AS (
     SELECT
@@ -759,9 +1461,9 @@ monthly AS (
         book_id,
         attributed_period,
         functional_currency,
-        COALESCE(SUM(CASE WHEN account_class = 'REVENUE' THEN -functional_amount ELSE 0 END), 0)::BIGINT AS realized_revenue_minor,
-        COALESCE(SUM(CASE WHEN account_class IN ('COGS', 'OPEX_SGA') THEN functional_amount ELSE 0 END), 0)::BIGINT AS realized_cost_minor,
-        COALESCE(SUM(CASE WHEN is_cash_leg = TRUE OR account_class = 'CASH' THEN functional_amount ELSE 0 END), 0)::BIGINT AS net_cash_delta_minor
+        COALESCE(SUM(CASE WHEN account_class = 'REVENUE' THEN -(functional_amount::NUMERIC) ELSE 0 END), 0)::BIGINT AS realized_revenue_minor,
+        COALESCE(SUM(CASE WHEN account_class IN ('COGS', 'OPEX_SGA') THEN functional_amount::NUMERIC ELSE 0 END), 0)::BIGINT AS realized_cost_minor,
+        COALESCE(SUM(CASE WHEN is_cash_leg = TRUE OR account_class = 'CASH' THEN functional_amount::NUMERIC ELSE 0 END), 0)::BIGINT AS net_cash_delta_minor
     FROM classified_legs
     GROUP BY entity_id, book_id, attributed_period, functional_currency
 )
@@ -772,14 +1474,14 @@ SELECT
     functional_currency,
     realized_revenue_minor,
     realized_cost_minor,
-    (realized_revenue_minor - realized_cost_minor)::BIGINT AS realized_margin_minor,
+    (realized_revenue_minor::NUMERIC - realized_cost_minor::NUMERIC)::BIGINT AS realized_margin_minor,
     CASE
         WHEN realized_revenue_minor > 0
-            THEN TRUNC(((realized_revenue_minor - realized_cost_minor)::NUMERIC * 10000) / realized_revenue_minor)::BIGINT
+            THEN DIV((realized_revenue_minor::NUMERIC - realized_cost_minor::NUMERIC) * 10000, realized_revenue_minor::NUMERIC)::BIGINT
         ELSE 0::BIGINT
     END AS realized_margin_bps,
     net_cash_delta_minor,
-    SUM(net_cash_delta_minor) OVER (
+    SUM(net_cash_delta_minor::NUMERIC) OVER (
         PARTITION BY entity_id, book_id, functional_currency
         ORDER BY attributed_period ASC
         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
@@ -803,7 +1505,7 @@ WITH pending AS (
         MIN(created_at_utc) AS oldest_pending_utc
     FROM public.staged_proposal
     WHERE status = 'PENDING_APPROVAL'
-      AND entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+      AND entity_id = approval_desk.fn_m4_verified_cfo_entity()
     GROUP BY entity_id, COALESCE(module_id, 'UNASSIGNED'), urgency_tier
 ),
 ignored AS (
@@ -815,7 +1517,7 @@ ignored AS (
         COALESCE(SUM(cards_created), 0)::INTEGER AS total_cards_created,
         COALESCE(SUM(cards_cleared), 0)::INTEGER AS total_cards_cleared
     FROM approval_desk.aggregate_card_load_daily
-    WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+    WHERE entity_id = approval_desk.fn_m4_verified_cfo_entity()
     GROUP BY entity_id, module_id, urgency_tier
 )
 SELECT
@@ -834,7 +1536,7 @@ FULL OUTER JOIN ignored i
   ON p.entity_id = i.entity_id
  AND p.module_id = i.module_id
  AND p.urgency_tier = i.urgency_tier
-WHERE COALESCE(p.entity_id, i.entity_id) = NULLIF(current_setting('app.current_entity_id', true), '');
+WHERE COALESCE(p.entity_id, i.entity_id) = approval_desk.fn_m4_verified_cfo_entity();
 
 -- View 3: Object-level reversal and edit rates (strictly module/record_type level; 0 person IDs)
 CREATE OR REPLACE VIEW approval_desk.v_m4_object_reversal_edit_rates
@@ -849,17 +1551,17 @@ SELECT
     COUNT(*) FILTER (WHERE intervention_tag = 'SPOT_OVERRIDE')::INTEGER AS spot_override_count,
     CASE
         WHEN COUNT(*) > 0
-            THEN TRUNC(((COUNT(*) FILTER (WHERE intervention_tag = 'HUMAN_EDITED_DRAFT'))::NUMERIC * 10000) / COUNT(*))::BIGINT
+            THEN DIV((COUNT(*) FILTER (WHERE intervention_tag = 'HUMAN_EDITED_DRAFT'))::NUMERIC * 10000, COUNT(*)::NUMERIC)::BIGINT
         ELSE 0::BIGINT
     END AS edit_rate_bps,
     CASE
         WHEN COUNT(*) > 0
-            THEN TRUNC(((COUNT(*) FILTER (WHERE intervention_tag = 'REVERSAL'))::NUMERIC * 10000) / COUNT(*))::BIGINT
+            THEN DIV((COUNT(*) FILTER (WHERE intervention_tag = 'REVERSAL'))::NUMERIC * 10000, COUNT(*)::NUMERIC)::BIGINT
         ELSE 0::BIGINT
     END AS reversal_rate_bps,
-    COALESCE(SUM(CASE WHEN intervention_tag = 'REVERSAL' THEN ABS(won_delta_minor) ELSE 0 END), 0)::BIGINT AS total_reversed_won_minor
+    COALESCE(SUM(CASE WHEN intervention_tag = 'REVERSAL' THEN ABS(won_delta_minor::NUMERIC) ELSE 0 END), 0)::BIGINT AS total_reversed_won_minor
 FROM approval_desk.object_intervention_log
-WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+WHERE entity_id = approval_desk.fn_m4_verified_cfo_entity()
 GROUP BY entity_id, module_id, record_type;
 
 -- View 4: Commercial Act Art. 398 related-party pending board queue
@@ -873,10 +1575,10 @@ SELECT
     r.exposure_minor,
     r.currency_code,
     r.total_board_directors,
-    ((r.total_board_directors * 2 + 2) / 3)::INTEGER AS required_two_thirds_votes,
+    ((r.total_board_directors::BIGINT * 2 + 2) / 3)::INTEGER AS required_two_thirds_votes,
     cardinality(r.approving_person_tokens)::INTEGER AS valid_disinterested_approvals,
     cardinality(r.recused_person_tokens)::INTEGER AS recused_director_count,
-    (cardinality(r.approving_person_tokens) * 3 >= r.total_board_directors * 2) AS quorum_met,
+    (cardinality(r.approving_person_tokens)::BIGINT * 3 >= r.total_board_directors::BIGINT * 2) AS quorum_met,
     r.status,
     r.created_at_utc,
     sp.urgency_tier,
@@ -886,8 +1588,8 @@ JOIN public.staged_proposal sp
   ON sp.proposal_id = r.proposal_id
  AND sp.entity_id = r.entity_id
 WHERE r.status = 'PENDING_BOARD_QUORUM'
-  AND r.entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
-  AND sp.entity_id = NULLIF(current_setting('app.current_entity_id', true), '');
+  AND r.entity_id = approval_desk.fn_m4_verified_cfo_entity()
+  AND sp.entity_id = approval_desk.fn_m4_verified_cfo_entity();
 
 -- View 5: A-04 module rung status & exact rolling 30d KST outcome health
 CREATE OR REPLACE VIEW approval_desk.v_m4_a04_module_rung_status
@@ -906,7 +1608,7 @@ WITH latest_ent AS (
         eval_passed
     FROM public.entitlement_module
     WHERE valid_to_seq IS NULL
-      AND entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+      AND entity_id = approval_desk.fn_m4_verified_cfo_entity()
     ORDER BY entity_id, module_id, valid_from_seq DESC
 ),
 outcomes_30d AS (
@@ -917,7 +1619,7 @@ outcomes_30d AS (
         COUNT(*) FILTER (WHERE had_reversal = TRUE)::INTEGER AS reversals_30d_count,
         COALESCE(SUM(reversal_won_minor), 0)::BIGINT AS reversals_30d_won_minor
     FROM approval_desk.crutch_settled_outcome
-    WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+    WHERE entity_id = approval_desk.fn_m4_verified_cfo_entity()
       AND settled_on BETWEEN ((now() AT TIME ZONE 'Asia/Seoul')::date - 29)
                          AND (now() AT TIME ZONE 'Asia/Seoul')::date
     GROUP BY entity_id, module_id
@@ -929,7 +1631,7 @@ latest_fb AS (
         MAX(triggered_at_utc) AS latest_fallback_at_utc,
         COUNT(*)::INTEGER AS total_fallback_count
     FROM approval_desk.a04_fallback_log
-    WHERE entity_id = NULLIF(current_setting('app.current_entity_id', true), '')
+    WHERE entity_id = approval_desk.fn_m4_verified_cfo_entity()
     GROUP BY entity_id, module_id
 )
 SELECT
@@ -982,7 +1684,14 @@ BEGIN
         'sso_assertion_replay_guard',
         'recovery_quorum_request',
         'recovery_quorum_vote',
-        'r2d_unwind_packet'
+        'r2d_unwind_packet',
+        'board_398_vote',
+        'webauthn_enrollment_challenge',
+        'r2d_reversed_noncash_alloc',
+        'r2d_bank_recall_alert',
+        'ignored_card_dedup_key',
+        'a04_replay_certificate',
+        'm4_cfo_read_grant'
     ] LOOP
         EXECUTE format('ALTER TABLE approval_desk.%I ENABLE ROW LEVEL SECURITY', v_tbl);
         EXECUTE format('ALTER TABLE approval_desk.%I FORCE ROW LEVEL SECURITY', v_tbl);

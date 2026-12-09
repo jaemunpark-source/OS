@@ -977,13 +977,12 @@ object Sw01OfflineVerifier {
                 }
             }
 
-            // Compute expected policy_epoch from T3 sys.policy_epoch events (default 1L)
-            val expectedPolicyEpoch = events
+            val policyEpochEventsByActId = events
                 .filter { it["record_type"] == "sys.policy_epoch" }
-                .sortedBy { toLong(it["recorded_seq"]) }
-                .lastOrNull()
-                ?.let { optLong(requireMap(it["payload_json"], "sys.policy_epoch.payload_json")["policy_epoch"]) }
-                ?: 1L
+                .groupBy { it["authority_act_id"].toString() }
+            val coreSeatEpochEventsByActId = events
+                .filter { it["record_type"] in setOf("sys.org_seat_handover", "sys.org_seat_abolish") }
+                .groupBy { it["authority_act_id"].toString() }
 
             for ((cid, chainActsRaw) in actsByChain) {
                 val head = headsByChain[cid] ?: continue
@@ -996,6 +995,7 @@ object Sw01OfflineVerifier {
                 var prevTs = Long.MIN_VALUE
                 var maxRecSeq = 0L
                 var expectedKeyStateSmtRoot = Sw01CanonicalHash.GENESIS_HASH
+                var expectedPolicyEpoch = 1L
 
                 for (a in sorted) {
                     val aid = a["act_id"].toString()
@@ -1057,6 +1057,70 @@ object Sw01OfflineVerifier {
                         expectedKeyStateSmtRoot = metaKeySmt
                     }
 
+                    val actPolicyEvs = policyEpochEventsByActId[aid].orEmpty().sortedBy { toLong(it["recorded_seq"]) }
+                    val hasMetaEpochBump = actMeta.containsKey("policy_epoch_bumped") ||
+                        actMeta.containsKey("policy_epoch") ||
+                        actMeta.containsKey("policy_epoch_before")
+                    if (actPolicyEvs.isNotEmpty()) {
+                        for (pev in actPolicyEvs) {
+                            val evEpoch = optLong(requireMap(pev["payload_json"], "sys.policy_epoch.payload_json")["policy_epoch"])
+                            if (evEpoch == null || evEpoch < expectedPolicyEpoch) {
+                                errs.add(
+                                    VerificationDefect(
+                                        "CHK-03",
+                                        "ERR_POLICY_EPOCH_TRANSITION_INVALID",
+                                        "Act $aid sys.policy_epoch invalid transition $expectedPolicyEpoch -> $evEpoch",
+                                        aid,
+                                    ),
+                                )
+                            } else {
+                                expectedPolicyEpoch = evEpoch
+                            }
+                        }
+                        if (hasMetaEpochBump) {
+                            val metaEpoch = optLong(actMeta["policy_epoch"])
+                            if (metaEpoch != null && metaEpoch != expectedPolicyEpoch) {
+                                errs.add(
+                                    VerificationDefect(
+                                        "CHK-03",
+                                        "ERR_POLICY_EPOCH_TRANSITION_INVALID",
+                                        "Act $aid act_metadata_json policy_epoch=$metaEpoch != sys.policy_epoch=$expectedPolicyEpoch",
+                                        aid,
+                                    ),
+                                )
+                            }
+                        }
+                    } else if (hasMetaEpochBump) {
+                        if (authBasis !in Sw01CanonicalHash.POLICY_EPOCH_AUTHORITY_BASES) {
+                            errs.add(
+                                VerificationDefect(
+                                    "CHK-03",
+                                    "ERR_POLICY_EPOCH_UNAUTHORIZED",
+                                    "Act $aid authority_basis='$authBasis' is not authorized to bump policy_epoch",
+                                    aid,
+                                ),
+                            )
+                        } else {
+                            val bumpedFlag = actMeta["policy_epoch_bumped"] as? Boolean
+                            val beforeEpoch = optLong(actMeta["policy_epoch_before"])
+                            val afterEpoch = optLong(actMeta["policy_epoch"])
+                            if (bumpedFlag != true || beforeEpoch != expectedPolicyEpoch || afterEpoch != expectedPolicyEpoch + 1L) {
+                                errs.add(
+                                    VerificationDefect(
+                                        "CHK-03",
+                                        "ERR_POLICY_EPOCH_TRANSITION_INVALID",
+                                        "Act $aid invalid sealed policy_epoch transition (flag=$bumpedFlag, before=$beforeEpoch, after=$afterEpoch, expected=$expectedPolicyEpoch->${expectedPolicyEpoch + 1L})",
+                                        aid,
+                                    ),
+                                )
+                            } else {
+                                expectedPolicyEpoch = afterEpoch
+                            }
+                        }
+                    } else if (coreSeatEpochEventsByActId[aid].orEmpty().isNotEmpty() && authBasis in setOf("SYS_HANDOVER", "SYS_ABOLISH")) {
+                        expectedPolicyEpoch += coreSeatEpochEventsByActId[aid].orEmpty().size.toLong()
+                    }
+
                     val recomputed = Sw01CanonicalHash.computeT3EntrySha256(
                         actId = aid,
                         coreSchemaVersion = toInt(a["core_schema_version"]),
@@ -1112,7 +1176,7 @@ object Sw01OfflineVerifier {
                         VerificationDefect(
                             "CHK-03",
                             "ERR_T3_HEAD_MISMATCH",
-                            "Chain '$cid' head diverges from T3 tail/state (seq=${lastAct["t3_seq"]}/${head["last_t3_seq"]}, recSeq=$maxRecSeq/${head["last_recorded_seq"]}, ts=${lastAct["recorded_at_utc"]}/${head["last_recorded_at"]}, smt=${expectedKeyStateSmtRoot}/${head["key_state_smt_root_sha256"]})",
+                            "Chain '$cid' head diverges from T3 tail/state (seq=${lastAct["t3_seq"]}/${head["last_t3_seq"]}, recSeq=$maxRecSeq/${head["last_recorded_seq"]}, policyEpoch=$expectedPolicyEpoch/${head["policy_epoch"]}, ts=${lastAct["recorded_at_utc"]}/${head["last_recorded_at"]}, smt=${expectedKeyStateSmtRoot}/${head["key_state_smt_root_sha256"]})",
                             cid,
                         ),
                     )

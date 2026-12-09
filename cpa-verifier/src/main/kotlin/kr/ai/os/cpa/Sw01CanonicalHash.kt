@@ -31,6 +31,10 @@ object Sw01CanonicalHash {
     val ALLOWED_MODEL_ORIGINS: Set<String> = setOf(
         "NONE",
         "AWS_BEDROCK_AP_NORTHEAST_2",
+        "AWS_BEDROCK_SEOUL",
+        "US_ANTHROPIC_BEDROCK_SEOUL",
+        "US_AMAZON_BEDROCK_SEOUL",
+        "US_GOOGLE_VERTEX_SEOUL",
         "KR_LOCAL",
     )
 
@@ -54,10 +58,16 @@ object Sw01CanonicalHash {
         "CAS_GUARD",
         "WYSIWYS_GUARD",
         "C4_ROLLOUT_GATE",
+        "C4_LANE_5B_VELOCITY",
+        "BT03_BT05_SHADOW_POLICY",
+        "FB13_SPLITTING_POLICY",
+        "M4_COA_CLASSIFICATION",
+        "BT03_SHADOW_DIFF_REVIEW",
         "SPOT_OVERRIDE_5D",
         "B07_ONETAP_REVERT",
         "PLAN_FIRST_TIER_A_5D",
         "PLAN_FIRST_TIER_B_5C",
+        "PLAN_FIRST_COMPENSATION",
         "EXECUTION_PLAN_LIFETIME_QUOTA",
         "OPTIONS_FIRST_DECISION",
         "R2D_STATE_III_HARD_BLOCK",
@@ -66,12 +76,30 @@ object Sw01CanonicalHash {
         "CARD_5T_DISPOSITION",
         "COMM_ACT_398_REGISTRY",
         "COMM_ACT_398_BOARD",
+        "T1_SSO_CONFIG",
+        "T1_PASSKEY_SELF_REGISTER",
+        "T1_PASSKEY_ADMIN_REGISTER",
+        "T1_PASSKEY_RECOVERY_REGISTER",
         "T1_CREDENTIAL_REVOKE",
+        "T1_EMERGENCY_FREEZE",
         "T1_RECOVERY_QUORUM",
         "T1_RECOVERY_QUORUM_24H",
         "T1_RECOVERY_QUORUM_VETO",
+        "A04_REPLAY_CERTIFICATE",
         "A04_OUTCOME_GATED_GRADUATION",
         "A04_SELF_BRAKING_FALLBACK",
+    )
+
+    val POLICY_EPOCH_AUTHORITY_BASES: Set<String> = setOf(
+        "BT03_BT05_SHADOW_POLICY",
+        "FB13_SPLITTING_POLICY",
+        "A04_OUTCOME_GATED_GRADUATION",
+        "A04_SELF_BRAKING_FALLBACK",
+        "T1_EMERGENCY_FREEZE",
+        "T1_RECOVERY_QUORUM_24H",
+        "T1_SSO_CONFIG",
+        "STATUTORY_GOVERNANCE",
+        "SYSTEM_NOTARY",
     )
 
     private val BANNED_MODEL_TOKENS: List<String> = listOf(

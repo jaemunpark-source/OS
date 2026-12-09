@@ -11,11 +11,15 @@ import kr.ai.os.core.PeriodId
 import kr.ai.os.core.WriteGate
 import org.xml.sax.InputSource
 import java.io.StringReader
+import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.security.KeyFactory
 import java.security.PublicKey
+import java.security.SecureRandom
 import java.security.Signature
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECFieldFp
 import java.security.spec.X509EncodedKeySpec
 import java.sql.Connection
 import java.sql.Timestamp
@@ -29,9 +33,10 @@ import javax.xml.parsers.DocumentBuilderFactory
 /**
  * FB-1.5 T1 Identity & Auth Verifier:
  * - WebAuthn P-256 Passkey + canonical WYSIWYS digest verification (with 4-8 KB JWT/header headroom for ML-DSA).
- * - TLS 1.3 only (zero TLS 1.2).
- * - OIDC SSO default + opt-in isolated SAML 2.0 bridge validator (XXE-hardened + replay-guarded).
- * - 2-of-3 Executive Recovery Quorum state machine on `t1_recovery_quorum` with >=24h timelock and concrete in-TX mutations.
+ * - TLSv1.3 only transport enforcement.
+ * - OIDC SSO default + opt-in isolated SAML 2.0 bridge validator (XXE-hardened + replay-guarded + DB clock).
+ * - 2-of-3 Executive Recovery Quorum state machine on `t1_recovery_quorum` with >=24h timelock, pinned roster,
+ *   freeze-generation binding, and concrete in-TX mutations.
  */
 class T1AuthAndRecoveryService(
     private val writerPool: HikariDataSource,
@@ -46,6 +51,13 @@ class T1AuthAndRecoveryService(
         private val KST = ZoneId.of("Asia/Seoul")
         private val ADMIN_SEAT_CODES = setOf("CFO", "CEO", "CISO")
         private val ADMIN_SEAT_IDS = setOf("SEAT_CFO", "SEAT_CEO", "SEAT_CISO")
+        private val SECURE_RANDOM = SecureRandom()
+        private val P256_P = BigInteger("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", 16)
+        private val P256_A = BigInteger("ffffffff00000001000000000000000000000000fffffffffffffffffffffffc", 16)
+        private val P256_B = BigInteger("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", 16)
+        private val P256_N = BigInteger("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", 16)
+        private val P256_GX = BigInteger("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296", 16)
+        private val P256_GY = BigInteger("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5", 16)
         private val ALLOWED_RECOVERY_ACTIONS = setOf(
             "CREDENTIAL_RESET",
             "EMERGENCY_SEAT_HANDOVER",
@@ -54,7 +66,7 @@ class T1AuthAndRecoveryService(
 
         fun assertTls13AndHeaderHeadroom(tlsVersion: String, authHeaderBytes: Int, configuredCapBytes: Int = MAX_AUTH_HEADER_BYTES) {
             if (tlsVersion != "TLSv1.3") {
-                throw Layer0Error("ERR_TLS13_REQUIRED", "FB-1.5 requires TLSv1.3 only (0 TLS 1.2), got '$tlsVersion'")
+                throw Layer0Error("ERR_TLS13_REQUIRED", "FB-1.5 requires TLSv1.3 only, got '$tlsVersion'")
             }
             if (configuredCapBytes !in MIN_ML_DSA_HEADROOM_BYTES..MAX_AUTH_HEADER_BYTES) {
                 throw Layer0Error(
@@ -70,11 +82,81 @@ class T1AuthAndRecoveryService(
             }
         }
 
-        fun decodeEcPublicKey(spkiB64: String): PublicKey = runCatching {
-            val raw = Base64.getDecoder().decode(spkiB64.trim())
-            KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(raw))
-        }.getOrElse {
-            throw Layer0Error("ERR_INVALID_PUBLIC_KEY", "Invalid EC SPKI public key: ${it.message}")
+        fun decodeEcPublicKey(spkiB64: String): PublicKey {
+            val pub = runCatching {
+                val raw = Base64.getDecoder().decode(spkiB64.trim())
+                KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(raw))
+            }.getOrElse {
+                throw Layer0Error("ERR_INVALID_PUBLIC_KEY", "Invalid EC SPKI public key: ${it.message}")
+            }
+            val ecPub = pub as? ECPublicKey
+                ?: throw Layer0Error("ERR_INVALID_PUBLIC_KEY", "Public key must be an EC NIST P-256 key")
+            val params = ecPub.params
+            val field = params.curve.field as? ECFieldFp
+                ?: throw Layer0Error("ERR_INVALID_PUBLIC_KEY", "EC public key must use prime-field NIST P-256 curve")
+            val isP256 = field.p == P256_P &&
+                params.curve.a == P256_A &&
+                params.curve.b == P256_B &&
+                params.order == P256_N &&
+                params.cofactor == 1 &&
+                params.generator.affineX == P256_GX &&
+                params.generator.affineY == P256_GY
+            if (!isP256) {
+                throw Layer0Error("ERR_INVALID_PUBLIC_KEY", "Only NIST P-256 (secp256r1) EC public keys are permitted")
+            }
+            return ecPub
+        }
+
+        fun buildRecoveryVoteWysiwysDoc(entityId: EntityId, reqRow: RecoveryQuorumRequestView): String {
+            val voteDocMap = linkedMapOf<String, Any?>(
+                "schema" to "SignerSawCanonicalDoc_V1",
+                "kind" to "RECOVERY_QUORUM_VOTE",
+                "entity_id" to entityId.value,
+                "request_id" to reqRow.requestId.toString(),
+                "quorum_id" to reqRow.quorumId,
+                "quorum_valid_from_seq" to reqRow.quorumValidFromSeq,
+                "quorum_roster_sha256" to reqRow.quorumRosterSha256,
+                "target_seat_id" to reqRow.targetSeatId,
+                "recovery_action" to reqRow.recoveryAction,
+            )
+            if (reqRow.recoveryAction == "EMERGENCY_SEAT_HANDOVER") {
+                voteDocMap["new_holder_person_token_id"] = reqRow.newHolderPersonTokenId
+                voteDocMap["new_holder_principal_key_id"] = reqRow.newHolderPrincipalKeyId
+                voteDocMap["handover_effective_from_utc"] = reqRow.handoverEffectiveFromUtc?.toString() ?: "EXECUTION_EFF_NOW"
+            }
+            if (reqRow.recoveryAction == "APPLICATION_FREEZE_LIFT") {
+                voteDocMap["target_freeze_generation"] = reqRow.targetFreezeGeneration
+            }
+            if (reqRow.targetPasskeySpkiSha256 != null) {
+                voteDocMap["target_passkey_spki_sha256"] = reqRow.targetPasskeySpkiSha256
+            }
+            return CanonicalJson.serialize(voteDocMap)
+        }
+
+        fun buildRecoveryExecuteWysiwysDoc(entityId: EntityId, reqRow: RecoveryQuorumRequestView): String {
+            val execDocMap = linkedMapOf<String, Any?>(
+                "schema" to "SignerSawCanonicalDoc_V1",
+                "kind" to "RECOVERY_QUORUM_EXECUTE",
+                "entity_id" to entityId.value,
+                "request_id" to reqRow.requestId.toString(),
+                "quorum_id" to reqRow.quorumId,
+                "quorum_valid_from_seq" to reqRow.quorumValidFromSeq,
+                "quorum_roster_sha256" to reqRow.quorumRosterSha256,
+                "target_seat_id" to reqRow.targetSeatId,
+                "recovery_action" to reqRow.recoveryAction,
+            )
+            if (reqRow.recoveryAction == "EMERGENCY_SEAT_HANDOVER") {
+                execDocMap["new_holder_person_token_id"] = reqRow.newHolderPersonTokenId
+                execDocMap["new_holder_principal_key_id"] = reqRow.newHolderPrincipalKeyId
+                execDocMap["handover_effective_from_utc"] = reqRow.handoverEffectiveFromUtc?.toString() ?: "EXECUTION_EFF_NOW"
+            }
+            if (reqRow.recoveryAction == "APPLICATION_FREEZE_LIFT") {
+                execDocMap["target_freeze_generation"] = reqRow.targetFreezeGeneration
+            }
+            if (reqRow.targetPasskeySpkiSha256 != null) {
+                execDocMap["target_passkey_spki_sha256"] = reqRow.targetPasskeySpkiSha256
+            }
+            return CanonicalJson.serialize(execDocMap)
         }
 
         fun verifyP256DerSignature(publicKey: PublicKey, payload: ByteArray, signatureDer: ByteArray): Boolean {
@@ -199,10 +281,72 @@ class T1AuthAndRecoveryService(
     }
 
     /**
-     * Authenticated WebAuthn P-256 Passkey registration (B-03):
+     * Issues a single-use, target-bound WebAuthn enrollment challenge anchored to PostgreSQL `clock_timestamp()`
+     * for self-enrollment proof-of-possession (CG4-AD-B02).
+     */
+    fun issueWebAuthnEnrollmentChallenge(
+        entityId: EntityId,
+        rpId: String,
+        caller: ActorRef,
+        ttlSeconds: Long = 300L,
+        nowUtc: Instant = Instant.now(),
+    ): WebAuthnEnrollmentChallenge {
+        if (ttlSeconds !in 30L..900L) {
+            throw Layer0Error("ERR_WEBAUTHN_ENROLL_TTL_INVALID", "Enrollment challenge TTL must be 30..900 seconds")
+        }
+        val normRpId = CanonicalJson.normalizeNfc(rpId).trim()
+        if (normRpId.isEmpty()) {
+            throw Layer0Error("ERR_WEBAUTHN_RP_MISMATCH", "rpId cannot be blank")
+        }
+        return writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
+            val exec = tx.moduleExecutor()
+            EntityFreezeGuard.assertNotFrozen(exec, entityId)
+            val callerInfo = tx.verifyActiveHumanSeatInfo(caller)
+            val personTok = caller.personTokenId!!
+            val principalKey = callerInfo.principalKeyId
+            val dbNow = exec.queryReadOnly("SELECT clock_timestamp()") { rs -> rs.next(); rs.getTimestamp(1).toInstant() }
+            val expiresAt = dbNow.plusSeconds(ttlSeconds)
+            val rawBytes = ByteArray(32)
+            SECURE_RANDOM.nextBytes(rawBytes)
+            val challengeB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(rawBytes)
+            val challengeId = UUID.randomUUID()
+            exec.executeModuleOwnedWrite(
+                "approval_desk",
+                """
+                INSERT INTO approval_desk.webauthn_enrollment_challenge
+                    (challenge_id, entity_id, person_token_id, principal_key_id, rp_id,
+                     challenge_b64, expires_at_utc, created_at_utc)
+                VALUES (?,?,?,?,?,?,?,?)
+                """.trimIndent(),
+            ) { ps ->
+                ps.setObject(1, challengeId)
+                ps.setString(2, entityId.value)
+                ps.setString(3, personTok)
+                ps.setString(4, principalKey)
+                ps.setString(5, normRpId)
+                ps.setString(6, challengeB64)
+                ps.setTimestamp(7, Timestamp.from(expiresAt))
+                ps.setTimestamp(8, Timestamp.from(dbNow))
+            }
+            WebAuthnEnrollmentChallenge(
+                challengeId = challengeId,
+                entityId = entityId,
+                personTokenId = personTok,
+                principalKeyId = principalKey,
+                rpId = normRpId,
+                challengeB64 = challengeB64,
+                expiresAtUtc = expiresAt,
+            )
+        }
+    }
+
+    /**
+     * Authenticated WebAuthn P-256 Passkey registration (CG4-AD-B02, Major #1):
      * - Runs strictly inside `WriteGate.withEntityChainTx`.
-     * - Verifies active human `caller` (either self-registration OR active CFO/CEO/CISO admin).
-     * - Verifies target `(personTokenId, principalKeyId)` holds an active `t1_seat_holding` + `t1_org_seat` + `t1_person_credential`.
+     * - Enforces `keyAlg == "ES256_P256"` and strict NIST P-256 (secp256r1) curve validation.
+     * - Self-enrollment requires fresh single-use target-bound challenge + ECDSA proof-of-possession by the new key.
+     * - Third-party enrollment by an admin is strictly gated behind an EXECUTED 2-of-3 recovery quorum request
+     *   whose `target_passkey_spki_sha256` cryptographically matches the enrolled key fingerprint.
      * - Seals an immutable `SYS:WEBAUTHN_REGISTER` act into `t3.sealed_act`.
      */
     fun registerWebAuthnPasskey(
@@ -216,8 +360,16 @@ class T1AuthAndRecoveryService(
         keyAlg: String = "ES256_P256",
         initialSignCount: Long = 0L,
         nowUtc: Instant = Instant.now(),
+        enrollmentProof: WebAuthnEnrollmentProof? = null,
+        recoveryRequestId: UUID? = null,
     ): UUID {
-        decodeEcPublicKey(publicKeySpkiB64)
+        if (keyAlg != "ES256_P256") {
+            throw Layer0Error("ERR_WEBAUTHN_UNSUPPORTED_ALG", "Only ES256_P256 WebAuthn passkeys are supported, got '$keyAlg'")
+        }
+        val normSpki = publicKeySpkiB64.trim()
+        val pubKey = decodeEcPublicKey(normSpki)
+        val spkiSha256 = CanonicalJson.sha256Tagged(normSpki)
+        val normRpId = CanonicalJson.normalizeNfc(rpId).trim()
         return writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
             val exec = tx.moduleExecutor()
             val callerInfo = tx.verifyActiveHumanSeatInfo(caller)
@@ -225,14 +377,152 @@ class T1AuthAndRecoveryService(
             val isAdmin = caller.seatId in ADMIN_SEAT_IDS ||
                 callerInfo.seatCode.uppercase() in ADMIN_SEAT_CODES ||
                 callerInfo.roleTags.any { it.uppercase() in ADMIN_SEAT_CODES }
-            if (!isSelf && !isAdmin) {
-                throw Layer0Error(
-                    "ERR_WEBAUTHN_REGISTER_UNAUTHORIZED",
-                    "Seat '${caller.seatId}' cannot register a Passkey for another principal ($personTokenId/$principalKeyId)",
-                )
-            }
+            val targetSeat = verifyTargetPrincipalSeatedAndActive(exec, entityId, personTokenId, principalKeyId, tx.effNow)
 
-            verifyTargetPrincipalSeatedAndActive(exec, entityId, personTokenId, principalKeyId, tx.effNow)
+            val authorityBasis: String
+            if (isSelf) {
+                EntityFreezeGuard.assertNotFrozen(exec, entityId)
+                val proof = enrollmentProof
+                    ?: throw Layer0Error(
+                        "ERR_WEBAUTHN_POP_REQUIRED",
+                        "Self-enrollment requires fresh target-bound WebAuthn enrollment challenge + proof-of-possession (CG4-AD-B02)",
+                    )
+                val proofBytes = proof.clientDataJson.toByteArray(StandardCharsets.UTF_8).size +
+                    proof.authenticatorData.size +
+                    proof.signatureDer.size
+                assertTls13AndHeaderHeadroom(proof.tlsVersion, proofBytes)
+                val dbNow = exec.queryReadOnly("SELECT clock_timestamp()") { rs -> rs.next(); rs.getTimestamp(1).toInstant() }
+                val chalRow = exec.queryModuleOwnedForUpdate(
+                    "approval_desk",
+                    """
+                    SELECT person_token_id, principal_key_id, rp_id, challenge_b64, expires_at_utc, consumed_at_utc
+                    FROM approval_desk.webauthn_enrollment_challenge
+                    WHERE entity_id = ? AND challenge_id = ?
+                    FOR UPDATE
+                    """.trimIndent(),
+                    binder = { ps ->
+                        ps.setString(1, entityId.value)
+                        ps.setObject(2, proof.challengeId)
+                    },
+                ) { rs ->
+                    if (!rs.next()) {
+                        throw Layer0Error("ERR_WEBAUTHN_POP_CHALLENGE_INVALID", "Unknown enrollment challenge '${proof.challengeId}'")
+                    }
+                    listOf(
+                        rs.getString("person_token_id"),
+                        rs.getString("principal_key_id"),
+                        rs.getString("rp_id"),
+                        rs.getString("challenge_b64"),
+                        rs.getTimestamp("expires_at_utc").toInstant().toString(),
+                        rs.getTimestamp("consumed_at_utc")?.toInstant()?.toString() ?: "",
+                    )
+                }
+                if (chalRow[5].isNotEmpty()) {
+                    throw Layer0Error("ERR_WEBAUTHN_POP_CHALLENGE_REPLAY", "Enrollment challenge '${proof.challengeId}' already consumed")
+                }
+                if (chalRow[0] != personTokenId || chalRow[1] != principalKeyId || chalRow[2] != normRpId) {
+                    throw Layer0Error("ERR_WEBAUTHN_POP_TARGET_MISMATCH", "Enrollment challenge is not bound to target principal/RP")
+                }
+                val expiresAt = Instant.parse(chalRow[4])
+                if (dbNow.isAfter(expiresAt)) {
+                    throw Layer0Error("ERR_WEBAUTHN_POP_CHALLENGE_EXPIRED", "Enrollment challenge expired at $expiresAt (dbNow=$dbNow)")
+                }
+                val clientDataNode = runCatching { CanonicalJson.mapper.readTree(proof.clientDataJson) }
+                    .getOrElse { throw Layer0Error("ERR_WEBAUTHN_CLIENT_DATA_INVALID", "Malformed enrollment clientDataJSON") }
+                if (clientDataNode.get("type")?.asText() != "webauthn.create") {
+                    throw Layer0Error("ERR_WEBAUTHN_TYPE_INVALID", "Expected enrollment clientDataJSON type='webauthn.create'")
+                }
+                if (clientDataNode.get("origin")?.asText() != proof.expectedOrigin) {
+                    throw Layer0Error("ERR_WEBAUTHN_ORIGIN_MISMATCH", "Enrollment origin mismatch in clientDataJSON")
+                }
+                if (clientDataNode.get("challenge")?.asText() != chalRow[3]) {
+                    throw Layer0Error("ERR_WEBAUTHN_POP_CHALLENGE_INVALID", "Enrollment challenge mismatch in clientDataJSON")
+                }
+                if (proof.authenticatorData.size < AUTH_DATA_MIN_BYTES) {
+                    throw Layer0Error("ERR_WEBAUTHN_AUTH_DATA_INVALID", "Enrollment authenticatorData shorter than 37 bytes")
+                }
+                val expectedRpHash = CanonicalJson.sha256Bytes(normRpId.toByteArray(StandardCharsets.UTF_8))
+                if (!proof.authenticatorData.copyOfRange(0, 32).contentEquals(expectedRpHash)) {
+                    throw Layer0Error("ERR_WEBAUTHN_RP_MISMATCH", "Enrollment authenticatorData rpIdHash mismatch")
+                }
+                val flags = proof.authenticatorData[32].toInt() and 0xff
+                if ((flags and FLAG_USER_PRESENT) == 0 || (flags and FLAG_USER_VERIFIED) == 0) {
+                    throw Layer0Error("ERR_WEBAUTHN_UV_REQUIRED", "Enrollment requires UP+UV flags")
+                }
+                val signedBytes = proof.authenticatorData + CanonicalJson.sha256Bytes(proof.clientDataJson.toByteArray(StandardCharsets.UTF_8))
+                if (!verifyP256DerSignature(pubKey, signedBytes, proof.signatureDer)) {
+                    throw Layer0Error("ERR_WEBAUTHN_POP_SIGNATURE_INVALID", "Enrollment proof-of-possession signature verification failed")
+                }
+                exec.executeModuleOwnedWrite(
+                    "approval_desk",
+                    "UPDATE approval_desk.webauthn_enrollment_challenge SET consumed_at_utc = ? WHERE entity_id = ? AND challenge_id = ? AND consumed_at_utc IS NULL",
+                ) { ps ->
+                    ps.setTimestamp(1, Timestamp.from(dbNow))
+                    ps.setString(2, entityId.value)
+                    ps.setObject(3, proof.challengeId)
+                }
+                authorityBasis = "T1_PASSKEY_SELF_REGISTER"
+            } else {
+                // CG4-AD-B02: Third-party passkey enrollment is NEVER permitted by a single admin without
+                // an EXECUTED 2-of-3 recovery quorum act cryptographically bound to the new key's SPKI fingerprint.
+                if (!isAdmin) {
+                    throw Layer0Error(
+                        "ERR_WEBAUTHN_REGISTER_UNAUTHORIZED",
+                        "Seat '${caller.seatId}' cannot register a Passkey for another principal ($personTokenId/$principalKeyId)",
+                    )
+                }
+                val reqId = recoveryRequestId
+                    ?: throw Layer0Error(
+                        "ERR_WEBAUTHN_RECOVERY_QUORUM_REQUIRED",
+                        "Third-party passkey enrollment for '$personTokenId' requires an EXECUTED 2-of-3 recovery quorum request bound to key fingerprint $spkiSha256",
+                    )
+                val recBound = exec.queryReadOnly(
+                    """
+                    SELECT state, recovery_action, target_seat_id, new_holder_person_token_id,
+                           new_holder_principal_key_id, target_passkey_spki_sha256, executed_act_id
+                    FROM approval_desk.recovery_quorum_request
+                    WHERE entity_id = ? AND request_id = ?
+                    """.trimIndent(),
+                    binder = { ps ->
+                        ps.setString(1, entityId.value)
+                        ps.setObject(2, reqId)
+                    },
+                ) { rs ->
+                    if (!rs.next()) {
+                        throw Layer0Error("ERR_WEBAUTHN_RECOVERY_QUORUM_REQUIRED", "Recovery request '$reqId' not found for '${entityId.value}'")
+                    }
+                    val state = rs.getString("state")
+                    val action = rs.getString("recovery_action")
+                    val targetSeatId = rs.getString("target_seat_id")
+                    val newPerson = rs.getString("new_holder_person_token_id")
+                    val newPrincipal = rs.getString("new_holder_principal_key_id")
+                    val boundSpkiSha = rs.getString("target_passkey_spki_sha256")
+                    val execActId = rs.getObject("executed_act_id") as? UUID
+                    if (state != "EXECUTED" || execActId == null) {
+                        throw Layer0Error("ERR_WEBAUTHN_RECOVERY_QUORUM_REQUIRED", "Recovery request '$reqId' must be EXECUTED (state=$state)")
+                    }
+                    if (action !in setOf("CREDENTIAL_RESET", "EMERGENCY_SEAT_HANDOVER")) {
+                        throw Layer0Error("ERR_WEBAUTHN_RECOVERY_QUORUM_REQUIRED", "Recovery action '$action' cannot authorize passkey enrollment")
+                    }
+                    if (targetSeatId != targetSeat.seatId) {
+                        throw Layer0Error("ERR_WEBAUTHN_RECOVERY_QUORUM_REQUIRED", "Recovery target_seat_id '$targetSeatId' != target seat '${targetSeat.seatId}'")
+                    }
+                    if (action == "EMERGENCY_SEAT_HANDOVER" && (newPerson != personTokenId || newPrincipal != principalKeyId)) {
+                        throw Layer0Error("ERR_WEBAUTHN_RECOVERY_QUORUM_REQUIRED", "Recovery handover target mismatch for passkey enrollment")
+                    }
+                    if (boundSpkiSha.isNullOrBlank() || boundSpkiSha != spkiSha256) {
+                        throw Layer0Error(
+                            "ERR_WEBAUTHN_RECOVERY_KEY_FINGERPRINT_MISMATCH",
+                            "Recovery request '$reqId' target_passkey_spki_sha256 ($boundSpkiSha) does not match enrolled key ($spkiSha256)",
+                        )
+                    }
+                    execActId
+                }
+                if (recBound == UUID(0L, 0L)) {
+                    throw Layer0Error("ERR_WEBAUTHN_RECOVERY_QUORUM_REQUIRED", "Invalid executed recovery act")
+                }
+                authorityBasis = "T1_PASSKEY_RECOVERY_REGISTER"
+            }
 
             val inserted = exec.executeModuleOwnedWrite(
                 "approval_desk",
@@ -248,8 +538,8 @@ class T1AuthAndRecoveryService(
                 ps.setString(2, credentialId)
                 ps.setString(3, personTokenId)
                 ps.setString(4, principalKeyId)
-                ps.setString(5, rpId)
-                ps.setString(6, publicKeySpkiB64)
+                ps.setString(5, normRpId)
+                ps.setString(6, normSpki)
                 ps.setString(7, keyAlg)
                 ps.setLong(8, initialSignCount)
             }
@@ -261,12 +551,14 @@ class T1AuthAndRecoveryService(
             }
             val payloadSha = CanonicalJson.sha256Tagged(
                 CanonicalJson.serialize(
-                    mapOf(
+                    linkedMapOf<String, Any?>(
                         "action" to "WEBAUTHN_REGISTER",
                         "credential_id" to credentialId,
                         "target_person_token_id" to personTokenId,
                         "target_principal_key_id" to principalKeyId,
-                        "rp_id" to rpId,
+                        "rp_id" to normRpId,
+                        "spki_sha256" to spkiSha256,
+                        "recovery_request_id" to recoveryRequestId?.toString(),
                     ),
                 ),
             )
@@ -276,7 +568,7 @@ class T1AuthAndRecoveryService(
                 outcome = "SEALED",
                 uiLaneLabel = "5D",
                 committedIds = listOf(credentialId),
-                authorityBasis = if (isSelf) "T1_PASSKEY_SELF_REGISTER" else "T1_PASSKEY_ADMIN_REGISTER",
+                authorityBasis = authorityBasis,
                 actor = caller.copy(principalKeyId = callerInfo.principalKeyId),
                 actPayloadSha256 = payloadSha,
                 bumpRecordedSeq = false,
@@ -447,7 +739,7 @@ class T1AuthAndRecoveryService(
         assertion: WebAuthnAssertion,
         expectedRpId: String,
         expectedOrigin: String,
-        tlsVersion: String = "TLSv1.3",
+        tlsVersion: String,
     ): Long {
         val actualAssertionBytes = assertion.clientDataJson.toByteArray(StandardCharsets.UTF_8).size +
             assertion.authenticatorData.size +
@@ -462,7 +754,7 @@ class T1AuthAndRecoveryService(
         val row = exec.queryModuleOwnedForUpdate(
             "approval_desk",
             """
-            SELECT person_token_id, principal_key_id, rp_id, public_key_spki_b64, sign_count, status
+            SELECT person_token_id, principal_key_id, rp_id, public_key_spki_b64, key_alg, sign_count, status
             FROM approval_desk.t1_webauthn_passkey
             WHERE entity_id = ? AND credential_id = ?
             FOR UPDATE
@@ -478,6 +770,10 @@ class T1AuthAndRecoveryService(
             val st = rs.getString("status")
             if (st != "ACTIVE") {
                 throw Layer0Error("ERR_WEBAUTHN_CREDENTIAL_REVOKED", "Passkey '${assertion.credentialId}' status=$st")
+            }
+            val alg = rs.getString("key_alg")
+            if (alg != "ES256_P256") {
+                throw Layer0Error("ERR_WEBAUTHN_UNSUPPORTED_ALG", "Passkey '${assertion.credentialId}' has unsupported key_alg='$alg'")
             }
             val dbPerson = rs.getString("person_token_id")
             val dbPrincipal = rs.getString("principal_key_id")
@@ -504,7 +800,7 @@ class T1AuthAndRecoveryService(
     }
 
     /**
-     * Verifies WebAuthn P-256 Passkey assertion inside a standalone JDBC transaction.
+     * Verifies WebAuthn P-256 Passkey assertion inside a standalone non-autocommit JDBC transaction.
      */
     fun verifyWebAuthnWysiwysInTx(
         conn: Connection,
@@ -515,8 +811,14 @@ class T1AuthAndRecoveryService(
         assertion: WebAuthnAssertion,
         expectedRpId: String,
         expectedOrigin: String,
-        tlsVersion: String = "TLSv1.3",
+        tlsVersion: String,
     ): Long {
+        if (conn.autoCommit) {
+            throw Layer0Error(
+                "ERR_WEBAUTHN_TX_REQUIRED",
+                "verifyWebAuthnWysiwysInTx requires an active non-autocommit transaction so FOR UPDATE lock holds through sign_count update",
+            )
+        }
         val actualAssertionBytes = assertion.clientDataJson.toByteArray(StandardCharsets.UTF_8).size +
             assertion.authenticatorData.size +
             assertion.signatureDer.size
@@ -529,7 +831,7 @@ class T1AuthAndRecoveryService(
 
         val row = conn.prepareStatement(
             """
-            SELECT person_token_id, principal_key_id, rp_id, public_key_spki_b64, sign_count, status
+            SELECT person_token_id, principal_key_id, rp_id, public_key_spki_b64, key_alg, sign_count, status
             FROM approval_desk.t1_webauthn_passkey
             WHERE entity_id = ? AND credential_id = ?
             FOR UPDATE
@@ -544,6 +846,10 @@ class T1AuthAndRecoveryService(
                 val st = rs.getString("status")
                 if (st != "ACTIVE") {
                     throw Layer0Error("ERR_WEBAUTHN_CREDENTIAL_REVOKED", "Passkey '${assertion.credentialId}' status=$st")
+                }
+                val alg = rs.getString("key_alg")
+                if (alg != "ES256_P256") {
+                    throw Layer0Error("ERR_WEBAUTHN_UNSUPPORTED_ALG", "Passkey '${assertion.credentialId}' has unsupported key_alg='$alg'")
                 }
                 val dbPerson = rs.getString("person_token_id")
                 val dbPrincipal = rs.getString("principal_key_id")
@@ -576,14 +882,18 @@ class T1AuthAndRecoveryService(
         assertion: WebAuthnAssertion,
         expectedRpId: String,
         expectedOrigin: String,
-        tlsVersion: String = "TLSv1.3",
+        tlsVersion: String,
         nowUtc: Instant = Instant.now(),
     ): Long {
         writerPool.connection.use { conn ->
             conn.autoCommit = false
             try {
                 ApprovalDeskRls.setEntityContextInTx(conn, entityId)
-                val (verifiedPrincipal, _) = WriteGate.verifyActiveHumanSeat(conn, entityId, actor, nowUtc)
+                val dbNow = conn.prepareStatement("SELECT clock_timestamp()").use { ps ->
+                    ps.executeQuery().use { rs -> rs.next(); rs.getTimestamp(1).toInstant() }
+                }
+                val seatNow = if (nowUtc.isAfter(dbNow)) nowUtc else dbNow
+                val (verifiedPrincipal, _) = WriteGate.verifyActiveHumanSeat(conn, entityId, actor, seatNow)
                 val count = verifyWebAuthnWysiwysInTx(
                     conn, entityId, actor, verifiedPrincipal, expectedWysiwysSha256, assertion, expectedRpId, expectedOrigin, tlsVersion,
                 )
@@ -596,6 +906,112 @@ class T1AuthAndRecoveryService(
         }
     }
 
+    /**
+     * Authenticated SSO Trust-Root Configuration (CG4-AD-B01):
+     * Requires an active human CFO/CEO/CISO caller verified inside `WriteGate.withEntityChainTx`,
+     * enforces entity freeze guard, bumps `policy_epoch` with SW01 transition metadata, and seals `SYS:SSO_CONFIG_UPDATE`.
+     */
+    fun configureEntitySso(
+        entityId: EntityId,
+        oidcIssuer: String,
+        oidcAudience: String,
+        oidcJwksPubkeySpkiB64: String,
+        caller: ActorRef,
+        maxAuthHeaderBytes: Int = MAX_AUTH_HEADER_BYTES,
+        samlBridgeOptIn: Boolean = false,
+        samlIdpEntityId: String? = null,
+        samlSpAudience: String? = null,
+        samlIdpPubkeySpkiB64: String? = null,
+        nowUtc: Instant = Instant.now(),
+    ): UUID {
+        if (maxAuthHeaderBytes !in MIN_ML_DSA_HEADROOM_BYTES..MAX_AUTH_HEADER_BYTES) {
+            throw Layer0Error("ERR_AUTH_HEADER_HEADROOM_MISCONFIGURED", "maxAuthHeaderBytes must be 4096..8192")
+        }
+        decodeEcPublicKey(oidcJwksPubkeySpkiB64)
+        if (samlBridgeOptIn) {
+            if (samlIdpEntityId.isNullOrBlank() || samlSpAudience.isNullOrBlank() || samlIdpPubkeySpkiB64.isNullOrBlank()) {
+                throw Layer0Error("ERR_SAML_CONFIG_INCOMPLETE", "Opt-in SAML bridge requires IdP entity ID, SP audience, and public key")
+            }
+            decodeEcPublicKey(samlIdpPubkeySpkiB64)
+        }
+        return writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
+            val exec = tx.moduleExecutor()
+            EntityFreezeGuard.assertNotFrozen(exec, entityId)
+            val callerInfo = tx.verifyActiveHumanSeatInfo(caller)
+            val isAdmin = caller.seatId in ADMIN_SEAT_IDS ||
+                callerInfo.seatCode.uppercase() in ADMIN_SEAT_CODES ||
+                callerInfo.roleTags.any { it.uppercase() in ADMIN_SEAT_CODES }
+            if (!isAdmin) {
+                throw Layer0Error(
+                    "ERR_SSO_CONFIG_UNAUTHORIZED",
+                    "Seat '${caller.seatId}' is not authorized (CFO/CEO/CISO required) to configure SSO trust roots for '${entityId.value}'",
+                )
+            }
+            exec.executeModuleOwnedWrite(
+                "approval_desk",
+                """
+                INSERT INTO approval_desk.entity_sso_config
+                    (entity_id, oidc_issuer, oidc_audience, oidc_jwks_pubkey_spki_b64,
+                     require_tls13, max_auth_header_bytes, saml_bridge_opt_in,
+                     saml_idp_entity_id, saml_sp_audience, saml_idp_pubkey_spki_b64, updated_at_utc)
+                VALUES (?,?,?,?,TRUE,?,?,?,?,?,?)
+                ON CONFLICT (entity_id) DO UPDATE SET
+                    oidc_issuer = EXCLUDED.oidc_issuer,
+                    oidc_audience = EXCLUDED.oidc_audience,
+                    oidc_jwks_pubkey_spki_b64 = EXCLUDED.oidc_jwks_pubkey_spki_b64,
+                    max_auth_header_bytes = EXCLUDED.max_auth_header_bytes,
+                    saml_bridge_opt_in = EXCLUDED.saml_bridge_opt_in,
+                    saml_idp_entity_id = EXCLUDED.saml_idp_entity_id,
+                    saml_sp_audience = EXCLUDED.saml_sp_audience,
+                    saml_idp_pubkey_spki_b64 = EXCLUDED.saml_idp_pubkey_spki_b64,
+                    updated_at_utc = EXCLUDED.updated_at_utc
+                """.trimIndent(),
+            ) { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, oidcIssuer)
+                ps.setString(3, oidcAudience)
+                ps.setString(4, oidcJwksPubkeySpkiB64)
+                ps.setInt(5, maxAuthHeaderBytes)
+                ps.setBoolean(6, samlBridgeOptIn)
+                ps.setString(7, samlIdpEntityId)
+                ps.setString(8, samlSpAudience)
+                ps.setString(9, samlIdpPubkeySpkiB64)
+                ps.setTimestamp(10, Timestamp.from(tx.effNow))
+            }
+            val payloadSha = CanonicalJson.sha256Tagged(
+                CanonicalJson.serialize(
+                    linkedMapOf<String, Any?>(
+                        "action" to "SSO_CONFIG_UPDATE",
+                        "entity_id" to entityId.value,
+                        "oidc_issuer" to oidcIssuer,
+                        "oidc_audience" to oidcAudience,
+                        "oidc_jwks_spki_sha256" to CanonicalJson.sha256Tagged(oidcJwksPubkeySpkiB64.trim()),
+                        "saml_bridge_opt_in" to samlBridgeOptIn,
+                        "saml_idp_entity_id" to samlIdpEntityId,
+                    ),
+                ),
+            )
+            val policyMeta = PolicyEpochHelper.bumpPolicyEpochWithMetadata(
+                tx,
+                entityId,
+                mapOf("action" to "SSO_CONFIG_UPDATE", "oidc_issuer" to oidcIssuer, "saml_bridge_opt_in" to samlBridgeOptIn),
+            )
+            tx.sealAct(
+                bundleSha256 = payloadSha,
+                actKind = "SYS:SSO_CONFIG_UPDATE",
+                outcome = "SEALED",
+                uiLaneLabel = "5D",
+                committedIds = listOf(entityId.value),
+                authorityBasis = "T1_SSO_CONFIG",
+                actMetadataJson = CanonicalJson.serialize(policyMeta),
+                actor = caller.copy(principalKeyId = callerInfo.principalKeyId),
+                actPayloadSha256 = payloadSha,
+                bumpRecordedSeq = false,
+            ).actId
+        }
+    }
+
+    @Deprecated("Unauthenticated SSO trust-root replacement is permanently blocked (CG4-AD-B01); pass authenticated CFO/CEO/CISO caller ActorRef")
     fun configureEntitySso(
         entityId: EntityId,
         oidcIssuer: String,
@@ -607,56 +1023,10 @@ class T1AuthAndRecoveryService(
         samlSpAudience: String? = null,
         samlIdpPubkeySpkiB64: String? = null,
     ) {
-        if (maxAuthHeaderBytes !in MIN_ML_DSA_HEADROOM_BYTES..MAX_AUTH_HEADER_BYTES) {
-            throw Layer0Error("ERR_AUTH_HEADER_HEADROOM_MISCONFIGURED", "maxAuthHeaderBytes must be 4096..8192")
-        }
-        decodeEcPublicKey(oidcJwksPubkeySpkiB64)
-        if (samlBridgeOptIn) {
-            if (samlIdpEntityId.isNullOrBlank() || samlSpAudience.isNullOrBlank() || samlIdpPubkeySpkiB64.isNullOrBlank()) {
-                throw Layer0Error("ERR_SAML_CONFIG_INCOMPLETE", "Opt-in SAML bridge requires IdP entity ID, SP audience, and public key")
-            }
-            decodeEcPublicKey(samlIdpPubkeySpkiB64)
-        }
-        writerPool.connection.use { conn ->
-            conn.autoCommit = false
-            try {
-                ApprovalDeskRls.setEntityContextInTx(conn, entityId)
-                conn.prepareStatement(
-                    """
-                    INSERT INTO approval_desk.entity_sso_config
-                        (entity_id, oidc_issuer, oidc_audience, oidc_jwks_pubkey_spki_b64,
-                         require_tls13, max_auth_header_bytes, saml_bridge_opt_in,
-                         saml_idp_entity_id, saml_sp_audience, saml_idp_pubkey_spki_b64)
-                    VALUES (?,?,?,?,TRUE,?,?,?,?,?)
-                    ON CONFLICT (entity_id) DO UPDATE SET
-                        oidc_issuer = EXCLUDED.oidc_issuer,
-                        oidc_audience = EXCLUDED.oidc_audience,
-                        oidc_jwks_pubkey_spki_b64 = EXCLUDED.oidc_jwks_pubkey_spki_b64,
-                        max_auth_header_bytes = EXCLUDED.max_auth_header_bytes,
-                        saml_bridge_opt_in = EXCLUDED.saml_bridge_opt_in,
-                        saml_idp_entity_id = EXCLUDED.saml_idp_entity_id,
-                        saml_sp_audience = EXCLUDED.saml_sp_audience,
-                        saml_idp_pubkey_spki_b64 = EXCLUDED.saml_idp_pubkey_spki_b64,
-                        updated_at_utc = now()
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setString(1, entityId.value)
-                    ps.setString(2, oidcIssuer)
-                    ps.setString(3, oidcAudience)
-                    ps.setString(4, oidcJwksPubkeySpkiB64)
-                    ps.setInt(5, maxAuthHeaderBytes)
-                    ps.setBoolean(6, samlBridgeOptIn)
-                    ps.setString(7, samlIdpEntityId)
-                    ps.setString(8, samlSpAudience)
-                    ps.setString(9, samlIdpPubkeySpkiB64)
-                    ps.executeUpdate()
-                }
-                conn.commit()
-            } catch (e: Throwable) {
-                runCatching { conn.rollback() }.onFailure { e.addSuppressed(it) }
-                throw e
-            }
-        }
+        throw Layer0Error(
+            "ERR_SSO_CALLER_REQUIRED",
+            "Unauthenticated configureEntitySso overload is permanently retired (CG4-AD-B01); authenticated CFO/CEO/CISO caller required for '${entityId.value}'",
+        )
     }
 
     /**
@@ -720,11 +1090,21 @@ class T1AuthAndRecoveryService(
                 if (claims.get("aud")?.asText() != expectedAud) {
                     throw Layer0Error("ERR_OIDC_AUDIENCE_MISMATCH", "OIDC audience mismatch")
                 }
+                val dbNow = conn.prepareStatement("SELECT clock_timestamp()").use { ps ->
+                    ps.executeQuery().use { rs -> rs.next(); rs.getTimestamp(1).toInstant() }
+                }
+                val chainLastAt = conn.prepareStatement(
+                    "SELECT MAX(last_recorded_at) FROM t3.entity_chain_head WHERE entity_id = ?",
+                ).use { ps ->
+                    ps.setString(1, req.entityId.value)
+                    ps.executeQuery().use { rs -> if (rs.next()) rs.getTimestamp(1)?.toInstant() else null }
+                }
+                val seatNow = if (chainLastAt != null && chainLastAt.isAfter(dbNow)) chainLastAt else dbNow
                 val exp = claims.get("exp")?.asLong() ?: throw Layer0Error("ERR_OIDC_EXPIRED", "Missing exp claim")
                 val nbf = claims.get("nbf")?.asLong() ?: 0L
-                val nowSec = req.nowUtc.epochSecond
+                val nowSec = dbNow.epochSecond
                 if (nowSec >= exp || nowSec < nbf - 30L) {
-                    throw Layer0Error("ERR_OIDC_EXPIRED", "OIDC token outside validity window (now=$nowSec, nbf=$nbf, exp=$exp)")
+                    throw Layer0Error("ERR_OIDC_EXPIRED", "OIDC token outside authoritative server clock window (dbNow=$nowSec, nbf=$nbf, exp=$exp)")
                 }
                 val nonce = claims.get("nonce")?.asText().orEmpty()
                 if (nonce.isEmpty() || nonce != req.expectedNonce) {
@@ -743,7 +1123,7 @@ class T1AuthAndRecoveryService(
                     conn,
                     req.entityId,
                     ActorRef(kr.ai.os.core.ActorKind.HUMAN, "oidc:$sub", seatId, personTok, claims.get("principal_key_id")?.asText()),
-                    req.nowUtc,
+                    seatNow,
                 )
                 conn.commit()
                 return VerifiedSsoPrincipal(
@@ -843,13 +1223,24 @@ class T1AuthAndRecoveryService(
                     throw Layer0Error("ERR_SAML_AUDIENCE_MISMATCH", "SAML Audience '$audience' != '$expectedAudience'")
                 }
 
+                val dbNow = conn.prepareStatement("SELECT clock_timestamp()").use { ps ->
+                    ps.executeQuery().use { rs -> rs.next(); rs.getTimestamp(1).toInstant() }
+                }
+                val chainLastAt = conn.prepareStatement(
+                    "SELECT MAX(last_recorded_at) FROM t3.entity_chain_head WHERE entity_id = ?",
+                ).use { ps ->
+                    ps.setString(1, req.entityId.value)
+                    ps.executeQuery().use { rs -> if (rs.next()) rs.getTimestamp(1)?.toInstant() else null }
+                }
+                val seatNow = if (chainLastAt != null && chainLastAt.isAfter(dbNow)) chainLastAt else dbNow
+
                 val condEl = requireSingleElement("Conditions", "ERR_SAML_CONDITIONS_MISSING")
                 val notBefore = runCatching { Instant.parse(condEl.getAttribute("NotBefore").trim()) }
                     .getOrElse { throw Layer0Error("ERR_SAML_XML_INVALID", "Malformed SAML NotBefore timestamp") }
                 val notOnOrAfter = runCatching { Instant.parse(condEl.getAttribute("NotOnOrAfter").trim()) }
                     .getOrElse { throw Layer0Error("ERR_SAML_XML_INVALID", "Malformed SAML NotOnOrAfter timestamp") }
-                if (req.nowUtc.isBefore(notBefore) || !req.nowUtc.isBefore(notOnOrAfter)) {
-                    throw Layer0Error("ERR_SAML_EXPIRED", "SAML Assertion outside NotBefore..NotOnOrAfter window")
+                if (dbNow.isBefore(notBefore) || !dbNow.isBefore(notOnOrAfter)) {
+                    throw Layer0Error("ERR_SAML_EXPIRED", "SAML Assertion outside authoritative server clock NotBefore..NotOnOrAfter window (dbNow=$dbNow)")
                 }
 
                 val nameId = requireSingleElement("NameID", "ERR_SAML_SUBJECT_MISSING").textContent.trim()
@@ -900,7 +1291,7 @@ class T1AuthAndRecoveryService(
                     conn,
                     req.entityId,
                     ActorRef(ActorKind.HUMAN, "saml:$nameId", seatId, personTok, attrs["principal_key_id"]),
-                    req.nowUtc,
+                    seatNow,
                 )
                 conn.commit()
                 return VerifiedSsoPrincipal(
@@ -963,26 +1354,41 @@ class T1AuthAndRecoveryService(
         if (!isAdmin) {
             throw Layer0Error("ERR_APPLICATION_FREEZE_UNAUTHORIZED", "Only CFO/CEO/CISO may freeze entity '${entityId.value}'")
         }
-        exec.executeModuleOwnedWrite(
+        val newFreezeGen = exec.queryModuleOwnedWriteReturning(
             "approval_desk",
             """
             INSERT INTO approval_desk.entity_shadow_policy
-                (entity_id, application_frozen, freeze_reason_code, updated_at_utc)
-            VALUES (?, TRUE, ?, ?)
+                (entity_id, application_frozen, freeze_reason_code, freeze_generation, updated_at_utc)
+            VALUES (?, TRUE, ?, 1, ?)
             ON CONFLICT (entity_id) DO UPDATE SET
                 application_frozen = TRUE,
                 freeze_reason_code = EXCLUDED.freeze_reason_code,
+                freeze_generation = approval_desk.entity_shadow_policy.freeze_generation + 1,
                 updated_at_utc = EXCLUDED.updated_at_utc
+            RETURNING freeze_generation
             """.trimIndent(),
-        ) { ps ->
-            ps.setString(1, entityId.value)
-            ps.setString(2, reasonCode)
-            ps.setTimestamp(3, Timestamp.from(tx.effNow))
-        }
-        val payloadSha = CanonicalJson.sha256Tagged(
-            CanonicalJson.serialize(mapOf("action" to "APPLICATION_FREEZE", "entity_id" to entityId.value, "reason_code" to reasonCode)),
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setString(2, reasonCode)
+                ps.setTimestamp(3, Timestamp.from(tx.effNow))
+            },
+            mapper = { rs -> rs.next(); rs.getLong(1) },
         )
-        tx.bumpPolicyEpoch()
+        val payloadSha = CanonicalJson.sha256Tagged(
+            CanonicalJson.serialize(
+                mapOf(
+                    "action" to "APPLICATION_FREEZE",
+                    "entity_id" to entityId.value,
+                    "reason_code" to reasonCode,
+                    "freeze_generation" to newFreezeGen,
+                ),
+            ),
+        )
+        val policyMeta = PolicyEpochHelper.bumpPolicyEpochWithMetadata(
+            tx,
+            entityId,
+            mapOf("action" to "APPLICATION_FREEZE", "freeze_generation" to newFreezeGen, "reason_code" to reasonCode),
+        )
         tx.sealAct(
             bundleSha256 = payloadSha,
             actKind = "SYS:APPLICATION_FREEZE",
@@ -990,6 +1396,7 @@ class T1AuthAndRecoveryService(
             uiLaneLabel = "5D",
             committedIds = listOf(entityId.value),
             authorityBasis = "T1_EMERGENCY_FREEZE",
+            actMetadataJson = CanonicalJson.serialize(policyMeta),
             actor = caller.copy(principalKeyId = callerInfo.principalKeyId),
             actPayloadSha256 = payloadSha,
             bumpRecordedSeq = false,
@@ -1030,12 +1437,18 @@ class T1AuthAndRecoveryService(
         nowUtc: Instant = Instant.now(),
         newHolderPersonTokenId: String? = null,
         newHolderPrincipalKeyId: String? = null,
+        handoverEffectiveFromUtc: Instant? = null,
+        targetPasskeySpkiSha256: String? = null,
     ): RecoveryQuorumRequestView {
         if (recoveryAction !in ALLOWED_RECOVERY_ACTIONS) {
             throw Layer0Error("ERR_RECOVERY_ACTION_INVALID", "Unsupported recovery_action '$recoveryAction'")
         }
         val normNewPerson = newHolderPersonTokenId?.let { CanonicalJson.normalizeNfc(it).trim() }?.takeIf { it.isNotEmpty() }
         val normNewPrincipal = newHolderPrincipalKeyId?.let { CanonicalJson.normalizeNfc(it).trim() }?.takeIf { it.isNotEmpty() }
+        val normPasskeySha = targetPasskeySpkiSha256?.let { CanonicalJson.normalizeNfc(it).trim() }?.takeIf { it.isNotEmpty() }
+        if (normPasskeySha != null && !normPasskeySha.startsWith("sha256:")) {
+            throw Layer0Error("ERR_WEBAUTHN_RECOVERY_KEY_FINGERPRINT_MISMATCH", "targetPasskeySpkiSha256 must be sha256-tagged")
+        }
         if (recoveryAction == "EMERGENCY_SEAT_HANDOVER") {
             if (normNewPerson == null || normNewPrincipal == null) {
                 throw Layer0Error(
@@ -1051,10 +1464,24 @@ class T1AuthAndRecoveryService(
                     "EMERGENCY_SEAT_HANDOVER target must be a concrete human principal",
                 )
             }
-        } else if (normNewPerson != null || normNewPrincipal != null) {
+        } else {
+            if (normNewPerson != null || normNewPrincipal != null) {
+                throw Layer0Error(
+                    "ERR_RECOVERY_HANDOVER_TARGET_FORBIDDEN",
+                    "newHolderPersonTokenId/newHolderPrincipalKeyId may only be supplied for EMERGENCY_SEAT_HANDOVER",
+                )
+            }
+            if (handoverEffectiveFromUtc != null) {
+                throw Layer0Error(
+                    "ERR_RECOVERY_HANDOVER_TARGET_FORBIDDEN",
+                    "handoverEffectiveFromUtc may only be supplied for EMERGENCY_SEAT_HANDOVER",
+                )
+            }
+        }
+        if (normPasskeySha != null && recoveryAction !in setOf("CREDENTIAL_RESET", "EMERGENCY_SEAT_HANDOVER")) {
             throw Layer0Error(
-                "ERR_RECOVERY_HANDOVER_TARGET_FORBIDDEN",
-                "newHolderPersonTokenId/newHolderPrincipalKeyId may only be supplied for EMERGENCY_SEAT_HANDOVER",
+                "ERR_RECOVERY_ACTION_INVALID",
+                "targetPasskeySpkiSha256 may only be bound on CREDENTIAL_RESET or EMERGENCY_SEAT_HANDOVER",
             )
         }
         writerPool.connection.use { conn ->
@@ -1103,6 +1530,24 @@ class T1AuthAndRecoveryService(
                         )
                     }
                 }
+                var targetFreezeGen: Long? = null
+                if (recoveryAction == "APPLICATION_FREEZE_LIFT") {
+                    val freezeState = conn.prepareStatement(
+                        "SELECT application_frozen, freeze_generation FROM approval_desk.entity_shadow_policy WHERE entity_id = ?",
+                    ).use { ps ->
+                        ps.setString(1, entityId.value)
+                        ps.executeQuery().use { rs ->
+                            if (rs.next() && rs.getBoolean("application_frozen")) rs.getLong("freeze_generation") else null
+                        }
+                    }
+                    if (freezeState == null || freezeState < 1L) {
+                        throw Layer0Error(
+                            "ERR_RECOVERY_NOT_FROZEN",
+                            "APPLICATION_FREEZE_LIFT requires an active emergency freeze with freeze_generation >= 1 for '${entityId.value}'",
+                        )
+                    }
+                    targetFreezeGen = freezeState
+                }
                 val reqId = UUID.randomUUID()
                 conn.prepareStatement(
                     """
@@ -1110,8 +1555,10 @@ class T1AuthAndRecoveryService(
                         (request_id, entity_id, quorum_id, target_seat_id, recovery_action, reason_code,
                          min_approvals, timelock_hours, state, initiated_by_seat_id,
                          new_holder_person_token_id, new_holder_principal_key_id,
+                         quorum_valid_from_seq, quorum_roster_sha256, target_freeze_generation,
+                         handover_effective_from_utc, target_passkey_spki_sha256,
                          created_at_utc, updated_at_utc)
-                    VALUES (?,?,?,?,?,?,?,?,'PENDING_VOTES',?,?,?,?,?)
+                    VALUES (?,?,?,?,?,?,?,?,'PENDING_VOTES',?,?,?,?,?,?,?,?,?,?)
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setObject(1, reqId)
@@ -1125,8 +1572,17 @@ class T1AuthAndRecoveryService(
                     ps.setString(9, initiator.seatId!!)
                     if (normNewPerson != null) ps.setString(10, normNewPerson) else ps.setNull(10, java.sql.Types.VARCHAR)
                     if (normNewPrincipal != null) ps.setString(11, normNewPrincipal) else ps.setNull(11, java.sql.Types.VARCHAR)
-                    ps.setTimestamp(12, Timestamp.from(clampedSeatNow))
-                    ps.setTimestamp(13, Timestamp.from(clampedSeatNow))
+                    ps.setLong(12, quorum.validFromSeq)
+                    ps.setString(13, quorum.rosterSha256)
+                    if (targetFreezeGen != null) ps.setLong(14, targetFreezeGen) else ps.setNull(14, java.sql.Types.BIGINT)
+                    if (handoverEffectiveFromUtc != null) {
+                        ps.setTimestamp(15, Timestamp.from(handoverEffectiveFromUtc))
+                    } else {
+                        ps.setNull(15, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
+                    }
+                    if (normPasskeySha != null) ps.setString(16, normPasskeySha) else ps.setNull(16, java.sql.Types.VARCHAR)
+                    ps.setTimestamp(17, Timestamp.from(clampedSeatNow))
+                    ps.setTimestamp(18, Timestamp.from(clampedSeatNow))
                     ps.executeUpdate()
                 }
                 conn.commit()
@@ -1145,6 +1601,11 @@ class T1AuthAndRecoveryService(
                     executedActId = null,
                     newHolderPersonTokenId = normNewPerson,
                     newHolderPrincipalKeyId = normNewPrincipal,
+                    quorumValidFromSeq = quorum.validFromSeq,
+                    quorumRosterSha256 = quorum.rosterSha256,
+                    targetFreezeGeneration = targetFreezeGen,
+                    handoverEffectiveFromUtc = handoverEffectiveFromUtc,
+                    targetPasskeySpkiSha256 = normPasskeySha,
                 )
             } catch (e: Throwable) {
                 runCatching { conn.rollback() }.onFailure { e.addSuppressed(it) }
@@ -1160,7 +1621,7 @@ class T1AuthAndRecoveryService(
         passkeyAssertion: WebAuthnAssertion,
         expectedRpId: String,
         expectedOrigin: String,
-        tlsVersion: String = "TLSv1.3",
+        tlsVersion: String,
         nowUtc: Instant = Instant.now(),
     ): RecoveryQuorumRequestView = writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
         val exec = tx.moduleExecutor()
@@ -1172,41 +1633,49 @@ class T1AuthAndRecoveryService(
             throw Layer0Error("ERR_RECOVERY_INVALID_STATE", "Cannot vote on recovery request in state ${reqRow.state}")
         }
         val quorum = loadActiveRecoveryQuorum(exec, entityId, reqRow.quorumId)
+        if (quorum.validFromSeq != reqRow.quorumValidFromSeq || quorum.rosterSha256 != reqRow.quorumRosterSha256) {
+            throw Layer0Error(
+                "ERR_RECOVERY_QUORUM_ROSTER_DRIFT",
+                "Recovery quorum '${reqRow.quorumId}' roster/version changed since request opened (pinned seq=${reqRow.quorumValidFromSeq}, live seq=${quorum.validFromSeq}); open a new request",
+            )
+        }
         if (voter.seatId !in quorum.recoverySeatIds) {
             throw Layer0Error("ERR_RECOVERY_SEAT_NOT_IN_QUORUM", "Seat '${voter.seatId}' is not in recovery quorum '${reqRow.quorumId}'")
+        }
+        if (reqRow.recoveryAction == "APPLICATION_FREEZE_LIFT") {
+            val liveFreeze = exec.queryReadOnly(
+                "SELECT application_frozen, freeze_generation FROM approval_desk.entity_shadow_policy WHERE entity_id = ?",
+                binder = { ps -> ps.setString(1, entityId.value) },
+            ) { rs ->
+                if (rs.next()) rs.getBoolean("application_frozen") to rs.getLong("freeze_generation") else (false to 0L)
+            }
+            if (!liveFreeze.first || reqRow.targetFreezeGeneration == null || liveFreeze.second != reqRow.targetFreezeGeneration) {
+                throw Layer0Error(
+                    "ERR_RECOVERY_FREEZE_GENERATION_STALE",
+                    "Emergency freeze generation changed (pinned=${reqRow.targetFreezeGeneration}, live=${liveFreeze.second}, frozen=${liveFreeze.first})",
+                )
+            }
         }
 
         val dupCount = exec.queryReadOnly(
             """
             SELECT COUNT(*) FROM approval_desk.recovery_quorum_vote
-            WHERE request_id = ?
+            WHERE entity_id = ? AND request_id = ?
               AND (voter_seat_id = ? OR voter_person_token_id = ? OR voter_principal_key_id = ?)
             """.trimIndent(),
             binder = { ps ->
-                ps.setObject(1, requestId)
-                ps.setString(2, voter.seatId!!)
-                ps.setString(3, voter.personTokenId!!)
-                ps.setString(4, verifiedPrincipal)
+                ps.setString(1, entityId.value)
+                ps.setObject(2, requestId)
+                ps.setString(3, voter.seatId!!)
+                ps.setString(4, voter.personTokenId!!)
+                ps.setString(5, verifiedPrincipal)
             },
         ) { rs -> rs.next(); rs.getInt(1) }
         if (dupCount > 0) {
             throw Layer0Error("ERR_RECOVERY_DUPLICATE_SIGNER", "Duplicate recovery signer rejected (seat/person/principal must be distinct)")
         }
 
-        val voteDocMap = linkedMapOf<String, Any?>(
-            "schema" to "SignerSawCanonicalDoc_V1",
-            "kind" to "RECOVERY_QUORUM_VOTE",
-            "entity_id" to entityId.value,
-            "request_id" to requestId.toString(),
-            "quorum_id" to reqRow.quorumId,
-            "target_seat_id" to reqRow.targetSeatId,
-            "recovery_action" to reqRow.recoveryAction,
-        )
-        if (reqRow.recoveryAction == "EMERGENCY_SEAT_HANDOVER") {
-            voteDocMap["new_holder_person_token_id"] = reqRow.newHolderPersonTokenId
-            voteDocMap["new_holder_principal_key_id"] = reqRow.newHolderPrincipalKeyId
-        }
-        val wysiwysDoc = CanonicalJson.serialize(voteDocMap)
+        val wysiwysDoc = buildRecoveryVoteWysiwysDoc(entityId, reqRow)
         val wysiwysSha = CanonicalJson.sha256Tagged(wysiwysDoc)
         verifyWebAuthnWysiwysInTx(
             exec, entityId, voter, verifiedPrincipal, wysiwysSha, passkeyAssertion, expectedRpId, expectedOrigin, tlsVersion,
@@ -1261,13 +1730,14 @@ class T1AuthAndRecoveryService(
                 """
                 UPDATE approval_desk.recovery_quorum_request
                 SET state = 'TIMELOCK_ACTIVE', quorum_reached_at_utc = ?, executable_after_utc = ?, updated_at_utc = ?
-                WHERE request_id = ?
+                WHERE entity_id = ? AND request_id = ?
                 """.trimIndent(),
             ) { ps ->
                 ps.setTimestamp(1, Timestamp.from(reachedAt))
                 ps.setTimestamp(2, Timestamp.from(execAfter))
                 ps.setTimestamp(3, Timestamp.from(effNow))
-                ps.setObject(4, requestId)
+                ps.setString(4, entityId.value)
+                ps.setObject(5, requestId)
             }
         }
         reqRow.copy(
@@ -1279,10 +1749,11 @@ class T1AuthAndRecoveryService(
     }
 
     /**
-     * Executes a timelock-matured executive recovery quorum request with concrete atomic in-TX mutations (B-06):
+     * Executes a timelock-matured executive recovery quorum request with concrete atomic in-TX mutations (B-06, CG4-AD-B11, DEF-04):
+     * - Re-verifies pinned quorum roster/version and all stored vote seats against the live quorum.
      * - `CREDENTIAL_RESET`: revokes active core `t1_person_credential` rows AND `approval_desk.t1_webauthn_passkey` rows for `target_seat_id`.
-     * - `EMERGENCY_SEAT_HANDOVER`: hands over `target_seat_id` via `tx.handoverSeatInTx` to `(newHolderPersonTokenId, newHolderPrincipalKeyId)`.
-     * - `APPLICATION_FREEZE_LIFT`: clears `application_frozen = FALSE` and `freeze_reason_code = NULL` on `entity_shadow_policy`.
+     * - `EMERGENCY_SEAT_HANDOVER`: hands over `target_seat_id` via `tx.handoverSeatInTx` using quorum-bound recipient & effective time.
+     * - `APPLICATION_FREEZE_LIFT`: verifies live `freeze_generation == target_freeze_generation` before clearing freeze.
      */
     fun executeRecoveryAfterTimelock(
         entityId: EntityId,
@@ -1292,7 +1763,7 @@ class T1AuthAndRecoveryService(
         passkeyAssertion: WebAuthnAssertion,
         expectedRpId: String = "approval.os.kr",
         expectedOrigin: String = "https://approval.os.kr",
-        tlsVersion: String = "TLSv1.3",
+        tlsVersion: String,
         nowUtc: Instant = Instant.now(),
         newHolderPersonTokenId: String? = null,
         newHolderPrincipalKeyId: String? = null,
@@ -1308,16 +1779,44 @@ class T1AuthAndRecoveryService(
             throw Layer0Error("ERR_RECOVERY_INVALID_STATE", "Recovery request must be TIMELOCK_ACTIVE to execute, got ${reqRow.state}")
         }
         val quorum = loadActiveRecoveryQuorum(exec, entityId, reqRow.quorumId)
+        if (quorum.validFromSeq != reqRow.quorumValidFromSeq || quorum.rosterSha256 != reqRow.quorumRosterSha256) {
+            throw Layer0Error(
+                "ERR_RECOVERY_QUORUM_ROSTER_DRIFT",
+                "Recovery quorum '${reqRow.quorumId}' roster/version changed since request opened (pinned seq=${reqRow.quorumValidFromSeq}, live seq=${quorum.validFromSeq})",
+            )
+        }
         if (executor.seatId !in quorum.recoverySeatIds) {
             throw Layer0Error(
                 "ERR_RECOVERY_SEAT_NOT_IN_QUORUM",
                 "Executor seat '${executor.seatId}' is not an active member of recovery quorum '${reqRow.quorumId}'",
             )
         }
-        if (reqRow.votesCast < reqRow.minApprovals || reqRow.votesCast < quorum.minApprovals) {
+        val validVotedSeats = exec.queryReadOnly(
+            """
+            SELECT voter_seat_id, voter_person_token_id, voter_principal_key_id
+            FROM approval_desk.recovery_quorum_vote
+            WHERE entity_id = ? AND request_id = ?
+            """.trimIndent(),
+            binder = { ps ->
+                ps.setString(1, entityId.value)
+                ps.setObject(2, requestId)
+            },
+        ) { rs ->
+            val rows = mutableListOf<Triple<String, String, String>>()
+            while (rs.next()) {
+                rows.add(Triple(rs.getString(1), rs.getString(2), rs.getString(3)))
+            }
+            rows
+        }
+        val eligibleVotes = validVotedSeats.filter { it.first in quorum.recoverySeatIds }
+        val distinctSeats = eligibleVotes.map { it.first }.toSet().size
+        val distinctPersons = eligibleVotes.map { it.second }.toSet().size
+        val distinctPrincipals = eligibleVotes.map { it.third }.toSet().size
+        val requiredVotes = maxOf(reqRow.minApprovals, quorum.minApprovals)
+        if (eligibleVotes.size < requiredVotes || distinctSeats < requiredVotes || distinctPersons < requiredVotes || distinctPrincipals < requiredVotes) {
             throw Layer0Error(
                 "ERR_RECOVERY_QUORUM_UNMET",
-                "Recovery quorum requires >= ${maxOf(reqRow.minApprovals, quorum.minApprovals)} votes, got ${reqRow.votesCast}",
+                "Recovery quorum requires >= $requiredVotes distinct active-roster votes, got ${eligibleVotes.size}",
             )
         }
         val execAfter = reqRow.executableAfterUtc
@@ -1330,6 +1829,7 @@ class T1AuthAndRecoveryService(
         }
         var resolvedHandoverPerson: String? = null
         var resolvedHandoverPrincipal: String? = null
+        var resolvedHandoverEffFrom: Instant? = null
         if (reqRow.recoveryAction == "EMERGENCY_SEAT_HANDOVER") {
             val boundPerson = reqRow.newHolderPersonTokenId?.trim()?.takeIf { it.isNotEmpty() }
                 ?: throw Layer0Error(
@@ -1353,42 +1853,111 @@ class T1AuthAndRecoveryService(
                     "Execution handover principal '$newHolderPrincipalKeyId' mismatches quorum-voted recipient '$boundPrincipal'",
                 )
             }
+            // CG4-AD-B11: Bind handoverEffectiveFromUtc strictly to quorum votes or authoritative effNow (never unvoted caller override).
+            resolvedHandoverEffFrom = if (reqRow.handoverEffectiveFromUtc != null) {
+                if (handoverEffectiveFromUtc != null && handoverEffectiveFromUtc != reqRow.handoverEffectiveFromUtc) {
+                    throw Layer0Error(
+                        "ERR_HANDOVER_EFFECTIVE_TIME_MISMATCH",
+                        "Execution handoverEffectiveFromUtc ($handoverEffectiveFromUtc) mismatches quorum-voted time (${reqRow.handoverEffectiveFromUtc})",
+                    )
+                }
+                reqRow.handoverEffectiveFromUtc
+            } else {
+                if (handoverEffectiveFromUtc != null) {
+                    throw Layer0Error(
+                        "ERR_HANDOVER_EFFECTIVE_TIME_MISMATCH",
+                        "Unvoted execution-time handoverEffectiveFromUtc override rejected; pin handoverEffectiveFromUtc at initiateRecoveryRequest or omit to use authoritative effNow",
+                    )
+                }
+                effNow
+            }
             resolvedHandoverPerson = boundPerson
             resolvedHandoverPrincipal = boundPrincipal
         }
-
-        val execDocMap = linkedMapOf<String, Any?>(
-            "schema" to "SignerSawCanonicalDoc_V1",
-            "kind" to "RECOVERY_QUORUM_EXECUTE",
-            "entity_id" to entityId.value,
-            "request_id" to requestId.toString(),
-            "quorum_id" to reqRow.quorumId,
-            "target_seat_id" to reqRow.targetSeatId,
-            "recovery_action" to reqRow.recoveryAction,
-        )
-        if (reqRow.recoveryAction == "EMERGENCY_SEAT_HANDOVER") {
-            execDocMap["new_holder_person_token_id"] = resolvedHandoverPerson
-            execDocMap["new_holder_principal_key_id"] = resolvedHandoverPrincipal
+        if (reqRow.recoveryAction == "APPLICATION_FREEZE_LIFT") {
+            val liveFreeze = exec.queryModuleOwnedForUpdate(
+                "approval_desk",
+                "SELECT application_frozen, freeze_generation FROM approval_desk.entity_shadow_policy WHERE entity_id = ? FOR UPDATE",
+                binder = { ps -> ps.setString(1, entityId.value) },
+            ) { rs ->
+                if (rs.next()) rs.getBoolean("application_frozen") to rs.getLong("freeze_generation") else (false to 0L)
+            }
+            if (!liveFreeze.first || reqRow.targetFreezeGeneration == null || liveFreeze.second != reqRow.targetFreezeGeneration) {
+                throw Layer0Error(
+                    "ERR_RECOVERY_FREEZE_GENERATION_STALE",
+                    "Cannot lift freeze: live freeze_generation=${liveFreeze.second} (frozen=${liveFreeze.first}) != quorum-bound target_freeze_generation=${reqRow.targetFreezeGeneration}",
+                )
+            }
         }
-        val wysiwysDoc = CanonicalJson.serialize(execDocMap)
+
+        val wysiwysDoc = buildRecoveryExecuteWysiwysDoc(entityId, reqRow)
         val wysiwysSha = CanonicalJson.sha256Tagged(wysiwysDoc)
         verifyWebAuthnWysiwysInTx(
             exec, entityId, executor, verifiedPrincipal, wysiwysSha, passkeyAssertion, expectedRpId, expectedOrigin, tlsVersion,
         )
 
+        // Store raw 64-char hex digests in event.payload_json (SW01 CHK-04 <=64-char structured payload cap)
+        // and full sha256-tagged digests in t3.sealed_act.act_metadata_json.
         val payload = linkedMapOf<String, Any?>(
             "request_id" to requestId.toString(),
             "quorum_id" to reqRow.quorumId,
+            "quorum_valid_from_seq" to reqRow.quorumValidFromSeq,
+            "quorum_roster_hex" to reqRow.quorumRosterSha256.removePrefix("sha256:"),
             "target_seat_id" to reqRow.targetSeatId,
             "recovery_action" to reqRow.recoveryAction,
-            "votes_cast" to reqRow.votesCast,
+            "votes_cast" to eligibleVotes.size,
         )
         if (reqRow.recoveryAction == "EMERGENCY_SEAT_HANDOVER") {
             payload["new_holder_person_token_id"] = resolvedHandoverPerson
             payload["new_holder_principal_key_id"] = resolvedHandoverPrincipal
+            payload["handover_effective_from_utc"] = resolvedHandoverEffFrom.toString()
+        }
+        if (reqRow.recoveryAction == "APPLICATION_FREEZE_LIFT") {
+            payload["target_freeze_generation"] = reqRow.targetFreezeGeneration
+        }
+        if (reqRow.targetPasskeySpkiSha256 != null) {
+            payload["target_passkey_spki_hex"] = reqRow.targetPasskeySpkiSha256.removePrefix("sha256:")
         }
         val payloadJson = CanonicalJson.serialize(payload)
         val signedExecutor = executor.copy(principalKeyId = verifiedPrincipal, hw2faVerified = true)
+
+        // DEF-04 policy_epoch synchronization across all 3 concrete recovery actions:
+        // - CREDENTIAL_RESET: tx.revokeSeatCredentialsInTx performs the single +1 head.policyEpoch increment -> seal transition in act_metadata_json.
+        // - EMERGENCY_SEAT_HANDOVER: tx.handoverSeatInTx emits sys.org_seat_handover (SYS_HANDOVER) and performs +1 head.policyEpoch -> no duplicate bump.
+        // - APPLICATION_FREEZE_LIFT: bump via PolicyEpochHelper and seal transition in act_metadata_json.
+        val baseActMeta = linkedMapOf<String, Any?>(
+            "recovery_action" to reqRow.recoveryAction,
+            "quorum_roster_sha256" to reqRow.quorumRosterSha256,
+        )
+        if (reqRow.targetPasskeySpkiSha256 != null) {
+            baseActMeta["target_passkey_spki_sha256"] = reqRow.targetPasskeySpkiSha256
+        }
+        val actMetaJson: String = when (reqRow.recoveryAction) {
+            "CREDENTIAL_RESET" -> {
+                val epochBefore = tx.queryReadOnly(
+                    sql = "SELECT policy_epoch FROM t3.entity_chain_head WHERE entity_id = ? AND chain_id = 'default'",
+                    binder = { ps -> ps.setString(1, entityId.value) },
+                    mapper = { rs -> if (rs.next()) rs.getLong(1) else 0L },
+                )
+                CanonicalJson.serialize(
+                    baseActMeta + mapOf(
+                        "policy_epoch_bumped" to true,
+                        "policy_epoch_before" to epochBefore,
+                        "policy_epoch" to epochBefore + 1L,
+                    ),
+                )
+            }
+            "APPLICATION_FREEZE_LIFT" -> {
+                val policyMeta = PolicyEpochHelper.bumpPolicyEpochWithMetadata(
+                    tx,
+                    entityId,
+                    baseActMeta + mapOf("lifted_freeze_generation" to reqRow.targetFreezeGeneration),
+                )
+                CanonicalJson.serialize(policyMeta)
+            }
+            else -> CanonicalJson.serialize(baseActMeta)
+        }
+
         val committed = tx.commitEventWithAct(
             actKind = "SIGN:SOVEREIGN_RECOVERY",
             outcome = "COMMITTED",
@@ -1397,6 +1966,7 @@ class T1AuthAndRecoveryService(
             authorityBasis = "T1_RECOVERY_QUORUM_24H",
             signerSawText = wysiwysDoc,
             signerSawSha256 = wysiwysSha,
+            actMetadataJson = actMetaJson,
             actor = signedExecutor,
             occurredOn = effNow.atZone(KST).toLocalDate(),
             attributedPeriod = attributedPeriod,
@@ -1433,7 +2003,7 @@ class T1AuthAndRecoveryService(
                     seatId = reqRow.targetSeatId,
                     newPersonTokenId = resolvedHandoverPerson!!,
                     newPrincipalKeyId = resolvedHandoverPrincipal!!,
-                    effectiveFromUtc = handoverEffectiveFromUtc ?: effNow,
+                    effectiveFromUtc = resolvedHandoverEffFrom!!,
                     actor = signedExecutor,
                     attributedPeriod = attributedPeriod,
                 )
@@ -1442,17 +2012,16 @@ class T1AuthAndRecoveryService(
                 exec.executeModuleOwnedWrite(
                     "approval_desk",
                     """
-                    INSERT INTO approval_desk.entity_shadow_policy
-                        (entity_id, application_frozen, freeze_reason_code, updated_at_utc)
-                    VALUES (?, FALSE, NULL, ?)
-                    ON CONFLICT (entity_id) DO UPDATE SET
-                        application_frozen = FALSE,
+                    UPDATE approval_desk.entity_shadow_policy
+                    SET application_frozen = FALSE,
                         freeze_reason_code = NULL,
-                        updated_at_utc = EXCLUDED.updated_at_utc
+                        updated_at_utc = ?
+                    WHERE entity_id = ? AND application_frozen = TRUE AND freeze_generation = ?
                     """.trimIndent(),
                 ) { ps ->
-                    ps.setString(1, entityId.value)
-                    ps.setTimestamp(2, Timestamp.from(effNow))
+                    ps.setTimestamp(1, Timestamp.from(effNow))
+                    ps.setString(2, entityId.value)
+                    ps.setLong(3, reqRow.targetFreezeGeneration!!)
                 }
             }
             else -> throw Layer0Error("ERR_RECOVERY_ACTION_INVALID", "Unsupported recovery_action '${reqRow.recoveryAction}'")
@@ -1463,14 +2032,14 @@ class T1AuthAndRecoveryService(
             """
             UPDATE approval_desk.recovery_quorum_request
             SET state = 'EXECUTED', executed_act_id = ?, updated_at_utc = ?
-            WHERE request_id = ?
+            WHERE entity_id = ? AND request_id = ?
             """.trimIndent(),
         ) { ps ->
             ps.setObject(1, committed.actId)
             ps.setTimestamp(2, Timestamp.from(effNow))
-            ps.setObject(3, requestId)
+            ps.setString(3, entityId.value)
+            ps.setObject(4, requestId)
         }
-        tx.bumpPolicyEpoch()
         reqRow.copy(state = RecoveryQuorumState.EXECUTED, executedActId = committed.actId)
     }
 
@@ -1481,7 +2050,7 @@ class T1AuthAndRecoveryService(
         passkeyAssertion: WebAuthnAssertion,
         expectedRpId: String = "approval.os.kr",
         expectedOrigin: String = "https://approval.os.kr",
-        tlsVersion: String = "TLSv1.3",
+        tlsVersion: String,
         nowUtc: Instant = Instant.now(),
     ): RecoveryQuorumRequestView = writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
         val exec = tx.moduleExecutor()
@@ -1525,21 +2094,41 @@ class T1AuthAndRecoveryService(
         ).actId
         exec.executeModuleOwnedWrite(
             "approval_desk",
-            "UPDATE approval_desk.recovery_quorum_request SET state = 'CANCELLED', cancelled_act_id = ?, updated_at_utc = ? WHERE request_id = ?",
+            "UPDATE approval_desk.recovery_quorum_request SET state = 'CANCELLED', cancelled_act_id = ?, updated_at_utc = ? WHERE entity_id = ? AND request_id = ?",
         ) { ps ->
             ps.setObject(1, cancelActId)
             ps.setTimestamp(2, Timestamp.from(effNow))
-            ps.setObject(3, requestId)
+            ps.setString(3, entityId.value)
+            ps.setObject(4, requestId)
         }
         reqRow.copy(state = RecoveryQuorumState.CANCELLED)
     }
 
-    private data class QuorumDef(val recoverySeatIds: Set<String>, val minApprovals: Int, val timelockHours: Int)
+    private data class QuorumDef(
+        val validFromSeq: Long,
+        val recoverySeatIds: Set<String>,
+        val minApprovals: Int,
+        val timelockHours: Int,
+        val rosterSha256: String,
+    )
+
+    private fun computeQuorumRosterSha(quorumId: String, validFromSeq: Long, seats: Set<String>, minApprovals: Int, timelockHours: Int): String =
+        CanonicalJson.sha256Tagged(
+            CanonicalJson.serialize(
+                mapOf(
+                    "quorum_id" to quorumId,
+                    "valid_from_seq" to validFromSeq,
+                    "recovery_seat_ids" to seats.sorted(),
+                    "min_approvals" to minApprovals,
+                    "timelock_hours" to timelockHours,
+                ),
+            ),
+        )
 
     private fun loadActiveRecoveryQuorum(conn: Connection, entityId: EntityId, quorumId: String): QuorumDef {
         conn.prepareStatement(
             """
-            SELECT recovery_seat_ids, min_approvals, timelock_hours, status
+            SELECT valid_from_seq, recovery_seat_ids, min_approvals, timelock_hours, status
             FROM public.t1_recovery_quorum
             WHERE entity_id = ? AND quorum_id = ? AND valid_to_seq IS NULL
             ORDER BY valid_from_seq DESC LIMIT 1
@@ -1551,9 +2140,18 @@ class T1AuthAndRecoveryService(
                 if (!rs.next() || rs.getString("status") != "ACTIVE") {
                     throw Layer0Error("ERR_RECOVERY_QUORUM_NOT_FOUND", "No active t1_recovery_quorum '$quorumId'")
                 }
+                val validFromSeq = rs.getLong("valid_from_seq")
                 @Suppress("UNCHECKED_CAST")
                 val seats = (rs.getArray("recovery_seat_ids").array as Array<String>).toSet()
-                return QuorumDef(seats, rs.getInt("min_approvals"), rs.getInt("timelock_hours"))
+                val minApp = rs.getInt("min_approvals")
+                val tlHours = rs.getInt("timelock_hours")
+                return QuorumDef(
+                    validFromSeq = validFromSeq,
+                    recoverySeatIds = seats,
+                    minApprovals = minApp,
+                    timelockHours = tlHours,
+                    rosterSha256 = computeQuorumRosterSha(quorumId, validFromSeq, seats, minApp, tlHours),
+                )
             }
         }
     }
@@ -1561,7 +2159,7 @@ class T1AuthAndRecoveryService(
     private fun loadActiveRecoveryQuorum(exec: ModuleTxExecutor, entityId: EntityId, quorumId: String): QuorumDef =
         exec.queryReadOnly(
             """
-            SELECT recovery_seat_ids, min_approvals, timelock_hours, status
+            SELECT valid_from_seq, recovery_seat_ids, min_approvals, timelock_hours, status
             FROM public.t1_recovery_quorum
             WHERE entity_id = ? AND quorum_id = ? AND valid_to_seq IS NULL
             ORDER BY valid_from_seq DESC LIMIT 1
@@ -1574,9 +2172,18 @@ class T1AuthAndRecoveryService(
             if (!rs.next() || rs.getString("status") != "ACTIVE") {
                 throw Layer0Error("ERR_RECOVERY_QUORUM_NOT_FOUND", "No active t1_recovery_quorum '$quorumId'")
             }
+            val validFromSeq = rs.getLong("valid_from_seq")
             @Suppress("UNCHECKED_CAST")
             val seats = (rs.getArray("recovery_seat_ids").array as Array<String>).toSet()
-            QuorumDef(seats, rs.getInt("min_approvals"), rs.getInt("timelock_hours"))
+            val minApp = rs.getInt("min_approvals")
+            val tlHours = rs.getInt("timelock_hours")
+            QuorumDef(
+                validFromSeq = validFromSeq,
+                recoverySeatIds = seats,
+                minApprovals = minApp,
+                timelockHours = tlHours,
+                rosterSha256 = computeQuorumRosterSha(quorumId, validFromSeq, seats, minApp, tlHours),
+            )
         }
 
     private fun loadRecoveryRequestForUpdate(exec: ModuleTxExecutor, entityId: EntityId, requestId: UUID): RecoveryQuorumRequestView {
@@ -1604,6 +2211,11 @@ class T1AuthAndRecoveryService(
                 executedActId = rs.getObject("executed_act_id") as? UUID,
                 newHolderPersonTokenId = rs.getString("new_holder_person_token_id"),
                 newHolderPrincipalKeyId = rs.getString("new_holder_principal_key_id"),
+                quorumValidFromSeq = rs.getLong("quorum_valid_from_seq"),
+                quorumRosterSha256 = rs.getString("quorum_roster_sha256"),
+                targetFreezeGeneration = (rs.getObject("target_freeze_generation") as? Number)?.toLong(),
+                handoverEffectiveFromUtc = rs.getTimestamp("handover_effective_from_utc")?.toInstant(),
+                targetPasskeySpkiSha256 = rs.getString("target_passkey_spki_sha256"),
             )
         }
         val votes = exec.queryReadOnly(

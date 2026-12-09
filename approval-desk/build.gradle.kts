@@ -4,6 +4,7 @@ dependencies {
     testImplementation("org.jetbrains.kotlin:kotlin-test-testng:2.2.21")
     testImplementation("org.testng:testng:7.0.0")
     testImplementation(testFixtures(project(":core-layer0")))
+    testImplementation(project(":cpa-verifier"))
     testRuntimeOnly(project(":memory-engine"))
     testRuntimeOnly(testFixtures(project(":memory-engine")))
 }

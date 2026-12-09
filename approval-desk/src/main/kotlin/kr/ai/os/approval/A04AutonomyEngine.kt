@@ -9,6 +9,7 @@ import kr.ai.os.core.Layer0Error
 import kr.ai.os.core.ModuleTxExecutor
 import kr.ai.os.core.PeriodId
 import kr.ai.os.core.WriteGate
+import java.math.BigInteger
 import java.sql.Timestamp
 import java.time.Instant
 import java.time.LocalDate
@@ -136,7 +137,7 @@ class A04AutonomyEngine(
                 conn.commit()
                 return resolvedId
             } catch (e: Throwable) {
-                runCatching { conn.rollback() }
+                runCatching { conn.rollback() }.onFailure { e.addSuppressed(it) }
                 throw e
             }
         }
@@ -186,15 +187,250 @@ class A04AutonomyEngine(
                 conn.commit()
                 return checkId
             } catch (e: Throwable) {
-                runCatching { conn.rollback() }
+                runCatching { conn.rollback() }.onFailure { e.addSuppressed(it) }
                 throw e
             }
         }
     }
 
     /**
-     * Evaluates all 4 mandatory A-04 / C3 graduation gates and temporally appends the graduated
-     * `entitlement_module` row strictly via `WriteGateTx.appendEntitlementModuleVersion`.
+     * Records an authoritative sealed C3 replay or pre-dispatch cutoff certificate (`CG4-AD-B14`)
+     * inside `WriteGate.withEntityChainTx`, sealing an immutable `SYS:A04_REPLAY_CERTIFICATE` T3 act.
+     */
+    fun recordReplayCertificate(
+        entityId: EntityId,
+        moduleId: String,
+        actionSpec: String,
+        certKind: String,
+        certificateSha256: String,
+        mandateId: String? = null,
+        certifier: ActorRef,
+        nowUtc: Instant = Instant.now(),
+    ): A04ReplayCertificateRecord {
+        if (certKind !in setOf("R2D_UNDO_REPLAY", "TWELVE_MONTH_REPLAY", "PRE_DISPATCH_CUTOFF")) {
+            throw Layer0Error("ERR_A04_CERT_KIND_INVALID", "Unsupported A-04 replay certificate kind '$certKind'")
+        }
+        val normSha = CanonicalJson.normalizeNfc(certificateSha256).trim()
+        if (normSha.length < 16) {
+            throw Layer0Error("ERR_A04_CERT_SHA_INVALID", "certificateSha256 must be at least 16 chars")
+        }
+        return writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
+            val exec = tx.moduleExecutor()
+            EntityFreezeGuard.assertNotFrozen(exec, entityId)
+            val certifierInfo = tx.verifyActiveHumanSeatInfo(certifier)
+            val spec = loadCatalogSpec(exec, moduleId)
+            if (spec.autonomyPolicyClass != "OUTCOME_GATED_CRUTCH" || actionSpec !in spec.eligibleActionSpecs) {
+                throw Layer0Error("ERR_A04_LAW_PHYSICS_PERMANENT_LOCK", "ActionSpec '$actionSpec' in '$moduleId' is not eligible for C3 replay certification")
+            }
+            val ent = loadCurrentEntitlement(exec, entityId, moduleId)
+            val isAuthorized = certifier.seatId == ent.ownerSeatId ||
+                certifier.seatId in setOf("SEAT_CFO", "SEAT_CEO", "SEAT_CISO") ||
+                certifierInfo.seatCode.uppercase() in setOf("CFO", "CEO", "CISO") ||
+                certifierInfo.roleTags.any { it.uppercase() in setOf("CFO", "CEO", "CISO") }
+            if (!isAuthorized) {
+                throw Layer0Error(
+                    "ERR_A04_CERT_UNAUTHORIZED",
+                    "Seat '${certifier.seatId}' is not authorized to record A-04 replay certificates for '$moduleId'",
+                )
+            }
+            val certId = UUID.randomUUID()
+            val payloadSha = CanonicalJson.sha256Tagged(
+                CanonicalJson.serialize(
+                    linkedMapOf<String, Any?>(
+                        "cert_id" to certId.toString(),
+                        "entity_id" to entityId.value,
+                        "module_id" to moduleId,
+                        "action_spec" to actionSpec,
+                        "cert_kind" to certKind,
+                        "certificate_sha256" to normSha,
+                        "mandate_id" to mandateId,
+                    ),
+                ),
+            )
+            val sealedActId = tx.sealAct(
+                bundleSha256 = payloadSha,
+                actKind = "SYS:A04_REPLAY_CERTIFICATE",
+                outcome = "SEALED",
+                uiLaneLabel = "5D",
+                committedIds = listOf(certId.toString()),
+                authorityBasis = "A04_REPLAY_CERTIFICATE",
+                actor = certifier.copy(principalKeyId = certifierInfo.principalKeyId),
+                actPayloadSha256 = payloadSha,
+                bumpRecordedSeq = false,
+            ).actId
+            exec.executeModuleOwnedWrite(
+                allowedSchema = "approval_desk",
+                sql = """
+                    INSERT INTO approval_desk.a04_replay_certificate
+                        (cert_id, entity_id, module_id, action_spec, cert_kind, certificate_sha256,
+                         mandate_id, certified_by_seat_id, sealed_cert_ref, certified_at_utc)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)
+                """.trimIndent(),
+                binder = { ps ->
+                    ps.setObject(1, certId)
+                    ps.setString(2, entityId.value)
+                    ps.setString(3, moduleId)
+                    ps.setString(4, actionSpec)
+                    ps.setString(5, certKind)
+                    ps.setString(6, normSha)
+                    if (mandateId != null) ps.setString(7, mandateId) else ps.setNull(7, java.sql.Types.VARCHAR)
+                    ps.setString(8, certifier.seatId!!)
+                    ps.setObject(9, sealedActId)
+                    ps.setTimestamp(10, Timestamp.from(tx.effNow))
+                },
+            )
+            A04ReplayCertificateRecord(
+                certId = certId,
+                entityId = entityId.value,
+                moduleId = moduleId,
+                actionSpec = actionSpec,
+                certKind = certKind,
+                certificateSha256 = normSha,
+                mandateId = mandateId,
+                certifiedBySeatId = certifier.seatId!!,
+                sealedActId = sealedActId,
+                certifiedAtUtc = tx.effNow,
+            )
+        }
+    }
+
+    /**
+     * Previews the exact canonical `SignerSawCanonicalDoc_V1` document and SHA-256 digest that the CFO
+     * must cryptographically sign with their WebAuthn P-256 Passkey before calling [graduateActionSpec].
+     */
+    fun previewGraduationWysiwysDoc(req: A04GraduationRequest): Pair<String, String> {
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            try {
+                ApprovalDeskRls.setEntityContextInTx(conn, req.entityId)
+                val exec = object : ModuleTxExecutor {
+                    override val entityId: EntityId = req.entityId
+                    override val effNow: Instant = req.nowUtc
+                    override fun <T> queryReadOnly(sql: String, binder: (java.sql.PreparedStatement) -> Unit, mapper: (java.sql.ResultSet) -> T): T =
+                        conn.prepareStatement(sql).use { ps -> binder(ps); ps.executeQuery().use(mapper) }
+                    override fun executeModuleOwnedWrite(allowedSchema: String, sql: String, binder: (java.sql.PreparedStatement) -> Unit): Int =
+                        throw Layer0Error("ERR_READ_ONLY", "previewGraduationWysiwysDoc is strictly read-only")
+                    override fun <T> queryModuleOwnedWriteReturning(
+                        allowedSchema: String,
+                        sql: String,
+                        binder: (java.sql.PreparedStatement) -> Unit,
+                        mapper: (java.sql.ResultSet) -> T,
+                    ): T = throw Layer0Error("ERR_READ_ONLY", "previewGraduationWysiwysDoc is strictly read-only")
+                    override fun <T> queryModuleOwnedForUpdate(
+                        allowedSchema: String,
+                        sql: String,
+                        binder: (java.sql.PreparedStatement) -> Unit,
+                        mapper: (java.sql.ResultSet) -> T,
+                    ): T = throw Layer0Error("ERR_READ_ONLY", "previewGraduationWysiwysDoc is strictly read-only")
+                    override fun advisoryXactLock(namespace: String, key: String) = Unit
+                    override fun createArrayOf(typeName: String, elements: Array<out Any?>): java.sql.Array =
+                        conn.createArrayOf(typeName, elements)
+                }
+                val spec = loadCatalogSpec(exec, req.moduleId)
+                val mandatePerTxCap = verifyActiveMandateWithinAuthority(exec, req.entityId, req.moduleId, req.mandateId, req.cfoActor.seatId!!, req.nowUtc)
+                val upperBandFloor = (mandatePerTxCap / 2L) + (mandatePerTxCap % 2L)
+                val asOfDateKst = req.nowUtc.atZone(KST).toLocalDate()
+                val latestFallbackDate = loadLatestFallbackDateKst(exec, req.entityId, req.moduleId, req.actionSpec)
+                val stats = loadSettledOutcomeStats(exec, req.entityId, req.moduleId, req.actionSpec, upperBandFloor, latestFallbackDate, asOfDateKst)
+                val certs = verifyRequiredReplayCertificates(exec, req.entityId, req.moduleId, req.actionSpec, req.mandateId, spec.requiresPreDispatchCutoff, latestFallbackDate)
+                val evidenceMap = buildGraduationEvidenceMap(req, stats, certs)
+                val doc = buildGraduationWysiwysJson(req, evidenceMap)
+                conn.rollback()
+                return doc to CanonicalJson.sha256Tagged(doc)
+            } catch (e: Throwable) {
+                runCatching { conn.rollback() }.onFailure { e.addSuppressed(it) }
+                throw e
+            }
+        }
+    }
+
+    private fun buildGraduationEvidenceMap(
+        req: A04GraduationRequest,
+        stats: OutcomeStats,
+        certs: Map<String, String>,
+    ): Map<String, Any?> = linkedMapOf(
+        "action_spec" to req.actionSpec,
+        "mandate_id" to req.mandateId,
+        "settled_n" to stats.totalCount,
+        "span_days" to stats.spanDays,
+        "distinct_diversity" to stats.distinctDiversity,
+        "max_exposure_minor" to stats.maxExposureMinor,
+        "upper_band_count" to stats.upperBandCount,
+        "minor_reversals" to stats.minorReversals,
+        "material_reversals" to 0,
+        "pre_dispatch_cutoff" to req.preDispatchCutoffConfigured,
+        "twelve_month_replay_cert_sha256" to certs["TWELVE_MONTH_REPLAY"],
+        "r2d_undo_replay_cert_sha256" to certs["R2D_UNDO_REPLAY"],
+        "pre_dispatch_cutoff_cert_sha256" to certs["PRE_DISPATCH_CUTOFF"],
+    )
+
+    private fun buildGraduationWysiwysJson(req: A04GraduationRequest, evidenceMap: Map<String, Any?>): String =
+        CanonicalJson.serialize(
+            mapOf(
+                "schema" to "SignerSawCanonicalDoc_V1",
+                "kind" to "A04_SUBACTION_GRADUATION",
+                "entity_id" to req.entityId.value,
+                "module_id" to req.moduleId,
+                "action_spec" to req.actionSpec,
+                "mandate_id" to req.mandateId,
+                "owner_seat_id" to req.ownerActor.seatId,
+                "evidence" to evidenceMap,
+            ),
+        )
+
+    private fun verifyRequiredReplayCertificates(
+        exec: ModuleTxExecutor,
+        entityId: EntityId,
+        moduleId: String,
+        actionSpec: String,
+        mandateId: String,
+        requiresPreDispatchCutoff: Boolean,
+        latestFallbackDateKst: LocalDate?,
+    ): Map<String, String> {
+        val requiredKinds = buildList {
+            add("TWELVE_MONTH_REPLAY")
+            add("R2D_UNDO_REPLAY")
+            if (requiresPreDispatchCutoff) add("PRE_DISPATCH_CUTOFF")
+        }
+        val resolved = linkedMapOf<String, String>()
+        for (kind in requiredKinds) {
+            val certSha = exec.queryReadOnly(
+                sql = """
+                    SELECT certificate_sha256, certified_at_utc, mandate_id
+                    FROM approval_desk.a04_replay_certificate
+                    WHERE entity_id = ? AND module_id = ? AND action_spec = ? AND cert_kind = ?
+                    ORDER BY certified_at_utc DESC LIMIT 1
+                """.trimIndent(),
+                binder = { ps ->
+                    ps.setString(1, entityId.value)
+                    ps.setString(2, moduleId)
+                    ps.setString(3, actionSpec)
+                    ps.setString(4, kind)
+                },
+                mapper = { rs ->
+                    if (!rs.next()) {
+                        null
+                    } else {
+                        val certAtKst = rs.getTimestamp("certified_at_utc").toInstant().atZone(KST).toLocalDate()
+                        val certMandate = rs.getString("mandate_id")
+                        val preFallback = latestFallbackDateKst != null && !certAtKst.isAfter(latestFallbackDateKst)
+                        val mandateOk = certMandate == null || certMandate == mandateId
+                        if (preFallback || !mandateOk) null else rs.getString("certificate_sha256")
+                    }
+                },
+            ) ?: throw Layer0Error(
+                "ERR_A04_GRADUATION_BAR_UNMET",
+                "Authoritative sealed DB certificate '$kind' required in approval_desk.a04_replay_certificate for ($moduleId, $actionSpec) (CG4-AD-B14)",
+            )
+            resolved[kind] = certSha
+        }
+        return resolved
+    }
+
+    /**
+     * Evaluates all 4 mandatory A-04 / C3 graduation gates (including authoritative DB-sealed replay certificates
+     * and cryptographic CFO WebAuthn WYSIWYS 2FA) and temporally appends the graduated `entitlement_module` row
+     * strictly via `WriteGateTx.appendEntitlementModuleVersion`.
      */
     fun graduateActionSpec(req: A04GraduationRequest): UUID =
         writeGate.withEntityChainTx(req.entityId, requestedNowUtc = req.nowUtc) { tx ->
@@ -264,7 +500,8 @@ class A04AutonomyEngine(
                 )
             }
 
-            val upperBandFloor = (mandatePerTxCap + 1L) / 2L
+            // Major #8: Overflow-safe ceiling division for upper-band floor.
+            val upperBandFloor = (mandatePerTxCap / 2L) + (mandatePerTxCap % 2L)
             val asOfDateKst = effNow.atZone(KST).toLocalDate()
             val latestFallbackDate = loadLatestFallbackDateKst(exec, req.entityId, req.moduleId, req.actionSpec)
             val stats = loadSettledOutcomeStats(exec, req.entityId, req.moduleId, req.actionSpec, upperBandFloor, latestFallbackDate, asOfDateKst)
@@ -280,7 +517,9 @@ class A04AutonomyEngine(
             if (stats.materialReversals > 0) {
                 throw Layer0Error("ERR_A04_GRADUATION_BAR_UNMET", "Material reversals ${stats.materialReversals} > 0 forbidden for graduation")
             }
-            if (stats.minorReversals.toLong() * 10_000L >= stats.totalCount.toLong() * GRADUATION_MAX_MINOR_REVERSAL_BPS) {
+            val minorRevScaled = BigInteger.valueOf(stats.minorReversals.toLong()).multiply(BigInteger.valueOf(10_000L))
+            val minorRevThreshold = BigInteger.valueOf(stats.totalCount.toLong()).multiply(BigInteger.valueOf(GRADUATION_MAX_MINOR_REVERSAL_BPS))
+            if (minorRevScaled >= minorRevThreshold) {
                 throw Layer0Error("ERR_A04_GRADUATION_BAR_UNMET", "Minor reversal rate >= 0.5% (${stats.minorReversals}/${stats.totalCount})")
             }
             if (stats.distinctDiversity < minDiversity) {
@@ -298,50 +537,52 @@ class A04AutonomyEngine(
             }
             verifyPassingBlindCheck(exec, req.entityId, req.moduleId, req.actionSpec, effNow, latestFallbackDate)
 
-            val evidenceMap = linkedMapOf<String, Any?>(
-                "action_spec" to req.actionSpec,
-                "mandate_id" to req.mandateId,
-                "settled_n" to stats.totalCount,
-                "span_days" to stats.spanDays,
-                "distinct_diversity" to stats.distinctDiversity,
-                "max_exposure_minor" to stats.maxExposureMinor,
-                "upper_band_count" to stats.upperBandCount,
-                "minor_reversals" to stats.minorReversals,
-                "material_reversals" to 0,
-                "pre_dispatch_cutoff" to req.preDispatchCutoffConfigured,
+            // CG4-AD-B14: Verify authoritative DB-sealed replay & cutoff certificates (never trust caller booleans alone).
+            val verifiedCerts = verifyRequiredReplayCertificates(
+                exec, req.entityId, req.moduleId, req.actionSpec, req.mandateId, spec.requiresPreDispatchCutoff, latestFallbackDate,
             )
-            val wysiwysDoc = CanonicalJson.serialize(
-                mapOf(
-                    "schema" to "SignerSawCanonicalDoc_V1",
-                    "kind" to "A04_SUBACTION_GRADUATION",
-                    "entity_id" to req.entityId.value,
-                    "module_id" to req.moduleId,
-                    "action_spec" to req.actionSpec,
-                    "mandate_id" to req.mandateId,
-                    "owner_seat_id" to req.ownerActor.seatId,
-                    "evidence" to evidenceMap,
-                ),
-            )
-            val wysiwysSha = CanonicalJson.sha256Tagged(wysiwysDoc)
-            if (req.cfoPasskeyAssertion != null) {
-                authService.verifyWebAuthnWysiwysInTx(
-                    exec, req.entityId, req.cfoActor, cfoPrincipal, wysiwysSha, req.cfoPasskeyAssertion,
-                    req.expectedRpId, req.expectedOrigin, req.tlsVersion,
-                )
-            } else if (!req.cfoActor.hw2faVerified) {
-                throw Layer0Error("ERR_2FA_REQUIRED", "A-04 graduation requires Lane 5D CFO hardware 2FA / Passkey")
-            }
 
+            val evidenceMap = buildGraduationEvidenceMap(req, stats, verifiedCerts)
+            val wysiwysDoc = buildGraduationWysiwysJson(req, evidenceMap)
+            val wysiwysSha = CanonicalJson.sha256Tagged(wysiwysDoc)
+            // CG4-AD-B04: Mandatory cryptographic CFO WebAuthn Passkey WYSIWYS verification (boolean hw2faVerified bypass removed).
+            val cfoAssertion = req.cfoPasskeyAssertion
+                ?: throw Layer0Error(
+                    "ERR_2FA_REQUIRED",
+                    "A-04 C3 graduation requires cryptographic Lane 5D CFO WebAuthn Passkey WYSIWYS assertion (CG4-AD-B04)",
+                )
+            authService.verifyWebAuthnWysiwysInTx(
+                exec, req.entityId, req.cfoActor, cfoPrincipal, wysiwysSha, cfoAssertion,
+                req.expectedRpId, req.expectedOrigin, req.tlsVersion,
+            )
+
+            // Store raw 64-char hex digests in event.payload_json (SW01 CHK-04 <=64-char structured payload cap)
+            // and full sha256-tagged digests in t3.sealed_act.act_metadata_json.
+            val cert12mRawHex = verifiedCerts["TWELVE_MONTH_REPLAY"]?.removePrefix("sha256:")
+            val certR2dRawHex = verifiedCerts["R2D_UNDO_REPLAY"]?.removePrefix("sha256:")
             val payloadJson = CanonicalJson.serialize(
                 mapOf(
                     "module_id" to req.moduleId,
                     "action_spec" to req.actionSpec,
                     "mandate_id" to req.mandateId,
                     "settled_n" to stats.totalCount,
+                    "twelve_month_replay_cert_hex" to cert12mRawHex,
+                    "r2d_undo_replay_cert_hex" to certR2dRawHex,
                 ),
             )
             val recId = UUID.nameUUIDFromBytes("${req.entityId.value}:${req.moduleId}:${req.actionSpec}".toByteArray())
             val cfoSignedActor = req.cfoActor.copy(principalKeyId = cfoPrincipal, hw2faVerified = true)
+            val policyMeta = PolicyEpochHelper.bumpPolicyEpochWithMetadata(
+                tx,
+                req.entityId,
+                mapOf(
+                    "action" to "A04_GRADUATE_ACTION",
+                    "module_id" to req.moduleId,
+                    "action_spec" to req.actionSpec,
+                    "twelve_month_replay_cert_sha256" to verifiedCerts["TWELVE_MONTH_REPLAY"],
+                    "r2d_undo_replay_cert_sha256" to verifiedCerts["R2D_UNDO_REPLAY"],
+                ),
+            )
             val receipt = tx.commitEventWithAct(
                 actKind = "SIGN:A04_GRADUATE_ACTION",
                 outcome = "COMMITTED",
@@ -350,6 +591,7 @@ class A04AutonomyEngine(
                 authorityBasis = "A04_OUTCOME_GATED_GRADUATION",
                 signerSawText = wysiwysDoc,
                 signerSawSha256 = wysiwysSha,
+                actMetadataJson = CanonicalJson.serialize(policyMeta),
                 actor = cfoSignedActor,
                 occurredOn = effNow.atZone(KST).toLocalDate(),
                 attributedPeriod = req.attributedPeriod,
@@ -382,14 +624,13 @@ class A04AutonomyEngine(
                 effectiveSeq = seq,
             )
 
-            tx.bumpPolicyEpoch()
             actId
         }
 
     /**
-     * Deterministic self-braking Auto-Fallback evaluator (Spec 4C §4.3):
-     * Atomically appends temporal `entitlement_module` with `graduated_action_specs = '{}'` and closes
-     * matching `b3a_blanket_mandate` rows strictly through `:core-layer0` WriteGateTx APIs.
+     * Deterministic self-braking Auto-Fallback evaluator (Spec 4C §4.3, CG4-AD-B14, DEF-04):
+     * Always executes safety demotion & blanket mandate closure EVEN while frozen or when `attributedPeriod`
+     * is closed/filed (resolving next OPEN period or sealing a `bumpRecordedSeq = true` T3 governance act).
      */
     fun evaluateAndEnforceAutoFallback(
         entityId: EntityId,
@@ -401,7 +642,7 @@ class A04AutonomyEngine(
     ): A04FallbackOutcome = writeGate.withEntityChainTx(entityId, requestedNowUtc = nowUtc) { tx ->
         val exec = tx.moduleExecutor()
         val effNow = tx.effNow
-        EntityFreezeGuard.assertNotFrozen(exec, entityId)
+        // CG4-AD-B14: Safety auto-fallback MUST NEVER be blocked by an active application freeze!
         val ent = loadCurrentEntitlement(exec, entityId, moduleId)
         if (actionSpec !in ent.graduatedActionSpecs) {
             return@withEntityChainTx A04FallbackOutcome(triggered = false)
@@ -414,7 +655,7 @@ class A04AutonomyEngine(
                 SELECT COUNT(DISTINCT event_id)::INTEGER AS total_n,
                        COUNT(DISTINCT event_id) FILTER (WHERE had_reversal = TRUE)::INTEGER AS rev_n,
                        COUNT(DISTINCT event_id) FILTER (WHERE is_material_reversal = TRUE OR reversal_won_minor >= ? OR is_statutory_or_safety_breach = TRUE)::INTEGER AS mat_n,
-                       COALESCE(SUM(reversal_won_minor), 0)::BIGINT AS rev_won
+                       COALESCE(SUM(reversal_won_minor::NUMERIC), 0)::TEXT AS rev_won_text
                 FROM approval_desk.crutch_settled_outcome
                 WHERE entity_id = ? AND module_id = ? AND action_spec = ?
                   AND settled_on BETWEEN ? AND ?
@@ -429,13 +670,14 @@ class A04AutonomyEngine(
             },
             mapper = { rs ->
                 rs.next()
-                listOf(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4))
+                listOf(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4))
             },
         )
         val total30d = rolling[0].toInt()
         val rev30d = rolling[1].toInt()
         val mat30d = rolling[2].toInt()
-        val revWon30d = rolling[3]
+        val revWon30dBig = BigInteger(rolling[3].substringBefore('.'))
+        val revWon30d = revWon30dBig.min(BigInteger.valueOf(Long.MAX_VALUE)).toLong()
 
         val blindCheckOk = try {
             verifyPassingBlindCheck(exec, entityId, moduleId, actionSpec, effNow, latestFallbackDateKst = null)
@@ -444,10 +686,12 @@ class A04AutonomyEngine(
             false
         }
 
+        val rateScaled = BigInteger.valueOf(rev30d.toLong()).multiply(BigInteger.valueOf(10_000L))
+        val rateThreshold = BigInteger.valueOf(total30d.toLong()).multiply(BigInteger.valueOf(FALLBACK_REVERSAL_RATE_BPS))
         val triggerReason: String? = when {
             mat30d >= 1 -> "MATERIAL_REVERSAL_1M_OR_BREACH"
-            revWon30d >= CUMULATIVE_30D_REVERSAL_CAP_KRW -> "CUMULATIVE_30D_3M_BREACH"
-            total30d > 0 && (rev30d.toLong() * 10_000L > total30d.toLong() * FALLBACK_REVERSAL_RATE_BPS) -> "REVERSAL_RATE_GT_1PCT"
+            revWon30dBig >= BigInteger.valueOf(CUMULATIVE_30D_REVERSAL_CAP_KRW) -> "CUMULATIVE_30D_3M_BREACH"
+            total30d > 0 && rateScaled > rateThreshold -> "REVERSAL_RATE_GT_1PCT"
             !blindCheckOk -> "BLIND_CHECK_FAILED_OR_LAPSED"
             unreplayedUpgradeDetected -> "UNREPLAYED_UPGRADE"
             else -> null
@@ -462,9 +706,6 @@ class A04AutonomyEngine(
             )
         }
 
-        Wr01ClosedPeriodGuard.assertPeriodOpenForWrite(exec, entityId, "STATUTORY", attributedPeriod)
-        tx.assertPeriodProvisioned(attributedPeriod)
-
         val payload = mapOf(
             "module_id" to moduleId,
             "action_spec" to actionSpec,
@@ -473,26 +714,66 @@ class A04AutonomyEngine(
             "rev_30d_won" to revWon30d,
         )
         val payloadJson = CanonicalJson.serialize(payload)
+        val payloadSha = CanonicalJson.sha256Tagged(payloadJson)
         val systemActor = ActorRef(ActorKind.SYSTEM_SCHEDULER, "system:a04_auto_fallback")
         val recId = UUID.nameUUIDFromBytes("fallback:${entityId.value}:$moduleId:$actionSpec".toByteArray())
-        val receipt = tx.commitEventWithAct(
-            actKind = "AUTO_FALLBACK_REVERSAL_BREACH",
-            outcome = "COMMITTED",
-            uiLaneLabel = "DIRECT",
-            authorityBasis = "A04_SELF_BRAKING_FALLBACK",
-            actor = systemActor,
-            occurredOn = asOfDate,
-            attributedPeriod = attributedPeriod,
-            bookId = "STATUTORY",
-            packId = "sys.core",
-            recordType = "sys.a04_auto_fallback",
-            recordId = recId,
-            status = "FALLBACK_RUNG2_DRAFT",
-            compartmentId = "GOV",
-            payloadJson = payloadJson,
+        val policyMeta = PolicyEpochHelper.bumpPolicyEpochWithMetadata(
+            tx,
+            entityId,
+            mapOf("action" to "A04_AUTO_FALLBACK", "module_id" to moduleId, "action_spec" to actionSpec, "trigger_reason" to triggerReason),
         )
-        val fbActId = receipt.actId
-        val seq = receipt.recordedSeq
+        val policyMetaJson = CanonicalJson.serialize(policyMeta)
+
+        // CG4-AD-B14: Never abort auto-fallback on a closed/filed accounting month; redirect event to next OPEN
+        // provisioned period or seal a bumpRecordedSeq=true T3 safety act if no open period is provisioned.
+        val openTargetPeriod: PeriodId? = run {
+            val reqState = Wr01ClosedPeriodGuard.queryPeriodState(exec, entityId, "STATUTORY", attributedPeriod)
+            val reqProvisioned = exec.queryReadOnly(
+                sql = "SELECT public.fn_period_partitions_provisioned(?)",
+                binder = { ps -> ps.setString(1, attributedPeriod.value) },
+                mapper = { rs -> rs.next() && rs.getBoolean(1) },
+            )
+            if (reqState == "OPEN" && reqProvisioned) {
+                attributedPeriod
+            } else {
+                Wr01ClosedPeriodGuard.resolveNextOpenPeriodOrNull(exec, entityId, "STATUTORY", attributedPeriod)
+            }
+        }
+
+        val (fbActId, seq) = if (openTargetPeriod != null) {
+            val receipt = tx.commitEventWithAct(
+                actKind = "AUTO_FALLBACK_REVERSAL_BREACH",
+                outcome = "COMMITTED",
+                uiLaneLabel = "DIRECT",
+                authorityBasis = "A04_SELF_BRAKING_FALLBACK",
+                actMetadataJson = policyMetaJson,
+                actor = systemActor,
+                occurredOn = asOfDate,
+                attributedPeriod = openTargetPeriod,
+                bookId = "STATUTORY",
+                packId = "sys.core",
+                recordType = "sys.a04_auto_fallback",
+                recordId = recId,
+                status = "FALLBACK_RUNG2_DRAFT",
+                compartmentId = "GOV",
+                payloadJson = payloadJson,
+            )
+            receipt.actId to receipt.recordedSeq
+        } else {
+            val sealed = tx.sealAct(
+                bundleSha256 = payloadSha,
+                actKind = "AUTO_FALLBACK_REVERSAL_BREACH",
+                outcome = "SEALED",
+                uiLaneLabel = "DIRECT",
+                committedIds = listOf(moduleId, actionSpec),
+                authorityBasis = "A04_SELF_BRAKING_FALLBACK",
+                actMetadataJson = policyMetaJson,
+                actor = systemActor,
+                actPayloadSha256 = payloadSha,
+                bumpRecordedSeq = true,
+            )
+            sealed.actId to (sealed.recordedSeq ?: tx.currentRecordedSeq())
+        }
 
         tx.appendEntitlementModuleVersion(
             previousRowId = ent.rowId,
@@ -538,7 +819,6 @@ class A04AutonomyEngine(
             },
         )
 
-        tx.bumpPolicyEpoch()
         A04FallbackOutcome(
             triggered = true,
             triggerReason = triggerReason,
