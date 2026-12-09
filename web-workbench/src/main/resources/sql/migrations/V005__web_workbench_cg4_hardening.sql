@@ -156,6 +156,7 @@ BEGIN
             ADD CONSTRAINT chk_wb_case_sw01_stage_complete
             CHECK (
                 (stage = 'SW01_VERIFIED'
+                    AND sw01_verdict IS NOT NULL
                     AND sw01_verdict = 'PASS'
                     AND sw01_manifest_sha256 IS NOT NULL
                     AND sw01_manifest_sha256 ~ '^sha256:[0-9a-f]{64}$'

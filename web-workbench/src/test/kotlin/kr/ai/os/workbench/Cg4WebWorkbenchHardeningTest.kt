@@ -2631,4 +2631,232 @@ class Cg4WebWorkbenchHardeningTest {
         assertEquals("ERR_WORKBENCH_OPERATOR_IDENTITY_REQUIRED", s3AiErr.code)
         assertEquals(403, s3AiErr.httpStatus)
     }
+
+    @Test
+    fun testPr28R2M01M02M03NullVerdictCheckNonSecretSessionBindingAndAllThreePureHtmlDecisions() {
+        fun unescapeHtmlEntities(raw: String): String =
+            raw.replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&")
+
+        fun extractHiddenInput(html: String, name: String): String {
+            val rx = Regex("""<input\s+type="hidden"\s+name="${Regex.escape(name)}"\s+value="([^"]*)"\s*/>""")
+            return assertNotNull(rx.find(html)?.groupValues?.get(1), "Missing hidden input '$name' in HTML")
+        }
+
+        fun extractPrePayload(html: String): String {
+            val rx = Regex("""<pre\s+data-testid="step-up-challenge-payload">([^<]+)</pre>""")
+            val escaped = assertNotNull(rx.find(html)?.groupValues?.get(1), "Missing step-up-challenge-payload <pre> in HTML")
+            return unescapeHtmlEntities(escaped)
+        }
+
+        fun signRawBytes(rawPayload: String, privateKey: PrivateKey): String {
+            val sig = Signature.getInstance("SHA256withECDSA")
+            sig.initSign(privateKey)
+            sig.update(rawPayload.toByteArray(StandardCharsets.UTF_8))
+            return Base64.getEncoder().encodeToString(sig.sign())
+        }
+
+        // =========================================================================
+        // PR28-R2-M01: PostgreSQL 3-valued logic MUST NOT allow stage='SW01_VERIFIED' with sw01_verdict=NULL!
+        // =========================================================================
+        val m01Case = prepareDiffReadyCase("PR28-R2-M01")
+        val m01Signed = service.stage4SubmitReviewerDecision(
+            caseId = m01Case.caseId,
+            reviewerActor = reviewerActor,
+            decision = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
+            rationaleNote = "PR28-R2-M01 null verdict check",
+            expectedDiffSha256 = assertNotNull(m01Case.diffSha256),
+            expectedDiffRevision = m01Case.diffRevision,
+            stepUpProof = consumeStepUp(reviewerSession, m01Case),
+        )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityA.value)
+            val nullVerdictEx = assertFailsWith<SQLException>("PR28-R2-M01: sw01_verdict=NULL on SW01_VERIFIED must fail 23514") {
+                conn.prepareStatement(
+                    """
+                    UPDATE web_workbench.shadow_workflow_case
+                    SET stage = 'SW01_VERIFIED',
+                        sw01_verdict = NULL,
+                        sw01_manifest_sha256 = ?,
+                        sw01_bundle_dir = '/tmp/null-verdict-probe',
+                        sw01_verified_at_utc = now(),
+                        sw01_checks_passed = 9,
+                        sw01_checks_total = 9,
+                        sw01_receipt_json = '{}'::jsonb
+                    WHERE case_id = ? AND entity_id = ?
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, "sha256:" + "f".repeat(64))
+                    ps.setObject(2, m01Signed.caseId)
+                    ps.setString(3, entityA.value)
+                    ps.executeUpdate()
+                }
+            }
+            assertEquals("23514", nullVerdictEx.sqlState, "Expected CHECK constraint SQLSTATE 23514, got: ${nullVerdictEx.message}")
+            conn.rollback()
+        }
+
+        // =========================================================================
+        // PR28-R2-M02: Non-secret sessionBindingId — raw sessionId NEVER appears in HTML DOM,
+        // challenge JSON responses, or canonical signing payloads!
+        // =========================================================================
+        assertTrue(reviewerSession.sessionBindingId.startsWith("sbid:"))
+        assertNotEquals(reviewerSession.sessionId, reviewerSession.sessionBindingId)
+        assertFalse(reviewerSession.sessionBindingId.contains(reviewerSession.sessionId))
+
+        val m02Case = prepareDiffReadyCase("PR28-R2-M02")
+        val m02DiffSha = assertNotNull(m02Case.diffSha256)
+
+        val detailHtmlResp = getPage("/cases/${m02Case.caseId}", session = reviewerSession)
+        assertEquals(200, detailHtmlResp.statusCode())
+        val detailHtml = detailHtmlResp.body()
+        assertFalse(detailHtml.contains("<script", ignoreCase = true))
+        assertFalse(detailHtml.contains(reviewerSession.sessionId), "PR28-R2-M02: GET /cases/{id} HTML must NEVER expose raw sessionId")
+        assertTrue(detailHtml.contains(reviewerSession.sessionBindingId), "PR28-R2-M02: Challenge payload must bind non-secret sessionBindingId")
+        val detailPayload = extractPrePayload(detailHtml)
+        assertFalse(detailPayload.contains(reviewerSession.sessionId))
+        val detailPayloadJson = CanonicalJson.mapper.readTree(detailPayload)
+        assertEquals(reviewerSession.sessionBindingId, detailPayloadJson.path("session_binding_id").asText())
+        assertTrue(detailPayloadJson.path("session_id").isMissingNode, "PR28-R2-M02: Signing payload must not include raw session_id field")
+
+        val chJsonResp = postForm(
+            "/cases/${m02Case.caseId}/step-up/challenge",
+            mapOf("decision" to "FLAG_EXCEPTION", "diff_sha256" to m02DiffSha, "diff_revision" to "1"),
+            session = reviewerSession,
+            acceptJson = true,
+        )
+        assertEquals(200, chJsonResp.statusCode())
+        val chJsonRaw = chJsonResp.body()
+        assertFalse(chJsonRaw.contains(reviewerSession.sessionId), "PR28-R2-M02: POST /step-up/challenge JSON must NEVER expose raw sessionId")
+        val chJsonNode = CanonicalJson.mapper.readTree(chJsonRaw)
+        assertEquals(reviewerSession.sessionBindingId, chJsonNode.path("session_binding_id").asText())
+        assertEquals("FLAG_EXCEPTION", chJsonNode.path("decision").asText())
+        assertTrue(chJsonNode.path("canonical_message").asText().contains(reviewerSession.sessionBindingId))
+
+        // Session revocation still invalidates challenges bound to sessionBindingId!
+        val revokableSession = sessionRegistry.issueSession(reviewerActor, entityA)
+        val revokableCh = stepUpRegistry.issueChallenge(revokableSession, m02Case.caseId, m02DiffSha, 1, ReviewerDecisionKind.ACCEPT_OS_DRAFT)
+        val revokableSig = signRawBytes(revokableCh.canonicalMessagePreview, principalKeyPairs.getValue(reviewerActor.principalKeyId!!).private)
+        stepUpRegistry.revokeForSession(revokableSession.sessionId)
+        assertEquals(
+            "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
+            assertFailsWith<WebWorkbenchError> {
+                stepUpRegistry.issueStepUp(
+                    session = revokableSession,
+                    caseId = m02Case.caseId,
+                    diffSha256 = m02DiffSha,
+                    diffRevision = 1,
+                    decision = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
+                    challengeNonce = revokableCh.challengeNonce,
+                    assertionSignatureBase64 = revokableSig,
+                )
+            }.code,
+        )
+
+        // =========================================================================
+        // PR28-R2-M03: Pure-HTML (0 JS) Step 4a-1 -> Step 4a-2 -> Step 4b works end-to-end
+        // for BOTH ACCEPT_INCUMBENT_OVERRIDE and FLAG_EXCEPTION by signing exact <pre> payload!
+        // =========================================================================
+        val reviewerPrivateKey = principalKeyPairs.getValue(reviewerActor.principalKeyId!!).private
+
+        for (targetDecision in listOf(ReviewerDecisionKind.ACCEPT_INCUMBENT_OVERRIDE, ReviewerDecisionKind.FLAG_EXCEPTION)) {
+            val c = prepareDiffReadyCase("PR28-R2-${targetDecision.name.take(8)}")
+            val diffSha = assertNotNull(c.diffSha256)
+
+            // Initial GET /cases/{id} renders Step 4a-1 decision selector form with 0 <script>.
+            val initialHtml = getPage("/cases/${c.caseId}", session = reviewerSession).body()
+            assertFalse(initialHtml.contains("<script", ignoreCase = true))
+            assertTrue(initialHtml.contains("""data-testid="form-stage4-challenge""""))
+            assertTrue(initialHtml.contains("""data-testid="select-challenge-decision""""))
+            assertFalse(initialHtml.contains(reviewerSession.sessionId))
+
+            // Step 4a-1 pure-HTML POST /cases/{id}/step-up/challenge -> locks chosen decision & renders exact canonical payload!
+            val chHtmlResp = postForm(
+                "/cases/${c.caseId}/step-up/challenge",
+                mapOf(
+                    "decision" to targetDecision.name,
+                    "diff_sha256" to diffSha,
+                    "diff_revision" to c.diffRevision.toString(),
+                ),
+                session = reviewerSession,
+                acceptJson = false,
+            )
+            assertEquals(200, chHtmlResp.statusCode(), "Step 4a-1 HTML challenge failed for $targetDecision: ${chHtmlResp.body()}")
+            val chHtml = chHtmlResp.body()
+            assertFalse(chHtml.contains("<script", ignoreCase = true))
+            assertFalse(chHtml.contains(reviewerSession.sessionId), "PR28-R2-M02: Step 4a-1 HTML must never expose raw sessionId")
+            assertTrue(chHtml.contains("""data-testid="step-up-challenge-decision">${targetDecision.name}</strong>"""))
+            assertEquals(targetDecision.name, extractHiddenInput(chHtml, "decision"))
+
+            // Sign the EXACT text rendered inside <pre data-testid="step-up-challenge-payload">!
+            val renderedPayload = extractPrePayload(chHtml)
+            val renderedPayloadJson = CanonicalJson.mapper.readTree(renderedPayload)
+            assertEquals(targetDecision.name, renderedPayloadJson.path("decision").asText())
+            assertEquals(reviewerSession.sessionBindingId, renderedPayloadJson.path("session_binding_id").asText())
+            val renderedNonce = extractHiddenInput(chHtml, "challenge_nonce")
+            val signedAssertion = signRawBytes(renderedPayload, reviewerPrivateKey)
+
+            // Negative check: submitting this locked challenge with a DIFFERENT decision MUST fail 403!
+            val wrongDecisionStepUp = postForm(
+                "/cases/${c.caseId}/step-up",
+                mapOf(
+                    "decision" to ReviewerDecisionKind.ACCEPT_OS_DRAFT.name,
+                    "diff_sha256" to diffSha,
+                    "diff_revision" to c.diffRevision.toString(),
+                    "challenge_nonce" to renderedNonce,
+                    "step_up_assertion" to signedAssertion,
+                ),
+                session = reviewerSession,
+                acceptJson = true,
+            )
+            assertEquals(403, wrongDecisionStepUp.statusCode(), "Decision mismatch against locked challenge must fail 403")
+            assertEquals("ERR_WORKBENCH_STEPUP_2FA_REQUIRED", CanonicalJson.mapper.readTree(wrongDecisionStepUp.body()).path("error_code").asText())
+
+            // Step 4a-2 pure-HTML POST /cases/{id}/step-up with exact locked decision -> renders Step 4b form!
+            val stepUpHtmlResp = postForm(
+                "/cases/${c.caseId}/step-up",
+                mapOf(
+                    "decision" to targetDecision.name,
+                    "diff_sha256" to diffSha,
+                    "diff_revision" to c.diffRevision.toString(),
+                    "challenge_nonce" to renderedNonce,
+                    "step_up_assertion" to signedAssertion,
+                ),
+                session = reviewerSession,
+                acceptJson = false,
+            )
+            assertEquals(200, stepUpHtmlResp.statusCode(), "Step 4a-2 pure-HTML step-up failed for $targetDecision: ${stepUpHtmlResp.body()}")
+            val stepUpHtml = stepUpHtmlResp.body()
+            assertFalse(stepUpHtml.contains("<script", ignoreCase = true))
+            assertFalse(stepUpHtml.contains(reviewerSession.sessionId))
+            val stepUpToken = extractHiddenInput(stepUpHtml, "step_up_token")
+            assertEquals(targetDecision.name, extractHiddenInput(stepUpHtml, "decision"))
+
+            // Step 4b pure-HTML POST /cases/{id}/review -> 303 redirect, committed with exact decision & 0 statutory legs!
+            val reviewHtmlResp = postForm(
+                "/cases/${c.caseId}/review",
+                mapOf(
+                    "decision" to targetDecision.name,
+                    "rationale" to "Pure-HTML 0-JS Step 4a-1->4a-2->4b verified for ${targetDecision.name}",
+                    "diff_sha256" to diffSha,
+                    "diff_revision" to c.diffRevision.toString(),
+                    "step_up_token" to stepUpToken,
+                ),
+                session = reviewerSession,
+                acceptJson = false,
+            )
+            assertEquals(303, reviewHtmlResp.statusCode(), "Step 4b pure-HTML review failed for $targetDecision: ${reviewHtmlResp.body()}")
+            val finalCase = service.loadCaseOrThrow(c.caseId)
+            assertEquals(WorkbenchStage.REVIEWER_SIGNED, finalCase.stage)
+            assertEquals(targetDecision, finalCase.reviewerDecision)
+            assertNotNull(finalCase.signedB1Ref)
+            assertNotNull(finalCase.signedT3Ref)
+            val (_, legCount, _) = countCoreRowsForCase(c.caseId)
+            assertEquals(0, legCount, "PR28-R2-M03: $targetDecision must commit 0 statutory ledger legs")
+        }
+    }
 }

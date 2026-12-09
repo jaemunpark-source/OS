@@ -186,31 +186,57 @@ object WorkbenchHtmlRenderer {
                         """.trimIndent(),
                     )
                 } else {
-                    val chNonce = activeChallenge?.challengeNonce.orEmpty()
-                    val chExpires = activeChallenge?.expiresAtUtc?.toString().orEmpty()
-                    val chPayloadPreview = activeChallenge?.canonicalMessagePreview.orEmpty()
+                    val selectedDecision = activeChallenge?.decision ?: ReviewerDecisionKind.ACCEPT_OS_DRAFT
+                    val decisionOptionsHtml = ReviewerDecisionKind.entries.joinToString("\n") { kind ->
+                        val selectedAttr = if (kind == selectedDecision) """ selected="selected"""" else ""
+                        """<option value="${escapeHtml(kind.name)}"$selectedAttr>${escapeHtml(kind.name)}</option>"""
+                    }
+                    // PR28-R2-M03: Pure-HTML (0 JS) Step 4a-1 lets reviewer lock ANY of the 3 decisions and
+                    // re-render the exact matching canonical challenge payload before signing in Step 4a-2.
                     append(
                         """
-                        <form method="POST" action="/cases/${escapeHtml(c.caseId.toString())}/step-up" data-testid="form-stage4-step-up">
+                        <form method="POST" action="/cases/${escapeHtml(c.caseId.toString())}/step-up/challenge" data-testid="form-stage4-challenge">
                           <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}" />
                           <input type="hidden" name="diff_sha256" value="${escapeHtml(diffSha)}" />
                           <input type="hidden" name="diff_revision" value="${escapeHtml(diffRev)}" />
-                          <input type="hidden" name="challenge_nonce" value="${escapeHtml(chNonce)}" />
-                          <input type="hidden" name="challenge_expires_at_utc" value="${escapeHtml(chExpires)}" />
-                          <p>Step 4a — Single-Use Hardware 2FA Challenge Nonce: <code data-testid="step-up-challenge-nonce">${escapeHtml(chNonce)}</code> (expires <code>${escapeHtml(chExpires)}</code>)</p>
-                          <pre data-testid="step-up-challenge-payload">${escapeHtml(chPayloadPreview)}</pre>
-                          <label>Select Decision:
-                            <select name="decision">
-                              <option value="ACCEPT_OS_DRAFT">ACCEPT_OS_DRAFT</option>
-                              <option value="ACCEPT_INCUMBENT_OVERRIDE">ACCEPT_INCUMBENT_OVERRIDE</option>
-                              <option value="FLAG_EXCEPTION">FLAG_EXCEPTION</option>
+                          <p>Step 4a-1 — Select target decision to issue a fresh single-use hardware 2FA challenge bound to that decision:</p>
+                          <label>Target Reviewer Decision:
+                            <select name="decision" data-testid="select-challenge-decision">
+                              $decisionOptionsHtml
                             </select>
                           </label>
-                          <label>Hardware Key Signed Assertion (Base64 ECDSA P-256 / Ed25519 over canonical challenge payload):
-                            <input type="text" name="step_up_assertion" data-testid="input-step-up-assertion" required />
-                          </label>
-                          <button type="submit" data-testid="btn-stage4-step-up">Verify Fresh 2FA Step-Up</button>
+                          <button type="submit" data-testid="btn-stage4-issue-challenge">Issue Challenge for Selected Decision</button>
                         </form>
+                        """.trimIndent(),
+                    )
+                    if (activeChallenge != null) {
+                        val chNonce = activeChallenge.challengeNonce
+                        val chExpires = activeChallenge.expiresAtUtc.toString()
+                        val chPayloadPreview = activeChallenge.canonicalMessagePreview
+                        val lockedDecision = activeChallenge.decision.name
+                        append(
+                            """
+                            <form method="POST" action="/cases/${escapeHtml(c.caseId.toString())}/step-up" data-testid="form-stage4-step-up">
+                              <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}" />
+                              <input type="hidden" name="diff_sha256" value="${escapeHtml(diffSha)}" />
+                              <input type="hidden" name="diff_revision" value="${escapeHtml(diffRev)}" />
+                              <input type="hidden" name="decision" value="${escapeHtml(lockedDecision)}" />
+                              <input type="hidden" name="challenge_nonce" value="${escapeHtml(chNonce)}" />
+                              <input type="hidden" name="challenge_expires_at_utc" value="${escapeHtml(chExpires)}" />
+                              <p>Step 4a-2 — Locked Decision: <strong data-testid="step-up-challenge-decision">${escapeHtml(lockedDecision)}</strong> · Single-Use Challenge Nonce: <code data-testid="step-up-challenge-nonce">${escapeHtml(chNonce)}</code> (expires <code>${escapeHtml(chExpires)}</code>)</p>
+                              <pre data-testid="step-up-challenge-payload">${escapeHtml(chPayloadPreview)}</pre>
+                              <label>Hardware Key Signed Assertion (Base64 ECDSA P-256 / Ed25519 over exact canonical challenge payload above):
+                                <input type="text" name="step_up_assertion" data-testid="input-step-up-assertion" required />
+                              </label>
+                              <button type="submit" data-testid="btn-stage4-step-up">Verify Fresh 2FA Step-Up</button>
+                            </form>
+                            """.trimIndent(),
+                        )
+                    } else {
+                        append("""<p data-testid="step-up-challenge-unavailable">Sign in as a distinct human reviewer with a registered hardware key to issue a Step 4a challenge.</p>""")
+                    }
+                    append(
+                        """
                         <form method="POST" action="/cases/${escapeHtml(c.caseId.toString())}/review" data-testid="form-stage4-review">
                           <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}" />
                           <input type="hidden" name="diff_sha256" value="${escapeHtml(diffSha)}" />

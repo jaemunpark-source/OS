@@ -33,8 +33,9 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Server-side authenticated workbench session bound to an active verified human [ActorRef]
- * and an opaque per-session CSRF token (`BL-03`).
+ * Server-side authenticated workbench session bound to an active verified human [ActorRef],
+ * an opaque per-session CSRF token (`BL-03`), and a non-secret one-way [sessionBindingId] (`PR28-R2-M02`)
+ * so raw session credentials NEVER appear in HTML DOM, challenge JSON, or signing payloads.
  */
 data class WorkbenchSession(
     val sessionId: String,
@@ -42,7 +43,19 @@ data class WorkbenchSession(
     val entityId: EntityId,
     val csrfToken: String,
     val expiresAtUtc: Instant,
-)
+    val sessionBindingId: String = deriveSessionBindingId(sessionId),
+) {
+    init {
+        require(sessionBindingId.isNotBlank() && sessionBindingId != sessionId && !sessionBindingId.contains(sessionId)) {
+            "sessionBindingId must be a non-secret identifier distinct from raw sessionId"
+        }
+    }
+
+    companion object {
+        fun deriveSessionBindingId(rawSessionId: String): String =
+            "sbid:" + CanonicalJson.sha256Tagged("wb_session_binding_v1:$rawSessionId").removePrefix("sha256:")
+    }
+}
 
 class WorkbenchSessionRegistry(
     private val clock: () -> Instant = { Instant.now() },
@@ -63,6 +76,7 @@ class WorkbenchSessionRegistry(
             entityId = entityId,
             csrfToken = csrfToken,
             expiresAtUtc = clock().plusSeconds(ttlSeconds),
+            sessionBindingId = WorkbenchSession.deriveSessionBindingId(sessionId),
         )
         sessionsByToken[sessionId] = session
         return session
@@ -91,28 +105,28 @@ class WorkbenchSessionRegistry(
 
 /**
  * Short-lived, single-use server step-up 2FA challenge issued before `POST /cases/{id}/step-up`
- * (`PR28-B03`, `PR28-M06`). Cryptographically binds `(challengeNonce, expiresAtUtc)` into the signed
- * hardware assertion so captured assertions can never be replayed.
+ * (`PR28-B03`, `PR28-M06`, `PR28-R2-M02`, `PR28-R2-M03`). Cryptographically binds `(challengeNonce, expiresAtUtc)`
+ * and non-secret [sessionBindingId] plus the exact target [decision] into the signed hardware assertion.
  */
 data class StepUpChallenge(
     val challengeNonce: String,
-    val sessionId: String,
+    val sessionBindingId: String,
     val caseId: UUID,
     val diffSha256: String,
     val diffRevision: Int,
-    val decision: ReviewerDecisionKind?,
+    val decision: ReviewerDecisionKind,
     val canonicalMessagePreview: String,
     val expiresAtUtc: Instant,
 )
 
 /**
  * Short-lived, single-use, cryptographically bound step-up 2FA grant token issued by `POST /cases/{id}/step-up`
- * (`CG4-WB-B02`, `PR28-B03`). Never reusable across cases, diff revisions, decisions, sessions, or actors.
+ * (`CG4-WB-B02`, `PR28-B03`, `PR28-R2-M02`). Never reusable across cases, diff revisions, decisions, sessions, or actors.
  */
 data class StepUpChallengeToken(
     val token: String,
     val tokenId: String,
-    val sessionId: String,
+    val sessionBindingId: String,
     val caseId: UUID,
     val diffSha256: String,
     val diffRevision: Int,
@@ -125,7 +139,7 @@ data class StepUpChallengeToken(
  */
 class WorkbenchStepUpProof internal constructor(
     val tokenId: String,
-    val sessionId: String,
+    val sessionBindingId: String,
     val actor: ActorRef,
     val entityId: EntityId,
     val caseId: UUID,
@@ -140,7 +154,8 @@ class WorkbenchStepUpProof internal constructor(
  * Server-side registry for fresh single-use challenge-response hardware 2FA step-up tokens (`CG4-WB-B02`, `PR28-B03`).
  * Every step-up MUST verify an ECDSA P-256 or Ed25519 signature from a registered principal hardware key over
  * a fresh single-use server `(challenge_nonce, challenge_expires_at_epoch_ms)` bound to
- * `(session, actor, entity, case, diff_sha256, diff_revision, decision)` — zero silent static-flag self-minting.
+ * `(session_binding_id, actor, entity, case, diff_sha256, diff_revision, decision)` — zero silent static-flag self-minting
+ * and zero raw session secret exposure (`PR28-R2-M02`).
  */
 class WorkbenchStepUpRegistry(
     private val clock: () -> Instant = { Instant.now() },
@@ -173,7 +188,7 @@ class WorkbenchStepUpRegistry(
             "purpose" to "WORKBENCH_STEPUP_2FA_V1",
             "challenge_nonce" to challengeNonce,
             "challenge_expires_at_epoch_ms" to challengeExpiresAtUtc.toEpochMilli(),
-            "session_id" to session.sessionId,
+            "session_binding_id" to session.sessionBindingId,
             "actor_id" to session.actor.actorId,
             "seat_id" to session.actor.seatId,
             "person_token_id" to session.actor.personTokenId,
@@ -188,13 +203,13 @@ class WorkbenchStepUpRegistry(
 
     private data class StoredChallenge(
         val challengeNonce: String,
-        val sessionId: String,
+        val sessionBindingId: String,
         val actor: ActorRef,
         val entityId: EntityId,
         val caseId: UUID,
         val diffSha256: String,
         val diffRevision: Int,
-        val decision: ReviewerDecisionKind?,
+        val decision: ReviewerDecisionKind,
         val expiresAtUtc: Instant,
         val consumed: AtomicBoolean = AtomicBoolean(false),
     )
@@ -202,7 +217,7 @@ class WorkbenchStepUpRegistry(
     private data class StepUpGrant(
         val tokenId: String,
         val macHex: String,
-        val sessionId: String,
+        val sessionBindingId: String,
         val actor: ActorRef,
         val entityId: EntityId,
         val caseId: UUID,
@@ -218,7 +233,7 @@ class WorkbenchStepUpRegistry(
         caseId: UUID,
         diffSha256: String,
         diffRevision: Int,
-        decision: ReviewerDecisionKind? = null,
+        decision: ReviewerDecisionKind = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
         ttlSeconds: Long = defaultTtlSeconds,
     ): StepUpChallenge {
         validateReviewerIdentity(session.actor)
@@ -257,7 +272,7 @@ class WorkbenchStepUpRegistry(
         val challengeNonce = randomHex(32)
         val stored = StoredChallenge(
             challengeNonce = challengeNonce,
-            sessionId = session.sessionId,
+            sessionBindingId = session.sessionBindingId,
             actor = session.actor,
             entityId = session.entityId,
             caseId = caseId,
@@ -267,14 +282,13 @@ class WorkbenchStepUpRegistry(
             expiresAtUtc = expiresAt,
         )
         challengesByNonce[challengeNonce] = stored
-        val previewDecision = decision ?: ReviewerDecisionKind.ACCEPT_OS_DRAFT
         val preview = String(
             canonicalAssertionMessage(
                 session = session,
                 caseId = caseId,
                 diffSha256 = diffSha256,
                 diffRevision = diffRevision,
-                decision = previewDecision,
+                decision = decision,
                 challengeNonce = challengeNonce,
                 challengeExpiresAtUtc = expiresAt,
             ),
@@ -282,7 +296,7 @@ class WorkbenchStepUpRegistry(
         )
         return StepUpChallenge(
             challengeNonce = challengeNonce,
-            sessionId = session.sessionId,
+            sessionBindingId = session.sessionBindingId,
             caseId = caseId,
             diffSha256 = diffSha256,
             diffRevision = diffRevision,
@@ -352,13 +366,13 @@ class WorkbenchStepUpRegistry(
                 httpStatus = 403,
             )
         }
-        val challengeMatches = storedChallenge.sessionId == session.sessionId &&
+        val challengeMatches = storedChallenge.sessionBindingId == session.sessionBindingId &&
             storedChallenge.actor == session.actor &&
             storedChallenge.entityId == session.entityId &&
             storedChallenge.caseId == caseId &&
             storedChallenge.diffSha256 == diffSha256 &&
             storedChallenge.diffRevision == diffRevision &&
-            (storedChallenge.decision == null || storedChallenge.decision == decision)
+            storedChallenge.decision == decision
         if (!challengeMatches) {
             throw WebWorkbenchError(
                 "ERR_WORKBENCH_STEPUP_2FA_REQUIRED",
@@ -393,7 +407,7 @@ class WorkbenchStepUpRegistry(
         val tokenId = randomHex(16)
         val macHex = computeBindingMacHex(
             tokenId = tokenId,
-            sessionId = session.sessionId,
+            sessionBindingId = session.sessionBindingId,
             actor = session.actor,
             entityId = session.entityId,
             caseId = caseId,
@@ -405,7 +419,7 @@ class WorkbenchStepUpRegistry(
         val grant = StepUpGrant(
             tokenId = tokenId,
             macHex = macHex,
-            sessionId = session.sessionId,
+            sessionBindingId = session.sessionBindingId,
             actor = session.actor,
             entityId = session.entityId,
             caseId = caseId,
@@ -418,7 +432,7 @@ class WorkbenchStepUpRegistry(
         return StepUpChallengeToken(
             token = "$tokenId.$macHex",
             tokenId = tokenId,
-            sessionId = session.sessionId,
+            sessionBindingId = session.sessionBindingId,
             caseId = caseId,
             diffSha256 = diffSha256,
             diffRevision = diffRevision,
@@ -471,7 +485,7 @@ class WorkbenchStepUpRegistry(
 
         val expectedMac = computeBindingMacHex(
             tokenId = tokenId,
-            sessionId = session.sessionId,
+            sessionBindingId = session.sessionBindingId,
             actor = session.actor,
             entityId = session.entityId,
             caseId = caseId,
@@ -488,7 +502,7 @@ class WorkbenchStepUpRegistry(
             expectedMac.toByteArray(StandardCharsets.UTF_8),
             providedMac.toByteArray(StandardCharsets.UTF_8),
         )
-        val fieldsMatch = grant.sessionId == session.sessionId &&
+        val fieldsMatch = grant.sessionBindingId == session.sessionBindingId &&
             grant.actor == session.actor &&
             grant.entityId == session.entityId &&
             grant.caseId == caseId &&
@@ -517,7 +531,7 @@ class WorkbenchStepUpRegistry(
 
         return WorkbenchStepUpProof(
             tokenId = tokenId,
-            sessionId = session.sessionId,
+            sessionBindingId = session.sessionBindingId,
             actor = session.actor,
             entityId = session.entityId,
             caseId = caseId,
@@ -529,9 +543,14 @@ class WorkbenchStepUpRegistry(
         )
     }
 
-    fun revokeForSession(sessionId: String) {
-        grantsByTokenId.entries.removeIf { it.value.sessionId == sessionId }
-        challengesByNonce.entries.removeIf { it.value.sessionId == sessionId }
+    fun revokeForSession(sessionIdOrBindingId: String) {
+        val derivedBindingId = WorkbenchSession.deriveSessionBindingId(sessionIdOrBindingId)
+        grantsByTokenId.entries.removeIf {
+            it.value.sessionBindingId == derivedBindingId || it.value.sessionBindingId == sessionIdOrBindingId
+        }
+        challengesByNonce.entries.removeIf {
+            it.value.sessionBindingId == derivedBindingId || it.value.sessionBindingId == sessionIdOrBindingId
+        }
     }
 
     private fun pruneExpired(now: Instant) {
@@ -617,7 +636,7 @@ class WorkbenchStepUpRegistry(
 
     private fun computeBindingMacHex(
         tokenId: String,
-        sessionId: String,
+        sessionBindingId: String,
         actor: ActorRef,
         entityId: EntityId,
         caseId: UUID,
@@ -629,7 +648,7 @@ class WorkbenchStepUpRegistry(
         val canonicalBinding = CanonicalJson.serialize(
             linkedMapOf(
                 "token_id" to tokenId,
-                "session_id" to sessionId,
+                "session_binding_id" to sessionBindingId,
                 "actor_id" to actor.actorId,
                 "seat_id" to actor.seatId,
                 "person_token_id" to actor.personTokenId,
@@ -866,7 +885,7 @@ class WebWorkbenchServer(
                     requireVerifiedHumanReviewer(session.actor)
                     val rawDec = form["decision"]?.trim()?.ifBlank { null }
                     val decision = if (rawDec == null) {
-                        null
+                        ReviewerDecisionKind.ACCEPT_OS_DRAFT
                     } else {
                         ReviewerDecisionKind.entries.firstOrNull { it.name == rawDec }
                             ?: throw WebWorkbenchError("ERR_WORKBENCH_INVALID_DECISION", "Invalid reviewer decision", 400)
@@ -909,12 +928,13 @@ class WebWorkbenchServer(
                             200,
                             linkedMapOf(
                                 "case_id" to caseId.toString(),
+                                "session_binding_id" to challenge.sessionBindingId,
                                 "challenge_nonce" to challenge.challengeNonce,
                                 "challenge_expires_at_utc" to challenge.expiresAtUtc.toString(),
                                 "canonical_message" to challenge.canonicalMessagePreview,
                                 "diff_sha256" to challenge.diffSha256,
                                 "diff_revision" to challenge.diffRevision,
-                                "decision" to challenge.decision?.name,
+                                "decision" to challenge.decision.name,
                             ),
                         )
                     } else {
@@ -1140,6 +1160,7 @@ class WebWorkbenchServer(
             caseId = view.caseId,
             diffSha256 = diffSha,
             diffRevision = view.diffRevision,
+            decision = ReviewerDecisionKind.ACCEPT_OS_DRAFT,
         )
     }
 
