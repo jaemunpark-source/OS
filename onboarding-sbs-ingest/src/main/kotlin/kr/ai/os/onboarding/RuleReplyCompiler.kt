@@ -305,15 +305,15 @@ object RuleReplyCompiler {
                                     supplyAmountKrw = supply,
                                     vatAmountKrw = vat,
                                 )
-                                // M-03: Copy emitted VAT leg from `cur` (propagating prior costCenter/counterparty/evidence
-                                // updates) and do NOT duplicate full supplyAmountKrw onto the VAT-only leg.
+                                // M-03 & G2-M10: Copy emitted VAT leg from `cur` and clear supplyAmountKrw + vatAmountKrw
+                                // (VAT posting amount lives in debitKrw; never double line-level VAT metadata across both legs).
                                 splitEmittedVat = baseForVat.copy(
                                     accountCode = rule.vatAccountCode,
                                     accountName = rule.vatAccountName,
                                     debitKrw = vat,
                                     creditKrw = 0L,
                                     supplyAmountKrw = null,
-                                    vatAmountKrw = vat,
+                                    vatAmountKrw = null,
                                 )
                             } else if (cur.creditKrw > 0L && cur.debitKrw == 0L) {
                                 val gross = cur.creditKrw
@@ -333,14 +333,14 @@ object RuleReplyCompiler {
                                     supplyAmountKrw = supply,
                                     vatAmountKrw = vat,
                                 )
-                                // M-03: Copy emitted VAT leg from `cur` and do NOT duplicate full supplyAmountKrw onto VAT leg.
+                                // M-03 & G2-M10: Copy emitted VAT leg from `cur` and clear supplyAmountKrw + vatAmountKrw.
                                 splitEmittedVat = baseForVat.copy(
                                     accountCode = rule.vatAccountCode,
                                     accountName = rule.vatAccountName,
                                     debitKrw = 0L,
                                     creditKrw = vat,
                                     supplyAmountKrw = null,
-                                    vatAmountKrw = vat,
+                                    vatAmountKrw = null,
                                 )
                             } else {
                                 throw OnboardingError(
@@ -354,7 +354,14 @@ object RuleReplyCompiler {
                 }
                 nextLines.add(cur)
                 if (splitEmittedVat != null) {
-                    nextLines.add(splitEmittedVat)
+                    // G2-M10: Sync post-split rule dimensions onto emitted VAT leg after rule loop completes.
+                    nextLines.add(
+                        splitEmittedVat.copy(
+                            costCenter = cur.costCenter,
+                            counterpartyCode = cur.counterpartyCode,
+                            evidenceType = cur.evidenceType,
+                        ),
+                    )
                 }
             }
 

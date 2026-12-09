@@ -521,6 +521,7 @@ object SbsTransferProtocol {
 
         val entries = ArrayList<SbsManifestVoucherEntry>(vouchers.size)
         val vouchersByTag = linkedMapOf<String, SbsVoucherInput>()
+        val seenIdempKeys = linkedSetOf<String>()
         val taggedMemosByTag = linkedMapOf<String, Pair<String, String>>()
         val batchTbVector = linkedMapOf<String, Long>()
         var totalDebit = 0L
@@ -571,6 +572,13 @@ object SbsTransferProtocol {
             }
             val (fullTaggedMemo, safe20Memo) = buildTaggedMemoAnd20ByteSafe(tag, v.headerMemo, strictCp949 = strictCp949)
             val idempKey = computeVoucherIdempotencyKey(entityId, v)
+            // G2-M09: Reject duplicate voucherIdempotencyKey within the same batch instead of doubling trial balance.
+            if (!seenIdempKeys.add(idempKey)) {
+                throw OnboardingError(
+                    "ERR_SBS_DUPLICATE_VOUCHER_IN_BATCH",
+                    "Duplicate voucherIdempotencyKey '$idempKey' (sourceEventId=${v.sourceEventId}, revisionNo=${v.revisionNo}) inside batch '$batchId'",
+                )
+            }
 
             vouchersByTag[tag] = v
             taggedMemosByTag[tag] = fullTaggedMemo to safe20Memo
@@ -1573,14 +1581,16 @@ class SbsErpTransferService(
                 "Outbox $outboxId has target_channel='$targetChannel'; SBS requires strictly 'SBS_ERP_FILE'",
             )
         }
+        // G2-M08: Require exact key equality or canonical full-key suffix (`-KEY`, `-OUTBOX`, `-OUTBOX-KEY`)
+        // to block shorter sibling batch_id hijack (e.g., `SBS-20261206` stealing `SBS-20261206-INIT`).
         val keyMatchesBatch = exportBatchKey == batchId ||
-            exportBatchKey.startsWith("$batchId-") ||
-            exportBatchKey.startsWith("${batchId}_") ||
-            exportBatchKey.startsWith("$batchId:")
+            exportBatchKey == "$batchId-KEY" ||
+            exportBatchKey == "$batchId-OUTBOX" ||
+            exportBatchKey == "$batchId-OUTBOX-KEY"
         if (!keyMatchesBatch) {
             throw OnboardingError(
                 "ERR_OUTBOX_BATCH_KEY_MISMATCH",
-                "Outbox $outboxId export_batch_key='$exportBatchKey' is not bound to SBS batch_id='$batchId'",
+                "Outbox $outboxId export_batch_key='$exportBatchKey' is not canonically bound to SBS batch_id='$batchId'",
             )
         }
     }
@@ -1641,19 +1651,24 @@ class SbsErpTransferService(
                     }
                     assertOutboxBoundToSbsBatch(outboxId, outboxChannel, outboxExportKey, m.batchId)
                     if (linkedEventId != null) {
-                        val linkedManifestSha = conn.prepareStatement(
+                        // G2-M08: Require linked event row AND mandatory manifest_sha256 match (fail closed on missing/blank digest).
+                        val linkedManifestRow = conn.prepareStatement(
                             "SELECT payload_json->>'manifest_sha256' FROM public.event WHERE entity_id = ? AND event_id = ?",
                         ).use { ps ->
                             ps.setString(1, m.entityId.value)
                             ps.setObject(2, linkedEventId)
-                            ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
-                        }
-                        if (!linkedManifestSha.isNullOrBlank() &&
+                            ps.executeQuery().use { rs -> if (rs.next()) Pair(true, rs.getString(1)) else null }
+                        } ?: throw OnboardingError(
+                            "ERR_OUTBOX_LINKED_EVENT_MISSING",
+                            "Outbox $outboxId references missing linked_event_id=$linkedEventId for entity '${m.entityId.value}'",
+                        )
+                        val linkedManifestSha = linkedManifestRow.second
+                        if (linkedManifestSha.isNullOrBlank() ||
                             linkedManifestSha.removePrefix("sha256:") != m.manifestSha256.removePrefix("sha256:")
                         ) {
                             throw OnboardingError(
                                 "ERR_BATCH_TAMPER_DETECTED",
-                                "Outbox $outboxId linked event manifest_sha256='$linkedManifestSha' != '${m.manifestSha256}'",
+                                "Outbox $outboxId linked event manifest_sha256='$linkedManifestSha' missing or != '${m.manifestSha256}'",
                             )
                         }
                     }
@@ -1911,7 +1926,7 @@ class SbsErpTransferService(
 
                 if (outboxClaim != null) {
                     val outboxCheck = tx.queryReadOnly(
-                        sql = "SELECT status, entity_id, target_channel, export_batch_key, claimed_by, dispatch_attempts, vendor_receipt_json::text FROM public.outbound_dispatch_outbox WHERE outbox_id = ?",
+                        sql = "SELECT status, entity_id, target_channel, export_batch_key, claimed_by, dispatch_attempts, vendor_receipt_json::text, linked_event_id FROM public.outbound_dispatch_outbox WHERE outbox_id = ?",
                         binder = { ps -> ps.setObject(1, outboxClaim.outboxId) },
                         mapper = { rs ->
                             if (rs.next()) {
@@ -1923,6 +1938,7 @@ class SbsErpTransferService(
                                     rs.getString("claimed_by"),
                                     rs.getInt("dispatch_attempts"),
                                     rs.getString(7),
+                                    rs.getObject("linked_event_id"),
                                 )
                             } else {
                                 null
@@ -1937,6 +1953,7 @@ class SbsErpTransferService(
                     val claimedByDb = outboxCheck[4] as String?
                     val attemptsDb = outboxCheck[5] as Int
                     val vendorReceiptRaw = outboxCheck[6] as String?
+                    val linkedEventIdDb = outboxCheck[7] as UUID?
                     if (entityIdDb != rawReport.entityId.value) {
                         throw OnboardingError(
                             "ERR_OUTBOX_TENANT_MISMATCH",
@@ -1950,6 +1967,28 @@ class SbsErpTransferService(
                         )
                     }
                     assertOutboxBoundToSbsBatch(outboxClaim.outboxId, channelDb, exportKeyDb, rawReport.batchId)
+                    if (linkedEventIdDb != null) {
+                        val linkedManifestRow = tx.queryReadOnly(
+                            sql = "SELECT payload_json->>'manifest_sha256' FROM public.event WHERE entity_id = ? AND event_id = ?",
+                            binder = { ps ->
+                                ps.setString(1, rawReport.entityId.value)
+                                ps.setObject(2, linkedEventIdDb)
+                            },
+                            mapper = { rs -> if (rs.next()) Pair(true, rs.getString(1)) else null },
+                        ) ?: throw OnboardingError(
+                            "ERR_OUTBOX_LINKED_EVENT_MISSING",
+                            "Outbox ${outboxClaim.outboxId} references missing linked_event_id=$linkedEventIdDb",
+                        )
+                        val linkedManifestSha = linkedManifestRow.second
+                        if (linkedManifestSha.isNullOrBlank() ||
+                            linkedManifestSha.removePrefix("sha256:") != originalManifest.manifestSha256.removePrefix("sha256:")
+                        ) {
+                            throw OnboardingError(
+                                "ERR_BATCH_TAMPER_DETECTED",
+                                "Outbox ${outboxClaim.outboxId} linked event manifest_sha256='$linkedManifestSha' missing or != '${originalManifest.manifestSha256}'",
+                            )
+                        }
+                    }
                     if (statusDb == "DISPATCHED") {
                         val receiptNode = if (!vendorReceiptRaw.isNullOrBlank()) {
                             try {

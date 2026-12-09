@@ -1,11 +1,13 @@
 -- Forward Migration V005: CG3 & CG4 Security/Accounting Hardening for `:onboarding-sbs-ingest`
 -- Strictly additive & forward-only in schema `onboarding`; ZERO mutations to `:core-layer0` or V001..V004.
--- Upgrade-safe on immutable V004-era populated tables (`B-01` / `M-11`):
+-- Upgrade-safe on immutable V004-era populated tables (`B-01` / `M-11` / `G2-M06` / `G2-M07` / `G2-M08`):
 --   - All new CHECK/FK constraints are added `NOT VALID` (strictly enforced on ALL new INSERT/UPDATE without
 --     failing on immutable historical V004 rows or holding long table-wide validation locks).
 --   - Forward-only uniqueness on `sbs_export_batch.outbox_id` and `bt17_discovered_mapper(entity_id, header_fingerprint_sha256)`
---     is enforced via advisory-locked `BEFORE INSERT OR UPDATE` triggers (concurrency-safe on all new rows while
---     tolerating immutable V004-era historical rows).
+--     is enforced by real PostgreSQL B-tree partial unique indexes (`WHERE v005_unique_enforced = TRUE`) — airtight
+--     under concurrent `REPEATABLE READ` transactions AND across `FORCE RLS` tenant walls while tolerating immutable V004 legacy rows.
+--   - `sbs_export_batch.outbox_id` enforces tenant match, `target_channel = 'SBS_ERP_FILE'`, exact/canonical `export_batch_key`,
+--     and mandatory `manifest_sha256` match whenever `linked_event_id IS NOT NULL` (`G2-M08`).
 -- Covers:
 --   1. CG4 Major #4: Composite `(entity_id, scan_id, cert_id)` NOT VALID FK binding `sw00_scan_run` to its own scan certificate.
 --   2. CG4-OB-B06: `RED` bouncer NOT VALID CHECK enforcing `working_capital_net_krw = 0` + trigger forbidding nonzero monetary
@@ -75,6 +77,12 @@ BEGIN
           FROM onboarding.sw00_scan_run
          WHERE entity_id = NEW.entity_id
            AND scan_id = NEW.scan_id;
+        -- G2-M06: Fail closed if parent scan_run is not visible (e.g., concurrent visibility race / orphan insert).
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'ERR_SW00_SCAN_NOT_FOUND: parent sw00_scan_run (entity_id=%, scan_id=%) not found for finding %',
+                NEW.entity_id, NEW.scan_id, NEW.workflow_code
+                USING ERRCODE = '23503';
+        END IF;
         IF v_tier = 'RED' THEN
             RAISE EXCEPTION 'ERR_SW00_RED_MONETARY_FINDING_FORBIDDEN: Tier 1-3 finding % cannot carry nonzero amount_krw=% on RED scan %',
                 NEW.workflow_code, NEW.amount_krw, NEW.scan_id
@@ -90,7 +98,46 @@ CREATE TRIGGER trg_sw00_finding_zero_on_red
     BEFORE INSERT OR UPDATE ON onboarding.sw00_diagnostic_finding
     FOR EACH ROW EXECUTE FUNCTION onboarding.fn_enforce_sw00_finding_zero_on_red();
 
--- 3. Tenant, channel (`SBS_ERP_FILE`), `export_batch_key`, and advisory-locked 1:1 outbox binding on `sbs_export_batch` (B-01 / B-07 / CG4-OB-B11)
+-- 3. Partial B-tree 1:1 outbox uniqueness (`G2-M07`) + strict tenant/channel/canonical-key/manifest binding (`B-07` / `G2-M08`) on `sbs_export_batch`
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'onboarding'
+          AND table_name = 'sbs_export_batch'
+          AND column_name = 'v005_unique_enforced'
+    ) THEN
+        ALTER TABLE onboarding.sbs_export_batch
+            ADD COLUMN v005_unique_enforced BOOLEAN;
+        ALTER TABLE onboarding.sbs_export_batch
+            DISABLE TRIGGER trg_sbs_batch_immutable;
+        WITH ranked AS (
+            SELECT batch_id,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY outbox_id
+                       ORDER BY created_at_utc ASC, batch_id ASC
+                   ) AS rn
+              FROM onboarding.sbs_export_batch
+             WHERE outbox_id IS NOT NULL
+        )
+        UPDATE onboarding.sbs_export_batch b
+           SET v005_unique_enforced = COALESCE(
+                   (SELECT r.rn = 1 FROM ranked r WHERE r.batch_id = b.batch_id),
+                   TRUE
+               );
+        ALTER TABLE onboarding.sbs_export_batch
+            ENABLE TRIGGER trg_sbs_batch_immutable;
+        ALTER TABLE onboarding.sbs_export_batch
+            ALTER COLUMN v005_unique_enforced SET DEFAULT TRUE,
+            ALTER COLUMN v005_unique_enforced SET NOT NULL;
+    END IF;
+END
+$$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sbs_export_batch_outbox_v005
+    ON onboarding.sbs_export_batch (outbox_id)
+    WHERE outbox_id IS NOT NULL AND v005_unique_enforced = TRUE;
+
 CREATE OR REPLACE FUNCTION onboarding.fn_enforce_sbs_batch_outbox_tenant()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -100,14 +147,17 @@ DECLARE
     v_outbox_entity TEXT;
     v_target_channel TEXT;
     v_export_key TEXT;
-    v_batch_len INTEGER;
-    v_prefix TEXT;
+    v_linked_event_id UUID;
+    v_event_manifest_sha TEXT;
+    v_norm_batch_sha TEXT;
+    v_norm_event_sha TEXT;
 BEGIN
-    IF NEW.outbox_id IS NOT NULL THEN
-        PERFORM pg_advisory_xact_lock(hashtext('sbs_batch_outbox'), hashtext(NEW.outbox_id::text));
+    -- G2-M07: Every new or updated row unconditionally participates in B-tree uniqueness (never bypassable via FALSE).
+    NEW.v005_unique_enforced := TRUE;
 
-        SELECT entity_id, target_channel, export_batch_key
-          INTO v_outbox_entity, v_target_channel, v_export_key
+    IF NEW.outbox_id IS NOT NULL THEN
+        SELECT entity_id, target_channel, export_batch_key, linked_event_id
+          INTO v_outbox_entity, v_target_channel, v_export_key, v_linked_event_id
           FROM public.outbound_dispatch_outbox
          WHERE outbox_id = NEW.outbox_id;
 
@@ -123,26 +173,37 @@ BEGIN
                 USING ERRCODE = '23514';
         END IF;
 
-        v_batch_len := char_length(NEW.batch_id);
-        v_prefix := left(v_export_key, v_batch_len + 1);
-        IF v_export_key <> NEW.batch_id
-           AND v_prefix <> (NEW.batch_id || '-')
-           AND v_prefix <> (NEW.batch_id || '_')
-           AND v_prefix <> (NEW.batch_id || ':') THEN
-            RAISE EXCEPTION 'ERR_OUTBOX_BATCH_KEY_MISMATCH: outbox % export_batch_key % is not bound to SBS batch_id %',
+        -- G2-M08: Strict exact or fixed canonical full-key equality (blocks shorter sibling batch_id hijack).
+        IF v_export_key NOT IN (
+            NEW.batch_id,
+            NEW.batch_id || '-KEY',
+            NEW.batch_id || '-OUTBOX',
+            NEW.batch_id || '-OUTBOX-KEY'
+        ) THEN
+            RAISE EXCEPTION 'ERR_OUTBOX_BATCH_KEY_MISMATCH: outbox % export_batch_key % is not canonically bound to SBS batch_id %',
                 NEW.outbox_id, COALESCE(v_export_key, 'NULL'), NEW.batch_id
                 USING ERRCODE = '23514';
         END IF;
 
-        IF EXISTS (
-            SELECT 1
-              FROM onboarding.sbs_export_batch
-             WHERE outbox_id = NEW.outbox_id
-               AND batch_id <> NEW.batch_id
-        ) THEN
-            RAISE EXCEPTION 'ERR_SBS_OUTBOX_ALREADY_BOUND: outbox_id % is already bound to another SBS export batch',
-                NEW.outbox_id
-                USING ERRCODE = '23505';
+        -- G2-M08: When linked_event_id is present, public.event MUST exist and carry matching manifest_sha256.
+        IF v_linked_event_id IS NOT NULL THEN
+            SELECT payload_json->>'manifest_sha256'
+              INTO v_event_manifest_sha
+              FROM public.event
+             WHERE entity_id = NEW.entity_id
+               AND event_id = v_linked_event_id;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'ERR_OUTBOX_LINKED_EVENT_MISSING: outbox % linked_event_id % not found for entity %',
+                    NEW.outbox_id, v_linked_event_id, NEW.entity_id
+                    USING ERRCODE = '23503';
+            END IF;
+            v_norm_batch_sha := regexp_replace(COALESCE(NEW.manifest_sha256, ''), '^sha256:', '');
+            v_norm_event_sha := regexp_replace(COALESCE(v_event_manifest_sha, ''), '^sha256:', '');
+            IF v_norm_event_sha = '' OR v_norm_event_sha <> v_norm_batch_sha THEN
+                RAISE EXCEPTION 'ERR_BATCH_TAMPER_DETECTED: outbox % linked event manifest_sha256 % does not match batch manifest %',
+                    NEW.outbox_id, COALESCE(v_event_manifest_sha, 'NULL'), NEW.manifest_sha256
+                    USING ERRCODE = '23514';
+            END IF;
         END IF;
     END IF;
     RETURN NEW;
@@ -154,28 +215,50 @@ CREATE TRIGGER trg_sbs_batch_outbox_tenant_bind
     BEFORE INSERT OR UPDATE ON onboarding.sbs_export_batch
     FOR EACH ROW EXECUTE FUNCTION onboarding.fn_enforce_sbs_batch_outbox_tenant();
 
--- 4. Advisory-locked forward-only unique `(entity_id, header_fingerprint_sha256)` trigger on `bt17_discovered_mapper` (B-01 / CG4 Major #5)
+-- 4. Partial B-tree unique `(entity_id, header_fingerprint_sha256)` on `bt17_discovered_mapper` (`B-01` / `G2-M07`)
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'onboarding'
+          AND table_name = 'bt17_discovered_mapper'
+          AND column_name = 'v005_unique_enforced'
+    ) THEN
+        ALTER TABLE onboarding.bt17_discovered_mapper
+            ADD COLUMN v005_unique_enforced BOOLEAN;
+        ALTER TABLE onboarding.bt17_discovered_mapper
+            DISABLE TRIGGER trg_bt17_mapper_immutable;
+        WITH ranked AS (
+            SELECT mapper_id,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY entity_id, header_fingerprint_sha256
+                       ORDER BY frozen_at_utc ASC, mapper_id ASC
+                   ) AS rn
+              FROM onboarding.bt17_discovered_mapper
+        )
+        UPDATE onboarding.bt17_discovered_mapper m
+           SET v005_unique_enforced = (SELECT r.rn = 1 FROM ranked r WHERE r.mapper_id = m.mapper_id);
+        ALTER TABLE onboarding.bt17_discovered_mapper
+            ENABLE TRIGGER trg_bt17_mapper_immutable;
+        ALTER TABLE onboarding.bt17_discovered_mapper
+            ALTER COLUMN v005_unique_enforced SET DEFAULT TRUE,
+            ALTER COLUMN v005_unique_enforced SET NOT NULL;
+    END IF;
+END
+$$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_bt17_mapper_entity_fp_v005
+    ON onboarding.bt17_discovered_mapper (entity_id, header_fingerprint_sha256)
+    WHERE v005_unique_enforced = TRUE;
+
 CREATE OR REPLACE FUNCTION onboarding.fn_enforce_bt17_mapper_unique_header_fp()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SET search_path = onboarding, pg_catalog
 AS $$
 BEGIN
-    PERFORM pg_advisory_xact_lock(
-        hashtext('bt17_mapper_fp:' || NEW.entity_id),
-        hashtext(NEW.header_fingerprint_sha256)
-    );
-    IF EXISTS (
-        SELECT 1
-          FROM onboarding.bt17_discovered_mapper
-         WHERE entity_id = NEW.entity_id
-           AND header_fingerprint_sha256 = NEW.header_fingerprint_sha256
-           AND mapper_id <> NEW.mapper_id
-    ) THEN
-        RAISE EXCEPTION 'ERR_BT17_MAPPER_FP_CONFLICT: header_fingerprint_sha256 % already frozen for entity %',
-            NEW.header_fingerprint_sha256, NEW.entity_id
-            USING ERRCODE = '23505';
-    END IF;
+    -- G2-M07: Every new or updated row unconditionally participates in B-tree unique index uq_bt17_mapper_entity_fp_v005.
+    NEW.v005_unique_enforced := TRUE;
     RETURN NEW;
 END
 $$;

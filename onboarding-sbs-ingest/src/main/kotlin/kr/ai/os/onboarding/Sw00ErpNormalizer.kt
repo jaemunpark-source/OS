@@ -296,6 +296,20 @@ object Sw00ErpNormalizer {
         return runCatching { LocalDate.parse(dashed, STRICT_DASH_DATE_FMT) }.getOrNull()
     }
 
+    /**
+     * G2-M11: Fail closed on non-blank unparseable optional dates (`paidDate`, `dueDate`, `supplyDate`, `receiptDate`)
+     * instead of silently coercing malformed date strings to `null` (which would suppress overdue/late/60-day findings).
+     */
+    internal fun parseOptionalDateStrict(raw: String, fieldContext: String): LocalDate? {
+        val s = CanonicalJson.normalizeNfc(raw).trim()
+        if (s.isEmpty() || s == "-") return null
+        return parseFlexibleDate(s)
+            ?: throw OnboardingError(
+                "ERR_SW00_INVALID_DATE",
+                "Invalid optional date value '$raw' in $fieldContext",
+            )
+    }
+
     fun detectProfileFromScrubbedOrNull(bytes: ByteArray, format: Sw00InputFormat): Sw00ErpProfile? {
         return when (format) {
             Sw00InputFormat.CSV, Sw00InputFormat.TSV -> {
@@ -464,10 +478,10 @@ object Sw00ErpNormalizer {
                 lineNo = lineNo,
             )
 
-            val supplyDate = parseFlexibleDate(get("supply_date"))
-            val dueDate = parseFlexibleDate(get("due_date"))
-            val receiptDate = parseFlexibleDate(get("receipt_date"))
-            val paidDate = parseFlexibleDate(get("paid_date"))
+            val supplyDate = parseOptionalDateStrict(get("supply_date"), "supply_date@line:$lineNo")
+            val dueDate = parseOptionalDateStrict(get("due_date"), "due_date@line:$lineNo")
+            val receiptDate = parseOptionalDateStrict(get("receipt_date"), "receipt_date@line:$lineNo")
+            val paidDate = parseOptionalDateStrict(get("paid_date"), "paid_date@line:$lineNo")
             val supplyAmount = get("supply_amount").takeIf { it.isNotEmpty() }?.let {
                 parseStrictIntegerKrw(it, "supply_amount@line:$lineNo")
             }
@@ -576,7 +590,7 @@ object Sw00ErpNormalizer {
                 val issueId = childText(inv, "IssueID").ifEmpty { "ETAX-$lineCounter" }
                 val issueDate = parseFlexibleDate(childText(inv, "IssueDate"))
                     ?: throw OnboardingError("ERR_SW00_INVALID_DATE", "Missing IssueDate in Hometax XML")
-                val supplyDate = parseFlexibleDate(childText(inv, "SupplyDate")) ?: issueDate
+                val supplyDate = parseOptionalDateStrict(childText(inv, "SupplyDate"), "Hometax SupplyDate@$issueId") ?: issueDate
                 val amendCode = childText(inv, "AmendmentStatusCode").ifEmpty { childText(inv, "AmendmentCode") }
                 val partyId = childText(inv, "InvoicerPartyID").ifEmpty { childText(inv, "PartyID") }
                 val supplyAmt = parseStrictIntegerKrw(childText(inv, "ChargeTotalAmount").ifEmpty { "0" }, "ChargeTotalAmount")
@@ -588,7 +602,7 @@ object Sw00ErpNormalizer {
                     parseStrictIntegerKrw(grandRaw, "GrandTotalAmount")
                 }
                 val memo = childText(inv, "DescriptionText").ifEmpty { "전자세금계산서 $issueId" }
-                val dueDate = parseFlexibleDate(childText(inv, "DueDate"))
+                val dueDate = parseOptionalDateStrict(childText(inv, "DueDate"), "Hometax DueDate@$issueId")
                 // CG4 Major #7: Detect lumped monthly summaries (`월합계`/`일괄기표`) in Hometax DescriptionText.
                 val isLumped = detectLumpedSummary(memo, partyId, "TAX_INVOICE")
                 val isJoinable = !isLumped && partyId.isNotBlank()
@@ -708,10 +722,10 @@ object Sw00ErpNormalizer {
                         evidenceType = evType,
                         taxInvoiceRef = childText(el, "TaxInvoiceRef"),
                         bankTxRef = childText(el, "BankTxRef"),
-                        supplyDate = parseFlexibleDate(childText(el, "SupplyDate")),
-                        dueDate = parseFlexibleDate(childText(el, "DueDate")),
-                        receiptDate = parseFlexibleDate(childText(el, "ReceiptDate")),
-                        paidDate = parseFlexibleDate(childText(el, "PaidDate")),
+                        supplyDate = parseOptionalDateStrict(childText(el, "SupplyDate"), "XML SupplyDate@line:${i + 1}"),
+                        dueDate = parseOptionalDateStrict(childText(el, "DueDate"), "XML DueDate@line:${i + 1}"),
+                        receiptDate = parseOptionalDateStrict(childText(el, "ReceiptDate"), "XML ReceiptDate@line:${i + 1}"),
+                        paidDate = parseOptionalDateStrict(childText(el, "PaidDate"), "XML PaidDate@line:${i + 1}"),
                         supplyAmountKrw = childText(el, "SupplyAmountKrw").takeIf { it.isNotEmpty() }?.let {
                             parseStrictIntegerKrw(it, "SupplyAmountKrw")
                         },
@@ -863,7 +877,8 @@ object Sw00ErpNormalizer {
                     ch = ch.nextSibling
                 }
                 val cellVal = when {
-                    type == "s" && vText != null -> vText.toIntOrNull()?.let { sharedStrings.getOrNull(it) } ?: ""
+                    // G2-m01: Trim <v> whitespace consistently with scrubber/air-lock (e.g. `<v> 0 </v>`).
+                    type == "s" && vText != null -> vText.trim().toIntOrNull()?.let { sharedStrings.getOrNull(it) } ?: ""
                     type == "inlineStr" && isText != null -> CanonicalJson.normalizeNfc(isText)
                     vText != null -> CanonicalJson.normalizeNfc(vText)
                     else -> ""

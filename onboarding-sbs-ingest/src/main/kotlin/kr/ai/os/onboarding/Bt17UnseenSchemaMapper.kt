@@ -449,10 +449,10 @@ object Bt17UnseenSchemaMapper {
                 lineNo = lineNo,
             )
 
-            val supplyDate = Sw00ErpNormalizer.parseFlexibleDate(get("supply_date"))
-            val dueDate = Sw00ErpNormalizer.parseFlexibleDate(get("due_date"))
-            val receiptDate = Sw00ErpNormalizer.parseFlexibleDate(get("receipt_date"))
-            val paidDate = Sw00ErpNormalizer.parseFlexibleDate(get("paid_date"))
+            val supplyDate = Sw00ErpNormalizer.parseOptionalDateStrict(get("supply_date"), "bt17.supply_date@line:$lineNo")
+            val dueDate = Sw00ErpNormalizer.parseOptionalDateStrict(get("due_date"), "bt17.due_date@line:$lineNo")
+            val receiptDate = Sw00ErpNormalizer.parseOptionalDateStrict(get("receipt_date"), "bt17.receipt_date@line:$lineNo")
+            val paidDate = Sw00ErpNormalizer.parseOptionalDateStrict(get("paid_date"), "bt17.paid_date@line:$lineNo")
             val supplyAmount = get("supply_amount").takeIf { it.isNotEmpty() }?.let {
                 Sw00ErpNormalizer.parseStrictIntegerKrw(it, "supply_amount@line:$lineNo")
             }
@@ -546,8 +546,11 @@ object Bt17UnseenSchemaMapper {
  */
 class Bt17UnseenSchemaService(
     private val writerPool: HikariDataSource,
-    private val verifierKey: ByteArray? = null,
+    verifierKey: ByteArray? = null,
 ) {
+    // G2-M05: Single constructor-injected verifierKey authority (defensively copied; no method-level override).
+    private val serviceVerifierKey: ByteArray? = verifierKey?.copyOf()
+
     /**
      * Unconditionally enforces Room-1 zero-PII air-lock, tenant isolation, strict schema validation,
      * and ₩0 aggregate + per-voucher tie-out (`CG4-OB-B03` — no public `requireZeroTieOut = false` override!).
@@ -559,10 +562,9 @@ class Bt17UnseenSchemaService(
         artifact: Sw00ScrubbedArtifact,
         discoveryProvider: UnseenSchemaDiscoveryProvider,
         nowUtc: Instant = Instant.now(),
-        verifierKey: ByteArray? = this.verifierKey,
     ): Bt17MappingExecutionResult {
         // Air-lock and tenant checks run BEFORE any DB write so forged/PII artifacts never touch PG18.
-        Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact, verifierKey = verifierKey)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact, verifierKey = serviceVerifierKey)
         if (artifact.certificate.entityId != entityId) {
             throw OnboardingError(
                 "ERR_TENANT_SCOPE_MISMATCH",
@@ -571,7 +573,7 @@ class Bt17UnseenSchemaService(
         }
 
         val hygienic = try {
-            Bt17UnseenSchemaMapper.extractHygienicTabularData(artifact, verifierKey = verifierKey)
+            Bt17UnseenSchemaMapper.extractHygienicTabularData(artifact, verifierKey = serviceVerifierKey)
         } catch (ex: OnboardingError) {
             val receipt = persistQuarantine(
                 entityId = entityId,
@@ -648,7 +650,7 @@ class Bt17UnseenSchemaService(
                     artifact = artifact,
                     mapper = activeMapper,
                     hygienic = hygienic,
-                    verifierKey = verifierKey,
+                    verifierKey = serviceVerifierKey,
                 )
                 val tDr = mappedLedger.lines.fold(0L) { acc, l -> addExactKrw(acc, l.debitKrw, "bt17.totalDebit") }
                 val tCr = mappedLedger.lines.fold(0L) { acc, l -> addExactKrw(acc, l.creditKrw, "bt17.totalCredit") }
@@ -773,7 +775,7 @@ class Bt17UnseenSchemaService(
                            column_map_json, mapper_sha256, frozen_at_utc
                     FROM onboarding.bt17_discovered_mapper
                     WHERE entity_id = ? AND header_fingerprint_sha256 = ?
-                    ORDER BY frozen_at_utc DESC LIMIT 1
+                    ORDER BY frozen_at_utc DESC, mapper_id ASC LIMIT 1
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setString(1, entityId.value)

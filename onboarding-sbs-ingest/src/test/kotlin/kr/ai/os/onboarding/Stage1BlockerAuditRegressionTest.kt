@@ -370,7 +370,12 @@ class Stage1BlockerAuditRegressionTest {
                 "2026-11-12,V-M1,25100,외상매입금,V-01,0,1000000,\"+CMD|'/C calc' 홍길동 120-81-44556 8504121234561\"\r\n"
             ).toByteArray(StandardCharsets.UTF_8)
 
-        val scrubbed = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("messy_multiline.csv", messyCsv), localSalt, entityA)
+        val scrubbed = Sw00LocalPiiScrubber.scrubOffline(
+            Sw00IntakeDescriptor("messy_multiline.csv", messyCsv),
+            localSalt,
+            entityA,
+            verifierKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY,
+        )
         val outText = String(scrubbed.scrubbedBytes, StandardCharsets.UTF_8)
 
         // PII removed
@@ -393,7 +398,10 @@ class Stage1BlockerAuditRegressionTest {
         })
 
         // RFC-4180 multiline record survived intact into normalizer (exact 2 journal lines, not split on embedded CRLF!)
-        val ledger = Sw00ErpNormalizer.normalizeScrubbedArtifact(scrubbed)
+        val ledger = Sw00ErpNormalizer.normalizeScrubbedArtifact(
+            scrubbed,
+            verifierKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY,
+        )
         assertEquals(2, ledger.lines.size, "Multiline quoted CSV cell must normalize as 2 lines, not 3")
         assertEquals(1_000_000L, ledger.lines[0].debitKrw)
 
@@ -435,9 +443,10 @@ class Stage1BlockerAuditRegressionTest {
             "ERR_SW00_UNREDACTED_PII_LEAK",
             assertFailsWith<OnboardingError> {
                 Sw00LocalPiiScrubber.assertAirLockZeroPii(
-                    Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+                    Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(
                         scrubbed.copy(scrubbedBytes = smuggledBytes, certificate = forgedCert),
                     ),
+                    verifierKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY,
                 )
             }.code,
         )
@@ -448,7 +457,12 @@ class Stage1BlockerAuditRegressionTest {
             2026-11-12,V-2C,50100,상품매입,V-01,100000,0,곽우,원재료 입고
             2026-11-12,V-2C,25100,외상매입금,V-01,0,100000,곽우,원재료 외상
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
-        val scrubbed2c = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("twochar.csv", twoCharCsv), localSalt, entityA)
+        val scrubbed2c = Sw00LocalPiiScrubber.scrubOffline(
+            Sw00IntakeDescriptor("twochar.csv", twoCharCsv),
+            localSalt,
+            entityA,
+            verifierKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY,
+        )
         val smuggled2cBytes = String(scrubbed2c.scrubbedBytes, StandardCharsets.UTF_8)
             .replace("원재료 입고", "곽우 원재료 입고")
             .toByteArray(StandardCharsets.UTF_8)
@@ -476,9 +490,10 @@ class Stage1BlockerAuditRegressionTest {
             "ERR_SW00_UNREDACTED_PII_LEAK",
             assertFailsWith<OnboardingError> {
                 Sw00LocalPiiScrubber.assertAirLockZeroPii(
-                    Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+                    Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(
                         scrubbed2c.copy(scrubbedBytes = smuggled2cBytes, certificate = forged2cCert),
                     ),
+                    verifierKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY,
                 )
             }.code,
         )
@@ -488,7 +503,10 @@ class Stage1BlockerAuditRegressionTest {
         assertEquals(
             "ERR_SW00_CERT_TAMPER_DETECTED",
             assertFailsWith<OnboardingError> {
-                Sw00LocalPiiScrubber.assertAirLockZeroPii(scrubbed.copy(certificate = strippedCert))
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    scrubbed.copy(certificate = strippedCert),
+                    verifierKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY,
+                )
             }.code,
         )
     }
@@ -674,7 +692,10 @@ class Stage1BlockerAuditRegressionTest {
                 occurredOn = bizDate,
                 attributedPeriod = PeriodId("2026-11"),
                 compartmentId = "FINANCE",
-                payload = mapOf("batch_id" to "SBS-B09-01"),
+                payload = mapOf(
+                    "batch_id" to "SBS-B09-01",
+                    "manifest_sha256" to bundle.manifest.manifestSha256.removePrefix("sha256:"),
+                ),
                 queueOutboxExportKey = "SBS-B09-01-OUTBOX-KEY",
                 queueOutboxChannel = "SBS_ERP_FILE",
             ),
@@ -1071,7 +1092,10 @@ class Stage1BlockerAuditRegressionTest {
                 occurredOn = bizDate,
                 attributedPeriod = PeriodId("2026-11"),
                 compartmentId = "FINANCE",
-                payload = mapOf("batch_id" to "SBS-BL01-RACE"),
+                payload = mapOf(
+                    "batch_id" to "SBS-BL01-RACE",
+                    "manifest_sha256" to raceBundle.manifest.manifestSha256.removePrefix("sha256:"),
+                ),
                 queueOutboxExportKey = "SBS-BL01-RACE-KEY",
                 queueOutboxChannel = "SBS_ERP_FILE",
             ),
@@ -1158,7 +1182,10 @@ class Stage1BlockerAuditRegressionTest {
                 occurredOn = bizDate,
                 attributedPeriod = PeriodId("2026-11"),
                 compartmentId = "FINANCE",
-                payload = mapOf("batch_id" to "SBS-BL01-RETRY"),
+                payload = mapOf(
+                    "batch_id" to "SBS-BL01-RETRY",
+                    "manifest_sha256" to retryBundle.manifest.manifestSha256.removePrefix("sha256:"),
+                ),
                 queueOutboxExportKey = "SBS-BL01-RETRY-KEY",
                 queueOutboxChannel = "SBS_ERP_FILE",
             ),
@@ -1285,9 +1312,10 @@ class Stage1BlockerAuditRegressionTest {
                 "ERR_SW00_UNREDACTED_PII_LEAK",
                 assertFailsWith<OnboardingError>("BL-04 air-lock must reject smuggled '$p'") {
                     Sw00LocalPiiScrubber.assertAirLockZeroPii(
-                        Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+                        Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(
                             bl04Scrubbed.copy(scrubbedBytes = smuggled, certificate = forged),
                         ),
+                        verifierKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY,
                     )
                 }.code,
             )
@@ -1572,7 +1600,7 @@ class Stage1BlockerAuditRegressionTest {
             )
             val err = assertFailsWith<OnboardingError>("BLOCKER-2 air-lock must reject injected payload '$raw'") {
                 Sw00LocalPiiScrubber.assertAirLockZeroPii(
-                    Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+                    Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(
                         cleanScrubbed.copy(
                             scrubbedBytes = injectedBytes,
                             certificate = cleanScrubbed.certificate.copy(
@@ -1581,6 +1609,7 @@ class Stage1BlockerAuditRegressionTest {
                             ),
                         ),
                     ),
+                    verifierKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY,
                 )
             }
             assertEquals("ERR_SW00_UNREDACTED_PII_LEAK", err.code, "Air-lock mismatch for injected payload '$raw'")
@@ -1735,6 +1764,24 @@ class Stage1BlockerAuditRegressionTest {
         )
         // Seed entity + open period via WriteGate submit for o1 (Batch A), o2 (Batch B), o3 (Batch C).
         seedTenant(bl05Entity)
+        val bundleA = SbsTransferProtocol.exportDailyBatch(
+            batchId = "SBS-BL05-A",
+            entityId = bl05Entity,
+            businessDate = bl05BizDate,
+            erpProfile = SbsErpProfile.DOUZONE,
+            encoding = SbsFileEncoding.UTF8_BOM,
+            vouchers = sbsVouchersA,
+            masterSnapshot = bl05Master,
+        )
+        val bundleC = SbsTransferProtocol.exportDailyBatch(
+            batchId = "SBS-BL05-C",
+            entityId = bl05Entity,
+            businessDate = bl05BizDate,
+            erpProfile = SbsErpProfile.DOUZONE,
+            encoding = SbsFileEncoding.UTF8_BOM,
+            vouchers = sbsVouchersC,
+            masterSnapshot = bl05Master,
+        )
         val o1Id = assertNotNull(
             writeGate.submit(
                 SubmitBundle(
@@ -1746,7 +1793,10 @@ class Stage1BlockerAuditRegressionTest {
                     occurredOn = bl05BizDate,
                     attributedPeriod = PeriodId("2026-11"),
                     compartmentId = "FINANCE",
-                    payload = mapOf("batch_id" to "SBS-BL05-A"),
+                    payload = mapOf(
+                        "batch_id" to "SBS-BL05-A",
+                        "manifest_sha256" to bundleA.manifest.manifestSha256.removePrefix("sha256:"),
+                    ),
                     queueOutboxExportKey = "SBS-BL05-A-OUTBOX",
                     queueOutboxChannel = "SBS_ERP_FILE",
                 ),
@@ -1780,30 +1830,14 @@ class Stage1BlockerAuditRegressionTest {
                     occurredOn = bl05BizDate,
                     attributedPeriod = PeriodId("2026-11"),
                     compartmentId = "FINANCE",
-                    payload = mapOf("batch_id" to "SBS-BL05-C"),
+                    payload = mapOf(
+                        "batch_id" to "SBS-BL05-C",
+                        "manifest_sha256" to bundleC.manifest.manifestSha256.removePrefix("sha256:"),
+                    ),
                     queueOutboxExportKey = "SBS-BL05-C-OUTBOX",
                     queueOutboxChannel = "SBS_ERP_FILE",
                 ),
             ).outboxId,
-        )
-
-        val bundleA = SbsTransferProtocol.exportDailyBatch(
-            batchId = "SBS-BL05-A",
-            entityId = bl05Entity,
-            businessDate = bl05BizDate,
-            erpProfile = SbsErpProfile.DOUZONE,
-            encoding = SbsFileEncoding.UTF8_BOM,
-            vouchers = sbsVouchersA,
-            masterSnapshot = bl05Master,
-        )
-        val bundleC = SbsTransferProtocol.exportDailyBatch(
-            batchId = "SBS-BL05-C",
-            entityId = bl05Entity,
-            businessDate = bl05BizDate,
-            erpProfile = SbsErpProfile.DOUZONE,
-            encoding = SbsFileEncoding.UTF8_BOM,
-            vouchers = sbsVouchersC,
-            masterSnapshot = bl05Master,
         )
         sbsService.persistExportBundle(bundleA, outboxId = o1Id)
         sbsService.persistExportBundle(bundleC, outboxId = o3Id)
@@ -2029,7 +2063,7 @@ class Stage1BlockerAuditRegressionTest {
             )
             val err = assertFailsWith<OnboardingError>("R3 BLOCKER-2 air-lock must reject injected payload '$raw'") {
                 Sw00LocalPiiScrubber.assertAirLockZeroPii(
-                    Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+                    Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(
                         cleanArt.copy(
                             scrubbedBytes = injectedBytes,
                             certificate = cleanArt.certificate.copy(
@@ -2038,6 +2072,7 @@ class Stage1BlockerAuditRegressionTest {
                             ),
                         ),
                     ),
+                    verifierKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY,
                 )
             }
             assertEquals("ERR_SW00_UNREDACTED_PII_LEAK", err.code, "Air-lock mismatch for '$raw'")

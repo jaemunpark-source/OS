@@ -215,7 +215,7 @@ object SqlMigrationBootstrap {
     private fun loadMigrationSql(loader: Class<*>, resourcePath: String): String =
         requireNotNull(loader.getResourceAsStream(resourcePath)) {
             "Missing SQL migration resource '$resourcePath'"
-        }.bufferedReader().readText()
+        }.bufferedReader(java.nio.charset.StandardCharsets.UTF_8).use { it.readText() }
 
     private fun ensureMigrationLedgerTable(conn: Connection, schemaName: String) {
         conn.createStatement().use { st ->

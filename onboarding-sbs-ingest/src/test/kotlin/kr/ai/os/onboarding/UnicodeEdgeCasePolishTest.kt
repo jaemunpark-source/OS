@@ -145,7 +145,7 @@ class UnicodeEdgeCasePolishTest {
             )
             val err = assertFailsWith<OnboardingError>("MN-R3-01 air-lock must catch raw payload '$raw'") {
                 Sw00LocalPiiScrubber.assertAirLockZeroPii(
-                    Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+                    Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(
                         cleanArt.copy(
                             scrubbedBytes = injectedBytes,
                             certificate = cleanArt.certificate.copy(
@@ -154,6 +154,7 @@ class UnicodeEdgeCasePolishTest {
                             ),
                         ),
                     ),
+                    verifierKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY,
                 )
             }
             assertEquals("ERR_SW00_UNREDACTED_PII_LEAK", err.code)

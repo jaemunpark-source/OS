@@ -403,7 +403,7 @@ class OnboardingSbsIngestIntegrationTest {
             issuedAtUtc = csvScrubbed.certificate.issuedAtUtc,
             leakFingerprintsSealSha256 = csvScrubbed.certificate.leakFingerprintsSealSha256,
         )
-        val forgedArtifact = Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+        val forgedArtifact = Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(
             csvScrubbed.copy(
                 scrubbedBytes = tamperedBytes,
                 certificate = csvScrubbed.certificate.copy(
@@ -415,7 +415,10 @@ class OnboardingSbsIngestIntegrationTest {
         assertEquals(
             "ERR_SW00_UNREDACTED_PII_LEAK",
             assertFailsWith<OnboardingError> {
-                Sw00LocalPiiScrubber.assertAirLockZeroPii(forgedArtifact)
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    forgedArtifact,
+                    verifierKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY,
+                )
             }.code,
         )
 
@@ -991,22 +994,6 @@ class OnboardingSbsIngestIntegrationTest {
         )
 
         // 3. DOUZONE CP949_STRICT export + outbox claim + ₩1 tamper detection + 20-byte 적요 truncation clean reconcile + UTC watermark!
-        val submitRes = writeGate.submit(
-            SubmitBundle(
-                entityId = entitySbs,
-                actor = cfoActor,
-                packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
-                moduleId = "SBS_TRANSFER",
-                recordType = "sbs.daily_batch",
-                occurredOn = businessDate,
-                attributedPeriod = PeriodId("2026-12"),
-                compartmentId = "FINANCE",
-                payload = mapOf("batch_ref" to "SBS-20261205-CLEAN"),
-                queueOutboxExportKey = "SBS-20261205-CLEAN-KEY",
-                queueOutboxChannel = "SBS_ERP_FILE",
-            ),
-        )
-        val outboxClaim = assertNotNull(writeGate.outboxClaim(entitySbs, "r15-worker-1"))
         val cleanBundle = SbsTransferProtocol.exportDailyBatch(
             batchId = "SBS-20261205-CLEAN",
             entityId = entitySbs,
@@ -1017,6 +1004,25 @@ class OnboardingSbsIngestIntegrationTest {
             masterSnapshot = master,
             nowUtc = Instant.parse("2026-12-05T07:30:00Z"),
         )
+        val submitRes = writeGate.submit(
+            SubmitBundle(
+                entityId = entitySbs,
+                actor = cfoActor,
+                packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
+                moduleId = "SBS_TRANSFER",
+                recordType = "sbs.daily_batch",
+                occurredOn = businessDate,
+                attributedPeriod = PeriodId("2026-12"),
+                compartmentId = "FINANCE",
+                payload = mapOf(
+                    "batch_ref" to "SBS-20261205-CLEAN",
+                    "manifest_sha256" to cleanBundle.manifest.manifestSha256.removePrefix("sha256:"),
+                ),
+                queueOutboxExportKey = "SBS-20261205-CLEAN-KEY",
+                queueOutboxChannel = "SBS_ERP_FILE",
+            ),
+        )
+        val outboxClaim = assertNotNull(writeGate.outboxClaim(entitySbs, "r15-worker-1"))
         sbsService.persistExportBundle(cleanBundle, outboxId = submitRes.outboxId)
 
         // Verify 15-byte tag survives 20-byte CP949 truncation on EVERY voucher!
@@ -1656,7 +1662,7 @@ class OnboardingSbsIngestIntegrationTest {
             "ERR_SW00_UNREDACTED_PII_LEAK",
             assertFailsWith<OnboardingError> {
                 Sw00LocalPiiScrubber.assertAirLockZeroPii(
-                    Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+                    Sw00AirLockTestSigner.sealArtifactWithTestVerifierKey(
                         Sw00ScrubbedArtifact(
                             fileName = "forged.xml",
                             inputFormat = Sw00InputFormat.XML,
@@ -1670,6 +1676,7 @@ class OnboardingSbsIngestIntegrationTest {
                             ),
                         ),
                     ),
+                    verifierKey = Sw00AirLockTestSigner.TEST_AIRLOCK_VERIFIER_KEY,
                 )
             }.code,
         )
@@ -1947,8 +1954,11 @@ class OnboardingSbsIngestIntegrationTest {
                 occurredOn = businessDate,
                 attributedPeriod = PeriodId("2026-12"),
                 compartmentId = "FINANCE",
-                payload = mapOf("batch_ref" to "SBS-M6-HOLD"),
-                queueOutboxExportKey = "SBS-GENERIC-01-HOLD-KEY",
+                payload = mapOf(
+                    "batch_ref" to "SBS-M6-HOLD",
+                    "manifest_sha256" to genericBundle.manifest.manifestSha256.removePrefix("sha256:"),
+                ),
+                queueOutboxExportKey = "SBS-GENERIC-01-KEY",
                 queueOutboxChannel = "SBS_ERP_FILE",
             ),
         )

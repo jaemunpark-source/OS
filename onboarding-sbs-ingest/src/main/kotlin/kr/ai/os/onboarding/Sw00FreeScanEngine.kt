@@ -11,6 +11,7 @@ import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
+import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 import java.util.UUID
 import kotlin.math.abs
@@ -299,11 +300,13 @@ object Sw00FreeScanAnalyzer {
         )
     }
 
+    private val KST_ZONE: ZoneId = ZoneId.of("Asia/Seoul")
+
     fun analyze(
         artifact: Sw00ScrubbedArtifact,
         audienceRoles: Set<Sw00AudienceRole> = setOf(Sw00AudienceRole.CFO, Sw00AudienceRole.ACCOUNTING_MANAGER),
         bankStatements: List<Sw00BankStatementRow> = emptyList(),
-        asOfDate: LocalDate = LocalDate.of(2026, 12, 5),
+        asOfDate: LocalDate? = null,
         profileOverride: Sw00ErpProfile? = null,
         nowUtc: Instant = Instant.now(),
         frozenMapper: FrozenDeterministicErpMapper? = null,
@@ -313,6 +316,8 @@ object Sw00FreeScanAnalyzer {
         workflowCode: String = Firm1ShadowScopeConfig.P2P_SHADOW_WORKFLOW_CODE,
         verifierKey: ByteArray? = null,
     ): Sw00ScanResult {
+        // G2-M11: Derive default asOfDate from nowUtc in Asia/Seoul (KST) instead of hardcoded 2026-12-05.
+        val effectiveAsOfDate = asOfDate ?: nowUtc.atZone(KST_ZONE).toLocalDate()
         if (shadowScope != null) {
             Bt05ShadowScopeGate.assertSourceFileWithinShadowScope(
                 scope = shadowScope,
@@ -362,7 +367,7 @@ object Sw00FreeScanAnalyzer {
         detectWorkflow13AmendedEtaxDating(byVoucher, datesByVoucherNo, rawFindings)
 
         // --- Workflow 14: Overdue AR aging (>0 days past dueDate with unpaid receivable) ---
-        detectWorkflow14OverdueAr(ledger.lines, datesByVoucherNo, asOfDate, rawFindings)
+        detectWorkflow14OverdueAr(ledger.lines, datesByVoucherNo, effectiveAsOfDate, rawFindings)
 
         // --- Workflow 15: Early AP payout (>=7 days before dueDate without discount) ---
         detectWorkflow15EarlyApPayout(ledger.lines, datesByVoucherNo, rawFindings)
@@ -374,7 +379,7 @@ object Sw00FreeScanAnalyzer {
         detectWorkflow22MissingEvidence(ledger.lines, datesByVoucherNo, rawFindings)
 
         // --- Workflow 29: 하도급법 §13 60-day payment cap breach ---
-        detectWorkflow29Subcontract60d(ledger.lines, datesByVoucherNo, asOfDate, rawFindings)
+        detectWorkflow29Subcontract60d(ledger.lines, datesByVoucherNo, effectiveAsOfDate, rawFindings)
 
         // --- Workflow 32: Corporate card traps (weekend/holiday, late-night, golf/bar, same-day split billing) ---
         detectWorkflow32CorpCardAnomalies(ledger.lines, datesByVoucherNo, rawFindings)
@@ -1259,8 +1264,10 @@ class Sw00FreeScanService(
     private val shadowScope: Firm1ShadowScopeConfig? = null,
     private val executionMode: Sw00ExecutionMode = Sw00ExecutionMode.FIRM1_SHADOW_SCOPED,
     private val writeGate: WriteGate = WriteGate(writerPool),
-    private val verifierKey: ByteArray? = null,
+    verifierKey: ByteArray? = null,
 ) {
+    // G2-M05: Single constructor-injected verifierKey authority (defensively copied; no method-level override).
+    private val serviceVerifierKey: ByteArray? = verifierKey?.copyOf()
     init {
         // CG4-OB-B01: Fail closed by default — never silently skip BT-05 shadow scope via `shadowScope = null`!
         if (executionMode == Sw00ExecutionMode.FIRM1_SHADOW_SCOPED && shadowScope == null) {
@@ -1288,7 +1295,7 @@ class Sw00FreeScanService(
         actor: ActorRef,
         audienceRoles: Set<Sw00AudienceRole> = setOf(Sw00AudienceRole.CFO, Sw00AudienceRole.ACCOUNTING_MANAGER),
         bankStatements: List<Sw00BankStatementRow> = emptyList(),
-        asOfDate: LocalDate = LocalDate.of(2026, 12, 5),
+        asOfDate: LocalDate? = null,
         profileOverride: Sw00ErpProfile? = null,
         nowUtc: Instant = Instant.now(),
         frozenMapper: FrozenDeterministicErpMapper? = null,
@@ -1297,7 +1304,6 @@ class Sw00FreeScanService(
         requestLane5aLiveAutoPost: Boolean = false,
         requestStaffAi: Boolean = false,
         requestDailyDoubleApproval: Boolean = false,
-        verifierKey: ByteArray? = this.verifierKey,
     ): Sw00ScanResult {
         // Unconditionally enforce BT-05 disabled branches across ALL execution modes before touching DB.
         if (requestLane5aLiveAutoPost) {
@@ -1344,12 +1350,12 @@ class Sw00FreeScanService(
         }
         // Air-lock artifact + bank statements and verify BT-05 journal lines in-memory BEFORE opening any DB tx!
         Sw00LocalPiiScrubber.assertZeroRawPiiInBankStatements(bankStatements)
-        Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact, verifierKey = verifierKey)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact, verifierKey = serviceVerifierKey)
         if (shadowScope != null) {
             val preLedger = if (frozenMapper != null) {
-                Bt17UnseenSchemaMapper.applyFrozenMapper(artifact, frozenMapper, verifierKey = verifierKey)
+                Bt17UnseenSchemaMapper.applyFrozenMapper(artifact, frozenMapper, verifierKey = serviceVerifierKey)
             } else {
-                Sw00ErpNormalizer.normalizeScrubbedArtifact(artifact, profileOverride, verifierKey = verifierKey)
+                Sw00ErpNormalizer.normalizeScrubbedArtifact(artifact, profileOverride, verifierKey = serviceVerifierKey)
             }
             Bt05ShadowScopeGate.assertJournalLinesWithinShadowScope(shadowScope, preLedger.lines)
         }
@@ -1391,7 +1397,7 @@ class Sw00FreeScanService(
                 resolvedClusterKeys = effectiveResolvedKeys,
                 shadowScope = shadowScope,
                 workflowCode = workflowCode,
-                verifierKey = verifierKey,
+                verifierKey = serviceVerifierKey,
             )
 
             val exec = tx.moduleExecutor()
