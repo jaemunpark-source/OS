@@ -450,39 +450,6 @@ object Layer1FixedAssetOffSwitchGuard {
         }
     }
 
-    /**
-     * In-transaction `FA-01` verification for `WriteGate.submitWithTx` pre-commit hooks.
-     * Serializes with `WriteGate.withEntityChainTx` (`appendEntitlementModuleVersion`) via the
-     * shared `t3.entity_chain_head FOR UPDATE` lock held across the entire commit transaction.
-     */
-    fun assertFixedAssetsEntitledLive(exec: ModuleTxExecutor, entityId: EntityId) {
-        val row = exec.queryReadOnly(
-            sql = """
-                SELECT activation_state, eval_passed, eval_rung
-                FROM public.entitlement_module
-                WHERE entity_id = ? AND module_id = ? AND valid_to_seq IS NULL
-                ORDER BY valid_from_seq DESC LIMIT 1
-            """.trimIndent(),
-            binder = { ps ->
-                ps.setString(1, entityId.value)
-                ps.setString(2, Layer1AccountingModule.MOD_FA01_FIXED_ASSETS)
-            },
-            mapper = { rs ->
-                if (!rs.next()) {
-                    null
-                } else {
-                    Triple(
-                        rs.getString("activation_state"),
-                        rs.getBoolean("eval_passed"),
-                        rs.getString("eval_rung"),
-                    )
-                }
-            },
-        ) ?: throwDisabledRefusal(entityId, "not provisioned")
-
-        verifyEntitlementValues(entityId, row.first, row.second, row.third)
-    }
-
     private fun verifyEntitlementValues(
         entityId: EntityId,
         activationState: String?,
@@ -1068,130 +1035,146 @@ class KoreanAccountingCoreService(
         var apLegId: UUID? = null
         var persistedInvoiceId: UUID? = null
 
-        val res = writeGate.submitWithTx(
-            SubmitBundle(
-                bundleId = bundleId,
-                entityId = entityId,
-                actor = actor,
-                packId = Layer1AccountingModule.PACK_ID_FINANCE,
-                moduleId = Layer1AccountingModule.MOD_FN01_AP,
-                recordType = "fin.ap_wolhap_consolidated",
-                recordId = consolidatedRecordId,
-                occurredOn = consolidationDate,
-                attributedPeriod = attributedPeriod,
-                compartmentId = compartmentId,
-                uiLaneLabel = "5C",
-                payload = mapOf(
-                    "counterparty_id" to counterpartyId,
-                    "contract_id" to contractId,
-                    "delivery_count" to deliveryRecordIds.size,
-                    "supply_krw" to consolidatedSupplyKrw,
-                    "vat_krw" to vatKrw,
-                    "total_payable_krw" to totalPayable,
-                ),
-                legs = listOf(
-                    LedgerLegInput(
-                        compartmentId = compartmentId,
-                        accountOrBinId = expenseAccountId,
-                        amount = MinorAmount(consolidatedSupplyKrw, "KRW", 0),
-                        partyId = counterpartyId,
-                        orderOrProjectId = contractId,
-                    ),
-                    LedgerLegInput(
-                        compartmentId = compartmentId,
-                        accountOrBinId = KoreanAccounts.VAT_INPUT,
-                        amount = MinorAmount(vatKrw, "KRW", 0),
-                        partyId = counterpartyId,
-                        orderOrProjectId = contractId,
-                    ),
-                    LedgerLegInput(
-                        compartmentId = compartmentId,
-                        accountOrBinId = KoreanAccounts.AP_TRADE,
-                        amount = MinorAmount(-totalPayable, "KRW", 0),
-                        partyId = counterpartyId,
-                        orderOrProjectId = contractId,
-                    ),
-                ),
-                nowUtc = nowUtc,
-            ),
-        ) { tx, eventId ->
-            val exec = tx.moduleExecutor()
-            if (touchesFixedAssets) {
-                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(exec, entityId)
-            }
-            Layer1PeriodLockGuard.assertPeriodWritableInTx(exec, entityId, "STATUTORY", attributedPeriod, actor)
-            val seq = lookupEventRecordedSeq(exec, entityId, attributedPeriod, eventId)
-            val actId = lookupAuthorityActId(exec, entityId, attributedPeriod, eventId)
-            val recordedAtUtc = Layer1PeriodLockGuard.lookupEventRecordedAt(exec, entityId, attributedPeriod, eventId)
-
-            JeongyeolAndSplittingGuard.assertAuthorityAndNoSplitting(
-                exec = exec,
-                req = JeongyeolCheckRequest(
+        var faLockConn: Connection? = null
+        val res = try {
+            writeGate.submitWithTx(
+                SubmitBundle(
+                    bundleId = bundleId,
                     entityId = entityId,
                     actor = actor,
                     packId = Layer1AccountingModule.PACK_ID_FINANCE,
+                    moduleId = Layer1AccountingModule.MOD_FN01_AP,
                     recordType = "fin.ap_wolhap_consolidated",
-                    amount = MinorAmount(totalPayable, "KRW", 0),
-                    functionalKrwAmount = totalPayable,
-                    counterpartyId = counterpartyId,
-                    contractId = contractId,
-                    makerPersonTokenId = makerPersonTokenId,
-                    makerPrincipalKeyId = makerPrincipalKeyId,
-                    nowUtc = recordedAtUtc,
-                ),
-            )
-            JeongyeolAndSplittingGuard.recordCounterpartyContractSpendInTx(
-                exec = exec,
-                entityId = entityId,
-                counterpartyId = counterpartyId,
-                contractId = contractId,
-                recordType = "fin.ap_wolhap_consolidated",
-                functionalKrwAmount = totalPayable,
-                recordedAtUtc = recordedAtUtc,
-                eventId = eventId,
-                stagedProposalId = null,
-                actorSeatId = actor.seatId,
-                authorityActId = actId,
-            )
-
-            for (delivId in deliveryRecordIds) {
-                tx.insertRecordLink(
-                    recordedSeq = seq,
+                    recordId = consolidatedRecordId,
                     occurredOn = consolidationDate,
                     attributedPeriod = attributedPeriod,
-                    eventId = eventId,
-                    fromRecordType = "fin.ap_wolhap_consolidated",
-                    fromRecordId = consolidatedRecordId,
-                    toRecordType = "inv.physical_receipt",
-                    toRecordId = delivId,
-                    linkKind = "MONTHLY_CONSOLIDATION_WOLHAP",
                     compartmentId = compartmentId,
+                    uiLaneLabel = "5C",
+                    payload = mapOf(
+                        "counterparty_id" to counterpartyId,
+                        "contract_id" to contractId,
+                        "delivery_count" to deliveryRecordIds.size,
+                        "supply_krw" to consolidatedSupplyKrw,
+                        "vat_krw" to vatKrw,
+                        "total_payable_krw" to totalPayable,
+                    ),
+                    legs = listOf(
+                        LedgerLegInput(
+                            compartmentId = compartmentId,
+                            accountOrBinId = expenseAccountId,
+                            amount = MinorAmount(consolidatedSupplyKrw, "KRW", 0),
+                            partyId = counterpartyId,
+                            orderOrProjectId = contractId,
+                        ),
+                        LedgerLegInput(
+                            compartmentId = compartmentId,
+                            accountOrBinId = KoreanAccounts.VAT_INPUT,
+                            amount = MinorAmount(vatKrw, "KRW", 0),
+                            partyId = counterpartyId,
+                            orderOrProjectId = contractId,
+                        ),
+                        LedgerLegInput(
+                            compartmentId = compartmentId,
+                            accountOrBinId = KoreanAccounts.AP_TRADE,
+                            amount = MinorAmount(-totalPayable, "KRW", 0),
+                            partyId = counterpartyId,
+                            orderOrProjectId = contractId,
+                        ),
+                    ),
+                    nowUtc = nowUtc,
+                ),
+            ) { tx, eventId ->
+                val exec = tx.moduleExecutor()
+                if (touchesFixedAssets) {
+                    val lockConn = writerPool.connection
+                    faLockConn = lockConn
+                    lockConn.autoCommit = false
+                    Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(lockConn, entityId, lockRowInTx = true)
+                }
+                Layer1PeriodLockGuard.assertPeriodWritableInTx(exec, entityId, "STATUTORY", attributedPeriod, actor)
+                val seq = lookupEventRecordedSeq(exec, entityId, attributedPeriod, eventId)
+                val actId = lookupAuthorityActId(exec, entityId, attributedPeriod, eventId)
+                val recordedAtUtc = Layer1PeriodLockGuard.lookupEventRecordedAt(exec, entityId, attributedPeriod, eventId)
+
+                JeongyeolAndSplittingGuard.assertAuthorityAndNoSplitting(
+                    exec = exec,
+                    req = JeongyeolCheckRequest(
+                        entityId = entityId,
+                        actor = actor,
+                        packId = Layer1AccountingModule.PACK_ID_FINANCE,
+                        recordType = "fin.ap_wolhap_consolidated",
+                        amount = MinorAmount(totalPayable, "KRW", 0),
+                        functionalKrwAmount = totalPayable,
+                        counterpartyId = counterpartyId,
+                        contractId = contractId,
+                        makerPersonTokenId = makerPersonTokenId,
+                        makerPrincipalKeyId = makerPrincipalKeyId,
+                        nowUtc = recordedAtUtc,
+                    ),
+                )
+                JeongyeolAndSplittingGuard.recordCounterpartyContractSpendInTx(
+                    exec = exec,
+                    entityId = entityId,
+                    counterpartyId = counterpartyId,
+                    contractId = contractId,
+                    recordType = "fin.ap_wolhap_consolidated",
+                    functionalKrwAmount = totalPayable,
+                    recordedAtUtc = recordedAtUtc,
+                    eventId = eventId,
+                    stagedProposalId = null,
+                    actorSeatId = actor.seatId,
                     authorityActId = actId,
                 )
+
+                for (delivId in deliveryRecordIds) {
+                    tx.insertRecordLink(
+                        recordedSeq = seq,
+                        occurredOn = consolidationDate,
+                        attributedPeriod = attributedPeriod,
+                        eventId = eventId,
+                        fromRecordType = "fin.ap_wolhap_consolidated",
+                        fromRecordId = consolidatedRecordId,
+                        toRecordType = "inv.physical_receipt",
+                        toRecordId = delivId,
+                        linkKind = "MONTHLY_CONSOLIDATION_WOLHAP",
+                        compartmentId = compartmentId,
+                        authorityActId = actId,
+                    )
+                }
+                exec.executeModuleOwnedWrite(
+                    allowedSchema = "l1_acct",
+                    sql = """
+                        INSERT INTO l1_acct.vat_invoice_registry
+                            (invoice_id, entity_id, attributed_period, vat_quarter, direction, tax_kind,
+                             counterparty_id, write_date, supply_amount_krw, vat_amount_krw, nts_state, event_id, authority_act_id)
+                        VALUES (?,?,?,?,'PURCHASE_INPUT','TAXABLE_10',?,?,?,?,'TRANSMITTED_NTS',?,?)
+                    """.trimIndent(),
+                    binder = { ps ->
+                        ps.setObject(1, generatedInvoiceId)
+                        ps.setString(2, entityId.value)
+                        ps.setString(3, attributedPeriod.value)
+                        ps.setString(4, KoreanHolidayCalendar.vatQuarterLabel(consolidationDate))
+                        ps.setString(5, counterpartyId)
+                        ps.setObject(6, consolidationDate)
+                        ps.setLong(7, consolidatedSupplyKrw)
+                        ps.setLong(8, vatKrw)
+                        ps.setObject(9, eventId)
+                        ps.setObject(10, actId)
+                    },
+                )
+                persistedInvoiceId = generatedInvoiceId
+                apLegId = lookupLegIdForAccount(exec, entityId, attributedPeriod, eventId, KoreanAccounts.AP_TRADE)
             }
-            exec.executeModuleOwnedWrite(
-                allowedSchema = "l1_acct",
-                sql = """
-                    INSERT INTO l1_acct.vat_invoice_registry
-                        (invoice_id, entity_id, attributed_period, vat_quarter, direction, tax_kind,
-                         counterparty_id, write_date, supply_amount_krw, vat_amount_krw, nts_state, event_id, authority_act_id)
-                    VALUES (?,?,?,?,'PURCHASE_INPUT','TAXABLE_10',?,?,?,?,'TRANSMITTED_NTS',?,?)
-                """.trimIndent(),
-                binder = { ps ->
-                    ps.setObject(1, generatedInvoiceId)
-                    ps.setString(2, entityId.value)
-                    ps.setString(3, attributedPeriod.value)
-                    ps.setString(4, KoreanHolidayCalendar.vatQuarterLabel(consolidationDate))
-                    ps.setString(5, counterpartyId)
-                    ps.setObject(6, consolidationDate)
-                    ps.setLong(7, consolidatedSupplyKrw)
-                    ps.setLong(8, vatKrw)
-                    ps.setObject(9, eventId)
-                    ps.setObject(10, actId)
-                },
-            )
-            persistedInvoiceId = generatedInvoiceId
-            apLegId = lookupLegIdForAccount(exec, entityId, attributedPeriod, eventId, KoreanAccounts.AP_TRADE)
+        } finally {
+            faLockConn?.let { lockConn ->
+                try {
+                    if (!lockConn.autoCommit) {
+                        lockConn.rollback()
+                    }
+                } finally {
+                    lockConn.close()
+                }
+            }
         }
 
         val eventId = res.eventId!!

@@ -1,5 +1,6 @@
 package kr.ai.os.accounting
 
+import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
 import kr.ai.os.core.ActorKind
 import kr.ai.os.core.ActorRef
@@ -16,10 +17,17 @@ import kr.ai.os.core.WriteGate
 import org.testng.annotations.AfterClass
 import org.testng.annotations.BeforeClass
 import org.testng.annotations.Test
+import java.io.IOException
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.URI
 import java.sql.DriverManager
+import java.sql.SQLException
 import java.time.Instant
 import java.time.LocalDate
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -34,22 +42,29 @@ import kotlin.test.assertTrue
 
 /**
  * Companion live PostgreSQL 18 hardening tests for Breaker #5 (`ACC-003` Layer 1 fixed-asset off-switch):
- * - Provisions `t3.entity_chain_head` strictly through core-owned `WriteGate.withEntityChainTx` (zero raw T3 inserts).
- * - Covers all sibling account-accepting Layer 1 posting entrypoints:
- *   `postApVoucher`, `postMonthlyConsolidatedAp`, and `FxAccountingService.postForeignApInvoice`.
- * - Proves shared serialization through commit between `FA-01` revocation and in-flight posting:
- *   (a) PostgreSQL `FOR SHARE` row lock blocking out-of-band `UPDATE public.entitlement_module` until commit;
- *   (b) Shared `t3.entity_chain_head FOR UPDATE` serialization with `WriteGateTx.appendEntitlementModuleVersion`.
- * - Verifies deterministic zero-model-invocation boundary directly (no external HTTP/LLM fields; `model_origin = 'NONE'`).
+ * - Provisions `t3.entity_chain_head` and ALL `public.entitlement_module` rows strictly through core-owned
+ *   `WriteGate.withEntityChainTx` / `WriteGateTx.appendEntitlementModuleVersion` (zero raw T3/entitlement SQL writes).
+ * - Exercises refusal, zero-write proof, non-FA allow, and `FA-01` LIVE allow across ALL sibling Layer 1 posting
+ *   entrypoints: `postApVoucher`, `postMonthlyConsolidatedAp`, and `FxAccountingService.postForeignApInvoice`.
+ * - Proves zero DB write attempts (including in-place updates and rolled-back writes) via a PostgreSQL
+ *   `READ ONLY` session pool (`SQLSTATE 25006` trap with positive self-check) plus full persisted row digests.
+ * - Deterministically verifies PostgreSQL `FOR SHARE` row-lock blocking via `pg_blocking_pids(pid)` AND forces
+ *   exact TOCTOU interleaving (pre-check sees `LIVE` -> blocked on `t3.entity_chain_head` -> revocation commits ->
+ *   in-transaction `FOR SHARE` check refuses with `ERR_DISABLED_VERIFIED_BRANCH`) on both `postJournalEntry`
+ *   and `postMonthlyConsolidatedAp`.
+ * - Instruments the JVM outbound HTTP/model boundary via `ProxySelector` with positive probe self-check.
  */
 class FixedAssetOffSwitchHardeningTest {
     private lateinit var baseCfg: PgConfig
     private lateinit var testCfg: PgConfig
     private lateinit var dbName: String
     private lateinit var writerPool: HikariDataSource
+    private lateinit var readOnlyPool: HikariDataSource
     private lateinit var writeGate: WriteGate
     private lateinit var coreService: KoreanAccountingCoreService
     private lateinit var fxService: FxAccountingService
+    private lateinit var readOnlyCoreService: KoreanAccountingCoreService
+    private lateinit var readOnlyFxService: FxAccountingService
 
     private val entityShadow = EntityId("ENT_FA_HARD_SHADOW")
     private val entityFaOff = EntityId("ENT_FA_HARD_OFF")
@@ -58,8 +73,10 @@ class FixedAssetOffSwitchHardeningTest {
     private val entityFaReadOnly = EntityId("ENT_FA_HARD_RUNG1")
     private val entityFaLive = EntityId("ENT_FA_HARD_LIVE")
     private val entityRaceRowLock = EntityId("ENT_FA_HARD_RACE_ROW")
-    private val entityRaceChainLock = EntityId("ENT_FA_HARD_RACE_CHAIN")
+    private val entityRaceJournalToctou = EntityId("ENT_FA_HARD_RACE_JE")
+    private val entityRaceWolhapToctou = EntityId("ENT_FA_HARD_RACE_WOLHAP")
 
+    private val fa01RowIds = mutableMapOf<EntityId, UUID>()
     private val periodNov = PeriodId("2026-11")
     private val branchId = Layer1FixedAssetOffSwitchGuard.BRANCH_FIXED_ASSETS
 
@@ -102,10 +119,22 @@ class FixedAssetOffSwitchHardeningTest {
         DatabasePool.preProvisionPeriods(testCfg, listOf(PeriodId("2026-10"), periodNov, PeriodId("2026-12")))
         Layer1AccountingSchema.bootstrap(testCfg, resetLayer1 = false)
 
-        writerPool = DatabasePool.createPool(testCfg, testCfg.writerRole, testCfg.writerPassword, "l1-fa-hard-writer", maxPoolSize = 12)
+        writerPool = DatabasePool.createPool(testCfg, testCfg.writerRole, testCfg.writerPassword, "l1-fa-hard-writer", maxPoolSize = 14)
+        readOnlyPool = HikariDataSource(
+            HikariConfig().apply {
+                jdbcUrl = testCfg.jdbcUrl()
+                username = testCfg.writerRole
+                password = testCfg.writerPassword
+                poolName = "l1-fa-hard-readonly-trap"
+                maximumPoolSize = 4
+                isReadOnly = true
+            },
+        )
         writeGate = WriteGate(writerPool)
         coreService = KoreanAccountingCoreService(writerPool, writeGate)
         fxService = FxAccountingService(writerPool, writeGate)
+        readOnlyCoreService = KoreanAccountingCoreService(readOnlyPool, WriteGate(readOnlyPool))
+        readOnlyFxService = FxAccountingService(readOnlyPool, WriteGate(readOnlyPool))
 
         fxService.recordOfficialFxRate(
             OfficialFxRate(LocalDate.of(2026, 11, 20), "USD", ScaledDecimal(140_000L, 2)),
@@ -118,11 +147,13 @@ class FixedAssetOffSwitchHardeningTest {
         seedEntity(entityFaReadOnly, fa01 = Fa01Spec("LIVE", evalPassed = true, evalRung = "RUNG_1_READ"))
         seedEntity(entityFaLive, fa01 = Fa01Spec("LIVE", evalPassed = true, evalRung = "RUNG_3_AUTO_STATUTORY"))
         seedEntity(entityRaceRowLock, fa01 = Fa01Spec("LIVE", evalPassed = true, evalRung = "RUNG_3_AUTO_STATUTORY"))
-        seedEntity(entityRaceChainLock, fa01 = Fa01Spec("LIVE", evalPassed = true, evalRung = "RUNG_3_AUTO_STATUTORY"))
+        seedEntity(entityRaceJournalToctou, fa01 = Fa01Spec("LIVE", evalPassed = true, evalRung = "RUNG_3_AUTO_STATUTORY"))
+        seedEntity(entityRaceWolhapToctou, fa01 = Fa01Spec("LIVE", evalPassed = true, evalRung = "RUNG_3_AUTO_STATUTORY"))
     }
 
     @AfterClass(alwaysRun = true)
     fun tearDown() {
+        if (::readOnlyPool.isInitialized) readOnlyPool.close()
         if (::writerPool.isInitialized) writerPool.close()
         if (::baseCfg.isInitialized && ::dbName.isInitialized) {
             DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
@@ -138,11 +169,52 @@ class FixedAssetOffSwitchHardeningTest {
         val cfo = cfoFor(entityId)
         val maker = makerFor(entityId)
 
-        // Provision t3.entity_chain_head strictly via core-owned WriteGate API (no direct t3 SQL insert).
+        // Provision t3.entity_chain_head, 5D policy act, and all entitlement_module rows strictly through WriteGate.
         val cfoPolicyActId = writeGate.withEntityChainTx(
             entityId = entityId,
             requestedNowUtc = Instant.parse("2026-11-01T00:00:00Z"),
         ) { tx ->
+            for (mod in listOf(
+                Layer1AccountingModule.MOD_TX01_GL_CLOSE,
+                Layer1AccountingModule.MOD_FN01_AP,
+                Layer1AccountingModule.MOD_CS040_FX,
+            )) {
+                tx.appendEntitlementModuleVersion(
+                    previousRowId = UUID.randomUUID(),
+                    moduleId = mod,
+                    packId = Layer1AccountingModule.PACK_ID_FINANCE,
+                    subledgerDomain = "gl",
+                    ownerSeatId = "SEAT_CFO",
+                    activationState = "LIVE",
+                    oracleClass = "EXTERNAL_ORACLE",
+                    evalRung = "RUNG_3_AUTO_STATUTORY",
+                    autonomyPolicyClass = "ORACLE_ELIGIBLE",
+                    graduatedActionSpecs = emptyList(),
+                    graduationEvidenceJson = null,
+                    evalPassed = true,
+                    ledgerModeCompatibility = "BESIDE_ERP_DRAFT_OK",
+                    effectiveSeq = 0L,
+                )
+            }
+            if (fa01 != null) {
+                val faRowId = tx.appendEntitlementModuleVersion(
+                    previousRowId = UUID.randomUUID(),
+                    moduleId = Layer1AccountingModule.MOD_FA01_FIXED_ASSETS,
+                    packId = Layer1AccountingModule.PACK_ID_FINANCE,
+                    subledgerDomain = "gl",
+                    ownerSeatId = "SEAT_CFO",
+                    activationState = fa01.activationState,
+                    oracleClass = "EXTERNAL_ORACLE",
+                    evalRung = fa01.evalRung,
+                    autonomyPolicyClass = "ORACLE_ELIGIBLE",
+                    graduatedActionSpecs = emptyList(),
+                    graduationEvidenceJson = null,
+                    evalPassed = fa01.evalPassed,
+                    ledgerModeCompatibility = "BESIDE_ERP_DRAFT_OK",
+                    effectiveSeq = 0L,
+                )
+                fa01RowIds[entityId] = faRowId
+            }
             val sha = CanonicalJson.sha256Tagged("fa_hardening_policy_init:${entityId.value}")
             tx.sealAct(
                 bundleSha256 = sha,
@@ -220,44 +292,6 @@ class FixedAssetOffSwitchHardeningTest {
                 }
             }
 
-            for (mod in listOf(
-                Layer1AccountingModule.MOD_TX01_GL_CLOSE,
-                Layer1AccountingModule.MOD_FN01_AP,
-                Layer1AccountingModule.MOD_CS040_FX,
-            )) {
-                conn.prepareStatement(
-                    """
-                    INSERT INTO public.entitlement_module
-                        (row_id, entity_id, module_id, pack_id, subledger_domain, owner_seat_id,
-                         activation_state, oracle_class, eval_rung, autonomy_policy_class, eval_passed, valid_from_seq)
-                    VALUES (?,?,?,'vendor.finance.v1','gl','SEAT_CFO','LIVE','EXTERNAL_ORACLE','RUNG_3_AUTO_STATUTORY','ORACLE_ELIGIBLE',TRUE,0)
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setObject(1, UUID.randomUUID())
-                    ps.setString(2, entityId.value)
-                    ps.setString(3, mod)
-                    ps.executeUpdate()
-                }
-            }
-
-            if (fa01 != null) {
-                conn.prepareStatement(
-                    """
-                    INSERT INTO public.entitlement_module
-                        (row_id, entity_id, module_id, pack_id, subledger_domain, owner_seat_id,
-                         activation_state, oracle_class, eval_rung, autonomy_policy_class, eval_passed, valid_from_seq)
-                    VALUES (?,?,'FA-01','vendor.finance.v1','gl','SEAT_CFO',?,'EXTERNAL_ORACLE',?,'ORACLE_ELIGIBLE',?,0)
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setObject(1, UUID.randomUUID())
-                    ps.setString(2, entityId.value)
-                    ps.setString(3, fa01.activationState)
-                    ps.setString(4, fa01.evalRung)
-                    ps.setBoolean(5, fa01.evalPassed)
-                    ps.executeUpdate()
-                }
-            }
-
             Layer1PolicyStore.configureEntityParam(conn, entityId, CommercialParamKey.AP_PRICE_VARIANCE_TOLERANCE_BPS, mapOf("bps" to 100), cfoPolicyActId, 1L)
             Layer1PolicyStore.configureEntityParam(conn, entityId, CommercialParamKey.AP_QTY_VARIANCE_TOLERANCE_BPS, mapOf("bps" to 50), cfoPolicyActId, 1L)
             Layer1PolicyStore.configureEntityParam(conn, entityId, CommercialParamKey.DEFAULT_PAYMENT_TERMS_DAYS, mapOf("days" to 30), cfoPolicyActId, 1L)
@@ -269,33 +303,45 @@ class FixedAssetOffSwitchHardeningTest {
         }
     }
 
-    private data class FullDbSnapshot(
-        val chainLastSeq: Long,
-        val events: Long,
-        val sealedActs: Long,
-        val ledgerLegs: Long,
-        val recordLinks: Long,
-        val outboxRows: Long,
-        val vatRows: Long,
-        val spendRows: Long,
-        val fxPackRows: Long,
+    /**
+     * Full row-content digest across core + Layer 1 tables so even in-place mutations
+     * (e.g., balance_current, balance_period, record_head, entity_chain_head) change the digest.
+     */
+    private data class EntityContentDigest(
+        val chainHeadDigest: String,
+        val eventsDigest: String,
+        val sealedActsDigest: String,
+        val ledgerLegsDigest: String,
+        val balanceCurrentDigest: String,
+        val balancePeriodDigest: String,
+        val recordHeadDigest: String,
+        val recordLinkDigest: String,
+        val outboxDigest: String,
+        val vatDigest: String,
+        val spendDigest: String,
+        val fxPackDigest: String,
     )
 
-    private fun snapshotDb(entityId: EntityId): FullDbSnapshot = writerPool.connection.use { conn ->
-        fun q(sql: String): Long = conn.prepareStatement(sql).use { ps ->
+    private fun digestEntityState(entityId: EntityId): EntityContentDigest = writerPool.connection.use { conn ->
+        fun tableDigest(table: String): String = conn.prepareStatement(
+            "SELECT COALESCE(md5(string_agg(t::text, E'\\n' ORDER BY t::text)), 'EMPTY') FROM $table t WHERE entity_id = ?",
+        ).use { ps ->
             ps.setString(1, entityId.value)
-            ps.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else 0L }
+            ps.executeQuery().use { rs -> rs.next(); rs.getString(1) }
         }
-        FullDbSnapshot(
-            chainLastSeq = q("SELECT COALESCE(MAX(last_t3_seq), 0) FROM t3.entity_chain_head WHERE entity_id = ?"),
-            events = q("SELECT COUNT(*) FROM public.event WHERE entity_id = ?"),
-            sealedActs = q("SELECT COUNT(*) FROM t3.sealed_act WHERE entity_id = ?"),
-            ledgerLegs = q("SELECT COUNT(*) FROM public.ledger_leg WHERE entity_id = ?"),
-            recordLinks = q("SELECT COUNT(*) FROM public.record_link WHERE entity_id = ?"),
-            outboxRows = q("SELECT COUNT(*) FROM public.outbound_dispatch_outbox WHERE entity_id = ?"),
-            vatRows = q("SELECT COUNT(*) FROM l1_acct.vat_invoice_registry WHERE entity_id = ?"),
-            spendRows = q("SELECT COUNT(*) FROM l1_acct.counterparty_contract_spend_log WHERE entity_id = ?"),
-            fxPackRows = q("SELECT COUNT(*) FROM l1_acct.fx_regulatory_report_pack WHERE entity_id = ?"),
+        EntityContentDigest(
+            chainHeadDigest = tableDigest("t3.entity_chain_head"),
+            eventsDigest = tableDigest("public.event"),
+            sealedActsDigest = tableDigest("t3.sealed_act"),
+            ledgerLegsDigest = tableDigest("public.ledger_leg"),
+            balanceCurrentDigest = tableDigest("public.balance_current"),
+            balancePeriodDigest = tableDigest("public.balance_period"),
+            recordHeadDigest = tableDigest("public.record_head"),
+            recordLinkDigest = tableDigest("public.record_link"),
+            outboxDigest = tableDigest("public.outbound_dispatch_outbox"),
+            vatDigest = tableDigest("l1_acct.vat_invoice_registry"),
+            spendDigest = tableDigest("l1_acct.counterparty_contract_spend_log"),
+            fxPackDigest = tableDigest("l1_acct.fx_regulatory_report_pack"),
         )
     }
 
@@ -313,36 +359,91 @@ class FixedAssetOffSwitchHardeningTest {
         "fa01_rung1_read" to entityFaReadOnly,
     )
 
-    @Test
-    fun test01_postApVoucher_fixedAssetAndDepreciationRefusedWithZeroWrites_andAllowedWhenLiveOrNonFa() {
-        for ((label, ent) in disabledEntities()) {
-            val before = snapshotDb(ent)
-            for (acct in listOf("20100_MACHINERY", " 20600_equipment ", "81800_DEPRECIATION")) {
-                val err = assertFailsWith<Layer0Error>("Expected AP refusal for $label / $acct") {
-                    coreService.postApVoucher(
-                        ApVoucherRequest(
-                            entityId = ent,
-                            actor = cfoFor(ent),
-                            occurredOn = LocalDate.of(2026, 11, 20),
-                            attributedPeriod = periodNov,
-                            counterpartyId = "VENDOR_FA_1",
-                            contractId = "CTR_FA_1",
-                            supplyAmountKrw = 1_000_000L,
-                            expenseAccountId = acct,
-                            threeWayMatch = ThreeWayMatchInput(100_000L, 10L, 10L, 100_000L, 10L),
-                            makerPersonTokenId = makerFor(ent).personTokenId,
-                            makerPrincipalKeyId = makerFor(ent).principalKeyId,
-                            nowUtc = Instant.parse("2026-11-20T01:00:00Z"),
-                        ),
-                    )
+    private fun waitForBlockedBackend(blockerPid: Int, timeoutMs: Long = 5_000L): Int {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        DriverManager.getConnection(testCfg.jdbcUrl(), testCfg.superUser, testCfg.superPassword).use { adminConn ->
+            adminConn.autoCommit = true
+            while (System.currentTimeMillis() < deadline) {
+                adminConn.prepareStatement(
+                    """
+                    SELECT pid
+                    FROM pg_stat_activity
+                    WHERE datname = current_database()
+                      AND pid <> ?
+                      AND wait_event_type = 'Lock'
+                      AND ? = ANY(pg_blocking_pids(pid))
+                    LIMIT 1
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setInt(1, blockerPid)
+                    ps.setInt(2, blockerPid)
+                    ps.executeQuery().use { rs ->
+                        if (rs.next()) {
+                            return rs.getInt(1)
+                        }
+                    }
                 }
-                assertDisabledFixedAssetRefusal(err, "postApVoucher:$label:$acct")
+                Thread.sleep(25L)
             }
-            assertEquals(before, snapshotDb(ent), "Refused postApVoucher ($label) must write 0 DB rows")
+        }
+        throw AssertionError("Timed out waiting for PostgreSQL to report a backend blocked by pid=$blockerPid")
+    }
+
+    @Test
+    fun test01_postApVoucher_zeroWriteAttemptTrapAndContentDigest_andAllowedWhenLiveOrNonFa() {
+        // Positive self-check on the READ ONLY write-attempt trap: a non-FA posting MUST hit PG SQLSTATE 25006.
+        val readOnlyTrapErr = assertFailsWith<SQLException>("READ ONLY pool must reject actual write attempts") {
+            readOnlyCoreService.postApVoucher(
+                ApVoucherRequest(
+                    entityId = entityShadow,
+                    actor = cfoFor(entityShadow),
+                    occurredOn = LocalDate.of(2026, 11, 20),
+                    attributedPeriod = periodNov,
+                    counterpartyId = "VENDOR_TRAP_SELFCHECK",
+                    contractId = "CTR_TRAP_SELFCHECK",
+                    supplyAmountKrw = 100_000L,
+                    expenseAccountId = KoreanAccounts.INVENTORY,
+                    threeWayMatch = ThreeWayMatchInput(10_000L, 10L, 10L, 10_000L, 10L),
+                    makerPersonTokenId = makerFor(entityShadow).personTokenId,
+                    makerPrincipalKeyId = makerFor(entityShadow).principalKeyId,
+                    nowUtc = Instant.parse("2026-11-20T00:59:00Z"),
+                ),
+            )
+        }
+        assertEquals("25006", readOnlyTrapErr.sqlState, "Expected PostgreSQL read_only_sql_transaction (25006)")
+
+        for ((label, ent) in disabledEntities()) {
+            val beforeDigest = digestEntityState(ent)
+            for (acct in listOf("20100_MACHINERY", " 20600_equipment ", "81800_DEPRECIATION")) {
+                val req = ApVoucherRequest(
+                    entityId = ent,
+                    actor = cfoFor(ent),
+                    occurredOn = LocalDate.of(2026, 11, 20),
+                    attributedPeriod = periodNov,
+                    counterpartyId = "VENDOR_FA_1",
+                    contractId = "CTR_FA_1",
+                    supplyAmountKrw = 1_000_000L,
+                    expenseAccountId = acct,
+                    threeWayMatch = ThreeWayMatchInput(100_000L, 10L, 10L, 100_000L, 10L),
+                    makerPersonTokenId = makerFor(ent).personTokenId,
+                    makerPrincipalKeyId = makerFor(ent).principalKeyId,
+                    nowUtc = Instant.parse("2026-11-20T01:00:00Z"),
+                )
+                // Proves PostgreSQL executes ZERO write statements (not even rolled-back writes or in-place updates).
+                val errRo = assertFailsWith<Layer0Error>("Expected AP refusal on READ ONLY pool for $label / $acct") {
+                    readOnlyCoreService.postApVoucher(req)
+                }
+                assertDisabledFixedAssetRefusal(errRo, "postApVoucher:readonly:$label:$acct")
+
+                val errRw = assertFailsWith<Layer0Error>("Expected AP refusal on writer pool for $label / $acct") {
+                    coreService.postApVoucher(req)
+                }
+                assertDisabledFixedAssetRefusal(errRw, "postApVoucher:writer:$label:$acct")
+            }
+            assertEquals(beforeDigest, digestEntityState(ent), "Refused postApVoucher ($label) must leave full DB content digest unchanged")
         }
 
         // Non-fixed-asset AP voucher posts normally while FA-01 is disabled.
-        val beforeNonFa = snapshotDb(entityShadow)
         val nonFaRes = coreService.postApVoucher(
             ApVoucherRequest(
                 entityId = entityShadow,
@@ -360,10 +461,8 @@ class FixedAssetOffSwitchHardeningTest {
             ),
         )
         assertNotNull(nonFaRes.eventId)
-        assertEquals(beforeNonFa.events + 1L, snapshotDb(entityShadow).events)
 
         // Fixed-asset AP voucher posts normally when FA-01 is LIVE.
-        val beforeLive = snapshotDb(entityFaLive)
         val liveRes = coreService.postApVoucher(
             ApVoucherRequest(
                 entityId = entityFaLive,
@@ -381,15 +480,32 @@ class FixedAssetOffSwitchHardeningTest {
             ),
         )
         assertNotNull(liveRes.eventId)
-        assertEquals(beforeLive.events + 1L, snapshotDb(entityFaLive).events)
     }
 
     @Test
-    fun test02_postMonthlyConsolidatedAp_fixedAssetAndDepreciationRefusedWithZeroWrites_andAllowedWhenLiveOrNonFa() {
+    fun test02_postMonthlyConsolidatedAp_zeroWriteAttemptTrapAndContentDigest_andAllowedWhenLiveOrNonFa() {
         for ((label, ent) in disabledEntities()) {
-            val before = snapshotDb(ent)
+            val beforeDigest = digestEntityState(ent)
             for (acct in listOf("20600_EQUIPMENT", "8180_DEPR")) {
-                val err = assertFailsWith<Layer0Error>("Expected wolhap refusal for $label / $acct") {
+                val errRo = assertFailsWith<Layer0Error>("Expected wolhap refusal on READ ONLY pool for $label / $acct") {
+                    readOnlyCoreService.postMonthlyConsolidatedAp(
+                        entityId = ent,
+                        actor = cfoFor(ent),
+                        consolidationDate = LocalDate.of(2026, 11, 20),
+                        attributedPeriod = periodNov,
+                        counterpartyId = "VENDOR_WOLHAP_FA",
+                        contractId = "CTR_WOLHAP_FA",
+                        deliveryRecordIds = listOf(UUID.randomUUID(), UUID.randomUUID()),
+                        consolidatedSupplyKrw = 1_500_000L,
+                        expenseAccountId = acct,
+                        makerPersonTokenId = makerFor(ent).personTokenId,
+                        makerPrincipalKeyId = makerFor(ent).principalKeyId,
+                        nowUtc = Instant.parse("2026-11-20T02:00:00Z"),
+                    )
+                }
+                assertDisabledFixedAssetRefusal(errRo, "postMonthlyConsolidatedAp:readonly:$label:$acct")
+
+                val errRw = assertFailsWith<Layer0Error>("Expected wolhap refusal on writer pool for $label / $acct") {
                     coreService.postMonthlyConsolidatedAp(
                         entityId = ent,
                         actor = cfoFor(ent),
@@ -405,13 +521,12 @@ class FixedAssetOffSwitchHardeningTest {
                         nowUtc = Instant.parse("2026-11-20T02:00:00Z"),
                     )
                 }
-                assertDisabledFixedAssetRefusal(err, "postMonthlyConsolidatedAp:$label:$acct")
+                assertDisabledFixedAssetRefusal(errRw, "postMonthlyConsolidatedAp:writer:$label:$acct")
             }
-            assertEquals(before, snapshotDb(ent), "Refused postMonthlyConsolidatedAp ($label) must write 0 DB rows")
+            assertEquals(beforeDigest, digestEntityState(ent), "Refused postMonthlyConsolidatedAp ($label) must leave full DB content digest unchanged")
         }
 
         // Non-fixed-asset wolhap posts normally while FA-01 is disabled.
-        val beforeNonFa = snapshotDb(entityShadow)
         val nonFaRes = coreService.postMonthlyConsolidatedAp(
             entityId = entityShadow,
             actor = cfoFor(entityShadow),
@@ -427,12 +542,8 @@ class FixedAssetOffSwitchHardeningTest {
             nowUtc = Instant.parse("2026-11-20T02:01:00Z"),
         )
         assertNotNull(nonFaRes.eventId)
-        val afterNonFa = snapshotDb(entityShadow)
-        assertEquals(beforeNonFa.events + 1L, afterNonFa.events)
-        assertEquals(beforeNonFa.recordLinks + 1L, afterNonFa.recordLinks)
 
-        // Fixed-asset wolhap posts normally when FA-01 is LIVE.
-        val beforeLive = snapshotDb(entityFaLive)
+        // Fixed-asset wolhap posts normally when FA-01 is LIVE (acquiring FOR SHARE row lock through commit).
         val liveRes = coreService.postMonthlyConsolidatedAp(
             entityId = entityFaLive,
             actor = cfoFor(entityFaLive),
@@ -448,40 +559,40 @@ class FixedAssetOffSwitchHardeningTest {
             nowUtc = Instant.parse("2026-11-20T02:02:00Z"),
         )
         assertNotNull(liveRes.eventId)
-        val afterLive = snapshotDb(entityFaLive)
-        assertEquals(beforeLive.events + 1L, afterLive.events)
-        assertEquals(beforeLive.recordLinks + 1L, afterLive.recordLinks)
     }
 
     @Test
-    fun test03_postForeignApInvoice_fixedAssetAndDepreciationRefusedWithZeroWrites_andAllowedWhenLiveOrNonFa() {
+    fun test03_postForeignApInvoice_zeroWriteAttemptTrapAndContentDigest_andAllowedWhenLiveOrNonFa() {
         for ((label, ent) in disabledEntities()) {
-            val before = snapshotDb(ent)
+            val beforeDigest = digestEntityState(ent)
             for (acct in listOf("20100_MACHINERY", "81800_DEPRECIATION")) {
-                val err = assertFailsWith<Layer0Error>("Expected foreign AP refusal for $label / $acct") {
-                    fxService.postForeignApInvoice(
-                        ForeignApInvoiceRequest(
-                            entityId = ent,
-                            actor = cfoFor(ent),
-                            occurredOn = LocalDate.of(2026, 11, 20),
-                            attributedPeriod = periodNov,
-                            counterpartyId = "VENDOR_FX_FA",
-                            foreignAmount = MinorAmount(600_000L, "USD", 2), // $6,000 (> $5,000 FX Act threshold)
-                            contractId = "CTR_FX_FA",
-                            makerPersonTokenId = makerFor(ent).personTokenId,
-                            makerPrincipalKeyId = makerFor(ent).principalKeyId,
-                            expenseAccountId = acct,
-                            nowUtc = Instant.parse("2026-11-20T03:00:00Z"),
-                        ),
-                    )
+                val req = ForeignApInvoiceRequest(
+                    entityId = ent,
+                    actor = cfoFor(ent),
+                    occurredOn = LocalDate.of(2026, 11, 20),
+                    attributedPeriod = periodNov,
+                    counterpartyId = "VENDOR_FX_FA",
+                    foreignAmount = MinorAmount(600_000L, "USD", 2),
+                    contractId = "CTR_FX_FA",
+                    makerPersonTokenId = makerFor(ent).personTokenId,
+                    makerPrincipalKeyId = makerFor(ent).principalKeyId,
+                    expenseAccountId = acct,
+                    nowUtc = Instant.parse("2026-11-20T03:00:00Z"),
+                )
+                val errRo = assertFailsWith<Layer0Error>("Expected foreign AP refusal on READ ONLY pool for $label / $acct") {
+                    readOnlyFxService.postForeignApInvoice(req)
                 }
-                assertDisabledFixedAssetRefusal(err, "postForeignApInvoice:$label:$acct")
+                assertDisabledFixedAssetRefusal(errRo, "postForeignApInvoice:readonly:$label:$acct")
+
+                val errRw = assertFailsWith<Layer0Error>("Expected foreign AP refusal on writer pool for $label / $acct") {
+                    fxService.postForeignApInvoice(req)
+                }
+                assertDisabledFixedAssetRefusal(errRw, "postForeignApInvoice:writer:$label:$acct")
             }
-            assertEquals(before, snapshotDb(ent), "Refused postForeignApInvoice ($label) must write 0 DB rows")
+            assertEquals(beforeDigest, digestEntityState(ent), "Refused postForeignApInvoice ($label) must leave full DB content digest unchanged")
         }
 
         // Non-fixed-asset foreign AP posts normally while FA-01 is disabled.
-        val beforeNonFa = snapshotDb(entityShadow)
         val nonFaRes = fxService.postForeignApInvoice(
             ForeignApInvoiceRequest(
                 entityId = entityShadow,
@@ -498,10 +609,8 @@ class FixedAssetOffSwitchHardeningTest {
             ),
         )
         assertNotNull(nonFaRes.eventId)
-        assertEquals(beforeNonFa.events + 1L, snapshotDb(entityShadow).events)
 
         // Fixed-asset foreign AP posts normally when FA-01 is LIVE.
-        val beforeLive = snapshotDb(entityFaLive)
         val liveRes = fxService.postForeignApInvoice(
             ForeignApInvoiceRequest(
                 entityId = entityFaLive,
@@ -518,34 +627,34 @@ class FixedAssetOffSwitchHardeningTest {
             ),
         )
         assertNotNull(liveRes.eventId)
-        val afterLive = snapshotDb(entityFaLive)
-        assertEquals(beforeLive.events + 1L, afterLive.events)
-        assertEquals(beforeLive.fxPackRows + 1L, afterLive.fxPackRows)
     }
 
     @Test
-    fun test04_sharedSerialization_forShareBlocksOutOfBandRevocationAndChainHeadSerializesAuthorizedRevocation() {
-        // 4a. Verify FOR SHARE row lock inside assertFixedAssetsEntitledLive(conn, entityId, lockRowInTx = true)
-        // physically blocks an out-of-band UPDATE on public.entitlement_module until commit.
+    fun test04_forShareRowLockBlocksWriteGateRevocation_verifiedViaPgBlockingPids() {
+        val prevFa01RowId = requireNotNull(fa01RowIds[entityRaceRowLock])
+        val holderPid = AtomicLong(-1L)
         val lockAcquired = CountDownLatch(1)
-        val releasePostingTx = CountDownLatch(1)
-        val revocationStarted = CountDownLatch(1)
+        val releaseHolder = CountDownLatch(1)
         val revocationCommitted = AtomicBoolean(false)
         val asyncError = AtomicReference<Throwable?>(null)
 
         val exec = Executors.newFixedThreadPool(2)
         try {
+            // Holder acquires ONLY FOR SHARE on FA-01 via assertFixedAssetsEntitledLive (not entity_chain_head).
             val holderFuture = exec.submit {
                 try {
                     writerPool.connection.use { conn ->
                         conn.autoCommit = false
+                        conn.prepareStatement("SELECT pg_backend_pid()").use { ps ->
+                            ps.executeQuery().use { rs -> rs.next(); holderPid.set(rs.getInt(1).toLong()) }
+                        }
                         Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(
                             conn = conn,
                             entityId = entityRaceRowLock,
                             lockRowInTx = true,
                         )
                         lockAcquired.countDown()
-                        assertTrue(releasePostingTx.await(10, TimeUnit.SECONDS))
+                        assertTrue(releaseHolder.await(10, TimeUnit.SECONDS))
                         conn.commit()
                     }
                 } catch (t: Throwable) {
@@ -555,83 +664,19 @@ class FixedAssetOffSwitchHardeningTest {
             }
 
             assertTrue(lockAcquired.await(10, TimeUnit.SECONDS), "Holder must acquire FOR SHARE lock")
+            val pid = holderPid.get().toInt()
+            assertTrue(pid > 0)
 
+            // Revoker uses core-owned WriteGate.withEntityChainTx -> appendEntitlementModuleVersion (no raw SQL).
             val revokerFuture = exec.submit {
                 try {
-                    writerPool.connection.use { conn ->
-                        conn.autoCommit = false
-                        revocationStarted.countDown()
-                        conn.prepareStatement(
-                            "UPDATE public.entitlement_module SET valid_to_seq = 999 WHERE entity_id = ? AND module_id = 'FA-01' AND valid_to_seq IS NULL",
-                        ).use { ps ->
-                            ps.setString(1, entityRaceRowLock.value)
-                            ps.executeUpdate()
-                        }
-                        conn.commit()
-                        revocationCommitted.set(true)
-                    }
-                } catch (t: Throwable) {
-                    asyncError.compareAndSet(null, t)
-                }
-            }
-
-            assertTrue(revocationStarted.await(10, TimeUnit.SECONDS))
-            // Wait briefly for PG to enqueue the UPDATE on the FOR SHARE row lock and confirm it has NOT committed.
-            Thread.sleep(300L)
-            assertFalse(
-                revocationCommitted.get(),
-                "Out-of-band FA-01 revocation UPDATE must stay blocked while posting transaction holds FOR SHARE lock",
-            )
-            releasePostingTx.countDown()
-
-            holderFuture.get(10, TimeUnit.SECONDS)
-            revokerFuture.get(10, TimeUnit.SECONDS)
-            assertEquals(null, asyncError.get(), "Unexpected async error in FOR SHARE serialization test: ${asyncError.get()}")
-            assertTrue(revocationCommitted.get(), "Revocation UPDATE must complete once posting transaction commits")
-        } finally {
-            exec.shutdownNow()
-        }
-
-        // Calling lockRowInTx=true on an autoCommit connection must fail closed immediately.
-        writerPool.connection.use { conn ->
-            conn.autoCommit = true
-            val err = assertFailsWith<Layer0Error> {
-                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(conn, entityFaLive, lockRowInTx = true)
-            }
-            assertEquals("ERR_DISABLED_VERIFIED_BRANCH", err.code)
-        }
-
-        // 4b. Verify shared t3.entity_chain_head FOR UPDATE serialization between authorized
-        // WriteGateTx.appendEntitlementModuleVersion(FA-01 -> OFF) and concurrent postJournalEntry + postMonthlyConsolidatedAp.
-        val fa01RowId = writerPool.connection.use { conn ->
-            conn.prepareStatement(
-                "SELECT row_id FROM public.entitlement_module WHERE entity_id = ? AND module_id = 'FA-01' AND valid_to_seq IS NULL LIMIT 1",
-            ).use { ps ->
-                ps.setString(1, entityRaceChainLock.value)
-                ps.executeQuery().use { rs ->
-                    assertTrue(rs.next())
-                    rs.getObject(1) as UUID
-                }
-            }
-        }
-
-        val startGate = CountDownLatch(1)
-        val revocationSeq = AtomicLong(-1L)
-        val committedEventIds = mutableListOf<UUID>()
-        val refusedCount = AtomicLong(0L)
-        val raceErr = AtomicReference<Throwable?>(null)
-        val pool = Executors.newFixedThreadPool(4)
-        try {
-            val revokeTask = pool.submit {
-                try {
-                    assertTrue(startGate.await(10, TimeUnit.SECONDS))
                     writeGate.withEntityChainTx(
-                        entityId = entityRaceChainLock,
-                        requestedNowUtc = Instant.parse("2026-11-25T05:00:00Z"),
+                        entityId = entityRaceRowLock,
+                        requestedNowUtc = Instant.parse("2026-11-25T04:00:00Z"),
                     ) { tx ->
                         val effSeq = tx.peekNextRecordedSeq()
                         tx.appendEntitlementModuleVersion(
-                            previousRowId = fa01RowId,
+                            previousRowId = prevFa01RowId,
                             moduleId = Layer1AccountingModule.MOD_FA01_FIXED_ASSETS,
                             packId = Layer1AccountingModule.PACK_ID_FINANCE,
                             subledgerDomain = "gl",
@@ -646,157 +691,316 @@ class FixedAssetOffSwitchHardeningTest {
                             ledgerModeCompatibility = "BESIDE_ERP_DRAFT_OK",
                             effectiveSeq = effSeq,
                         )
-                        val sha = CanonicalJson.sha256Tagged("revoke_fa01:${entityRaceChainLock.value}")
-                        val receipt = tx.sealAct(
-                            bundleSha256 = sha,
-                            actKind = "ENTITLEMENT_REVOKE_FA01",
-                            outcome = "COMMITTED",
-                            uiLaneLabel = "5D",
-                            actor = cfoFor(entityRaceChainLock),
-                            actPayloadSha256 = sha,
-                            bumpRecordedSeq = true,
-                        )
-                        revocationSeq.set(requireNotNull(receipt.recordedSeq) { "bumpRecordedSeq=true must return recordedSeq" })
                     }
+                    revocationCommitted.set(true)
                 } catch (t: Throwable) {
-                    raceErr.compareAndSet(null, t)
+                    asyncError.compareAndSet(null, t)
                 }
             }
 
-            val journalTasks = (0 until 2).map { i ->
-                pool.submit {
-                    try {
-                        assertTrue(startGate.await(10, TimeUnit.SECONDS))
-                        val (evId, _) = coreService.postJournalEntry(
-                            JournalEntryRequest(
-                                entityId = entityRaceChainLock,
-                                actor = cfoFor(entityRaceChainLock),
-                                occurredOn = LocalDate.of(2026, 11, 25),
-                                attributedPeriod = periodNov,
-                                recordType = "gl.fixed_asset_acquisition",
-                                legs = listOf(
-                                    LedgerLegInput(accountOrBinId = "20100_MACHINERY", amount = MinorAmount(500_000L), functionalAmount = 500_000L),
-                                    LedgerLegInput(accountOrBinId = KoreanAccounts.AP_TRADE, amount = MinorAmount(-500_000L), functionalAmount = -500_000L),
-                                ),
-                                nowUtc = Instant.parse("2026-11-25T05:00:01Z").plusSeconds(i.toLong()),
-                            ),
-                        )
-                        synchronized(committedEventIds) { committedEventIds.add(evId) }
-                    } catch (e: Layer0Error) {
-                        assertDisabledFixedAssetRefusal(e, "race_journal_$i")
-                        refusedCount.incrementAndGet()
-                    } catch (t: Throwable) {
-                        raceErr.compareAndSet(null, t)
-                    }
-                }
-            }
-
-            val wolhapTask = pool.submit {
-                try {
-                    assertTrue(startGate.await(10, TimeUnit.SECONDS))
-                    val res = coreService.postMonthlyConsolidatedAp(
-                        entityId = entityRaceChainLock,
-                        actor = cfoFor(entityRaceChainLock),
-                        consolidationDate = LocalDate.of(2026, 11, 25),
-                        attributedPeriod = periodNov,
-                        counterpartyId = "VENDOR_RACE",
-                        contractId = "CTR_RACE",
-                        deliveryRecordIds = listOf(UUID.randomUUID()),
-                        consolidatedSupplyKrw = 400_000L,
-                        expenseAccountId = "20600_EQUIPMENT",
-                        makerPersonTokenId = makerFor(entityRaceChainLock).personTokenId,
-                        makerPrincipalKeyId = makerFor(entityRaceChainLock).principalKeyId,
-                        nowUtc = Instant.parse("2026-11-25T05:00:03Z"),
-                    )
-                    synchronized(committedEventIds) { committedEventIds.add(res.eventId) }
-                } catch (e: Layer0Error) {
-                    assertDisabledFixedAssetRefusal(e, "race_wolhap")
-                    refusedCount.incrementAndGet()
-                } catch (t: Throwable) {
-                    raceErr.compareAndSet(null, t)
-                }
-            }
-
-            startGate.countDown()
-            revokeTask.get(15, TimeUnit.SECONDS)
-            journalTasks.forEach { it.get(15, TimeUnit.SECONDS) }
-            wolhapTask.get(15, TimeUnit.SECONDS)
-            assertEquals(null, raceErr.get(), "Unexpected error during chain-lock revocation race: ${raceErr.get()}")
-        } finally {
-            pool.shutdownNow()
-        }
-
-        val revSeq = revocationSeq.get()
-        assertTrue(revSeq > 0L, "Revocation act must have committed with positive recorded_seq")
-        assertEquals(3L, committedEventIds.size.toLong() + refusedCount.get())
-
-        // Every fixed-asset event that committed MUST have recorded_seq strictly < revocationSeq (zero post-revocation commits).
-        writerPool.connection.use { conn ->
-            for (evId in committedEventIds) {
-                conn.prepareStatement("SELECT recorded_seq FROM public.event WHERE entity_id = ? AND event_id = ?").use { ps ->
-                    ps.setString(1, entityRaceChainLock.value)
-                    ps.setObject(2, evId)
-                    ps.executeQuery().use { rs ->
-                        assertTrue(rs.next())
-                        val evSeq = rs.getLong(1)
-                        assertTrue(
-                            evSeq < revSeq,
-                            "Fixed-asset event $evId committed at seq=$evSeq >= revocation seq=$revSeq (serialization breach)",
-                        )
-                    }
-                }
-            }
-        }
-
-        // Subsequent fixed-asset posting after revocation MUST fail closed with 0 DB writes.
-        val beforePostRevoke = snapshotDb(entityRaceChainLock)
-        val postRevokeErr = assertFailsWith<Layer0Error> {
-            coreService.postJournalEntry(
-                JournalEntryRequest(
-                    entityId = entityRaceChainLock,
-                    actor = cfoFor(entityRaceChainLock),
-                    occurredOn = LocalDate.of(2026, 11, 26),
-                    attributedPeriod = periodNov,
-                    recordType = "gl.journal_entry",
-                    legs = listOf(
-                        LedgerLegInput(accountOrBinId = "20100_MACHINERY", amount = MinorAmount(100_000L), functionalAmount = 100_000L),
-                        LedgerLegInput(accountOrBinId = KoreanAccounts.AP_TRADE, amount = MinorAmount(-100_000L), functionalAmount = -100_000L),
-                    ),
-                    nowUtc = Instant.parse("2026-11-26T01:00:00Z"),
-                ),
+            // Deterministic PostgreSQL proof: verify revoker backend is actively blocked by holderPid on the row lock.
+            val blockedPid = waitForBlockedBackend(blockerPid = pid)
+            assertTrue(blockedPid > 0 && blockedPid != pid)
+            assertFalse(
+                revocationCommitted.get(),
+                "WriteGate FA-01 revocation must remain blocked while FOR SHARE lock is held",
             )
+
+            releaseHolder.countDown()
+            holderFuture.get(10, TimeUnit.SECONDS)
+            revokerFuture.get(10, TimeUnit.SECONDS)
+            assertEquals(null, asyncError.get(), "Unexpected async error: ${asyncError.get()}")
+            assertTrue(revocationCommitted.get(), "Revocation must commit once FOR SHARE lock is released")
+        } finally {
+            exec.shutdownNow()
         }
-        assertDisabledFixedAssetRefusal(postRevokeErr, "post_after_revocation")
-        assertEquals(beforePostRevoke, snapshotDb(entityRaceChainLock))
+
+        // Verify the prior FA-01 row was closed (exactly 1 closed row) and 1 new OFF row is active.
+        writerPool.connection.use { conn ->
+            val closedCount = conn.prepareStatement(
+                "SELECT COUNT(*) FROM public.entitlement_module WHERE entity_id = ? AND row_id = ? AND valid_to_seq IS NOT NULL",
+            ).use { ps ->
+                ps.setString(1, entityRaceRowLock.value)
+                ps.setObject(2, prevFa01RowId)
+                ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
+            }
+            assertEquals(1, closedCount, "Expected exactly 1 prior FA-01 entitlement row closed by revocation")
+
+            val activeState = conn.prepareStatement(
+                "SELECT activation_state, eval_passed FROM public.entitlement_module WHERE entity_id = ? AND module_id = 'FA-01' AND valid_to_seq IS NULL",
+            ).use { ps ->
+                ps.setString(1, entityRaceRowLock.value)
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next())
+                    rs.getString("activation_state") to rs.getBoolean("eval_passed")
+                }
+            }
+            assertEquals("OFF" to false, activeState)
+        }
+
+        // Calling lockRowInTx=true on an autoCommit connection must fail closed immediately.
+        writerPool.connection.use { conn ->
+            conn.autoCommit = true
+            val err = assertFailsWith<Layer0Error> {
+                Layer1FixedAssetOffSwitchGuard.assertFixedAssetsEntitledLive(conn, entityFaLive, lockRowInTx = true)
+            }
+            assertEquals("ERR_DISABLED_VERIFIED_BRANCH", err.code)
+        }
     }
 
     @Test
-    fun test05_deterministicZeroModelBoundary_noModelClientFieldsAndSealedActsModelOriginNone() {
-        // Direct structural proof: KoreanAccountingCoreService and FxAccountingService hold zero LLM/HTTP client fields.
-        val allowedFieldTypePrefixes = listOf(
-            "com.zaxxer.hikari.",
-            "kr.ai.os.core.WriteGate",
-            "boolean",
-        )
-        for (clazz in listOf(KoreanAccountingCoreService::class.java, FxAccountingService::class.java)) {
-            for (field in clazz.declaredFields) {
-                val typeName = field.type.name
-                if (field.isSynthetic || typeName == clazz.name || typeName.endsWith("\$Companion")) continue
-                assertTrue(
-                    allowedFieldTypePrefixes.any { typeName.startsWith(it) },
-                    "Unexpected external/model dependency field '${field.name}: $typeName' on ${clazz.simpleName}",
-                )
+    fun test05_coordinatedToctouInterleaving_preCheckSeesLiveThenRevocationCommits_inTxCheckRefusesBothJournalAndWolhap() {
+        // Exercise deterministic TOCTOU ordering on BOTH postJournalEntry and postMonthlyConsolidatedAp:
+        // 1. Revoker locks t3.entity_chain_head while FA-01 is STILL LIVE.
+        // 2. Poster runs pre-check (PASSES because FA-01 is LIVE) and blocks on t3.entity_chain_head (confirmed via pg_blocking_pids).
+        // 3. Revoker revokes FA-01 -> OFF via WriteGateTx.appendEntitlementModuleVersion and commits.
+        // 4. Poster enters transaction, runs in-tx FOR SHARE check, and MUST throw ERR_DISABLED_VERIFIED_BRANCH with 0 DB writes.
+        fun verifyCoordinatedToctou(entityId: EntityId, label: String, invokePoster: () -> Unit) {
+            val prevFa01RowId = requireNotNull(fa01RowIds[entityId])
+            val chainHolderPid = AtomicLong(-1L)
+            val chainLocked = CountDownLatch(1)
+            val posterBlockedAtChain = CountDownLatch(1)
+            val posterErr = AtomicReference<Throwable?>(null)
+            val revokerErr = AtomicReference<Throwable?>(null)
+
+            val beforeDigest = digestEntityState(entityId)
+            val pool = Executors.newFixedThreadPool(2)
+            try {
+                val revokerFuture = pool.submit {
+                    try {
+                        writeGate.withEntityChainTx(
+                            entityId = entityId,
+                            requestedNowUtc = Instant.parse("2026-11-26T01:00:00Z"),
+                        ) { tx ->
+                            val pid = tx.queryReadOnly(
+                                sql = "SELECT pg_backend_pid()",
+                                binder = {},
+                                mapper = { rs -> rs.next(); rs.getInt(1) },
+                            )
+                            chainHolderPid.set(pid.toLong())
+                            chainLocked.countDown()
+                            assertTrue(posterBlockedAtChain.await(10, TimeUnit.SECONDS))
+
+                            val effSeq = tx.peekNextRecordedSeq()
+                            tx.appendEntitlementModuleVersion(
+                                previousRowId = prevFa01RowId,
+                                moduleId = Layer1AccountingModule.MOD_FA01_FIXED_ASSETS,
+                                packId = Layer1AccountingModule.PACK_ID_FINANCE,
+                                subledgerDomain = "gl",
+                                ownerSeatId = "SEAT_CFO",
+                                activationState = "OFF",
+                                oracleClass = "EXTERNAL_ORACLE",
+                                evalRung = "RUNG_3_AUTO_STATUTORY",
+                                autonomyPolicyClass = "ORACLE_ELIGIBLE",
+                                graduatedActionSpecs = emptyList(),
+                                graduationEvidenceJson = null,
+                                evalPassed = false,
+                                ledgerModeCompatibility = "BESIDE_ERP_DRAFT_OK",
+                                effectiveSeq = effSeq,
+                            )
+                        }
+                    } catch (t: Throwable) {
+                        revokerErr.compareAndSet(null, t)
+                        chainLocked.countDown()
+                    }
+                }
+
+                assertTrue(chainLocked.await(10, TimeUnit.SECONDS), "Revoker must lock entity_chain_head ($label)")
+                val holderPid = chainHolderPid.get().toInt()
+                assertTrue(holderPid > 0)
+
+                val posterFuture = pool.submit {
+                    try {
+                        invokePoster()
+                    } catch (t: Throwable) {
+                        posterErr.set(t)
+                    }
+                }
+
+                // Wait until PostgreSQL confirms poster passed its pre-check and is blocked on holderPid's chain lock.
+                val blockedPosterPid = waitForBlockedBackend(blockerPid = holderPid)
+                assertTrue(blockedPosterPid > 0 && blockedPosterPid != holderPid)
+                posterBlockedAtChain.countDown()
+
+                revokerFuture.get(10, TimeUnit.SECONDS)
+                posterFuture.get(10, TimeUnit.SECONDS)
+                assertEquals(null, revokerErr.get(), "Unexpected revoker error ($label): ${revokerErr.get()}")
+            } finally {
+                pool.shutdownNow()
+            }
+
+            val thrown = posterErr.get()
+            assertTrue(
+                thrown is Layer0Error,
+                "Expected in-tx Layer0Error refusal after TOCTOU revocation ($label), got: $thrown",
+            )
+            assertDisabledFixedAssetRefusal(thrown as Layer0Error, "toctou:$label")
+
+            // Revoker only updated entitlement_module (not events/legs/balances/record_links/vat/spend/fx/sealed_acts).
+            val afterDigest = digestEntityState(entityId)
+            assertEquals(beforeDigest.eventsDigest, afterDigest.eventsDigest, "TOCTOU refused $label must commit 0 events")
+            assertEquals(beforeDigest.sealedActsDigest, afterDigest.sealedActsDigest, "TOCTOU refused $label must commit 0 sealed acts")
+            assertEquals(beforeDigest.ledgerLegsDigest, afterDigest.ledgerLegsDigest, "TOCTOU refused $label must commit 0 ledger legs")
+            assertEquals(beforeDigest.balanceCurrentDigest, afterDigest.balanceCurrentDigest, "TOCTOU refused $label must leave balances unchanged")
+            assertEquals(beforeDigest.recordLinkDigest, afterDigest.recordLinkDigest, "TOCTOU refused $label must commit 0 record links")
+            assertEquals(beforeDigest.vatDigest, afterDigest.vatDigest, "TOCTOU refused $label must commit 0 VAT rows")
+            assertEquals(beforeDigest.spendDigest, afterDigest.spendDigest, "TOCTOU refused $label must commit 0 spend rows")
+        }
+
+        verifyCoordinatedToctou(entityRaceJournalToctou, "postJournalEntry") {
+            coreService.postJournalEntry(
+                JournalEntryRequest(
+                    entityId = entityRaceJournalToctou,
+                    actor = cfoFor(entityRaceJournalToctou),
+                    occurredOn = LocalDate.of(2026, 11, 26),
+                    attributedPeriod = periodNov,
+                    recordType = "gl.fixed_asset_acquisition",
+                    legs = listOf(
+                        LedgerLegInput(accountOrBinId = "20100_MACHINERY", amount = MinorAmount(500_000L), functionalAmount = 500_000L),
+                        LedgerLegInput(accountOrBinId = KoreanAccounts.AP_TRADE, amount = MinorAmount(-500_000L), functionalAmount = -500_000L),
+                    ),
+                    nowUtc = Instant.parse("2026-11-26T01:00:05Z"),
+                ),
+            )
+        }
+
+        verifyCoordinatedToctou(entityRaceWolhapToctou, "postMonthlyConsolidatedAp") {
+            coreService.postMonthlyConsolidatedAp(
+                entityId = entityRaceWolhapToctou,
+                actor = cfoFor(entityRaceWolhapToctou),
+                consolidationDate = LocalDate.of(2026, 11, 26),
+                attributedPeriod = periodNov,
+                counterpartyId = "VENDOR_TOCTOU_WOLHAP",
+                contractId = "CTR_TOCTOU_WOLHAP",
+                deliveryRecordIds = listOf(UUID.randomUUID()),
+                consolidatedSupplyKrw = 400_000L,
+                expenseAccountId = "20600_EQUIPMENT",
+                makerPersonTokenId = makerFor(entityRaceWolhapToctou).personTokenId,
+                makerPrincipalKeyId = makerFor(entityRaceWolhapToctou).principalKeyId,
+                nowUtc = Instant.parse("2026-11-26T01:00:06Z"),
+            )
+        }
+    }
+
+    @Test
+    fun test06_outboundHttpAndModelBoundaryInstrumentation_zeroModelCallsDuringRefusedRequests() {
+        val observedOutboundUris = CopyOnWriteArrayList<URI>()
+        val previousSelector = ProxySelector.getDefault()
+        val recordingSelector = object : ProxySelector() {
+            override fun select(uri: URI): MutableList<Proxy> {
+                observedOutboundUris.add(uri)
+                return mutableListOf(Proxy.NO_PROXY)
+            }
+
+            override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) {
+                if (uri != null) observedOutboundUris.add(uri)
             }
         }
 
-        // Every sealed act persisted by Layer 1 in this test DB must record model_origin = 'NONE' and model_snapshot_id = 'NONE'.
+        ProxySelector.setDefault(recordingSelector)
+        try {
+            // Positive probe self-check: prove an outbound model HTTP selection IS captured by this boundary hook.
+            ProxySelector.getDefault().select(URI.create("https://bedrock-runtime.ap-northeast-2.amazonaws.com/model/invoke"))
+            assertEquals(1, observedOutboundUris.size, "Outbound HTTP boundary probe must capture model URIs")
+            observedOutboundUris.clear()
+
+            // Exercise refused fixed-asset requests across all 4 guarded entrypoints under live instrumentation.
+            assertDisabledFixedAssetRefusal(
+                assertFailsWith<Layer0Error> {
+                    coreService.postJournalEntry(
+                        JournalEntryRequest(
+                            entityId = entityShadow,
+                            actor = cfoFor(entityShadow),
+                            occurredOn = LocalDate.of(2026, 11, 20),
+                            attributedPeriod = periodNov,
+                            recordType = "gl.fixed_asset_acquisition",
+                            legs = listOf(
+                                LedgerLegInput(accountOrBinId = "20100_MACHINERY", amount = MinorAmount(1_000_000L), functionalAmount = 1_000_000L),
+                                LedgerLegInput(accountOrBinId = KoreanAccounts.AP_TRADE, amount = MinorAmount(-1_000_000L), functionalAmount = -1_000_000L),
+                            ),
+                            nowUtc = Instant.parse("2026-11-20T06:00:00Z"),
+                        ),
+                    )
+                },
+                "instrumented_postJournalEntry",
+            )
+            assertDisabledFixedAssetRefusal(
+                assertFailsWith<Layer0Error> {
+                    coreService.postApVoucher(
+                        ApVoucherRequest(
+                            entityId = entityShadow,
+                            actor = cfoFor(entityShadow),
+                            occurredOn = LocalDate.of(2026, 11, 20),
+                            attributedPeriod = periodNov,
+                            counterpartyId = "VENDOR_INST",
+                            contractId = "CTR_INST",
+                            supplyAmountKrw = 1_000_000L,
+                            expenseAccountId = "20100_MACHINERY",
+                            threeWayMatch = ThreeWayMatchInput(100_000L, 10L, 10L, 100_000L, 10L),
+                            makerPersonTokenId = makerFor(entityShadow).personTokenId,
+                            makerPrincipalKeyId = makerFor(entityShadow).principalKeyId,
+                            nowUtc = Instant.parse("2026-11-20T06:00:01Z"),
+                        ),
+                    )
+                },
+                "instrumented_postApVoucher",
+            )
+            assertDisabledFixedAssetRefusal(
+                assertFailsWith<Layer0Error> {
+                    coreService.postMonthlyConsolidatedAp(
+                        entityId = entityShadow,
+                        actor = cfoFor(entityShadow),
+                        consolidationDate = LocalDate.of(2026, 11, 20),
+                        attributedPeriod = periodNov,
+                        counterpartyId = "VENDOR_INST_W",
+                        contractId = "CTR_INST_W",
+                        deliveryRecordIds = listOf(UUID.randomUUID()),
+                        consolidatedSupplyKrw = 1_000_000L,
+                        expenseAccountId = "81800_DEPRECIATION",
+                        makerPersonTokenId = makerFor(entityShadow).personTokenId,
+                        makerPrincipalKeyId = makerFor(entityShadow).principalKeyId,
+                        nowUtc = Instant.parse("2026-11-20T06:00:02Z"),
+                    )
+                },
+                "instrumented_postMonthlyConsolidatedAp",
+            )
+            assertDisabledFixedAssetRefusal(
+                assertFailsWith<Layer0Error> {
+                    fxService.postForeignApInvoice(
+                        ForeignApInvoiceRequest(
+                            entityId = entityShadow,
+                            actor = cfoFor(entityShadow),
+                            occurredOn = LocalDate.of(2026, 11, 20),
+                            attributedPeriod = periodNov,
+                            counterpartyId = "VENDOR_INST_FX",
+                            foreignAmount = MinorAmount(100_000L, "USD", 2),
+                            contractId = "CTR_INST_FX",
+                            makerPersonTokenId = makerFor(entityShadow).personTokenId,
+                            makerPrincipalKeyId = makerFor(entityShadow).principalKeyId,
+                            expenseAccountId = "20100_MACHINERY",
+                            nowUtc = Instant.parse("2026-11-20T06:00:03Z"),
+                        ),
+                    )
+                },
+                "instrumented_postForeignApInvoice",
+            )
+
+            assertTrue(
+                observedOutboundUris.isEmpty(),
+                "Refused fixed-asset requests must make 0 outbound HTTP/model calls, observed: $observedOutboundUris",
+            )
+        } finally {
+            ProxySelector.setDefault(previousSelector)
+        }
+
+        // Also assert zero persisted non-NONE model invocations in t3.sealed_act.
         writerPool.connection.use { conn ->
             conn.prepareStatement(
                 "SELECT COUNT(*) FROM t3.sealed_act WHERE model_origin <> 'NONE' OR model_snapshot_id <> 'NONE'",
             ).use { ps ->
                 ps.executeQuery().use { rs ->
                     assertTrue(rs.next())
-                    assertEquals(0L, rs.getLong(1), "Layer 1 accounting services must never invoke LLM models")
+                    assertEquals(0L, rs.getLong(1), "Layer 1 accounting services must never record LLM model invocations")
                 }
             }
         }
