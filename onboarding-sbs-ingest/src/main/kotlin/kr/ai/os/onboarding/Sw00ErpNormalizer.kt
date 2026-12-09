@@ -372,9 +372,10 @@ object Sw00ErpNormalizer {
         artifact: Sw00ScrubbedArtifact,
         profileOverride: Sw00ErpProfile? = null,
         unseenSchemaFallback: ((Sw00ScrubbedArtifact) -> Sw00NormalizedLedger)? = null,
+        verifierKey: ByteArray? = null,
     ): Sw00NormalizedLedger {
-        // Always enforce Room-1 zero-PII air-lock before parsing any SW00 artifact.
-        Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact)
+        // Always enforce Room-1 zero-PII air-lock before parsing any SW00 artifact (M-01: explicit verifierKey supported).
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact, verifierKey = verifierKey)
 
         try {
             return when (artifact.inputFormat) {
@@ -897,13 +898,14 @@ object Sw00ErpNormalizer {
         val firstNonEmpty = cols.firstOrNull { it.isNotEmpty() }?.removePrefix("'")?.uppercase() ?: return true
         if (firstNonEmpty.startsWith("---") || firstNonEmpty.startsWith("===")) return true
         if (firstNonEmpty.startsWith("PAGE ") || firstNonEmpty.startsWith("페이지")) return true
+        // M-11: Preserve valid dated posting rows even if col 1 (e.g., voucherNo/memo/label) contains "TOTAL" or "계".
         val hasValidDate = dateColIdx != null && parseFlexibleDate(cols.getOrNull(dateColIdx) ?: "") != null
+        if (hasValidDate) return false
         val leadingSubtotal = cols.take(2).any { cell ->
             val u = cell.uppercase().replace(" ", "")
             u in SUBTOTAL_TOKENS || u == "[소계]" || u == "[합계]" || u == "[월계]"
         }
         if (leadingSubtotal) return true
-        if (hasValidDate) return false
         return cols.any { cell ->
             val u = cell.uppercase().replace(" ", "")
             u in SUBTOTAL_TOKENS || u == "[소계]" || u == "[합계]" || u == "[월계]"
@@ -1036,6 +1038,18 @@ object Sw00ErpNormalizer {
     private fun childText(parent: Element, tagName: String): String {
         val nl = parent.getElementsByTagNameNS("*", tagName)
         if (nl.length == 0) return ""
-        return CanonicalJson.normalizeNfc(nl.item(0).textContent ?: "").trim()
+        val el = nl.item(0)
+        // B-03: Reject nested child elements inside scalar ERP/Hometax XML fields so split-element PII cannot reconstruct via textContent.
+        var ch = el.firstChild
+        while (ch != null) {
+            if (ch.nodeType == org.w3c.dom.Node.ELEMENT_NODE) {
+                throw OnboardingError(
+                    "ERR_SW00_XML_NESTED_ELEMENT_IN_SCALAR",
+                    "Scalar XML field <$tagName> must not contain nested child element <${ch.nodeName}>",
+                )
+            }
+            ch = ch.nextSibling
+        }
+        return CanonicalJson.normalizeNfc(el.textContent ?: "").trim()
     }
 }

@@ -434,7 +434,11 @@ class Stage1BlockerAuditRegressionTest {
         assertEquals(
             "ERR_SW00_UNREDACTED_PII_LEAK",
             assertFailsWith<OnboardingError> {
-                Sw00LocalPiiScrubber.assertAirLockZeroPii(scrubbed.copy(scrubbedBytes = smuggledBytes, certificate = forgedCert))
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+                        scrubbed.copy(scrubbedBytes = smuggledBytes, certificate = forgedCert),
+                    ),
+                )
             }.code,
         )
 
@@ -471,7 +475,11 @@ class Stage1BlockerAuditRegressionTest {
         assertEquals(
             "ERR_SW00_UNREDACTED_PII_LEAK",
             assertFailsWith<OnboardingError> {
-                Sw00LocalPiiScrubber.assertAirLockZeroPii(scrubbed2c.copy(scrubbedBytes = smuggled2cBytes, certificate = forged2cCert))
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+                        scrubbed2c.copy(scrubbedBytes = smuggled2cBytes, certificate = forged2cCert),
+                    ),
+                )
             }.code,
         )
 
@@ -1276,7 +1284,11 @@ class Stage1BlockerAuditRegressionTest {
             assertEquals(
                 "ERR_SW00_UNREDACTED_PII_LEAK",
                 assertFailsWith<OnboardingError>("BL-04 air-lock must reject smuggled '$p'") {
-                    Sw00LocalPiiScrubber.assertAirLockZeroPii(bl04Scrubbed.copy(scrubbedBytes = smuggled, certificate = forged))
+                    Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                        Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+                            bl04Scrubbed.copy(scrubbedBytes = smuggled, certificate = forged),
+                        ),
+                    )
                 }.code,
             )
         }
@@ -1560,11 +1572,13 @@ class Stage1BlockerAuditRegressionTest {
             )
             val err = assertFailsWith<OnboardingError>("BLOCKER-2 air-lock must reject injected payload '$raw'") {
                 Sw00LocalPiiScrubber.assertAirLockZeroPii(
-                    cleanScrubbed.copy(
-                        scrubbedBytes = injectedBytes,
-                        certificate = cleanScrubbed.certificate.copy(
-                            scrubbedOutputSha256 = injSha,
-                            certificateSha256 = forgedSha,
+                    Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+                        cleanScrubbed.copy(
+                            scrubbedBytes = injectedBytes,
+                            certificate = cleanScrubbed.certificate.copy(
+                                scrubbedOutputSha256 = injSha,
+                                certificateSha256 = forgedSha,
+                            ),
                         ),
                     ),
                 )
@@ -2015,11 +2029,13 @@ class Stage1BlockerAuditRegressionTest {
             )
             val err = assertFailsWith<OnboardingError>("R3 BLOCKER-2 air-lock must reject injected payload '$raw'") {
                 Sw00LocalPiiScrubber.assertAirLockZeroPii(
-                    cleanArt.copy(
-                        scrubbedBytes = injectedBytes,
-                        certificate = cleanArt.certificate.copy(
-                            scrubbedOutputSha256 = injSha,
-                            certificateSha256 = forgedSha,
+                    Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+                        cleanArt.copy(
+                            scrubbedBytes = injectedBytes,
+                            certificate = cleanArt.certificate.copy(
+                                scrubbedOutputSha256 = injSha,
+                                certificateSha256 = forgedSha,
+                            ),
                         ),
                     ),
                 )

@@ -151,8 +151,11 @@ object Bt17UnseenSchemaMapper {
      * auto-sniffs delimiter (comma/tab/semicolon/pipe), selects vendor-agnostic tabular XLSX sheets over cover
      * sheets (`DEF-02`), strips 4-cell metadata banners (`DEF-07`), and computes canonical header fingerprint.
      */
-    fun extractHygienicTabularData(artifact: Sw00ScrubbedArtifact): HygienicTabularData {
-        Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact)
+    fun extractHygienicTabularData(
+        artifact: Sw00ScrubbedArtifact,
+        verifierKey: ByteArray? = null,
+    ): HygienicTabularData {
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact, verifierKey = verifierKey)
         val rawRows: List<Pair<Int, List<String>>> = when (artifact.inputFormat) {
             Sw00InputFormat.CSV, Sw00InputFormat.TSV -> {
                 val (text, _, _) = Sw00LocalPiiScrubber.decodeFlatTextStrict(artifact.scrubbedBytes)
@@ -237,6 +240,21 @@ object Bt17UnseenSchemaMapper {
         inputFormat: Sw00InputFormat,
         hygienic: HygienicTabularData,
     ): Bt17SchemaProbe {
+        // M-09: Fail closed if any unredacted Class-0 PII (including bare personal names like 김철수) remains in headers.
+        for ((colIdx, header) in hygienic.headers.withIndex()) {
+            val leaks = Sw00LocalPiiScrubber.detectResidualPiiInText(
+                location = "BT17_HEADER[$colIdx]",
+                text = header,
+                allowBareNameCheck = true,
+                isHeaderRow = true,
+            )
+            if (leaks.isNotEmpty()) {
+                throw OnboardingError(
+                    "ERR_SW00_UNREDACTED_PII_LEAK",
+                    "BT-17 structural probe refused unredacted PII in column header #$colIdx: ${leaks.take(3)}",
+                )
+            }
+        }
         val sampleRows = hygienic.dataRows.take(25)
         val probes = hygienic.headers.mapIndexed { colIdx, header ->
             val values = sampleRows.mapNotNull { (_, r) -> r.getOrNull(colIdx)?.takeIf { it.isNotBlank() } }
@@ -333,18 +351,20 @@ object Bt17UnseenSchemaMapper {
     fun applyFrozenMapper(
         artifact: Sw00ScrubbedArtifact,
         mapper: FrozenDeterministicErpMapper,
+        verifierKey: ByteArray? = null,
     ): Sw00NormalizedLedger {
-        val hygienic = extractHygienicTabularData(artifact)
-        return applyFrozenMapperInternal(artifact, mapper, hygienic)
+        val hygienic = extractHygienicTabularData(artifact, verifierKey = verifierKey)
+        return applyFrozenMapperInternal(artifact, mapper, hygienic, verifierKey = verifierKey)
     }
 
     internal fun applyFrozenMapperInternal(
         artifact: Sw00ScrubbedArtifact,
         mapper: FrozenDeterministicErpMapper,
         hygienic: HygienicTabularData,
+        verifierKey: ByteArray? = null,
     ): Sw00NormalizedLedger {
         // Always enforce Room-1 air-lock and tenant/format/digest bindings before applying any frozen mapper.
-        Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact, verifierKey = verifierKey)
         if (mapper.entityId != artifact.certificate.entityId) {
             throw OnboardingError(
                 "ERR_TENANT_SCOPE_MISMATCH",
@@ -524,7 +544,10 @@ object Bt17UnseenSchemaMapper {
 /**
  * PG18-backed `BT-17` unseen-schema discovery, freeze, quarantine, and deterministic execution service.
  */
-class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
+class Bt17UnseenSchemaService(
+    private val writerPool: HikariDataSource,
+    private val verifierKey: ByteArray? = null,
+) {
     /**
      * Unconditionally enforces Room-1 zero-PII air-lock, tenant isolation, strict schema validation,
      * and ₩0 aggregate + per-voucher tie-out (`CG4-OB-B03` — no public `requireZeroTieOut = false` override!).
@@ -536,9 +559,10 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
         artifact: Sw00ScrubbedArtifact,
         discoveryProvider: UnseenSchemaDiscoveryProvider,
         nowUtc: Instant = Instant.now(),
+        verifierKey: ByteArray? = this.verifierKey,
     ): Bt17MappingExecutionResult {
         // Air-lock and tenant checks run BEFORE any DB write so forged/PII artifacts never touch PG18.
-        Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact, verifierKey = verifierKey)
         if (artifact.certificate.entityId != entityId) {
             throw OnboardingError(
                 "ERR_TENANT_SCOPE_MISMATCH",
@@ -547,7 +571,7 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
         }
 
         val hygienic = try {
-            Bt17UnseenSchemaMapper.extractHygienicTabularData(artifact)
+            Bt17UnseenSchemaMapper.extractHygienicTabularData(artifact, verifierKey = verifierKey)
         } catch (ex: OnboardingError) {
             val receipt = persistQuarantine(
                 entityId = entityId,
@@ -618,8 +642,27 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
         }
 
         fun executeAndVerifyTieOut(activeMapper: FrozenDeterministicErpMapper): Triple<Sw00NormalizedLedger, Long, Long> {
-            val ledger = try {
-                Bt17UnseenSchemaMapper.applyFrozenMapperInternal(artifact, activeMapper, hygienic)
+            // m-03: Wrap BOTH deterministic mapping AND aggregate/voucher tie-out arithmetic inside quarantine try/catch.
+            val (ledger, totalDebit, totalCredit, drift, brokenVouchers) = try {
+                val mappedLedger = Bt17UnseenSchemaMapper.applyFrozenMapperInternal(
+                    artifact = artifact,
+                    mapper = activeMapper,
+                    hygienic = hygienic,
+                    verifierKey = verifierKey,
+                )
+                val tDr = mappedLedger.lines.fold(0L) { acc, l -> addExactKrw(acc, l.debitKrw, "bt17.totalDebit") }
+                val tCr = mappedLedger.lines.fold(0L) { acc, l -> addExactKrw(acc, l.creditKrw, "bt17.totalCredit") }
+                val dft = subtractExactKrw(tDr, tCr, "bt17.drift")
+                // CG4-OB-B03: Unconditionally enforce ₩0 aggregate AND per-voucher (postingDate, voucherNo) tie-out.
+                val broken = mappedLedger.lines
+                    .groupBy { it.postingDate to it.voucherNo }
+                    .mapNotNull { (key, vLines) ->
+                        val vDr = vLines.fold(0L) { acc, l -> addExactKrw(acc, l.debitKrw, "bt17.voucherDebit") }
+                        val vCr = vLines.fold(0L) { acc, l -> addExactKrw(acc, l.creditKrw, "bt17.voucherCredit") }
+                        val vDrift = subtractExactKrw(vDr, vCr, "bt17.voucherDrift")
+                        if (vDrift != 0L) "${key.first}:${key.second}($vDrift)" else null
+                    }
+                Tuple5(mappedLedger, tDr, tCr, dft, broken)
             } catch (ex: OnboardingError) {
                 val receipt = persistQuarantine(
                     entityId = entityId,
@@ -628,14 +671,14 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
                     reasonCode = ex.code,
                     unmappedColumns = emptyList(),
                     detail = mapOf(
-                        "stage" to "apply_frozen_mapper",
+                        "stage" to "apply_frozen_mapper_and_tieout",
                         "error_message" to (ex.message ?: ex.code),
                     ),
                     nowUtc = nowUtc,
                 )
                 throw OnboardingError(
                     ex.code,
-                    "BT-17 quarantined unseen workbook during deterministic mapping (quarantineId=${receipt.quarantineId}): ${ex.message}",
+                    "BT-17 quarantined unseen workbook during deterministic mapping/tie-out (quarantineId=${receipt.quarantineId}): ${ex.message}",
                 )
             } catch (ex: Exception) {
                 val receipt = persistQuarantine(
@@ -645,29 +688,16 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
                     reasonCode = "ERR_BT17_UNPARSEABLE_WORKBOOK_QUARANTINED",
                     unmappedColumns = emptyList(),
                     detail = mapOf(
-                        "stage" to "apply_frozen_mapper",
+                        "stage" to "apply_frozen_mapper_and_tieout",
                         "exception_type" to ex::class.simpleName,
                     ),
                     nowUtc = nowUtc,
                 )
                 throw OnboardingError(
                     "ERR_BT17_UNPARSEABLE_WORKBOOK_QUARANTINED",
-                    "BT-17 quarantined unseen workbook during mapping (quarantineId=${receipt.quarantineId}): ${ex.message}",
+                    "BT-17 quarantined unseen workbook during mapping/tie-out (quarantineId=${receipt.quarantineId}): ${ex.message}",
                 )
             }
-            val totalDebit = ledger.lines.fold(0L) { acc, l -> addExactKrw(acc, l.debitKrw, "bt17.totalDebit") }
-            val totalCredit = ledger.lines.fold(0L) { acc, l -> addExactKrw(acc, l.creditKrw, "bt17.totalCredit") }
-            val drift = subtractExactKrw(totalDebit, totalCredit, "bt17.drift")
-
-            // CG4-OB-B03: Unconditionally enforce ₩0 aggregate AND per-voucher (postingDate, voucherNo) tie-out.
-            val brokenVouchers = ledger.lines
-                .groupBy { it.postingDate to it.voucherNo }
-                .mapNotNull { (key, vLines) ->
-                    val vDr = vLines.fold(0L) { acc, l -> addExactKrw(acc, l.debitKrw, "bt17.voucherDebit") }
-                    val vCr = vLines.fold(0L) { acc, l -> addExactKrw(acc, l.creditKrw, "bt17.voucherCredit") }
-                    val vDrift = subtractExactKrw(vDr, vCr, "bt17.voucherDrift")
-                    if (vDrift != 0L) "${key.first}:${key.second}($vDrift)" else null
-                }
 
             if (drift != 0L || brokenVouchers.isNotEmpty()) {
                 val receipt = persistQuarantine(
@@ -826,6 +856,8 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
         }
     }
 
+    private data class Tuple5<A, B, C, D, E>(val first: A, val second: B, val third: C, val fourth: D, val fifth: E)
+
     private fun persistFrozenMapperOrLoadWinner(
         mapper: FrozenDeterministicErpMapper,
     ): Pair<FrozenDeterministicErpMapper, Boolean> {
@@ -834,13 +866,14 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
             conn.autoCommit = false
             try {
                 OnboardingDatabaseBootstrap.setLocalEntityContext(conn, mapper.entityId.value)
+                // B-01: Forward-only uniqueness is enforced by V005 advisory-locked trigger trg_bt17_mapper_unique_header_fp
+                // (raising SQLSTATE 23505 on concurrent freeze conflict while tolerating immutable V004 legacy rows).
                 conn.prepareStatement(
                     """
                     INSERT INTO onboarding.bt17_discovered_mapper (
                         mapper_id, entity_id, erp_profile, input_format, header_fingerprint_sha256,
                         discovery_provider_id, column_map_json, mapper_sha256, frozen_at_utc
                     ) VALUES (?,?,?,?,?,?,?::jsonb,?,?)
-                    ON CONFLICT (entity_id, header_fingerprint_sha256) DO NOTHING
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setObject(1, mapper.mapperId)
@@ -855,6 +888,13 @@ class Bt17UnseenSchemaService(private val writerPool: HikariDataSource) {
                     insertedRows = ps.executeUpdate()
                 }
                 conn.commit()
+            } catch (e: java.sql.SQLException) {
+                runCatching { conn.rollback() }
+                if (e.sqlState == "23505") {
+                    insertedRows = 0
+                } else {
+                    throw e
+                }
             } catch (e: Throwable) {
                 runCatching { conn.rollback() }
                 throw e

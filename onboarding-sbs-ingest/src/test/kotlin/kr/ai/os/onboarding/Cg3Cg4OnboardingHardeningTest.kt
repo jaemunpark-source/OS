@@ -3,6 +3,7 @@ package kr.ai.os.onboarding
 import com.zaxxer.hikari.HikariDataSource
 import kr.ai.os.core.ActorKind
 import kr.ai.os.core.ActorRef
+import kr.ai.os.core.CanonicalJson
 import kr.ai.os.core.DatabasePool
 import kr.ai.os.core.EntityId
 import kr.ai.os.core.PeriodId
@@ -226,6 +227,47 @@ class Cg3Cg4OnboardingHardeningTest {
             conn.commit()
         }
         return ActorRef(ActorKind.HUMAN, "human:sales_$e", seatId, personTok, pkey, hw2faVerified = true)
+    }
+
+    private fun seedEntityControllerSeat(entity: EntityId): ActorRef {
+        val e = entity.value
+        val seatId = "SEAT_CTRL_$e"
+        val personTok = "pers_ctrl_$e"
+        val pkey = "pkey_ctrl_$e"
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            conn.prepareStatement(
+                "INSERT INTO t1_org_seat (row_id, seat_id, entity_id, seat_code, seat_kind, compartment_ids, role_tags, status, valid_from_seq) VALUES (?, ?, ?, 'CONTROLLER', 'INDIVIDUAL_SEAT', ARRAY['FINANCE']::TEXT[], ARRAY['CONTROLLER']::TEXT[], 'ACTIVE', 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, seatId)
+                ps.setString(3, e)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO t1_person_credential (row_id, entity_id, person_token_id, principal_key_id, hw_key_id, status, valid_from_seq) VALUES (?, ?, ?, ?, 'hw_ctrl', 'ACTIVE', 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, e)
+                ps.setString(3, personTok)
+                ps.setString(4, pkey)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement(
+                "INSERT INTO t1_seat_holding (row_id, holding_id, entity_id, seat_id, person_token_id, principal_key_id, holding_type, effective_from_utc, valid_from_seq) VALUES (?, ?, ?, ?, ?, ?, 'PRIMARY', ?, 0)",
+            ).use { ps ->
+                ps.setObject(1, UUID.randomUUID())
+                ps.setString(2, "hold_ctrl_$e")
+                ps.setString(3, e)
+                ps.setString(4, seatId)
+                ps.setString(5, personTok)
+                ps.setString(6, pkey)
+                ps.setTimestamp(7, Timestamp.from(Instant.parse("2026-01-01T00:00:00Z")))
+                ps.executeUpdate()
+            }
+            conn.commit()
+        }
+        return ActorRef(ActorKind.HUMAN, "human:ctrl_$e", seatId, personTok, pkey, hw2faVerified = true)
     }
 
     private fun buildXlsxWithParts(parts: Map<String, ByteArray>): ByteArray {
@@ -1098,19 +1140,22 @@ class Cg3Cg4OnboardingHardeningTest {
             assertEquals("23503", crossErr.sqlState, "V005 trigger must block cross-tenant outbox_id binding")
             conn.rollback(spCross)
 
-            // Bind unrelatedClaim.outboxId (entityA) once -> succeeds; second batch with SAME outbox_id -> SQLSTATE 23505!
+            // Bind unrelatedClaim.outboxId (entityA, export_batch_key='SBS-CG4-UNRELATED-...') once with matching batch_id -> succeeds;
+            // second batch with SAME outbox_id -> SQLSTATE 23505 (1:1 trigger)!
+            val matchedBatchId = unrelatedClaim.exportBatchKey
             conn.prepareStatement(
                 """
                 INSERT INTO onboarding.sbs_export_batch
                     (batch_id, entity_id, business_date, batch_kind, erp_profile, encoding_name,
                      voucher_count, line_count, total_debit_krw, total_credit_krw,
                      payload_sha256, manifest_sha256, manifest_json, outbox_id, created_at_utc)
-                VALUES ('SBS-U1', ?, DATE '2026-11-15', 'INITIAL', 'DOUZONE', 'UTF8_BOM',
+                VALUES (?, ?, DATE '2026-11-15', 'INITIAL', 'DOUZONE', 'UTF8_BOM',
                         1, 2, 1000000, 1000000, 'sha256:pu1', 'sha256:u1', '{}'::jsonb, ?, now())
                 """.trimIndent(),
             ).use { ps ->
-                ps.setString(1, entityA.value)
-                ps.setObject(2, unrelatedClaim.outboxId)
+                ps.setString(1, matchedBatchId)
+                ps.setString(2, entityA.value)
+                ps.setObject(3, unrelatedClaim.outboxId)
                 ps.executeUpdate()
             }
             val spDup = conn.setSavepoint("sp_dup_outbox")
@@ -1121,7 +1166,7 @@ class Cg3Cg4OnboardingHardeningTest {
                         (batch_id, entity_id, business_date, batch_kind, erp_profile, encoding_name,
                          voucher_count, line_count, total_debit_krw, total_credit_krw,
                          payload_sha256, manifest_sha256, manifest_json, outbox_id, created_at_utc)
-                    VALUES ('SBS-U2', ?, DATE '2026-11-15', 'INITIAL', 'DOUZONE', 'UTF8_BOM',
+                    VALUES ('SBS-CG4-UNRELATED', ?, DATE '2026-11-15', 'INITIAL', 'DOUZONE', 'UTF8_BOM',
                             1, 2, 1000000, 1000000, 'sha256:pu2', 'sha256:u2', '{}'::jsonb, ?, now())
                     """.trimIndent(),
                 ).use { ps ->
@@ -1130,7 +1175,7 @@ class Cg3Cg4OnboardingHardeningTest {
                     ps.executeUpdate()
                 }
             }
-            assertEquals("23505", dupErr.sqlState, "V005 uq_sbs_export_batch_outbox_id must enforce 1:1 outbox binding")
+            assertEquals("23505", dupErr.sqlState, "V005 trigger must enforce 1:1 outbox binding")
             conn.rollback(spDup)
             conn.rollback()
         }
@@ -1675,5 +1720,927 @@ class Cg3Cg4OnboardingHardeningTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun test10BlindQa1BlockersB01ToB07LivePg18UpgradeOoxmlXmlBankRefLatinPersonRoleAndOutboxChannel() {
+        val at = "\u0040"
+
+        // =========================================================================
+        // B-01: Live PG 18.7 V004 -> V005 upgrade on realistic immutable V004 legacy rows
+        // (RED row with nonzero working_capital_net_krw + duplicate-profile BT-17 rows + duplicate outbox_id)
+        // succeeds cleanly AND enforces all forward invariants on subsequent NEW inserts!
+        // =========================================================================
+        val upgradeDb = "os_cg4_b01_v004_to_v005_test"
+        val upgCfg = baseCfg.copy(database = upgradeDb)
+        DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
+            conn.autoCommit = true
+            conn.createStatement().use { st ->
+                st.execute("DROP DATABASE IF EXISTS $upgradeDb WITH (FORCE)")
+                st.execute("CREATE DATABASE $upgradeDb")
+            }
+        }
+        try {
+            DatabasePool.bootstrapSchemaAndRoles(upgCfg, resetSchemas = false)
+            DatabasePool.preProvisionPeriods(upgCfg, listOf(PeriodId("2026-11")))
+            // Apply ONLY V001..V004 first (simulating live V004 production state).
+            val v1To4Report = OnboardingDatabaseBootstrap.applyForwardMigrations(upgCfg, targetMaxVersion = 4)
+            assertEquals(4, v1To4Report.currentVersion)
+
+            val legacyEntity = "ENT_V004_LEGACY"
+            val legacyCertId = UUID.randomUUID()
+            val legacyScanId = UUID.randomUUID()
+            val legacyOutboxId = UUID.randomUUID()
+            val sharedFp = "sha256:legacy_dup_header_fp_v004"
+
+            DriverManager.getConnection(upgCfg.jdbcUrl(), upgCfg.writerRole, upgCfg.writerPassword).use { conn ->
+                conn.autoCommit = false
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, legacyEntity)
+                // Seed immutable V004 RED sw00_scan_run with nonzero working_capital_net_krw = 2_500_000 (allowed in V004).
+                conn.prepareStatement(
+                    """
+                    INSERT INTO onboarding.sw00_zero_pii_certificate (
+                        cert_id, entity_id, scan_id, input_format, erp_profile, input_sha256,
+                        scrubbed_output_sha256, redaction_counts_json, total_redactions,
+                        residual_leak_count, pipa_basis, certificate_sha256, created_at_utc
+                    ) VALUES (?, ?, ?, 'CSV', 'DOUZONE', 'sha256:in', 'sha256:out', '{}'::jsonb, 0, 0, 'PIPA_58_2_LOCAL_ZERO_PII', 'sha256:cert', now())
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, legacyCertId)
+                    ps.setString(2, legacyEntity)
+                    ps.setObject(3, legacyScanId)
+                    ps.executeUpdate()
+                }
+                conn.prepareStatement(
+                    """
+                    INSERT INTO onboarding.sw00_scan_run (
+                        scan_id, entity_id, erp_profile, zero_pii_cert_id, audience_roles,
+                        public_privacy_policy_edit_required, bouncer_tier, abstained_for_lumped_books,
+                        joinable_rate_bps, lumped_summary_rate_bps, unexplained_residual_rate_bps,
+                        total_voucher_count, total_line_count, total_debit_krw, total_credit_krw,
+                        trial_balance_drift_krw, tier1_settled_hard_won_krw, tier2_working_capital_krw,
+                        tier3_control_exposure_krw, tier4_statement_bridge_krw, ebit_krw,
+                        working_capital_net_krw, workflows_executed_count, scorecard_sha256, created_at_utc
+                    ) VALUES (?, ?, 'DOUZONE', ?, ARRAY['CFO'], FALSE, 'RED', FALSE,
+                              5000, 0, 0, 2, 4, 2500000, 2000000, 500000, 0, 0, 0, 500000, 0,
+                              2500000, 12, 'sha256:sc_legacy', now())
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, legacyScanId)
+                    ps.setString(2, legacyEntity)
+                    ps.setObject(3, legacyCertId)
+                    ps.executeUpdate()
+                }
+                // Seed TWO V004 bt17_discovered_mapper rows sharing (entity_id, header_fingerprint_sha256) under 2 profiles.
+                for (prof in listOf("BT17_LEGACY_A", "BT17_LEGACY_B")) {
+                    conn.prepareStatement(
+                        """
+                        INSERT INTO onboarding.bt17_discovered_mapper (
+                            mapper_id, entity_id, erp_profile, input_format, header_fingerprint_sha256,
+                            discovery_provider_id, column_map_json, mapper_sha256, frozen_at_utc
+                        ) VALUES (?, ?, ?, 'CSV', ?, 'LEGACY_V004', '{"date":0}'::jsonb, ?, now())
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setObject(1, UUID.randomUUID())
+                        ps.setString(2, legacyEntity)
+                        ps.setString(3, prof)
+                        ps.setString(4, sharedFp)
+                        ps.setString(5, "sha256:$prof")
+                        ps.executeUpdate()
+                    }
+                }
+                // Seed parent outbox row and TWO V004 sbs_export_batch rows sharing legacyOutboxId.
+                conn.prepareStatement(
+                    """
+                    INSERT INTO public.outbound_dispatch_outbox (
+                        outbox_id, entity_id, export_batch_key, target_channel, payload_sha256, status
+                    ) VALUES (?, ?, 'SBS-LEG-1-KEY', 'SBS_ERP_FILE', 'sha256:p', 'QUEUED')
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, legacyOutboxId)
+                    ps.setString(2, legacyEntity)
+                    ps.executeUpdate()
+                }
+                for (bid in listOf("SBS-LEG-1", "SBS-LEG-2")) {
+                    conn.prepareStatement(
+                        """
+                        INSERT INTO onboarding.sbs_export_batch (
+                            batch_id, entity_id, business_date, batch_kind, erp_profile, encoding_name,
+                            voucher_count, line_count, total_debit_krw, total_credit_krw,
+                            payload_sha256, manifest_sha256, manifest_json, outbox_id, created_at_utc
+                        ) VALUES (?, ?, DATE '2026-11-10', 'INITIAL', 'DOUZONE', 'UTF8_BOM',
+                                  1, 2, 1000, 1000, 'sha256:p', 'sha256:m', '{}'::jsonb, ?, now())
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setString(1, bid)
+                        ps.setString(2, legacyEntity)
+                        ps.setObject(3, legacyOutboxId)
+                        ps.executeUpdate()
+                    }
+                }
+                conn.commit()
+            }
+
+            // Upgrade V004 -> V005 MUST succeed with ZERO crash on immutable V004 legacy data!
+            val upgReceipt = OnboardingDatabaseBootstrap.applyForwardMigrations(upgCfg)
+            assertTrue(upgReceipt.newlyApplied.any { it.migrationId == "V005__onboarding_cg3_cg4_hardening" })
+            assertEquals(5, upgReceipt.currentVersion)
+
+            // Prove V005 strictly enforces ALL constraints on subsequent NEW inserts!
+            DriverManager.getConnection(upgCfg.jdbcUrl(), upgCfg.writerRole, upgCfg.writerPassword).use { conn ->
+                conn.autoCommit = false
+                OnboardingDatabaseBootstrap.setLocalEntityContext(conn, legacyEntity)
+
+                // 1) New RED scan_run with nonzero working_capital_net_krw -> 23514!
+                val newCertId = UUID.randomUUID()
+                val newScanId = UUID.randomUUID()
+                conn.prepareStatement(
+                    """
+                    INSERT INTO onboarding.sw00_zero_pii_certificate (
+                        cert_id, entity_id, scan_id, input_format, erp_profile, input_sha256,
+                        scrubbed_output_sha256, redaction_counts_json, total_redactions,
+                        residual_leak_count, pipa_basis, certificate_sha256, created_at_utc
+                    ) VALUES (?, ?, ?, 'CSV', 'DOUZONE', 'sha256:in2', 'sha256:out2', '{}'::jsonb, 0, 0, 'PIPA_58_2_LOCAL_ZERO_PII', 'sha256:cert2', now())
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setObject(1, newCertId)
+                    ps.setString(2, legacyEntity)
+                    ps.setObject(3, newScanId)
+                    ps.executeUpdate()
+                }
+                val spRed = conn.setSavepoint("sp_b01_red")
+                val redErr = assertFailsWith<PSQLException> {
+                    conn.prepareStatement(
+                        """
+                        INSERT INTO onboarding.sw00_scan_run (
+                            scan_id, entity_id, erp_profile, zero_pii_cert_id, audience_roles,
+                            public_privacy_policy_edit_required, bouncer_tier, abstained_for_lumped_books,
+                            joinable_rate_bps, lumped_summary_rate_bps, unexplained_residual_rate_bps,
+                            total_voucher_count, total_line_count, total_debit_krw, total_credit_krw,
+                            trial_balance_drift_krw, tier1_settled_hard_won_krw, tier2_working_capital_krw,
+                            tier3_control_exposure_krw, tier4_statement_bridge_krw, ebit_krw,
+                            working_capital_net_krw, workflows_executed_count, scorecard_sha256, created_at_utc
+                        ) VALUES (?, ?, 'DOUZONE', ?, ARRAY['CFO'], FALSE, 'RED', FALSE,
+                                  5000, 0, 0, 2, 4, 2500000, 2000000, 500000, 0, 0, 0, 500000, 0,
+                                  999, 12, 'sha256:sc_new', now())
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setObject(1, newScanId)
+                        ps.setString(2, legacyEntity)
+                        ps.setObject(3, newCertId)
+                        ps.executeUpdate()
+                    }
+                }
+                assertEquals("23514", redErr.sqlState, "B-01: NOT VALID CHECK must block new RED nonzero working_capital_net_krw")
+                conn.rollback(spRed)
+
+                // 2) New scan_run referencing cert from DIFFERENT scan_id -> 23503!
+                val spFk = conn.setSavepoint("sp_b01_fk")
+                val fkErr = assertFailsWith<PSQLException> {
+                    conn.prepareStatement(
+                        """
+                        INSERT INTO onboarding.sw00_scan_run (
+                            scan_id, entity_id, erp_profile, zero_pii_cert_id, audience_roles,
+                            public_privacy_policy_edit_required, bouncer_tier, abstained_for_lumped_books,
+                            joinable_rate_bps, lumped_summary_rate_bps, unexplained_residual_rate_bps,
+                            total_voucher_count, total_line_count, total_debit_krw, total_credit_krw,
+                            trial_balance_drift_krw, tier1_settled_hard_won_krw, tier2_working_capital_krw,
+                            tier3_control_exposure_krw, tier4_statement_bridge_krw, ebit_krw,
+                            working_capital_net_krw, workflows_executed_count, scorecard_sha256, created_at_utc
+                        ) VALUES (?, ?, 'DOUZONE', ?, ARRAY['CFO'], FALSE, 'GREEN', FALSE,
+                                  10000, 0, 0, 1, 2, 1000, 1000, 0, 0, 0, 0, 0, 0,
+                                  0, 12, 'sha256:sc_fk', now())
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setObject(1, UUID.randomUUID())
+                        ps.setString(2, legacyEntity)
+                        ps.setObject(3, newCertId)
+                        ps.executeUpdate()
+                    }
+                }
+                assertEquals("23503", fkErr.sqlState, "B-01: NOT VALID FK must block new scan_id != cert.scan_id")
+                conn.rollback(spFk)
+
+                // 3) New bt17_discovered_mapper duplicating (entity_id, header_fingerprint_sha256) -> 23505!
+                val spBt17 = conn.setSavepoint("sp_b01_bt17")
+                val bt17DupErr = assertFailsWith<PSQLException> {
+                    conn.prepareStatement(
+                        """
+                        INSERT INTO onboarding.bt17_discovered_mapper (
+                            mapper_id, entity_id, erp_profile, input_format, header_fingerprint_sha256,
+                            discovery_provider_id, column_map_json, mapper_sha256, frozen_at_utc
+                        ) VALUES (?, ?, 'BT17_LEGACY_C', 'CSV', ?, 'V005_NEW', '{"date":0}'::jsonb, 'sha256:c', now())
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setObject(1, UUID.randomUUID())
+                        ps.setString(2, legacyEntity)
+                        ps.setString(3, sharedFp)
+                        ps.executeUpdate()
+                    }
+                }
+                assertEquals("23505", bt17DupErr.sqlState, "B-01: Forward-only BT-17 uniqueness trigger must reject new duplicate fingerprint")
+                conn.rollback(spBt17)
+                conn.rollback()
+            }
+        } finally {
+            runCatching {
+                DriverManager.getConnection(baseCfg.jdbcUrl(), baseCfg.superUser, baseCfg.superPassword).use { conn ->
+                    conn.autoCommit = true
+                    conn.createStatement().use { st -> st.execute("DROP DATABASE IF EXISTS $upgradeDb WITH (FORCE)") }
+                }
+            }
+        }
+
+        // =========================================================================
+        // B-02: XLSX structural attributes, <extLst>, invalid t="s" <v>, and _x000D_ escaped phone
+        // =========================================================================
+        val hostileB02Xlsx = buildXlsxWithParts(
+            linkedMapOf(
+                "[Content_Types].xml" to """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>""".toByteArray(),
+                "xl/workbook.xml" to """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="S1" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>""".toByteArray(),
+                "xl/_rels/workbook.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>""".toByteArray(),
+                "xl/sharedStrings.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1" leak_attr="010-7777-8888">
+                      <si><t>상품매입</t></si>
+                      <extLst><ext uri="{1234}"><note>ext_leak${at}firm.co.kr</note></ext></extLst>
+                    </sst>""".trimIndent().toByteArray(StandardCharsets.UTF_8),
+                "xl/worksheets/sheet1.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" custom_leak="ceo_ws${at}firm.co.kr">
+                      <sheetData leak_sd="850412-1234561">
+                        <row r="1" leak_row="010-1234-5678">
+                          <c r="A1" t="inlineStr"><is><t>전표일자</t></is></c>
+                          <c r="B1" t="inlineStr"><is><t>전표번호</t></is></c>
+                          <c r="C1" t="inlineStr"><is><t>계정코드</t></is></c>
+                          <c r="D1" t="inlineStr"><is><t>계정과목</t></is></c>
+                          <c r="E1" t="inlineStr"><is><t>거래처코드</t></is></c>
+                          <c r="F1" t="inlineStr"><is><t>차변</t></is></c>
+                          <c r="G1" t="inlineStr"><is><t>대변</t></is></c>
+                          <c r="H1" t="inlineStr"><is><t>적요</t></is></c>
+                        </row>
+                        <row r="2">
+                          <c r="A2" t="inlineStr"><is><t>2026-11-15</t></is></c>
+                          <c r="B2" t="inlineStr"><is><t>V-B02</t></is></c>
+                          <c r="C2" t="inlineStr"><is><t>50100</t></is></c>
+                          <c r="D2" t="s"><v>0</v></c>
+                          <c r="E2" t="inlineStr" leak_c="010-3333-4444"><is><t>V-01</t></is></c>
+                          <c r="F2"><v>100000</v></c>
+                          <c r="G2"><v>0</v></c>
+                          <c r="H2" t="inlineStr"><is><t>연락처 010_x000D_1234-5678</t></is></c>
+                        </row>
+                        <row r="3">
+                          <c r="A3" t="inlineStr"><is><t>2026-11-15</t></is></c>
+                          <c r="B3" t="inlineStr"><is><t>V-B02</t></is></c>
+                          <c r="C3" t="inlineStr"><is><t>25100</t></is></c>
+                          <c r="D3" t="inlineStr"><is><t>외상매입금</t></is></c>
+                          <c r="E3" t="inlineStr"><is><t>V-01</t></is></c>
+                          <c r="F3"><v>0</v></c>
+                          <c r="G3"><v>100000</v></c>
+                          <c r="H3" t="s"><v>850412-1234561</v></c>
+                        </row>
+                      </sheetData>
+                      <extLst><ext uri="{9999}"><x>850412-1234561</x></ext></extLst>
+                    </worksheet>""".trimIndent().toByteArray(StandardCharsets.UTF_8),
+            ),
+        )
+        val b02Scrubbed = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("b02_hostile.xlsx", hostileB02Xlsx), localSalt, entityA)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(b02Scrubbed)
+        // Verify zero raw PII, zero <extLst>, and zero custom leak attributes remain in scrubbed XLSX zip parts.
+        ZipInputStream(b02Scrubbed.scrubbedBytes.inputStream()).use { zis ->
+            while (true) {
+                val e = zis.nextEntry ?: break
+                val body = String(zis.readBytes(), StandardCharsets.UTF_8)
+                assertFalse(body.contains("extLst"), "B-02: <extLst> must be stripped from ${e.name}")
+                assertFalse(body.contains("850412-1234561"), "B-02: invalid t='s' <v> RRN must be scrubbed in ${e.name}")
+                assertFalse(body.contains("010_x000D_1234-5678"), "B-02: _x000D_ phone must be scrubbed in ${e.name}")
+                assertFalse(body.contains("010-7777-8888") || body.contains("010-3333-4444") || body.contains("ceo_ws"), "B-02: attribute PII must be stripped in ${e.name}")
+                zis.closeEntry()
+            }
+        }
+        // Prove Room-1 air-lock rejects raw smuggled B-02 vectors even with valid MAC seal!
+        val sealedRawB02 = Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+            b02Scrubbed.copy(scrubbedBytes = hostileB02Xlsx),
+        )
+        assertEquals(
+            "ERR_SW00_UNSAFE_OOXML_PART",
+            assertFailsWith<OnboardingError> { Sw00LocalPiiScrubber.assertAirLockZeroPii(sealedRawB02) }.code,
+        )
+        // Also prove invalid t="s" <v>850412-1234561</v> & _x000D_ phone alone (without extLst/bad attrs) are rejected by air-lock!
+        val invalidSvAndEscapeXlsx = buildXlsxWithParts(
+            linkedMapOf(
+                "[Content_Types].xml" to """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>""".toByteArray(),
+                "xl/workbook.xml" to """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="S1" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>""".toByteArray(),
+                "xl/_rels/workbook.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>""".toByteArray(),
+                "xl/worksheets/sheet1.xml" to """<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>850412-1234561</v></c><c r="B1" t="inlineStr"><is><t>010_x000D_1234-5678</t></is></c></row></sheetData></worksheet>""".toByteArray(),
+            ),
+        )
+        val sealedSvLeak = Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+            b02Scrubbed.copy(scrubbedBytes = invalidSvAndEscapeXlsx),
+        )
+        assertEquals(
+            "ERR_SW00_UNREDACTED_PII_LEAK",
+            assertFailsWith<OnboardingError> { Sw00LocalPiiScrubber.assertAirLockZeroPii(sealedSvLeak) }.code,
+        )
+
+        // =========================================================================
+        // B-03: XML attribute NAME PII (`private_010-1234-5678="1"`) & nested `<em>` inside scalar XML fields
+        // =========================================================================
+        val hostileB03Xml = """<?xml version="1.0" encoding="UTF-8"?>
+            <ErpExport erp="DOUZONE">
+              <Line>
+                <PostingDate>2026-11-15</PostingDate>
+                <VoucherNo>V-B03</VoucherNo>
+                <AccountCode>50100</AccountCode>
+                <AccountName>상품매입</AccountName>
+                <CounterpartyCode>V-01</CounterpartyCode>
+                <DebitKrw>100000</DebitKrw>
+                <CreditKrw>0</CreditKrw>
+                <Memo private_010-1234-5678="1">ceo_leak<em>${at}firm</em>.co.kr 850412<em>-1234561</em></Memo>
+              </Line>
+              <Line>
+                <PostingDate>2026-11-15</PostingDate>
+                <VoucherNo>V-B03</VoucherNo>
+                <AccountCode>25100</AccountCode>
+                <AccountName>외상매입금</AccountName>
+                <CounterpartyCode>V-01</CounterpartyCode>
+                <DebitKrw>0</DebitKrw>
+                <CreditKrw>100000</CreditKrw>
+                <Memo>외상</Memo>
+              </Line>
+            </ErpExport>""".trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val b03Scrubbed = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("b03.xml", hostileB03Xml), localSalt, entityA)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(b03Scrubbed)
+        val b03Out = String(b03Scrubbed.scrubbedBytes, StandardCharsets.UTF_8)
+        assertFalse(b03Out.contains("private_010-1234-5678"), "B-03: PII XML attribute name must be stripped")
+        assertFalse(b03Out.contains("ceo_leak") || b03Out.contains("850412") || b03Out.contains("<em>"), "B-03: nested <em> split email/RRN must be flattened & scrubbed")
+        val b03Norm = Sw00ErpNormalizer.normalizeScrubbedArtifact(b03Scrubbed)
+        assertTrue(b03Norm.lines[0].memo.contains("TOK_EMAIL_") && b03Norm.lines[0].memo.contains("TOK_RRN_"))
+        // Air-lock rejects smuggled raw XML with attribute-name PII or nested <em> split PII!
+        assertEquals(
+            "ERR_SW00_UNREDACTED_PII_LEAK",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    Sw00LocalPiiScrubber.sealArtifactForAirLockTest(b03Scrubbed.copy(scrubbedBytes = hostileB03Xml)),
+                )
+            }.code,
+        )
+        // Normalizer itself refuses nested child elements inside scalar ERP XML fields even with non-PII text!
+        val nestedBenignXml = """<?xml version="1.0" encoding="UTF-8"?><ErpExport erp="DOUZONE"><Line><PostingDate>2026-11-15</PostingDate><VoucherNo>V-1</VoucherNo><AccountCode>50100</AccountCode><DebitKrw>100</DebitKrw><CreditKrw>0</CreditKrw><Memo>safe<em>nested</em></Memo></Line></ErpExport>""".toByteArray()
+        assertEquals(
+            "ERR_SW00_XML_NESTED_ELEMENT_IN_SCALAR",
+            assertFailsWith<OnboardingError> {
+                Sw00ErpNormalizer.normalizeScrubbedArtifact(
+                    Sw00LocalPiiScrubber.sealArtifactForAirLockTest(b03Scrubbed.copy(scrubbedBytes = nestedBenignXml)),
+                )
+            }.code,
+        )
+
+        // =========================================================================
+        // B-04: Sw00BankStatementRow(bankTxRef = "123456789012") rejected by air-lock!
+        // =========================================================================
+        assertEquals(
+            "ERR_SW00_UNREDACTED_PII_LEAK",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertZeroRawPiiInBankStatements(
+                    listOf(Sw00BankStatementRow("123456789012", LocalDate.of(2026, 11, 15), "V-01", 0L, 500_000L, "출금")),
+                )
+            }.code,
+        )
+
+        // =========================================================================
+        // B-05: Latin names (`Avery Johnson`, `Alex Example`) in declared `담당자` column tokenized & blocked if unredacted!
+        // =========================================================================
+        val latinPersonCsv = """
+            전표일자,전표번호,계정코드,계정과목,거래처코드,차변,대변,담당자,적요
+            2026-11-15,V-LAT1,50100,상품매입,V-01,100000,0,Avery Johnson,Approved by Avery Johnson
+            2026-11-15,V-LAT1,25100,외상매입금,V-01,0,100000,Alex Example,Settled by Alex Example
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val latArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("latin_person.csv", latinPersonCsv), localSalt, entityA)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(latArt)
+        val latText = String(latArt.scrubbedBytes, StandardCharsets.UTF_8)
+        assertFalse(latText.contains("Avery Johnson") || latText.contains("Alex Example"), "B-05: Latin names in 담당자 and cross-cell memo must be tokenized")
+        assertTrue(latText.contains("TOK_PERSON_"))
+        // Smuggling unredacted Latin name in 담당자 directly to Room-1 air-lock fails closed!
+        assertEquals(
+            "ERR_SW00_UNREDACTED_PII_LEAK",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(
+                    Sw00LocalPiiScrubber.sealArtifactForAirLockTest(latArt.copy(scrubbedBytes = latinPersonCsv)),
+                )
+            }.code,
+        )
+
+        // =========================================================================
+        // B-06: Active `CONTROLLER` human seat in FINANCE compartment rejected by Sw00FreeScanService!
+        // =========================================================================
+        val controllerActorA = seedEntityControllerSeat(entityA)
+        val nonShadowScanSvc = Sw00FreeScanService(
+            writerPool = writerPool,
+            executionMode = Sw00ExecutionMode.NON_SHADOW_FREE_SCAN,
+            writeGate = writeGate,
+        )
+        assertEquals(
+            "ERR_UNAUTHORIZED_SEAT_ROLE",
+            assertFailsWith<OnboardingError> {
+                nonShadowScanSvc.executeAndPersistScan(
+                    artifact = latArt,
+                    actor = controllerActorA,
+                    audienceRoles = setOf(Sw00AudienceRole.CFO, Sw00AudienceRole.ACCOUNTING_MANAGER),
+                )
+            }.code,
+        )
+
+        // =========================================================================
+        // B-07: Same-tenant HOMETAX_FILING outbox & mismatched export_batch_key rejected in service + V005 trigger!
+        // =========================================================================
+        val bizDate = LocalDate.of(2026, 11, 15)
+        val b07BatchId = "SBS-B07-CHAN"
+        val b07Bundle = SbsTransferProtocol.exportDailyBatch(
+            batchId = b07BatchId,
+            entityId = entityA,
+            businessDate = bizDate,
+            erpProfile = SbsErpProfile.DOUZONE,
+            encoding = SbsFileEncoding.UTF8_BOM,
+            vouchers = listOf(sampleSbsVoucher()),
+            masterSnapshot = sampleSbsMaster(),
+            nowUtc = fixedNow,
+        )
+        val hometaxSubmit = writeGate.submit(
+            SubmitBundle(
+                entityId = entityA,
+                actor = cfoActorA,
+                packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
+                moduleId = "SBS_TRANSFER",
+                recordType = "sbs.hometax_probe",
+                occurredOn = bizDate,
+                attributedPeriod = PeriodId("2026-11"),
+                compartmentId = "FINANCE",
+                payload = mapOf("batch_ref" to b07BatchId),
+                queueOutboxExportKey = "$b07BatchId-HOMETAX-KEY",
+                queueOutboxChannel = "HOMETAX_FILING",
+            ),
+        )
+        val hometaxOutboxId = assertNotNull(hometaxSubmit.outboxId)
+        val sbsSvc = SbsErpTransferService(writerPool, writeGate)
+        assertEquals(
+            "ERR_OUTBOX_CHANNEL_MISMATCH",
+            assertFailsWith<OnboardingError> {
+                sbsSvc.persistExportBundle(b07Bundle, outboxId = hometaxOutboxId)
+            }.code,
+        )
+        // Direct SQL binding to HOMETAX_FILING outbox is ALSO rejected by V005 trigger (SQLSTATE 23514)!
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityA)
+            val spCh = conn.setSavepoint("sp_b07_ch")
+            val chErr = assertFailsWith<PSQLException> {
+                conn.prepareStatement(
+                    """
+                    INSERT INTO onboarding.sbs_export_batch (
+                        batch_id, entity_id, business_date, batch_kind, erp_profile, encoding_name,
+                        voucher_count, line_count, total_debit_krw, total_credit_krw,
+                        payload_sha256, manifest_sha256, manifest_json, outbox_id, created_at_utc
+                    ) VALUES (?, ?, DATE '2026-11-16', 'INITIAL', 'DOUZONE', 'UTF8_BOM',
+                              1, 2, 1000000, 1000000, 'sha256:p', 'sha256:m', '{}'::jsonb, ?, now())
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, b07BatchId)
+                    ps.setString(2, entityA.value)
+                    ps.setObject(3, hometaxOutboxId)
+                    ps.executeUpdate()
+                }
+            }
+            assertEquals("23514", chErr.sqlState, "B-07: V005 trigger must block HOMETAX_FILING outbox channel")
+            conn.rollback(spCh)
+            conn.rollback()
+        }
+        // Mismatched export_batch_key on SBS_ERP_FILE channel rejected with ERR_OUTBOX_BATCH_KEY_MISMATCH!
+        val mismatchKeySubmit = writeGate.submit(
+            SubmitBundle(
+                entityId = entityA,
+                actor = cfoActorA,
+                packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
+                moduleId = "SBS_TRANSFER",
+                recordType = "sbs.mismatch_key_probe",
+                occurredOn = bizDate,
+                attributedPeriod = PeriodId("2026-11"),
+                compartmentId = "FINANCE",
+                payload = mapOf("batch_ref" to "OTHER-BATCH"),
+                queueOutboxExportKey = "OTHER-BATCH-KEY-${UUID.randomUUID()}",
+                queueOutboxChannel = "SBS_ERP_FILE",
+            ),
+        )
+        assertEquals(
+            "ERR_OUTBOX_BATCH_KEY_MISMATCH",
+            assertFailsWith<OnboardingError> {
+                sbsSvc.persistExportBundle(b07Bundle, outboxId = assertNotNull(mismatchKeySubmit.outboxId))
+            }.code,
+        )
+    }
+
+    @Test
+    fun test11BlindQa1MajorsM01ToM11AndMinorsM01ToM04Regressions() {
+        // =========================================================================
+        // M-01: Custom external verifierKey threaded end-to-end through Normalizer, SW00 Service, and BT-17 Service!
+        // =========================================================================
+        val customKey = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        val customCsv = """
+            전표일자,전표번호,계정코드,계정과목,거래처코드,차변,대변,적요
+            2026-11-18,V-M01,50100,상품매입,V-01,200000,0,외부키 검증
+            2026-11-18,V-M01,25100,외상매입금,V-01,0,200000,외부키 검증
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val customArt = Sw00LocalPiiScrubber.scrubOffline(
+            descriptor = Sw00IntakeDescriptor("m01_custom_key.csv", customCsv),
+            localSalt = localSalt,
+            entityId = entityA,
+            verifierKey = customKey,
+        )
+        // Without customKey -> fails closed!
+        assertEquals(
+            "ERR_SW00_CERT_TAMPER_DETECTED",
+            assertFailsWith<OnboardingError> { Sw00ErpNormalizer.normalizeScrubbedArtifact(customArt) }.code,
+        )
+        // With customKey -> passes end-to-end across Normalizer + Sw00FreeScanService + Bt17UnseenSchemaService!
+        assertEquals(2, Sw00ErpNormalizer.normalizeScrubbedArtifact(customArt, verifierKey = customKey).lines.size)
+        val customSw00Svc = Sw00FreeScanService(
+            writerPool = writerPool,
+            executionMode = Sw00ExecutionMode.NON_SHADOW_FREE_SCAN,
+            writeGate = writeGate,
+            verifierKey = customKey,
+        )
+        val customScan = customSw00Svc.executeAndPersistScan(customArt, actor = cfoActorA, nowUtc = fixedNow)
+        assertEquals(BouncerTier.GREEN, customScan.bouncer.tier)
+        val unseenM01Csv = "결표일;문서키;과목코드;과목명;상대처;차금액;대금액;비고란\n2026-11-18;K-M01;50100;상품매입;V-01;300000;0;외부키BT17\n2026-11-18;K-M01;25100;외상매입금;V-01;0;300000;외부키BT17".toByteArray()
+        val unseenM01Art = Sw00LocalPiiScrubber.scrubOffline(
+            descriptor = Sw00IntakeDescriptor("m01_bt17.csv", unseenM01Csv),
+            localSalt = localSalt,
+            entityId = entityA,
+            verifierKey = customKey,
+        )
+        val m01Hyg = Bt17UnseenSchemaMapper.extractHygienicTabularData(unseenM01Art, verifierKey = customKey)
+        val customBt17Svc = Bt17UnseenSchemaService(writerPool, verifierKey = customKey)
+        val m01Bt17Res = customBt17Svc.discoverFreezeAndMap(
+            entityId = entityA,
+            artifact = unseenM01Art,
+            discoveryProvider = RecordedFixtureSchemaDiscoveryProvider(
+                fixturesByHeaderFingerprint = mapOf(
+                    m01Hyg.headerFingerprintSha256 to Bt17SchemaDiscoveryProposal(
+                        providerId = "M01_CUSTOM_KEY_PROVIDER",
+                        discoveredProfileId = ErpProfileId("BT17_M01_CUSTOM_KEY"),
+                        canonicalToColumnIndex = mapOf("date" to 0, "voucher_no" to 1, "account_code" to 2, "account_name" to 3, "counterparty" to 4, "debit" to 5, "credit" to 6, "memo" to 7),
+                    ),
+                ),
+            ),
+            nowUtc = fixedNow,
+        )
+        assertEquals(300_000L, m01Bt17Res.totalDebitKrw)
+
+        // =========================================================================
+        // M-02: 12-digit KRW `821012345678` in money column preserved (not turned into TOK_PHONE_),
+        // while `01012345678` or `82-10-1234-5678` is STILL scrubbed!
+        // =========================================================================
+        val m02Csv = """
+            전표일자,전표번호,계정코드,계정과목,거래처코드,차변금액,대변금액,적요
+            2026-11-18,V-M02,50100,상품매입,V-01,821012345678,0,초대형 매입 82-10-1234-5678
+            2026-11-18,V-M02,25100,외상매입금,V-01,0,821012345678,초대형 외상
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val m02Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("m02_big_krw.csv", m02Csv), localSalt, entityA)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(m02Art)
+        val m02Norm = Sw00ErpNormalizer.normalizeScrubbedArtifact(m02Art)
+        assertEquals(821_012_345_678L, m02Norm.lines[0].debitKrw, "M-02: 12-digit KRW 821012345678 in money column must survive untouched")
+        assertFalse(m02Norm.lines[0].memo.contains("82-10-1234-5678"), "M-02: Hyphenated +82 phone in memo must still be scrubbed")
+
+        // =========================================================================
+        // M-03: RuleReplyCompiler SPLIT_GROSS_TO_NET_AND_VAT_10PCT propagates prior ASSIGN_COST_CENTER to VAT leg & sets supplyAmountKrw=null
+        // =========================================================================
+        val m03Program = RuleReplyCompiler.compile(
+            entityId = entityA,
+            replies = listOf(
+                RatifiedRuleReply(
+                    ruleId = "R-M03-1-CC",
+                    predicate = RuleReplyPredicate(accountCodeEquals = "50100"),
+                    actionKind = RuleReplyActionKind.ASSIGN_COST_CENTER,
+                    targetCostCenter = "CC-PLANT-01",
+                    ratifiedBySeatId = cfoActorA.seatId!!,
+                    ratifiedAtUtc = fixedNow,
+                    managerReplyNoteKo = "원가부서 배부",
+                ),
+                RatifiedRuleReply(
+                    ruleId = "R-M03-2-VAT",
+                    predicate = RuleReplyPredicate(accountCodeEquals = "50100"),
+                    actionKind = RuleReplyActionKind.SPLIT_GROSS_TO_NET_AND_VAT_10PCT,
+                    vatAccountCode = "13500",
+                    vatAccountName = "부가세대급금",
+                    ratifiedBySeatId = cfoActorA.seatId!!,
+                    ratifiedAtUtc = fixedNow,
+                    managerReplyNoteKo = "부가세 10% 분리",
+                ),
+            ),
+        )
+        val m03Input = listOf(
+            NormalizedJournalLine(1, Sw00ErpProfile.DOUZONE, "V-M03", LocalDate.of(2026, 11, 18), "50100", "상품매입", "V-01", 1_100_000L, 0L, "부가세 포함 매입"),
+            NormalizedJournalLine(2, Sw00ErpProfile.DOUZONE, "V-M03", LocalDate.of(2026, 11, 18), "25100", "외상매입금", "V-01", 0L, 1_100_000L, "외상"),
+        )
+        val m03Applied = RuleReplyCompiler.applyBatchDeterministic(m03Program, "RUN-M03-VAT", m03Input)
+        val vatLeg = m03Applied.allOutputLines.single { it.accountCode == "13500" }
+        assertEquals("CC-PLANT-01", vatLeg.costCenter, "M-03: Prior ASSIGN_COST_CENTER must propagate to emitted VAT leg")
+        assertNull(vatLeg.supplyAmountKrw, "M-03: VAT-only leg must not duplicate full supplyAmountKrw")
+        assertEquals(100_000L, vatLeg.debitKrw)
+
+        // =========================================================================
+        // M-04: alreadyFinalizedSameBatch stale replay does NOT advance mirror_sync_watermark to newer nowUtc!
+        // =========================================================================
+        val m04Date = LocalDate.of(2026, 11, 15)
+        val m04BatchId = "SBS-M04-IDEM"
+        val m04Bundle = SbsTransferProtocol.exportDailyBatch(
+            batchId = m04BatchId,
+            entityId = entityA,
+            businessDate = m04Date,
+            erpProfile = SbsErpProfile.DOUZONE,
+            encoding = SbsFileEncoding.UTF8_BOM,
+            vouchers = listOf(sampleSbsVoucher()),
+            masterSnapshot = sampleSbsMaster(),
+            nowUtc = fixedNow,
+        )
+        val m04Submit = writeGate.submit(
+            SubmitBundle(
+                entityId = entityA,
+                actor = cfoActorA,
+                packId = OnboardingSbsIngestModule.PACK_ID_ONBOARDING,
+                moduleId = "SBS_TRANSFER",
+                recordType = "sbs.m04_idem",
+                occurredOn = m04Date,
+                attributedPeriod = PeriodId("2026-11"),
+                compartmentId = "FINANCE",
+                payload = mapOf(
+                    "batch_ref" to m04BatchId,
+                    "manifest_sha256" to m04Bundle.manifest.manifestSha256.removePrefix("sha256:"),
+                ),
+                queueOutboxExportKey = "$m04BatchId-KEY",
+                queueOutboxChannel = "SBS_ERP_FILE",
+            ),
+        )
+        val m04OutboxId = assertNotNull(m04Submit.outboxId)
+        val sbsSvc = SbsErpTransferService(writerPool, writeGate)
+        sbsSvc.persistExportBundle(m04Bundle, outboxId = m04OutboxId)
+        val m04Claim = assertNotNull(
+            generateSequence { writeGate.outboxClaim(entityA, "m04-worker") }
+                .take(20)
+                .firstOrNull { it.outboxId == m04OutboxId },
+        )
+        val m04Log = m04Bundle.manifest.vouchers.mapIndexed { i, v ->
+            ErpPostingLogRow("ERP-M04-$i", v.postingDate, ErpVoucherStatus.POSTED, v.debitKrw, v.creditKrw, v.lineCount, v.taggedMemo20ByteSafe)
+        }
+        val m04Tb = m04Bundle.manifest.trialBalanceVector.map { (a, n) -> ErpTrialBalanceEntry(a, n) }
+        val tFirst = Instant.parse("2026-12-08T10:00:00Z")
+        val tLaterReplay = Instant.parse("2026-12-09T23:59:59Z")
+        val firstRec = sbsSvc.reconcileAndStampWatermark(
+            originalManifest = m04Bundle.manifest,
+            erpPostingLog = m04Log,
+            erpTrialBalance = m04Tb,
+            outboxClaim = m04Claim,
+            nowUtc = tFirst,
+        )
+        assertEquals(SbsReconcileStatus.RECONCILED_CLEAN, firstRec.status)
+        assertEquals(tFirst, firstRec.watermarkStampedUtc)
+        val replayRec = sbsSvc.reconcileAndStampWatermark(
+            originalManifest = m04Bundle.manifest,
+            erpPostingLog = m04Log,
+            erpTrialBalance = m04Tb,
+            outboxClaim = m04Claim,
+            nowUtc = tLaterReplay,
+        )
+        assertEquals(firstRec.reconcileId, replayRec.reconcileId, "M-04: Stale replay must return persisted reconcileId")
+        assertEquals(tFirst, replayRec.watermarkStampedUtc, "M-04: Stale replay must NOT advance watermark to newer nowUtc")
+
+        // =========================================================================
+        // M-05: Typed Pair<LocalDate, String> voucher grouping prevents `:` delimiter collisions!
+        // =========================================================================
+        val m05Csv = """
+            전표일자,전표번호,계정코드,계정과목,거래처코드,차변,대변,적요
+            2026-11-01,2026-11-02:V1,50100,상품매입,V-01,100000,0,콜론포함
+            2026-11-01,2026-11-02:V1,25100,외상매입금,V-01,0,100000,콜론포함
+            2026-11-02,V1,50100,상품매입,V-01,200000,0,둘째날
+            2026-11-02,V1,25100,외상매입금,V-01,0,200000,둘째날
+            2026-11-03,V1,50100,상품매입,V-01,300000,0,셋째날
+            2026-11-03,V1,25100,외상매입금,V-01,0,300000,셋째날
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val m05Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("m05_colon.csv", m05Csv), localSalt, entityA)
+        val m05Scan = Sw00FreeScanAnalyzer.analyze(m05Art, nowUtc = fixedNow)
+        assertEquals(3, m05Scan.bouncer.totalVouchers, "M-05: 3 distinct (postingDate, voucherNo) pairs must NEVER collide on ':'")
+
+        // =========================================================================
+        // M-06: BouncerTier.RED clears financialBridge.accountNetBalancesKrw!
+        // =========================================================================
+        val redM06Csv = """
+            전표일자,전표번호,계정코드,계정과목,거래처코드,차변,대변,적요
+            2026-11-10,V-RED,50100,상품매입,V-01,500000,0,불균형
+            2026-11-10,V-RED,25100,외상매입금,V-01,0,400000,불균형
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val redM06Art = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("m06_red.csv", redM06Csv), localSalt, entityA)
+        val redM06Scan = Sw00FreeScanAnalyzer.analyze(redM06Art, nowUtc = fixedNow)
+        assertEquals(BouncerTier.RED, redM06Scan.bouncer.tier)
+        assertTrue(redM06Scan.financialBridge.accountNetBalancesKrw.isEmpty(), "M-06: RED must clear accountNetBalancesKrw")
+
+        // =========================================================================
+        // M-07: Multi-space RRN ("850412  1234561") blocked in SBS voucher memo!
+        // =========================================================================
+        assertEquals(
+            "ERR_RAW_PII_IN_VOUCHER_MEMO",
+            assertFailsWith<OnboardingError> {
+                SbsSecurityFirewall.assertZeroRawPiiInMemo("지급 850412  1234561 정산", "memo_test")
+            }.code,
+        )
+
+        // =========================================================================
+        // M-08: PlantIngestService has NO requireExplicitOpenPeriodRow boolean constructor parameter!
+        // =========================================================================
+        assertTrue(
+            PlantIngestService::class.java.constructors.none { ctor ->
+                ctor.parameterTypes.any { it == Boolean::class.javaPrimitiveType || it == Boolean::class.javaObjectType }
+            },
+            "M-08: PlantIngestService must not expose any Boolean requireExplicitOpenPeriodRow bypass parameter",
+        )
+
+        // =========================================================================
+        // M-09: discoveredProfileId PII rejected; bare personal name `김철수` in CSV header scrubbed while unseen accounting headers stay intact!
+        // =========================================================================
+        assertEquals(
+            "ERR_SW00_UNREDACTED_PII_LEAK",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.scrubOffline(
+                    descriptor = Sw00IntakeDescriptor("m09.csv", customCsv),
+                    localSalt = localSalt,
+                    entityId = entityA,
+                    discoveredProfileId = "BT17_01012345678",
+                )
+            }.code,
+        )
+        val headerNameCsv = """
+            결표일;문서키;과목코드;과목명;상대처;차금액;대금액;김철수
+            2026-11-18;K-1;50100;상품매입;V-01;100000;0;메모1
+            2026-11-18;K-1;25100;외상매입금;V-01;0;100000;메모2
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val hdrNameArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("m09_hdr.csv", headerNameCsv), localSalt, entityA)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(hdrNameArt)
+        val hdrNameOut = String(hdrNameArt.scrubbedBytes, StandardCharsets.UTF_8)
+        assertFalse(hdrNameOut.contains("김철수"), "M-09: Bare personal name 김철수 in CSV header must be scrubbed")
+        for (okHdr in listOf("결표일", "문서키", "과목코드", "과목명", "상대처", "차금액", "대금액")) {
+            assertTrue(hdrNameOut.contains(okHdr), "DEF-06 & M-09: Unseen accounting header '$okHdr' must remain protected")
+        }
+        assertEquals(
+            "ERR_SW00_UNREDACTED_PII_LEAK",
+            assertFailsWith<OnboardingError> {
+                Bt17UnseenSchemaMapper.buildZeroPiiStructuralProbe(
+                    entityId = entityA,
+                    inputFormat = Sw00InputFormat.CSV,
+                    hygienic = Bt17UnseenSchemaMapper.HygienicTabularData(
+                        headerLineNo = 1,
+                        headerRowIdx = 0,
+                        headers = listOf("결표일", "문서키", "과목코드", "김철수"),
+                        dataRows = emptyList(),
+                        headerFingerprintSha256 = "sha256:test",
+                    ),
+                )
+            }.code,
+        )
+
+        // =========================================================================
+        // M-10: MAC verified BEFORE ZIP/XML parsing in assertAirLockZeroPii!
+        // =========================================================================
+        val garbageNotAZip = "NOT_A_VALID_ZIP_HEADER_AT_ALL".toByteArray(StandardCharsets.UTF_8)
+        val garbageSha = CanonicalJson.sha256Tagged(garbageNotAZip)
+        val unauthXlsxArtifact = customArt.copy(
+            fileName = "unauth_garbage.xlsx",
+            inputFormat = Sw00InputFormat.XLSX,
+            scrubbedBytes = garbageNotAZip,
+            certificate = customArt.certificate.copy(
+                inputFormat = Sw00InputFormat.XLSX,
+                scrubbedOutputSha256 = garbageSha,
+                sanitizedFileName = "unauth_garbage.xlsx",
+                certificateSha256 = Sw00LocalPiiScrubber.computeCertificateSha256(
+                    certId = customArt.certificate.certId,
+                    entityId = entityA,
+                    scanId = customArt.certificate.scanId,
+                    inputFormat = Sw00InputFormat.XLSX,
+                    erpProfile = customArt.certificate.erpProfile,
+                    inputSha256 = customArt.certificate.inputSha256,
+                    scrubbedOutputSha256 = garbageSha,
+                    redactionCountsByKind = customArt.certificate.redactionCountsByKind,
+                    totalRedactions = customArt.certificate.totalRedactions,
+                    residualLeakCount = 0,
+                    pipaBasis = customArt.certificate.pipaBasis,
+                    issuedAtUtc = customArt.certificate.issuedAtUtc,
+                    discoveredProfileId = customArt.certificate.discoveredProfileId,
+                    leakFingerprintsSealSha256 = customArt.certificate.leakFingerprintsSealSha256,
+                ),
+            ),
+        )
+        assertEquals(
+            "ERR_SW00_CERT_TAMPER_DETECTED",
+            assertFailsWith<OnboardingError> { Sw00LocalPiiScrubber.assertAirLockZeroPii(unauthXlsxArtifact) }.code,
+            "M-10: Unauthenticated artifact must fail MAC check BEFORE attempting ZIP parsing",
+        )
+
+        // =========================================================================
+        // M-11: PENDING excluded from missingShortRefTags, masterSnapshot.erpProfile mismatch rejected,
+        //       dated row with "TOTAL" in col 1 preserved, and sw00_zero_pii_certificate.erp_profile matches cert!
+        // =========================================================================
+        val pendingLog = listOf(
+            ErpPostingLogRow(
+                erpVoucherNo = "ERP-PEND-1",
+                postingDate = m04Bundle.manifest.vouchers[0].postingDate,
+                status = ErpVoucherStatus.PENDING,
+                debitKrw = m04Bundle.manifest.vouchers[0].debitKrw,
+                creditKrw = m04Bundle.manifest.vouchers[0].creditKrw,
+                lineCount = m04Bundle.manifest.vouchers[0].lineCount,
+                memo = m04Bundle.manifest.vouchers[0].taggedMemo20ByteSafe,
+            ),
+        )
+        val pendingReport = SbsTransferProtocol.reconcilePostingLog(m04Bundle.manifest, pendingLog)
+        assertEquals(1, pendingReport.pendingUnapprovedTags.size)
+        assertTrue(pendingReport.missingShortRefTags.isEmpty(), "M-11: PENDING tags must not be duplicated in missingShortRefTags")
+        assertEquals(
+            "ERR_MASTER_SNAPSHOT_PROFILE_MISMATCH",
+            assertFailsWith<OnboardingError> {
+                SbsTransferProtocol.exportDailyBatch(
+                    batchId = "SBS-M11-PROF",
+                    entityId = entityA,
+                    businessDate = m04Date,
+                    erpProfile = SbsErpProfile.ECOUNT,
+                    encoding = SbsFileEncoding.UTF8_BOM,
+                    vouchers = listOf(sampleSbsVoucher()),
+                    masterSnapshot = sampleSbsMaster(), // DOUZONE != ECOUNT
+                )
+            }.code,
+        )
+        val totalVoucherNoCsv = """
+            전표일자,전표번호,계정코드,계정과목,거래처코드,차변,대변,적요
+            2026-11-18,TOTAL,50100,상품매입,V-01,100000,0,정상 전표
+            2026-11-18,TOTAL,25100,외상매입금,V-01,0,100000,정상 전표
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val totalArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("m11_total_vno.csv", totalVoucherNoCsv), localSalt, entityA)
+        val totalNorm = Sw00ErpNormalizer.normalizeScrubbedArtifact(totalArt)
+        assertEquals(2, totalNorm.lines.size, "M-11: Valid dated posting row with 'TOTAL' in col 1 must NOT be dropped as subtotal")
+        // Verify sw00_zero_pii_certificate.erp_profile persists exact certificate profile even when profileOverride differs!
+        val m11Svc = Sw00FreeScanService(
+            writerPool = writerPool,
+            executionMode = Sw00ExecutionMode.NON_SHADOW_FREE_SCAN,
+            writeGate = writeGate,
+        )
+        val m11OverrideScan = m11Svc.executeAndPersistScan(
+            artifact = totalArt,
+            actor = cfoActorA,
+            profileOverride = Sw00ErpProfile.ECOUNT,
+            nowUtc = fixedNow,
+        )
+        writerPool.connection.use { conn ->
+            conn.autoCommit = false
+            OnboardingDatabaseBootstrap.setLocalEntityContext(conn, entityA)
+            conn.prepareStatement("SELECT erp_profile FROM onboarding.sw00_zero_pii_certificate WHERE cert_id = ?").use { ps ->
+                ps.setObject(1, m11OverrideScan.zeroPiiCertificate.certId)
+                ps.executeQuery().use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals(
+                        m11OverrideScan.zeroPiiCertificate.effectiveProfileId(),
+                        rs.getString(1),
+                        "M-11: sw00_zero_pii_certificate.erp_profile must match certificate's own profile (not profileOverride)",
+                    )
+                }
+            }
+            conn.commit()
+        }
+
+        // =========================================================================
+        // m-03 & m-04: detectedEncoding/nulBytesStripped MAC tamper caught; worksheet comment harvested;
+        //              drill schema > 63 chars rejected!
+        // =========================================================================
+        assertEquals(
+            "ERR_SW00_CERT_TAMPER_DETECTED",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(totalArt.copy(detectedEncoding = "TAMPERED-ENC"))
+            }.code,
+        )
+        assertEquals(
+            "ERR_SW00_CERT_TAMPER_DETECTED",
+            assertFailsWith<OnboardingError> {
+                Sw00LocalPiiScrubber.assertAirLockZeroPii(totalArt.copy(nulBytesStripped = totalArt.nulBytesStripped + 1))
+            }.code,
+        )
+        val sheetCommentXlsx = buildXlsxWithParts(
+            linkedMapOf(
+                "[Content_Types].xml" to """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>""".toByteArray(),
+                "xl/workbook.xml" to """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="S1" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>""".toByteArray(),
+                "xl/_rels/workbook.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>""".toByteArray(),
+                "xl/worksheets/sheet1.xml" to """<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><!-- 담당자 이수 850412-1234561 --><c r="A1" t="inlineStr"><is><t>전표일자</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>이수</t></is></c></row></sheetData></worksheet>""".toByteArray(),
+            ),
+        )
+        val wsCommentArt = Sw00LocalPiiScrubber.scrubOffline(Sw00IntakeDescriptor("m04_comment.xlsx", sheetCommentXlsx), localSalt, entityA)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(wsCommentArt)
+        assertEquals(
+            "ERR_G53_INVALID_DRILL_SCHEMA",
+            assertFailsWith<OnboardingError> {
+                OnboardingDatabaseBootstrap.executeTestEphemeralProjectionRebuildDrill(cfg, entityA, "a".repeat(64))
+            }.code,
+        )
     }
 }

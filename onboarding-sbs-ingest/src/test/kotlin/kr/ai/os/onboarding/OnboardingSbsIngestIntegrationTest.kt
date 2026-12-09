@@ -403,11 +403,13 @@ class OnboardingSbsIngestIntegrationTest {
             issuedAtUtc = csvScrubbed.certificate.issuedAtUtc,
             leakFingerprintsSealSha256 = csvScrubbed.certificate.leakFingerprintsSealSha256,
         )
-        val forgedArtifact = csvScrubbed.copy(
-            scrubbedBytes = tamperedBytes,
-            certificate = csvScrubbed.certificate.copy(
-                scrubbedOutputSha256 = CanonicalJson.sha256Tagged(tamperedBytes),
-                certificateSha256 = forgedCertSha,
+        val forgedArtifact = Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+            csvScrubbed.copy(
+                scrubbedBytes = tamperedBytes,
+                certificate = csvScrubbed.certificate.copy(
+                    scrubbedOutputSha256 = CanonicalJson.sha256Tagged(tamperedBytes),
+                    certificateSha256 = forgedCertSha,
+                ),
             ),
         )
         assertEquals(
@@ -960,7 +962,7 @@ class OnboardingSbsIngestIntegrationTest {
             erpProfile = SbsErpProfile.ECOUNT,
             encoding = SbsFileEncoding.UTF8_BOM,
             vouchers = vouchers,
-            masterSnapshot = master,
+            masterSnapshot = master.copy(erpProfile = SbsErpProfile.ECOUNT),
             maxLinesPerChunk = 6,
             nowUtc = Instant.parse("2026-12-05T07:30:00Z"),
         )
@@ -975,7 +977,7 @@ class OnboardingSbsIngestIntegrationTest {
             erpProfile = SbsErpProfile.SAP_B1_DTW,
             encoding = SbsFileEncoding.UTF8_BOM,
             vouchers = vouchers,
-            masterSnapshot = master,
+            masterSnapshot = master.copy(erpProfile = SbsErpProfile.SAP_B1_DTW),
         )
         assertEquals(2, sapBundle.files.size)
         assertTrue(sapBundle.files.any { it.fileName.startsWith("OJDT_") })
@@ -1094,7 +1096,7 @@ class OnboardingSbsIngestIntegrationTest {
     @Test
     fun test08SbsPartialFailureDeltaRetryAndHostileDoubleUploadContraReversalWithTbParity() {
         val businessDate = LocalDate.of(2026, 12, 6)
-        val master = buildSampleMasterSnapshot()
+        val master = buildSampleMasterSnapshot().copy(erpProfile = SbsErpProfile.YOUNGLIMWON)
         val vouchers = buildBalancedDailyVouchers(businessDate, 5)
         val origBundle = SbsTransferProtocol.exportDailyBatch(
             batchId = "SBS-20261206-INIT",
@@ -1654,16 +1656,18 @@ class OnboardingSbsIngestIntegrationTest {
             "ERR_SW00_UNREDACTED_PII_LEAK",
             assertFailsWith<OnboardingError> {
                 Sw00LocalPiiScrubber.assertAirLockZeroPii(
-                    Sw00ScrubbedArtifact(
-                        fileName = "forged.xml",
-                        inputFormat = Sw00InputFormat.XML,
-                        detectedEncoding = "UTF-8",
-                        nulBytesStripped = 0,
-                        scrubbedBytes = entityEncodedXml,
-                        certificate = Sw00ZeroPiiCertificate(
-                            forgedXmlCertId, entitySw00, forgedXmlScanId, Sw00InputFormat.XML, Sw00ErpProfile.DOUZONE,
-                            CanonicalJson.sha256Tagged(entityEncodedXml), CanonicalJson.sha256Tagged(entityEncodedXml),
-                            emptyMap(), 0, 0, "PIPA_58_2_LOCAL_ZERO_PII", forgedXmlSha, now,
+                    Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+                        Sw00ScrubbedArtifact(
+                            fileName = "forged.xml",
+                            inputFormat = Sw00InputFormat.XML,
+                            detectedEncoding = "UTF-8",
+                            nulBytesStripped = 0,
+                            scrubbedBytes = entityEncodedXml,
+                            certificate = Sw00ZeroPiiCertificate(
+                                forgedXmlCertId, entitySw00, forgedXmlScanId, Sw00InputFormat.XML, Sw00ErpProfile.DOUZONE,
+                                CanonicalJson.sha256Tagged(entityEncodedXml), CanonicalJson.sha256Tagged(entityEncodedXml),
+                                emptyMap(), 0, 0, "PIPA_58_2_LOCAL_ZERO_PII", forgedXmlSha, now,
+                            ),
                         ),
                     ),
                 )
@@ -1847,7 +1851,8 @@ class OnboardingSbsIngestIntegrationTest {
             lines = vouchers[0].lines.map { it.copy(lineMemo = "라인\t탭\n개행") },
         )
         val sapSanitized = SbsTransferProtocol.exportDailyBatch(
-            "SBS-SAP-SANITIZE", entitySbs, businessDate, SbsErpProfile.SAP_B1_DTW, SbsFileEncoding.UTF8_BOM, listOf(tsvControlVoucher), master,
+            "SBS-SAP-SANITIZE", entitySbs, businessDate, SbsErpProfile.SAP_B1_DTW, SbsFileEncoding.UTF8_BOM,
+            listOf(tsvControlVoucher), master.copy(erpProfile = SbsErpProfile.SAP_B1_DTW),
         )
         val ojdtRows = String(sapSanitized.files[0].bytes, StandardCharsets.UTF_8).removePrefix("\uFEFF").trim().split("\r\n")
         val jdt1Rows = String(sapSanitized.files[1].bytes, StandardCharsets.UTF_8).removePrefix("\uFEFF").trim().split("\r\n")
@@ -1856,16 +1861,17 @@ class OnboardingSbsIngestIntegrationTest {
         assertEquals(4, jdt1Rows.size)
         assertTrue(jdt1Rows.all { it.split("\t").size == 9 }, "JDT1 TSV must preserve strictly 9 tab-delimited columns")
 
+        val genericMaster = master.copy(erpProfile = SbsErpProfile.GENERIC_KR_ERP)
         val genericBundle = SbsTransferProtocol.exportDailyBatch(
-            "SBS-GENERIC-01", entitySbs, businessDate, SbsErpProfile.GENERIC_KR_ERP, SbsFileEncoding.UTF8_BOM, vouchers, master,
+            "SBS-GENERIC-01", entitySbs, businessDate, SbsErpProfile.GENERIC_KR_ERP, SbsFileEncoding.UTF8_BOM, vouchers, genericMaster,
         )
         SbsTransferProtocol.verifyBatchSeal(genericBundle.manifest, genericBundle.files)
         assertTrue(genericBundle.files[0].fileName.endsWith("_generic_kr_erp.csv"))
 
         // M-4: Multi-round same-day reversals for SAME tag have distinct idempotency keys & tampered existing reversal manifest fails seal check.
         val dupForFirst = listOf(SbsDuplicateDetail(genericBundle.manifest.vouchers[0].shortRefTag, 3, 2, 0, 1, listOf("E2"), genericBundle.manifest.vouchers[0].debitKrw))
-        val revRound1 = SbsTransferProtocol.generateContraReversalBatch("SBS-M4-REV1", genericBundle, dupForFirst, master)
-        val revRound2 = SbsTransferProtocol.generateContraReversalBatch("SBS-M4-REV2", genericBundle, dupForFirst, master, existingReversalManifests = listOf(revRound1.manifest))
+        val revRound1 = SbsTransferProtocol.generateContraReversalBatch("SBS-M4-REV1", genericBundle, dupForFirst, genericMaster)
+        val revRound2 = SbsTransferProtocol.generateContraReversalBatch("SBS-M4-REV2", genericBundle, dupForFirst, genericMaster, existingReversalManifests = listOf(revRound1.manifest))
         assertTrue(
             revRound1.manifest.vouchers[0].voucherIdempotencyKey != revRound2.manifest.vouchers[0].voucherIdempotencyKey,
             "Multi-round same-day reversals for same original tag must have distinct idempotency keys",
@@ -1874,7 +1880,7 @@ class OnboardingSbsIngestIntegrationTest {
             "ERR_BATCH_TAMPER_DETECTED",
             assertFailsWith<OnboardingError> {
                 SbsTransferProtocol.generateContraReversalBatch(
-                    "SBS-M4-REV-TAMPER", genericBundle, dupForFirst, master,
+                    "SBS-M4-REV-TAMPER", genericBundle, dupForFirst, genericMaster,
                     existingReversalManifests = listOf(revRound1.manifest.copy(totalDebitKrw = revRound1.manifest.totalDebitKrw + 1L)),
                 )
             }.code,
@@ -1942,7 +1948,7 @@ class OnboardingSbsIngestIntegrationTest {
                 attributedPeriod = PeriodId("2026-12"),
                 compartmentId = "FINANCE",
                 payload = mapOf("batch_ref" to "SBS-M6-HOLD"),
-                queueOutboxExportKey = "SBS-M6-HOLD-KEY",
+                queueOutboxExportKey = "SBS-GENERIC-01-HOLD-KEY",
                 queueOutboxChannel = "SBS_ERP_FILE",
             ),
         )

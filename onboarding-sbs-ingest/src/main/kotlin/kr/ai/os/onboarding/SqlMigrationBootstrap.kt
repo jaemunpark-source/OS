@@ -82,6 +82,11 @@ object SqlMigrationBootstrap {
         DriverManager.getConnection(cfg.jdbcUrl(), cfg.superUser, cfg.superPassword).use { adminConn ->
             adminConn.autoCommit = false
             try {
+                // m-02: Bound lock_timeout & statement_timeout BEFORE ensureMigrationLedgerTable DDL as well.
+                adminConn.createStatement().use { st ->
+                    st.execute("SET LOCAL lock_timeout = '2s'")
+                    st.execute("SET LOCAL statement_timeout = '30s'")
+                }
                 ensureMigrationLedgerTable(adminConn, schemaName)
                 val existing = loadAppliedMigrations(adminConn, schemaName)
 

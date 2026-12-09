@@ -201,30 +201,38 @@ object Sw00FreeScanAnalyzer {
         lines.groupBy { it.voucherNo }.mapValues { (_, ls) -> ls.map { it.postingDate }.toSet() }
 
     private fun disambiguatedVoucherDocId(
+        postingDate: LocalDate,
+        voucherNo: String,
+        datesByVoucherNo: Map<String, Set<LocalDate>>,
+    ): String {
+        if ((datesByVoucherNo[voucherNo]?.size ?: 0) <= 1) {
+            return voucherNo
+        }
+        val standard = "$postingDate:$voucherNo"
+        // M-05: Keep user-visible disambiguated ID strictly injective even if another voucherNo literally equals "YYYY-MM-DD:V".
+        return if (standard !in datesByVoucherNo) standard else "$postingDate#$voucherNo"
+    }
+
+    private fun disambiguatedVoucherDocId(
         line: NormalizedJournalLine,
         datesByVoucherNo: Map<String, Set<LocalDate>>,
-    ): String = if ((datesByVoucherNo[line.voucherNo]?.size ?: 0) > 1) {
-        "${line.postingDate}:${line.voucherNo}"
-    } else {
-        line.voucherNo
-    }
+    ): String = disambiguatedVoucherDocId(line.postingDate, line.voucherNo, datesByVoucherNo)
 
     private fun groupByDateAndVoucher(
         lines: List<NormalizedJournalLine>,
-        datesByVoucherNo: Map<String, Set<LocalDate>>,
-    ): Map<String, List<NormalizedJournalLine>> {
-        val grouped = linkedMapOf<String, MutableList<NormalizedJournalLine>>()
+    ): Map<Pair<LocalDate, String>, List<NormalizedJournalLine>> {
+        // M-05: Group internally strictly by typed Pair<LocalDate, String> so delimiter chars in voucherNo can NEVER collide.
+        val grouped = linkedMapOf<Pair<LocalDate, String>, MutableList<NormalizedJournalLine>>()
         for (line in lines) {
-            val key = disambiguatedVoucherDocId(line, datesByVoucherNo)
+            val key = line.postingDate to line.voucherNo
             grouped.getOrPut(key) { mutableListOf() }.add(line)
         }
         return grouped
     }
 
     fun evaluateBouncer(ledger: Sw00NormalizedLedger): Sw00BouncerScore {
-        // CG4 Major #8(a): Group vouchers by (postingDate, voucherNo) so daily-resetting voucher numbers never collide.
-        val datesByVoucherNo = buildVoucherDateDisambiguator(ledger.lines)
-        val byVoucher = groupByDateAndVoucher(ledger.lines, datesByVoucherNo)
+        // CG4 Major #8(a) & M-05: Group vouchers by typed (postingDate, voucherNo) pair.
+        val byVoucher = groupByDateAndVoucher(ledger.lines)
         val totalVouchers = byVoucher.size
         var lumpedVouchers = 0
         var joinableVouchers = 0
@@ -232,8 +240,9 @@ object Sw00FreeScanAnalyzer {
         var unbalancedVouchers = 0
 
         for ((vKey, vLines) in byVoucher) {
-            val vDr = vLines.sumOfExactKrw("bouncer.vDr@$vKey") { it.debitKrw }
-            val vCr = vLines.sumOfExactKrw("bouncer.vCr@$vKey") { it.creditKrw }
+            val vLabel = "${vKey.first}|${vKey.second}"
+            val vDr = vLines.sumOfExactKrw("bouncer.vDr@$vLabel") { it.debitKrw }
+            val vCr = vLines.sumOfExactKrw("bouncer.vCr@$vLabel") { it.creditKrw }
             if (vDr != vCr) {
                 unbalancedVouchers++
             }
@@ -302,6 +311,7 @@ object Sw00FreeScanAnalyzer {
         unseenSchemaFallback: ((Sw00ScrubbedArtifact) -> Sw00NormalizedLedger)? = null,
         shadowScope: Firm1ShadowScopeConfig? = null,
         workflowCode: String = Firm1ShadowScopeConfig.P2P_SHADOW_WORKFLOW_CODE,
+        verifierKey: ByteArray? = null,
     ): Sw00ScanResult {
         if (shadowScope != null) {
             Bt05ShadowScopeGate.assertSourceFileWithinShadowScope(
@@ -322,12 +332,13 @@ object Sw00FreeScanAnalyzer {
         Sw00LocalPiiScrubber.assertZeroRawPiiInBankStatements(bankStatements)
 
         val ledger = if (frozenMapper != null) {
-            Bt17UnseenSchemaMapper.applyFrozenMapper(artifact, frozenMapper)
+            Bt17UnseenSchemaMapper.applyFrozenMapper(artifact, frozenMapper, verifierKey = verifierKey)
         } else {
             Sw00ErpNormalizer.normalizeScrubbedArtifact(
                 artifact = artifact,
                 profileOverride = profileOverride,
                 unseenSchemaFallback = unseenSchemaFallback,
+                verifierKey = verifierKey,
             )
         }
         if (shadowScope != null) {
@@ -336,19 +347,19 @@ object Sw00FreeScanAnalyzer {
         val bouncer = evaluateBouncer(ledger)
         val rawFindings = mutableListOf<Sw00DiagnosticFinding>()
         val datesByVoucherNo = buildVoucherDateDisambiguator(ledger.lines)
-        val byVoucher = groupByDateAndVoucher(ledger.lines, datesByVoucherNo)
+        val byVoucher = groupByDateAndVoucher(ledger.lines)
 
         // --- Workflow 4: Duplicate AP payments (same counterparty + same amount within <=7d OR duplicate taxInvoiceRef) ---
-        detectWorkflow04DuplicatePayments(byVoucher, rawFindings)
+        detectWorkflow04DuplicatePayments(byVoucher, datesByVoucherNo, rawFindings)
 
         // --- Workflow 5: Overbill / VAT math variance (supply * 10% != vat beyond ₩10 rounding, or supply+vat != total) ---
-        detectWorkflow05OverbillVatMath(byVoucher, rawFindings)
+        detectWorkflow05OverbillVatMath(byVoucher, datesByVoucherNo, rawFindings)
 
         // --- Workflow 6: 부가세법 §34(1) + 국세기본법 §5 holiday-adjusted 10th-cliff late e-tax trap ---
-        detectWorkflow06Vat10thCliff(byVoucher, rawFindings)
+        detectWorkflow06Vat10thCliff(byVoucher, datesByVoucherNo, rawFindings)
 
         // --- Workflow 13: 부가세법 시행령 §70(1) amended e-tax dating traps ---
-        detectWorkflow13AmendedEtaxDating(byVoucher, rawFindings)
+        detectWorkflow13AmendedEtaxDating(byVoucher, datesByVoucherNo, rawFindings)
 
         // --- Workflow 14: Overdue AR aging (>0 days past dueDate with unpaid receivable) ---
         detectWorkflow14OverdueAr(ledger.lines, datesByVoucherNo, asOfDate, rawFindings)
@@ -372,7 +383,7 @@ object Sw00FreeScanAnalyzer {
         detectWorkflow36DeemedVatAndComm398(ledger.lines, datesByVoucherNo, rawFindings)
 
         // --- Workflow 37: Exact ₩0 Trial Balance, Account-Level P&L (EBIT) & Working-Capital Bridge ---
-        val rawBridge = computeWorkflow37FinancialBridge(ledger.lines, byVoucher, bankReconVarianceKrw, rawFindings)
+        val rawBridge = computeWorkflow37FinancialBridge(ledger.lines, byVoucher, datesByVoucherNo, bankReconVarianceKrw, rawFindings)
 
         // Wire Seam 2 ConventionClusterDeduplicator into production SW00 analyzer (Brake B routine convention collapse).
         collectRoutineConventionFindings(ledger.lines, datesByVoucherNo, rawFindings)
@@ -443,6 +454,7 @@ object Sw00FreeScanAnalyzer {
         val tier3Sum = if (isRed) 0L else rawTier3Sum
         val bridge = if (isRed) {
             rawBridge.copy(
+                accountNetBalancesKrw = emptyMap(),
                 revenueKrw = 0L,
                 cogsKrw = 0L,
                 sgaKrw = 0L,
@@ -538,12 +550,14 @@ object Sw00FreeScanAnalyzer {
     }
 
     private fun detectWorkflow04DuplicatePayments(
-        byVoucher: Map<String, List<NormalizedJournalLine>>,
+        byVoucher: Map<Pair<LocalDate, String>, List<NormalizedJournalLine>>,
+        datesByVoucherNo: Map<String, Set<LocalDate>>,
         findings: MutableList<Sw00DiagnosticFinding>,
     ) {
-        data class ApPayout(val voucherNo: String, val date: LocalDate, val cp: String, val amount: Long, val taxRef: String)
+        data class ApPayout(val vKey: Pair<LocalDate, String>, val docId: String, val date: LocalDate, val cp: String, val amount: Long, val taxRef: String)
         val payouts = mutableListOf<ApPayout>()
-        for ((vNo, lines) in byVoucher) {
+        for ((vKey, lines) in byVoucher) {
+            val vNo = disambiguatedVoucherDocId(vKey.first, vKey.second, datesByVoucherNo)
             val apClearingLines = lines.filter { KoreanAccountClassifier.isAccountsPayable(it) && it.debitKrw > 0L }
             val cashOutLines = lines.filter { KoreanAccountClassifier.isBankDepositAccount(it) && it.creditKrw > 0L }
             if (apClearingLines.isNotEmpty() && cashOutLines.isNotEmpty()) {
@@ -552,20 +566,20 @@ object Sw00FreeScanAnalyzer {
                 val dt = apClearingLines.first().paidDate ?: apClearingLines.first().postingDate
                 val taxRef = lines.firstOrNull { it.taxInvoiceRef.isNotBlank() }?.taxInvoiceRef ?: ""
                 if (cp.isNotBlank() && amt > 0L) {
-                    payouts.add(ApPayout(vNo, dt, cp, amt, taxRef))
+                    payouts.add(ApPayout(vKey, vNo, dt, cp, amt, taxRef))
                 }
             }
         }
-        val sorted = payouts.sortedWith(compareBy<ApPayout> { it.date }.thenBy { it.voucherNo })
+        val sorted = payouts.sortedWith(compareBy<ApPayout> { it.date }.thenBy { it.docId })
         val seenByCpAmt = linkedMapOf<Pair<String, Long>, ApPayout>()
         val seenByTaxRef = linkedMapOf<String, ApPayout>()
 
         for (p in sorted) {
             val prevSameTax = if (p.taxRef.isNotBlank()) seenByTaxRef[p.taxRef] else null
             val prevSameCpAmt = seenByCpAmt[p.cp to p.amount]
-            val isDupTax = prevSameTax != null && prevSameTax.voucherNo != p.voucherNo
+            val isDupTax = prevSameTax != null && prevSameTax.vKey != p.vKey
             val isDupWindow = prevSameCpAmt != null &&
-                prevSameCpAmt.voucherNo != p.voucherNo &&
+                prevSameCpAmt.vKey != p.vKey &&
                 abs(ChronoUnit.DAYS.between(prevSameCpAmt.date, p.date)) <= 7L
             if (isDupTax || isDupWindow) {
                 val original = prevSameTax ?: prevSameCpAmt!!
@@ -574,11 +588,11 @@ object Sw00FreeScanAnalyzer {
                         workflowRowNo = 4,
                         workflowCode = "WF04_DUPLICATE_PAYMENT",
                         reportingTier = ReportingTier.TIER1_SETTLED_HARD_WON,
-                        sourceDocId = p.voucherNo,
+                        sourceDocId = p.docId,
                         amountKrw = p.amount,
                         isMisconductOrStatutory = true,
                         detail = mapOf(
-                            "duplicate_of_voucher" to original.voucherNo,
+                            "duplicate_of_voucher" to original.docId,
                             "counterparty_code" to p.cp,
                             "tax_invoice_ref" to p.taxRef,
                         ),
@@ -592,10 +606,12 @@ object Sw00FreeScanAnalyzer {
     }
 
     private fun detectWorkflow05OverbillVatMath(
-        byVoucher: Map<String, List<NormalizedJournalLine>>,
+        byVoucher: Map<Pair<LocalDate, String>, List<NormalizedJournalLine>>,
+        datesByVoucherNo: Map<String, Set<LocalDate>>,
         findings: MutableList<Sw00DiagnosticFinding>,
     ) {
-        for ((vNo, lines) in byVoucher) {
+        for ((vKey, lines) in byVoucher) {
+            val vNo = disambiguatedVoucherDocId(vKey.first, vKey.second, datesByVoucherNo)
             val taxLine = lines.firstOrNull { it.supplyAmountKrw != null && it.vatAmountKrw != null } ?: continue
             val evUpper = taxLine.evidenceType.uppercase()
             if (evUpper.contains("ZERO") || evUpper.contains("영세") || evUpper.contains("EXEMPT") || evUpper.contains("면세")) {
@@ -636,10 +652,12 @@ object Sw00FreeScanAnalyzer {
     }
 
     private fun detectWorkflow06Vat10thCliff(
-        byVoucher: Map<String, List<NormalizedJournalLine>>,
+        byVoucher: Map<Pair<LocalDate, String>, List<NormalizedJournalLine>>,
+        datesByVoucherNo: Map<String, Set<LocalDate>>,
         findings: MutableList<Sw00DiagnosticFinding>,
     ) {
-        for ((vNo, lines) in byVoucher) {
+        for ((vKey, lines) in byVoucher) {
+            val vNo = disambiguatedVoucherDocId(vKey.first, vKey.second, datesByVoucherNo)
             val taxLine = lines.firstOrNull {
                 it.supplyDate != null &&
                     (it.evidenceType.contains("TAX", ignoreCase = true) || it.evidenceType.contains("세금계산서")) &&
@@ -674,14 +692,16 @@ object Sw00FreeScanAnalyzer {
     }
 
     private fun detectWorkflow13AmendedEtaxDating(
-        byVoucher: Map<String, List<NormalizedJournalLine>>,
+        byVoucher: Map<Pair<LocalDate, String>, List<NormalizedJournalLine>>,
+        datesByVoucherNo: Map<String, Set<LocalDate>>,
         findings: MutableList<Sw00DiagnosticFinding>,
     ) {
         val groundOccurrenceDateCodes = setOf("02", "2", "PRICE_CHANGE", "03", "3", "RETURN", "04", "4", "RESCISSION")
         val originalSupplyDateCodes = setOf("01", "1", "ERROR_CORRECTION", "06", "6", "DUPLICATE")
         val postLcCodes = setOf("05", "5", "POST_LOCAL_LC")
 
-        for ((vNo, lines) in byVoucher) {
+        for ((vKey, lines) in byVoucher) {
+            val vNo = disambiguatedVoucherDocId(vKey.first, vKey.second, datesByVoucherNo)
             val amendLine = lines.firstOrNull { it.amendReasonCode.isNotBlank() && it.supplyDate != null } ?: continue
             val code = amendLine.amendReasonCode.trim().uppercase()
             val supplyDate = amendLine.supplyDate!!
@@ -929,10 +949,11 @@ object Sw00FreeScanAnalyzer {
         asOfDate: LocalDate,
         findings: MutableList<Sw00DiagnosticFinding>,
     ) {
-        val seenVouchers = linkedSetOf<String>()
+        val seenVouchers = linkedSetOf<Pair<LocalDate, String>>()
         for (line in lines) {
+            val vKey = line.postingDate to line.voucherNo
             val docKey = disambiguatedVoucherDocId(line, datesByVoucherNo)
-            if (!line.isSubcontract || line.receiptDate == null || !seenVouchers.add(docKey)) continue
+            if (!line.isSubcontract || line.receiptDate == null || !seenVouchers.add(vKey)) continue
             val settleDate = line.paidDate ?: asOfDate
             val elapsedDays = ChronoUnit.DAYS.between(line.receiptDate, settleDate).toInt()
             if (elapsedDays > 60) {
@@ -965,7 +986,7 @@ object Sw00FreeScanAnalyzer {
         val cardLines = lines.filter {
             (it.evidenceType.contains("CARD", ignoreCase = true) || it.evidenceType.contains("법인카드")) && it.debitKrw > 0L
         }
-        val flaggedVouchers = linkedSetOf<String>()
+        val flaggedVouchers = linkedSetOf<Pair<LocalDate, String>>()
 
         for (line in cardLines) {
             val reasons = mutableListOf<String>()
@@ -981,8 +1002,9 @@ object Sw00FreeScanAnalyzer {
             if (RESTRICTED_CARD_MERCHANTS.any { combined.contains(it.uppercase()) }) {
                 reasons.add("RESTRICTED_MERCHANT_CATEGORY")
             }
+            val vKey = line.postingDate to line.voucherNo
             val docKey = disambiguatedVoucherDocId(line, datesByVoucherNo)
-            if (reasons.isNotEmpty() && flaggedVouchers.add(docKey)) {
+            if (reasons.isNotEmpty() && flaggedVouchers.add(vKey)) {
                 findings.add(
                     Sw00DiagnosticFinding(
                         workflowRowNo = 32,
@@ -1004,7 +1026,7 @@ object Sw00FreeScanAnalyzer {
             val totalDay = grp.sumOfExactKrw("wf32.totalDay") { it.debitKrw }
             if (totalDay > CARD_SPLIT_CAP_KRW && grp.all { it.debitKrw <= CARD_SPLIT_CAP_KRW }) {
                 val unflaggedSum = grp
-                    .filter { disambiguatedVoucherDocId(it, datesByVoucherNo) !in flaggedVouchers }
+                    .filter { (it.postingDate to it.voucherNo) !in flaggedVouchers }
                     .sumOfExactKrw("wf32.unflaggedSum") { it.debitKrw }
                 val clusterDocId = "SPLIT:${key.first}:${key.second}"
                 findings.add(
@@ -1024,7 +1046,7 @@ object Sw00FreeScanAnalyzer {
                         ),
                     ),
                 )
-                grp.forEach { flaggedVouchers.add(disambiguatedVoucherDocId(it, datesByVoucherNo)) }
+                grp.forEach { flaggedVouchers.add(it.postingDate to it.voucherNo) }
             }
         }
     }
@@ -1034,11 +1056,12 @@ object Sw00FreeScanAnalyzer {
         datesByVoucherNo: Map<String, Set<LocalDate>>,
         findings: MutableList<Sw00DiagnosticFinding>,
     ) {
-        val seenDeemed = linkedSetOf<String>()
-        val seen398 = linkedSetOf<String>()
+        val seenDeemed = linkedSetOf<Pair<LocalDate, String>>()
+        val seen398 = linkedSetOf<Pair<LocalDate, String>>()
         for (line in lines) {
+            val vKey = line.postingDate to line.voucherNo
             val docKey = disambiguatedVoucherDocId(line, datesByVoucherNo)
-            if (line.isDeemedVatEligible && line.debitKrw > 0L && seenDeemed.add(docKey)) {
+            if (line.isDeemedVatEligible && line.debitKrw > 0L && seenDeemed.add(vKey)) {
                 val claimedVat = line.vatAmountKrw ?: 0L
                 // 부가가치세법 §42: 4/104 integer floor (overflow-safe via BigInteger ratio).
                 // CG4 Major #8(d): Report statutory deemed-VAT gaps in TIER3_STATUTORY_CONTROL_FLOOR (never Tier 1 settled hard-won cash).
@@ -1064,7 +1087,7 @@ object Sw00FreeScanAnalyzer {
                     )
                 }
             }
-            if (line.isRelatedParty && !line.boardApproved398 && seen398.add(docKey)) {
+            if (line.isRelatedParty && !line.boardApproved398 && seen398.add(vKey)) {
                 val amt = maxOf(line.debitKrw, line.creditKrw)
                 findings.add(
                     Sw00DiagnosticFinding(
@@ -1083,7 +1106,8 @@ object Sw00FreeScanAnalyzer {
 
     private fun computeWorkflow37FinancialBridge(
         lines: List<NormalizedJournalLine>,
-        byVoucher: Map<String, List<NormalizedJournalLine>>,
+        byVoucher: Map<Pair<LocalDate, String>, List<NormalizedJournalLine>>,
+        datesByVoucherNo: Map<String, Set<LocalDate>>,
         bankReconVarianceKrw: Long,
         findings: MutableList<Sw00DiagnosticFinding>,
     ): Sw00FinancialBridge {
@@ -1117,7 +1141,8 @@ object Sw00FreeScanAnalyzer {
         }
 
         // Catch unbalanced vouchers explicitly into Tier 4 Statement Bridge without silent plugging.
-        for ((vNo, vLines) in byVoucher) {
+        for ((vKey, vLines) in byVoucher) {
+            val vNo = disambiguatedVoucherDocId(vKey.first, vKey.second, datesByVoucherNo)
             val vDr = vLines.sumOfExactKrw("wf37.vDr@$vNo") { it.debitKrw }
             val vCr = vLines.sumOfExactKrw("wf37.vCr@$vNo") { it.creditKrw }
             val vDiff = subtractExactKrw(vDr, vCr, "wf37.vDiff@$vNo")
@@ -1234,6 +1259,7 @@ class Sw00FreeScanService(
     private val shadowScope: Firm1ShadowScopeConfig? = null,
     private val executionMode: Sw00ExecutionMode = Sw00ExecutionMode.FIRM1_SHADOW_SCOPED,
     private val writeGate: WriteGate = WriteGate(writerPool),
+    private val verifierKey: ByteArray? = null,
 ) {
     init {
         // CG4-OB-B01: Fail closed by default — never silently skip BT-05 shadow scope via `shadowScope = null`!
@@ -1271,6 +1297,7 @@ class Sw00FreeScanService(
         requestLane5aLiveAutoPost: Boolean = false,
         requestStaffAi: Boolean = false,
         requestDailyDoubleApproval: Boolean = false,
+        verifierKey: ByteArray? = this.verifierKey,
     ): Sw00ScanResult {
         // Unconditionally enforce BT-05 disabled branches across ALL execution modes before touching DB.
         if (requestLane5aLiveAutoPost) {
@@ -1317,12 +1344,12 @@ class Sw00FreeScanService(
         }
         // Air-lock artifact + bank statements and verify BT-05 journal lines in-memory BEFORE opening any DB tx!
         Sw00LocalPiiScrubber.assertZeroRawPiiInBankStatements(bankStatements)
-        Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact)
+        Sw00LocalPiiScrubber.assertAirLockZeroPii(artifact, verifierKey = verifierKey)
         if (shadowScope != null) {
             val preLedger = if (frozenMapper != null) {
-                Bt17UnseenSchemaMapper.applyFrozenMapper(artifact, frozenMapper)
+                Bt17UnseenSchemaMapper.applyFrozenMapper(artifact, frozenMapper, verifierKey = verifierKey)
             } else {
-                Sw00ErpNormalizer.normalizeScrubbedArtifact(artifact, profileOverride)
+                Sw00ErpNormalizer.normalizeScrubbedArtifact(artifact, profileOverride, verifierKey = verifierKey)
             }
             Bt05ShadowScopeGate.assertJournalLinesWithinShadowScope(shadowScope, preLedger.lines)
         }
@@ -1331,7 +1358,12 @@ class Sw00FreeScanService(
             entityId = artifact.certificate.entityId,
             requestedNowUtc = null,
         ) { tx ->
-            verifyOnboardingFinanceSeat(tx = tx, actor = actor)
+            // B-06: Enforce strict WR-01 audience role authorization (subset of {CFO, ACCOUNTING_MANAGER} — rejects CONTROLLER/CEO).
+            verifyOnboardingFinanceSeat(
+                tx = tx,
+                actor = actor,
+                allowedRoleCodes = audienceRoles.map { it.name }.toSet(),
+            )
 
             val effectiveResolvedKeys = resolvedClusterKeys ?: tx.queryReadOnly(
                 sql = """
@@ -1359,6 +1391,7 @@ class Sw00FreeScanService(
                 resolvedClusterKeys = effectiveResolvedKeys,
                 shadowScope = shadowScope,
                 workflowCode = workflowCode,
+                verifierKey = verifierKey,
             )
 
             val exec = tx.moduleExecutor()
@@ -1378,7 +1411,8 @@ class Sw00FreeScanService(
                     ps.setString(2, c.entityId.value)
                     ps.setObject(3, c.scanId)
                     ps.setString(4, c.inputFormat.name)
-                    ps.setString(5, c.discoveredProfileId ?: persistedProfileId)
+                    // M-11: Persist exact certificate profile matching certificate_sha256.
+                    ps.setString(5, c.discoveredProfileId ?: c.erpProfile.name)
                     ps.setString(6, c.inputSha256)
                     ps.setString(7, c.scrubbedOutputSha256)
                     ps.setString(8, CanonicalJson.serialize(c.redactionCountsByKind))

@@ -935,8 +935,6 @@ class PlantIngestService(
     private val writerPool: HikariDataSource,
     private val watermarkPort: MirrorWatermarkPort = WriteGateMirrorWatermarkPort,
     private val shadowScope: Firm1ShadowScopeConfig? = null,
-    // CG4-OB-B09: Fail closed by default whenever no active OPEN public.period row exists for (entity_id, 'STATUTORY', period).
-    private val requireExplicitOpenPeriodRow: Boolean = true,
     private val writeGate: WriteGate = WriteGate(writerPool),
 ) {
     /**
@@ -1208,16 +1206,6 @@ class PlantIngestService(
         entityId: EntityId,
         periods: List<PeriodId>,
     ) {
-        val entityHasExplicitCalendar = tx.queryReadOnly(
-            sql = """
-                SELECT 1 FROM public.period
-                WHERE entity_id = ? AND book_id = 'STATUTORY' AND valid_to_seq IS NULL
-                LIMIT 1
-            """.trimIndent(),
-            binder = { ps -> ps.setString(1, entityId.value) },
-            mapper = { rs -> rs.next() },
-        )
-
         for (period in periods) {
             val provisioned = tx.queryReadOnly(
                 sql = "SELECT public.fn_period_partitions_provisioned(?)",
@@ -1244,17 +1232,17 @@ class PlantIngestService(
                 mapper = { rs -> if (rs.next()) rs.getString(1) else null },
             )
 
-            if (periodState != null) {
-                if (periodState != "OPEN") {
-                    throw OnboardingError(
-                        "ERR_WR01_PERIOD_NOT_OPEN",
-                        "WR-01 rejected plant staging into non-OPEN period '${period.value}' (state=$periodState) for entity '${entityId.value}'",
-                    )
-                }
-            } else if (requireExplicitOpenPeriodRow || entityHasExplicitCalendar) {
+            // M-08 / CG4-OB-B09: Unconditionally fail closed whenever no active OPEN public.period row exists.
+            if (periodState == null) {
                 throw OnboardingError(
                     "ERR_WR01_PERIOD_NOT_OPEN",
                     "WR-01 rejected plant staging into unlisted period '${period.value}' for entity '${entityId.value}' (no OPEN row in public.period)",
+                )
+            }
+            if (periodState != "OPEN") {
+                throw OnboardingError(
+                    "ERR_WR01_PERIOD_NOT_OPEN",
+                    "WR-01 rejected plant staging into non-OPEN period '${period.value}' (state=$periodState) for entity '${entityId.value}'",
                 )
             }
         }

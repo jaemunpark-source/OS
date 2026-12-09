@@ -305,6 +305,19 @@ object SbsSecurityFirewall {
                 "Raw RRN/FRN or personal mobile number forbidden in SBS voucher memo ($context)",
             )
         }
+        // M-07: Reuse Sw00LocalPiiScrubber stateless PII detector so multi-space RRN ("850412  1234561"),
+        // compact RRN, split bank accounts, emails, sole-prop BizNos, and role-labeled/spaced names cannot slip through.
+        val leaks = Sw00LocalPiiScrubber.detectResidualPiiInText(
+            location = context,
+            text = memo,
+            allowBareNameCheck = false,
+        )
+        if (leaks.isNotEmpty()) {
+            throw OnboardingError(
+                "ERR_RAW_PII_IN_VOUCHER_MEMO",
+                "Raw Class-0 PII forbidden in SBS voucher memo ($context): ${leaks.take(3)}",
+            )
+        }
     }
 }
 
@@ -436,11 +449,19 @@ object SbsTransferProtocol {
         vouchers: List<SbsVoucherInput>,
         masterSnapshot: SbsMasterSnapshot,
         nowUtc: Instant,
+        expectedErpProfile: SbsErpProfile? = null,
     ): Boolean {
         if (masterSnapshot.entityId != entityId) {
             throw OnboardingError(
                 "ERR_MASTER_SNAPSHOT_TENANT_MISMATCH",
                 "ERP master snapshot belongs to '${masterSnapshot.entityId.value}', not '${entityId.value}'",
+            )
+        }
+        // M-11: Verify ERP master snapshot profile matches requested export erpProfile.
+        if (expectedErpProfile != null && masterSnapshot.erpProfile != expectedErpProfile) {
+            throw OnboardingError(
+                "ERR_MASTER_SNAPSHOT_PROFILE_MISMATCH",
+                "ERP master snapshot profile '${masterSnapshot.erpProfile}' does not match export profile '$expectedErpProfile'",
             )
         }
         val missing = linkedSetOf<String>()
@@ -496,7 +517,7 @@ object SbsTransferProtocol {
         if (maxLinesPerChunk < 2) {
             throw OnboardingError("ERR_SBS_INVALID_CHUNK_CAP", "maxLinesPerChunk must be >= 2")
         }
-        val staleMasterWarning = validateMasterCodes(entityId, vouchers, masterSnapshot, nowUtc)
+        val staleMasterWarning = validateMasterCodes(entityId, vouchers, masterSnapshot, nowUtc, expectedErpProfile = erpProfile)
 
         val entries = ArrayList<SbsManifestVoucherEntry>(vouchers.size)
         val vouchersByTag = linkedMapOf<String, SbsVoucherInput>()
@@ -1083,7 +1104,10 @@ object SbsTransferProtocol {
             val rows = postedOrigByTag[tag].orEmpty()
             val revApplied = validPostedReversalsByOrigTag[tag] ?: 0
             if (rows.isEmpty()) {
-                missingTags.add(tag)
+                // M-11: Do not double-count PENDING unapproved vouchers as MISSING.
+                if (tag !in pendingTags) {
+                    missingTags.add(tag)
+                }
                 if (revApplied > 0) {
                     reversalIssues.add("OVER_REVERSED:$tag(excess=0,reversals=$revApplied)")
                 }
@@ -1536,6 +1560,31 @@ class SbsErpTransferService(
         }
     }
 
+    private fun assertOutboxBoundToSbsBatch(
+        outboxId: UUID,
+        targetChannel: String,
+        exportBatchKey: String,
+        batchId: String,
+    ) {
+        // B-07: Refuse non-SBS outbox channels (e.g., HOMETAX_FILING / TAX_FILING) and mismatched export_batch_key.
+        if (targetChannel != "SBS_ERP_FILE") {
+            throw OnboardingError(
+                "ERR_OUTBOX_CHANNEL_MISMATCH",
+                "Outbox $outboxId has target_channel='$targetChannel'; SBS requires strictly 'SBS_ERP_FILE'",
+            )
+        }
+        val keyMatchesBatch = exportBatchKey == batchId ||
+            exportBatchKey.startsWith("$batchId-") ||
+            exportBatchKey.startsWith("${batchId}_") ||
+            exportBatchKey.startsWith("$batchId:")
+        if (!keyMatchesBatch) {
+            throw OnboardingError(
+                "ERR_OUTBOX_BATCH_KEY_MISMATCH",
+                "Outbox $outboxId export_batch_key='$exportBatchKey' is not bound to SBS batch_id='$batchId'",
+            )
+        }
+    }
+
     /**
      * Persists a sealed SBS batch into PG18, honoring Room-1 outbox HOLD_UNWIND fences when linked to an outbox row.
      */
@@ -1555,15 +1604,29 @@ class SbsErpTransferService(
                 OnboardingDatabaseBootstrap.setLocalEntityContext(conn, m.entityId.value)
                 if (outboxId != null) {
                     val outboxRow = conn.prepareStatement(
-                        "SELECT status, entity_id FROM public.outbound_dispatch_outbox WHERE outbox_id = ? FOR UPDATE",
+                        "SELECT status, entity_id, target_channel, export_batch_key, linked_event_id FROM public.outbound_dispatch_outbox WHERE outbox_id = ? FOR UPDATE",
                     ).use { ps ->
                         ps.setObject(1, outboxId)
                         ps.executeQuery().use { rs ->
-                            if (rs.next()) rs.getString("status") to rs.getString("entity_id") else null
+                            if (rs.next()) {
+                                arrayOf(
+                                    rs.getString("status"),
+                                    rs.getString("entity_id"),
+                                    rs.getString("target_channel"),
+                                    rs.getString("export_batch_key"),
+                                    rs.getObject("linked_event_id"),
+                                )
+                            } else {
+                                null
+                            }
                         }
                     } ?: throw OnboardingError("ERR_OUTBOX_NOT_FOUND", "Outbox row $outboxId not found")
 
-                    val (outboxStatus, outboxEntityId) = outboxRow
+                    val outboxStatus = outboxRow[0] as String
+                    val outboxEntityId = outboxRow[1] as String
+                    val outboxChannel = outboxRow[2] as String
+                    val outboxExportKey = outboxRow[3] as String
+                    val linkedEventId = outboxRow[4] as UUID?
                     if (outboxEntityId != m.entityId.value) {
                         throw OnboardingError(
                             "ERR_OUTBOX_TENANT_MISMATCH",
@@ -1575,6 +1638,24 @@ class SbsErpTransferService(
                             "ERR_OUTBOX_HOLD_UNWIND_FROZEN",
                             "Outbox $outboxId is frozen/terminated (status=$outboxStatus); SBS export aborted",
                         )
+                    }
+                    assertOutboxBoundToSbsBatch(outboxId, outboxChannel, outboxExportKey, m.batchId)
+                    if (linkedEventId != null) {
+                        val linkedManifestSha = conn.prepareStatement(
+                            "SELECT payload_json->>'manifest_sha256' FROM public.event WHERE entity_id = ? AND event_id = ?",
+                        ).use { ps ->
+                            ps.setString(1, m.entityId.value)
+                            ps.setObject(2, linkedEventId)
+                            ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+                        }
+                        if (!linkedManifestSha.isNullOrBlank() &&
+                            linkedManifestSha.removePrefix("sha256:") != m.manifestSha256.removePrefix("sha256:")
+                        ) {
+                            throw OnboardingError(
+                                "ERR_BATCH_TAMPER_DETECTED",
+                                "Outbox $outboxId linked event manifest_sha256='$linkedManifestSha' != '${m.manifestSha256}'",
+                            )
+                        }
                     }
                 }
 
@@ -1710,6 +1791,7 @@ class SbsErpTransferService(
         )
 
         var stampedWatermarkUtc: Instant? = null
+        var effectiveReconcileId = rawReport.reconcileId
         writeGate.withEntityChainTx(
             entityId = rawReport.entityId,
             requestedNowUtc = null,
@@ -1783,52 +1865,64 @@ class SbsErpTransferService(
             }
 
             var alreadyFinalizedSameBatch = false
+            var receiptWatermarkUtc: Instant? = null
             if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN) {
                 if (batchOutboxId != null) {
-                    val boundStatus = tx.queryReadOnly(
-                        sql = "SELECT status, entity_id FROM public.outbound_dispatch_outbox WHERE outbox_id = ?",
+                    val boundRow = tx.queryReadOnly(
+                        sql = "SELECT status, entity_id, target_channel, export_batch_key FROM public.outbound_dispatch_outbox WHERE outbox_id = ?",
                         binder = { ps -> ps.setObject(1, batchOutboxId) },
-                        mapper = { rs -> if (rs.next()) rs.getString("status") to rs.getString("entity_id") else null },
+                        mapper = { rs ->
+                            if (rs.next()) {
+                                arrayOf(
+                                    rs.getString("status"),
+                                    rs.getString("entity_id"),
+                                    rs.getString("target_channel"),
+                                    rs.getString("export_batch_key"),
+                                )
+                            } else {
+                                null
+                            }
+                        },
                     ) ?: throw OnboardingError("ERR_OUTBOX_NOT_FOUND", "Bound outbox row $batchOutboxId for batch '${rawReport.batchId}' not found")
-                    if (boundStatus.second != rawReport.entityId.value) {
+                    val boundStatusStr = boundRow[0]
+                    val boundEntityStr = boundRow[1]
+                    val boundChannelStr = boundRow[2]
+                    val boundExportKeyStr = boundRow[3]
+                    if (boundEntityStr != rawReport.entityId.value) {
                         throw OnboardingError(
                             "ERR_OUTBOX_TENANT_MISMATCH",
-                            "Bound outbox $batchOutboxId belongs to '${boundStatus.second}', not '${rawReport.entityId.value}'",
+                            "Bound outbox $batchOutboxId belongs to '$boundEntityStr', not '${rawReport.entityId.value}'",
                         )
                     }
-                    if (boundStatus.first in setOf("HOLD_UNWIND", "CANCELLED", "HALTED")) {
+                    if (boundStatusStr in setOf("HOLD_UNWIND", "CANCELLED", "HALTED")) {
                         throw OnboardingError(
                             "ERR_OUTBOX_HOLD_UNWIND_FROZEN",
-                            "Batch '${rawReport.batchId}' bound outbox $batchOutboxId is frozen/terminated (status=${boundStatus.first}); watermark not stamped",
+                            "Batch '${rawReport.batchId}' bound outbox $batchOutboxId is frozen/terminated (status=$boundStatusStr); watermark not stamped",
                         )
                     }
+                    assertOutboxBoundToSbsBatch(batchOutboxId, boundChannelStr, boundExportKeyStr, rawReport.batchId)
                     if (outboxClaim == null || outboxClaim.outboxId != batchOutboxId) {
                         throw OnboardingError(
                             "ERR_OUTBOX_LEASE_FENCE_LOST",
                             "Batch '${rawReport.batchId}' is bound to outbox $batchOutboxId; supplied outboxClaim=${outboxClaim?.outboxId} rejected",
                         )
                     }
-                } else if (outboxClaim != null) {
-                    // CG4-OB-B07: Never finalize an unrelated unbound outbox lease when the persisted batch has outbox_id = NULL!
-                    throw OnboardingError(
-                        "ERR_OUTBOX_LEASE_FENCE_LOST",
-                        "Batch '${rawReport.batchId}' was persisted without an outbox binding (outbox_id IS NULL); " +
-                            "refusing to finalize unbound outbox ${outboxClaim.outboxId}",
-                    )
                 }
 
                 if (outboxClaim != null) {
                     val outboxCheck = tx.queryReadOnly(
-                        sql = "SELECT status, entity_id, claimed_by, dispatch_attempts, vendor_receipt_json::text FROM public.outbound_dispatch_outbox WHERE outbox_id = ?",
+                        sql = "SELECT status, entity_id, target_channel, export_batch_key, claimed_by, dispatch_attempts, vendor_receipt_json::text FROM public.outbound_dispatch_outbox WHERE outbox_id = ?",
                         binder = { ps -> ps.setObject(1, outboxClaim.outboxId) },
                         mapper = { rs ->
                             if (rs.next()) {
                                 arrayOf(
                                     rs.getString("status"),
                                     rs.getString("entity_id"),
+                                    rs.getString("target_channel"),
+                                    rs.getString("export_batch_key"),
                                     rs.getString("claimed_by"),
                                     rs.getInt("dispatch_attempts"),
-                                    rs.getString(5),
+                                    rs.getString(7),
                                 )
                             } else {
                                 null
@@ -1838,9 +1932,11 @@ class SbsErpTransferService(
 
                     val statusDb = outboxCheck[0] as String
                     val entityIdDb = outboxCheck[1] as String
-                    val claimedByDb = outboxCheck[2] as String?
-                    val attemptsDb = outboxCheck[3] as Int
-                    val vendorReceiptRaw = outboxCheck[4] as String?
+                    val channelDb = outboxCheck[2] as String
+                    val exportKeyDb = outboxCheck[3] as String
+                    val claimedByDb = outboxCheck[4] as String?
+                    val attemptsDb = outboxCheck[5] as Int
+                    val vendorReceiptRaw = outboxCheck[6] as String?
                     if (entityIdDb != rawReport.entityId.value) {
                         throw OnboardingError(
                             "ERR_OUTBOX_TENANT_MISMATCH",
@@ -1853,16 +1949,39 @@ class SbsErpTransferService(
                             "Outbox ${outboxClaim.outboxId} is frozen/terminated (status=$statusDb); watermark not stamped",
                         )
                     }
+                    assertOutboxBoundToSbsBatch(outboxClaim.outboxId, channelDb, exportKeyDb, rawReport.batchId)
                     if (statusDb == "DISPATCHED") {
-                        val receiptBatchId = vendorReceiptRaw
-                            ?.takeIf { it.isNotBlank() }
-                            ?.let { runCatching { CanonicalJson.mapper.readTree(it).path("batch_id").asText("") }.getOrDefault("") }
-                            .orEmpty()
+                        val receiptNode = if (!vendorReceiptRaw.isNullOrBlank()) {
+                            try {
+                                CanonicalJson.mapper.readTree(vendorReceiptRaw)
+                            } catch (ex: Exception) {
+                                throw OnboardingError(
+                                    "ERR_OUTBOX_CORRUPT_RECEIPT",
+                                    "Outbox ${outboxClaim.outboxId} vendor_receipt_json is malformed: ${ex.message}",
+                                )
+                            }
+                        } else {
+                            null
+                        }
+                        val receiptBatchId = receiptNode?.path("batch_id")?.asText("").orEmpty()
                         if (receiptBatchId == rawReport.batchId &&
                             claimedByDb == outboxClaim.claimedBy &&
                             attemptsDb == outboxClaim.dispatchAttempts
                         ) {
                             alreadyFinalizedSameBatch = true
+                            val rawWm = receiptNode?.path("watermark_utc")?.asText("").orEmpty()
+                            receiptWatermarkUtc = if (rawWm.isNotBlank()) {
+                                try {
+                                    Instant.parse(rawWm)
+                                } catch (ex: Exception) {
+                                    throw OnboardingError(
+                                        "ERR_OUTBOX_CORRUPT_RECEIPT",
+                                        "Outbox ${outboxClaim.outboxId} vendor_receipt_json.watermark_utc is invalid '$rawWm': ${ex.message}",
+                                    )
+                                }
+                            } else {
+                                null
+                            }
                         } else {
                             throw OnboardingError(
                                 "ERR_OUTBOX_LEASE_FENCE_LOST",
@@ -1878,11 +1997,46 @@ class SbsErpTransferService(
                 }
             }
 
+            // M-04: On alreadyFinalizedSameBatch stale replay, if reconciliation run is already persisted return it
+            // WITHOUT advancing mirror_sync_watermark to a newer nowUtc; if recovering from a pre-commit crash after
+            // outboxFinalize, stamp using the original receiptWatermarkUtc (never a newer caller-supplied nowUtc).
+            if (alreadyFinalizedSameBatch) {
+                val existingRun = tx.queryReadOnly(
+                    sql = """
+                        SELECT reconcile_id, watermark_stamped_utc
+                        FROM onboarding.sbs_reconciliation_run
+                        WHERE entity_id = ? AND batch_id = ? AND status = 'RECONCILED_CLEAN'
+                        ORDER BY created_at_utc DESC LIMIT 1
+                    """.trimIndent(),
+                    binder = { ps ->
+                        ps.setString(1, rawReport.entityId.value)
+                        ps.setString(2, rawReport.batchId)
+                    },
+                    mapper = { rs ->
+                        if (rs.next()) {
+                            (rs.getObject("reconcile_id") as UUID) to rs.getTimestamp("watermark_stamped_utc")?.toInstant()
+                        } else {
+                            null
+                        }
+                    },
+                )
+                if (existingRun != null) {
+                    effectiveReconcileId = existingRun.first
+                    stampedWatermarkUtc = existingRun.second ?: receiptWatermarkUtc
+                    return@withEntityChainTx
+                }
+            }
+
             if (rawReport.status == SbsReconcileStatus.RECONCILED_CLEAN) {
+                val targetWatermarkUtc = if (alreadyFinalizedSameBatch && receiptWatermarkUtc != null) {
+                    receiptWatermarkUtc
+                } else {
+                    nowUtc
+                }
                 stampedWatermarkUtc = watermarkPort.upsertMirrorSyncWatermarkUtc(
                     tx = tx,
                     subledgerDomain = OnboardingSbsIngestModule.SUBLEDGER_SBS_ERP_GL,
-                    syncedThroughUtc = nowUtc,
+                    syncedThroughUtc = targetWatermarkUtc,
                 )
             }
 
@@ -1967,6 +2121,6 @@ class SbsErpTransferService(
             afterOutboxFinalizeHook?.invoke()
         }
 
-        return rawReport.copy(watermarkStampedUtc = stampedWatermarkUtc)
+        return rawReport.copy(reconcileId = effectiveReconcileId, watermarkStampedUtc = stampedWatermarkUtc)
     }
 }

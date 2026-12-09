@@ -297,10 +297,10 @@ object OnboardingDatabaseBootstrap {
                 "executeTestEphemeralProjectionRebuildDrill is restricted strictly to *_test or *_drill databases; rejected '${cfg.database}'",
             )
         }
-        if (!PROJ_DRILL_SCHEMA_REGEX.matches(projectionSchema)) {
+        if (projectionSchema.length > 63 || !PROJ_DRILL_SCHEMA_REGEX.matches(projectionSchema)) {
             throw OnboardingError(
                 "ERR_G53_INVALID_DRILL_SCHEMA",
-                "Ephemeral projection rebuild drill schema must end with '_proj_drill'; rejected '$projectionSchema'",
+                "Ephemeral projection rebuild drill schema must be <= 63 chars and end with '_proj_drill'; rejected '$projectionSchema'",
             )
         }
         val startNanos = System.nanoTime()

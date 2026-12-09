@@ -145,11 +145,13 @@ class UnicodeEdgeCasePolishTest {
             )
             val err = assertFailsWith<OnboardingError>("MN-R3-01 air-lock must catch raw payload '$raw'") {
                 Sw00LocalPiiScrubber.assertAirLockZeroPii(
-                    cleanArt.copy(
-                        scrubbedBytes = injectedBytes,
-                        certificate = cleanArt.certificate.copy(
-                            scrubbedOutputSha256 = injSha,
-                            certificateSha256 = forgedCertSha,
+                    Sw00LocalPiiScrubber.sealArtifactForAirLockTest(
+                        cleanArt.copy(
+                            scrubbedBytes = injectedBytes,
+                            certificate = cleanArt.certificate.copy(
+                                scrubbedOutputSha256 = injSha,
+                                certificateSha256 = forgedCertSha,
+                            ),
                         ),
                     ),
                 )

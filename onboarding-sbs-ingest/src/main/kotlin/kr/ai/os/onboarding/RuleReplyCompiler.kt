@@ -297,6 +297,7 @@ object RuleReplyCompiler {
                                     )
                                 }
                                 val supply = subtractExactKrw(gross, vat, "ruleReply.splitDebit@$voucherNo")
+                                val baseForVat = cur
                                 cur = cur.copy(
                                     accountCode = rule.targetAccountCode?.ifBlank { cur.accountCode } ?: cur.accountCode,
                                     accountName = rule.targetAccountName?.ifBlank { cur.accountName } ?: cur.accountName,
@@ -304,12 +305,14 @@ object RuleReplyCompiler {
                                     supplyAmountKrw = supply,
                                     vatAmountKrw = vat,
                                 )
-                                splitEmittedVat = origLine.copy(
+                                // M-03: Copy emitted VAT leg from `cur` (propagating prior costCenter/counterparty/evidence
+                                // updates) and do NOT duplicate full supplyAmountKrw onto the VAT-only leg.
+                                splitEmittedVat = baseForVat.copy(
                                     accountCode = rule.vatAccountCode,
                                     accountName = rule.vatAccountName,
                                     debitKrw = vat,
                                     creditKrw = 0L,
-                                    supplyAmountKrw = supply,
+                                    supplyAmountKrw = null,
                                     vatAmountKrw = vat,
                                 )
                             } else if (cur.creditKrw > 0L && cur.debitKrw == 0L) {
@@ -322,6 +325,7 @@ object RuleReplyCompiler {
                                     )
                                 }
                                 val supply = subtractExactKrw(gross, vat, "ruleReply.splitCredit@$voucherNo")
+                                val baseForVat = cur
                                 cur = cur.copy(
                                     accountCode = rule.targetAccountCode?.ifBlank { cur.accountCode } ?: cur.accountCode,
                                     accountName = rule.targetAccountName?.ifBlank { cur.accountName } ?: cur.accountName,
@@ -329,12 +333,13 @@ object RuleReplyCompiler {
                                     supplyAmountKrw = supply,
                                     vatAmountKrw = vat,
                                 )
-                                splitEmittedVat = origLine.copy(
+                                // M-03: Copy emitted VAT leg from `cur` and do NOT duplicate full supplyAmountKrw onto VAT leg.
+                                splitEmittedVat = baseForVat.copy(
                                     accountCode = rule.vatAccountCode,
                                     accountName = rule.vatAccountName,
                                     debitKrw = 0L,
                                     creditKrw = vat,
-                                    supplyAmountKrw = supply,
+                                    supplyAmountKrw = null,
                                     vatAmountKrw = vat,
                                 )
                             } else {
